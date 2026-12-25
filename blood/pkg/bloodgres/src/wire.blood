@@ -33,6 +33,9 @@ pub struct Session {
     pub portals: Vec<BoundPortal>
     pub rx_buf: std.bytes.Bytes
     pub tx_buf: std.bytes.Bytes
+    pub database: str          // from the StartupMessage
+    pub user: str
+    pub skip_until_sync: bool  // extended protocol: discard messages after an error
 }
 
 pub fn session_new(id: u32) -> Session {
@@ -45,6 +48,9 @@ pub fn session_new(id: u32) -> Session {
         portals: Vec.new(),
         rx_buf: std.bytes.Bytes.with_capacity(4096u64),
         tx_buf: std.bytes.Bytes.with_capacity(4096u64),
+        database: "postgres",
+        user: "",
+        skip_until_sync: false,
     }
 }
 
@@ -76,6 +82,11 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
                 return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
             }
             let code = read_u32_be(view, 4u64)
+            let startup_db = ""
+            let startup_user = ""
+            if code == 196608u32 {
+                read_startup_params(view[8u64..frame_len], mut startup_db, mut startup_user)
+            }
             sess.rx_buf.consume(frame_len)
             if code == 80877103u32 {
                 // SSLRequest -> decline TLS with single byte 'N' (tokio-postgres SslMode::Prefer)
@@ -90,6 +101,10 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
             if code == 196608u32 {
                 // Protocol v3.0 StartupMessage
                 sess.started = true
+                if startup_db.len() > 0u64 { sess.database = move startup_db }
+                sess.user = move startup_user
+                // Every database a client names gets its own namespace.
+                register_database(mut st, sess.database)
                 write_startup_handshake(mut sess.tx_buf, sess.id)
                 continue
             }
@@ -131,8 +146,14 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
                 .Some(tx) => engine_rollback_txn(mut st, move tx),
                 .None => {},
             }
+            release_session_advisory(mut st, sess.id)
             sess.terminated = true
             return FEED_TERMINATED
+        }
+
+        if sess.skip_until_sync && tag != 83u8 {
+            sess.rx_buf.consume(total)
+            continue
         }
 
         let wb = handle_frontend_msg(mut sess, mut st, tag, body.view_of())
@@ -161,16 +182,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         while i < stmts.len() {
             let s = stmts[i].trim()
             if s.len() > 0u64 {
-                let res: Result<ExecOutput, PgError> = try {
-                    let (next_tx, out) = execute_sql(mut st, std.mem.take(mut sess.active_txn), s, Vec.new())?
-                    sess.active_txn = move next_tx
-                    Result.Ok(move out)
-                } catch {
-                    PgError { state, message } => {
-                        mark_aborted_if_in_tx(mut sess)
-                        Result.Err(PgError { state, message: move message })
-                    },
-                }
+                let res = run_statement(mut sess, mut st, s, Vec.new())
                 match move res {
                     .Ok(out) => {
                         if out.would_block { return true }
@@ -201,6 +213,12 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         return false
     }
 
+    // Describe / Close need their kind byte.
+    if (tag == 68u8 || tag == 67u8) && body.len() == 0u64 {
+        extended_error(mut sess, SqlState.SyntaxError, "invalid message format")
+        return false
+    }
+
     // 'P' Parse
     if tag == 80u8 {
         let (stmt_name, pos1) = read_cstr(body, 0u64)
@@ -213,6 +231,10 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
             hints.push(read_u32_be(body, off))
             off = off + 4u64
             pi = pi + 1u64
+        }
+        if sess_tx_indicator(sess) == 69u8 && !is_txn_control(sql) {
+            extended_error(mut sess, SqlState.InFailedSqlTransaction, "current transaction is aborted, commands ignored until end of transaction block")
+            return false
         }
         let snap = current_session_snapshot(sess, st)
         let meta_res: Result<PreparedMeta, PgError> = try {
@@ -229,7 +251,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
                 write_simple_msg(mut sess.tx_buf, 49u8) // '1' ParseComplete
             },
             .Err(PgError { state, message }) => {
-                write_error_response(mut sess.tx_buf, state, message)
+                extended_error(mut sess, state, message)
             },
         }
         return false
@@ -241,8 +263,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         let (stmt_name, pos2) = read_cstr(body, pos1)
         let stmt_opt = find_stmt(sess.stmts, stmt_name)
         let .Some(meta) = move stmt_opt else {
-            mark_aborted_if_in_tx(mut sess)
-            write_error_response(mut sess.tx_buf, SqlState.InvalidSqlStatementName, "prepared statement '${stmt_name}' does not exist")
+            extended_error(mut sess, SqlState.InvalidSqlStatementName, "prepared statement '${stmt_name}' does not exist")
             return false
         }
         // Stale cached plan detection after ALTER TABLE / DDL!
@@ -252,23 +273,23 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
             let re_res: Result<PreparedMeta, ()> = try { Result.Ok(analyze_statement(st, snap, meta.sql, meta.param_oids)?) } catch { PgError { .. } => Result.Err(()) }
             match move re_res {
                 .Ok(fresh) => {
-                    if fresh.result_cols.len() != meta.result_cols.len() {
-                        mark_aborted_if_in_tx(mut sess)
-                        write_error_response(mut sess.tx_buf, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
+                    if !same_result_shape(fresh.result_cols, meta.result_cols) {
+                        extended_error(mut sess, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
                         return false
                     }
                     meta = move fresh
                 },
                 .Err(_) => {
-                    mark_aborted_if_in_tx(mut sess)
-                    write_error_response(mut sess.tx_buf, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
+                    extended_error(mut sess, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
                     return false
                 },
             }
         }
         let off = pos2
+        if !has_bytes(body, off, 2u64) { return bad_bind(mut sess) }
         let n_pfmt = read_u16_be(body, off).to_u64()
         off = off + 2u64
+        if !has_bytes(body, off, n_pfmt * 2u64 + 2u64) { return bad_bind(mut sess) }
         let pfmts: Vec<u16> = Vec.with_capacity(n_pfmt)
         let i: u64 = 0u64
         while i < n_pfmt {
@@ -281,26 +302,27 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         let params: Vec<Val> = Vec.with_capacity(n_pvals)
         let j: u64 = 0u64
         while j < n_pvals {
+            if !has_bytes(body, off, 4u64) { return bad_bind(mut sess) }
             let plen = read_i32_be(body, off)
             off = off + 4u64
             if plen < 0i32 {
                 params.push(Val.Null)
             } else {
                 let ulen = plen.to_u64()
+                if !has_bytes(body, off, ulen) { return bad_bind(mut sess) }
                 let fmt = if pfmts.len() == 0u64 { 0u16 } else if pfmts.len() == 1u64 { pfmts[0u64] } else if j < pfmts.len() { pfmts[j] } else { 0u16 }
                 let oid = if j < meta.param_oids.len() { meta.param_oids[j] } else { OID_TEXT }
                 let dec: Result<Val, PgError> = try {
-                    Result.Ok(decode_pg_param(oid, fmt, body[off..off + ulen])?)
+                    Result.Ok(decode_bind_param(oid, fmt, body[off..off + ulen])?)
                 } catch {
                     PgError { state, message } => {
-                        mark_aborted_if_in_tx(mut sess)
                         Result.Err(PgError { state, message: move message })
                     },
                 }
                 match move dec {
                     .Ok(v) => params.push(move v),
                     .Err(PgError { state, message }) => {
-                        write_error_response(mut sess.tx_buf, state, message)
+                        extended_error(mut sess, state, message)
                         return false
                     },
                 }
@@ -345,7 +367,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
                     write_simple_msg(mut sess.tx_buf, 110u8) // 'n' NoData
                 }
             } else {
-                write_error_response(mut sess.tx_buf, SqlState.InvalidSqlStatementName, "prepared statement '${name}' does not exist")
+                extended_error(mut sess, SqlState.InvalidSqlStatementName, "prepared statement '${name}' does not exist")
             }
         } else {
             // 'P' Portal
@@ -356,7 +378,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
                     write_simple_msg(mut sess.tx_buf, 110u8) // 'n' NoData
                 }
             } else {
-                write_error_response(mut sess.tx_buf, SqlState.InvalidSqlStatementName, "portal '${name}' does not exist")
+                extended_error(mut sess, SqlState.InvalidSqlStatementName, "portal '${name}' does not exist")
             }
         }
         return false
@@ -367,25 +389,17 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         let (portal_name, _) = read_cstr(body, 0u64)
         let p_opt = find_portal(sess.portals, portal_name)
         let .Some(portal) = move p_opt else {
-            mark_aborted_if_in_tx(mut sess)
-            write_error_response(mut sess.tx_buf, SqlState.InvalidSqlStatementName, "portal '${portal_name}' does not exist")
+            extended_error(mut sess, SqlState.InvalidSqlStatementName, "portal '${portal_name}' does not exist")
             return false
         }
-        let res: Result<ExecOutput, PgError> = try {
-            let (next_tx, out) = execute_sql(mut st, std.mem.take(mut sess.active_txn), portal.meta.sql, portal.params)?
-            sess.active_txn = move next_tx
-            Result.Ok(move out)
-        } catch {
-            PgError { state, message } => {
-                mark_aborted_if_in_tx(mut sess)
-                Result.Err(PgError { state, message: move message })
-            },
-        }
+        let res = run_statement(mut sess, mut st, portal.meta.sql, portal.params)
         match move res {
             .Ok(out) => {
                 if out.would_block { return true }
                 if out.has_rows {
-                    write_data_rows(mut sess.tx_buf, out.cols, out.rows, portal.result_formats)
+                    // Encode with the described types so rows can never disagree with them.
+                    let cols = if portal.meta.result_cols.len() == out.cols.len() { cols_clone(portal.meta.result_cols) } else { cols_clone(out.cols) }
+                    write_data_rows(mut sess.tx_buf, cols, out.rows, portal.result_formats)
                 }
                 if out.tag.len() > 0u64 {
                     write_command_complete(mut sess.tx_buf, out.tag)
@@ -394,7 +408,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
                 }
             },
             .Err(PgError { state, message }) => {
-                write_error_response(mut sess.tx_buf, state, message)
+                extended_error(mut sess, state, message)
             },
         }
         return false
@@ -417,6 +431,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
 
     // 'S' Sync
     if tag == 83u8 {
+        sess.skip_until_sync = false
         write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
         return false
     }
@@ -444,9 +459,115 @@ fn sess_tx_indicator(sess: Session) -> u8 {
 
 fn current_session_snapshot(sess: Session, st: EngineState) -> Snapshot {
     match sess.active_txn {
-        .Some(tx) => snapshot_clone(tx.snapshot),
-        .None => engine_take_snapshot(st, 0u64),
+        .Some(tx) => {
+            // READ COMMITTED plans against the latest committed catalog.
+            if tx.iso == IsolationLevel.ReadCommitted { engine_take_snapshot_in(st, tx.xid, sess.database) }
+            else { snapshot_clone(tx.snapshot) }
+        },
+        .None => engine_take_snapshot_in(st, 0u64, sess.database),
     }
+}
+
+fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> {
+    let db = sess.database.clone()
+    let res: Result<ExecOutput, PgError> = try {
+        Result.Ok(execute_sql_for_session(mut st, mut sess.active_txn, sql, params, db, sess.id)?)
+    } catch {
+        PgError { state, message } => {
+            mark_aborted_if_in_tx(mut sess)
+            Result.Err(PgError { state, message: move message })
+        },
+    }
+    move res
+}
+
+/// Report an extended-protocol error; later messages are ignored until Sync.
+fn extended_error(mut sess: Session, state: SqlState, message: str) {
+    mark_aborted_if_in_tx(mut sess)
+    write_error_response(mut sess.tx_buf, state, message)
+    sess.skip_until_sync = true
+}
+
+fn is_txn_control(sql: str) -> bool {
+    let lo = ascii_lower(sql.trim())
+    lo.starts_with("rollback") || lo.starts_with("commit") || lo.starts_with("abort") || lo.starts_with("end")
+}
+
+fn has_bytes(body: [u8], off: u64, n: u64) -> bool {
+    off <= body.len() && n <= body.len() - off
+}
+
+fn bad_bind(mut sess: Session) -> bool {
+    extended_error(mut sess, SqlState.SyntaxError, "invalid Bind message format")
+    false
+}
+
+fn same_result_shape(a: Vec<ColDesc>, b: Vec<ColDesc>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].type_oid != b[i].type_oid { return false }
+    }
+    true
+}
+
+/// Key/value pairs of a StartupMessage body.
+fn read_startup_params(body: [u8], mut database: str, mut user: str) {
+    let off: u64 = 0u64
+    while off < body.len() && body[off] != 0u8 {
+        let (key, next) = read_cstr(body, off)
+        let (value, after) = read_cstr(body, next)
+        if key == "database" { database = move value }
+        else if key == "user" { user = move value }
+        off = after
+    }
+}
+
+/// Element type of an array parameter OID, or 0.
+fn array_element_oid(oid: u32) -> u32 {
+    if oid == 1000u32 { OID_BOOL }
+    else if oid == 1005u32 { OID_INT2 }
+    else if oid == 1007u32 { OID_INT4 }
+    else if oid == 1009u32 { OID_TEXT }
+    else if oid == 1015u32 { OID_VARCHAR }
+    else if oid == 1016u32 { OID_INT8 }
+    else if oid == 1022u32 { OID_FLOAT8 }
+    else if oid == 1028u32 { OID_OID }
+    else if oid == 2951u32 { OID_UUID }
+    else if oid == 1003u32 { OID_NAME }
+    else { 0u32 }
+}
+
+fn decode_bind_param(oid: u32, format: u16, data: [u8]) -> Val fails { PgError } {
+    let elem = array_element_oid(oid)
+    if elem == 0u32 || format != 1u16 { return decode_pg_param(oid, format, data)? }
+    // Binary array: ndim, has-null, element OID, then (length, lower bound) per dimension.
+    let malformed = pg_err(SqlState.InvalidTextRep, "invalid binary array")
+    if data.len() < 12u64 { fail malformed }
+    let ndim = read_u32_be(data, 0u64)
+    let items: Vec<Val> = Vec.new()
+    if ndim == 1u32 {
+        if data.len() < 20u64 { fail malformed }
+        let count = read_u32_be(data, 12u64).to_u64()
+        let off: u64 = 20u64
+        let i: u64 = 0u64
+        while i < count {
+            if off + 4u64 > data.len() { fail malformed }
+            let len = read_i32_be(data, off)
+            off = off + 4u64
+            if len < 0i32 {
+                items.push(Val.Null)
+            } else {
+                let ulen = len.to_u64()
+                if ulen > data.len() - off { fail malformed }
+                items.push(decode_pg_param(elem, 1u16, data[off..off + ulen])?)
+                off = off + ulen
+            }
+            i = i + 1u64
+        }
+    } else if ndim != 0u32 {
+        fail pg_err(SqlState.FeatureNotSupported, "multidimensional array parameters are not supported")
+    }
+    Val.Text(array_text(items))
 }
 
 // --- Statement / Portal Tables ---
