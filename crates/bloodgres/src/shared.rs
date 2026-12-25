@@ -15,24 +15,102 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+#[cfg(not(unix))]
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 use crate::ffi::{Result, prepare_db_dir};
-use crate::server::{Server, format_tcp_url};
+use crate::server::{Server, format_tcp_url, random_hex};
 
 const LOCK_FILE: &str = "owner.lock";
 const META_FILE: &str = "endpoint.meta";
+/// A well-formed `endpoint.meta` is well under this.
+const MAX_META_BYTES: u64 = 4096;
 /// How long a client waits for the lock holder to publish a live endpoint (or to exit).
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
+
+// `open(2)` flags, which `std` does not export. Zero where unknown: the file type checks around
+// every open still apply.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )
+))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0x2_0000;
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x100;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc64"))
+))]
+const O_NONBLOCK: i32 = 0x800;
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: i32 = 0x4;
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc64"))
+        ),
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const O_NONBLOCK: i32 = 0;
 
 /// Join the database in `dir`, creating the directory (mode `0700` on Unix) if needed.
 ///
@@ -44,6 +122,20 @@ pub fn shared(dir: impl AsRef<Path>) -> Result<SharedHandle> {
     let dir = prepare_db_dir(dir.as_ref())?;
     let meta_path = dir.join(META_FILE);
     let lock = open_lock_file(&dir.join(LOCK_FILE))?;
+    // Whether the endpoint's socket belongs to whoever owns the directory. Only its owner can
+    // open the lock file for writing, so that file tells who this is. Root is trusted too: it may
+    // own a directory another user created.
+    #[cfg(unix)]
+    let trusted = {
+        let uid = lock.metadata()?.uid();
+        move |endpoint: &Endpoint| {
+            endpoint
+                .socket_dir_owner()
+                .is_some_and(|owner| owner == uid || owner == 0)
+        }
+    };
+    #[cfg(not(unix))]
+    let trusted = |_: &Endpoint| true;
 
     let deadline = Instant::now() + ATTACH_TIMEOUT;
     let mut backoff = Duration::from_millis(10);
@@ -54,6 +146,8 @@ pub fn shared(dir: impl AsRef<Path>) -> Result<SharedHandle> {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         if let Some(endpoint) = Endpoint::read(&meta_path)
+            && endpoint.tcp_token.is_some()
+            && trusted(&endpoint)
             && endpoint.is_live()
         {
             return Ok(SharedHandle::attach(endpoint));
@@ -87,8 +181,11 @@ impl SharedHandle {
     fn own(dir: &Path, lock: File, meta_path: PathBuf) -> Result<Self> {
         // Whatever is published now was left by an owner that is gone. Withdraw it before
         // starting, so that clients do not probe it in the meantime.
-        if let Some(stale) = Endpoint::read(&meta_path) {
-            stale.remove_stale_socket();
+        #[cfg(unix)]
+        {
+            if let Some(stale) = Endpoint::read(&meta_path) {
+                stale.remove_stale_socket(lock.metadata()?.uid());
+            }
         }
         match fs::remove_file(&meta_path) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
@@ -103,9 +200,11 @@ impl SharedHandle {
         };
         let server = owner.server.insert(Server::open(dir)?);
         let endpoint = Endpoint {
+            pid: std::process::id(),
             port: server.port(),
+            tcp_token: Some(server.tcp_token().to_owned()),
             #[cfg(unix)]
-            socket_dir: Some(server.socket_dir().to_path_buf()),
+            socket_dir: server.socket_dir().to_path_buf(),
         };
         endpoint.publish(&owner.meta_path)?;
         Ok(Self {
@@ -134,15 +233,20 @@ impl SharedHandle {
     /// Preferred connection URL: the owner's Unix domain socket on Unix, loopback TCP elsewhere.
     pub fn url(&self, database: &str) -> String {
         #[cfg(unix)]
-        if let Some(dir) = &self.endpoint.socket_dir {
-            return crate::server::format_unix_url(self.endpoint.port, dir, database);
+        {
+            crate::server::format_unix_url(self.endpoint.port, &self.endpoint.socket_dir, database)
         }
-        self.tcp_url(database)
+        #[cfg(not(unix))]
+        {
+            self.tcp_url(database)
+        }
     }
 
-    /// Connection URL over loopback TCP.
+    /// Connection URL over loopback TCP. It carries the owner's password, so treat it as a secret.
     pub fn tcp_url(&self, database: &str) -> String {
-        format_tcp_url(self.endpoint.port, database)
+        // Every handle is built from an endpoint that has a token.
+        let token = self.endpoint.tcp_token.as_deref().unwrap_or_default();
+        format_tcp_url(self.endpoint.port, token, database)
     }
 
     /// The server, if this handle is the owner.
@@ -177,61 +281,124 @@ impl Drop for Owner {
     }
 }
 
+/// Open the lock file, creating it (mode `0600`) if needed. Symlinks and special files are
+/// refused.
 fn open_lock_file(path: &Path) -> io::Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(not_a_regular_file(path)),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
-    options.open(path)
+    options.mode(0o600).custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_regular_file(path));
+    }
+    Ok(file)
+}
+
+fn not_a_regular_file(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is not a regular file", path.display()),
+    )
+}
+
+/// The text of `endpoint.meta`, if it is a regular file of a sane size. Never follows a symlink,
+/// blocks on a FIFO or reads without bound.
+fn read_meta(path: &Path) -> io::Result<String> {
+    // Before opening: opening a FIFO for reading blocks until somebody writes.
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(not_a_regular_file(path));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_a_regular_file(path));
+    }
+    let mut text = String::new();
+    file.take(MAX_META_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_META_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "endpoint file too large"));
+    }
+    Ok(text)
+}
+
+/// Whether `dir` is spelled exactly like the socket directory of process `pid`:
+/// `/tmp/bg-<pid>-<hex>`.
+#[cfg(unix)]
+fn is_socket_dir_of(dir: &str, pid: u32) -> bool {
+    dir.strip_prefix(&format!("/tmp/bg-{pid}-"))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// Where an owner's server listens, as recorded in `endpoint.meta`.
 struct Endpoint {
+    pid: u32,
     port: u16,
+    /// The TCP password. Without one the endpoint is only good for cleaning up after.
+    tcp_token: Option<String>,
     #[cfg(unix)]
-    socket_dir: Option<PathBuf>,
+    socket_dir: PathBuf,
 }
 
 impl Endpoint {
-    /// `None` if the file is missing or does not name a port.
+    /// `None` if the file is missing or anything in it is not as an owner writes it. The values
+    /// end up in file operations and URLs, so they are checked strictly.
     fn read(path: &Path) -> Option<Self> {
-        let text = fs::read_to_string(path).ok()?;
+        let text = read_meta(path).ok()?;
         let value = |key: &str| {
             text.lines()
-                .filter_map(|line| line.split_once('='))
+                .filter_map(|line| line.trim_end_matches('\r').split_once('='))
                 .find_map(|(k, v)| (k == key).then_some(v))
         };
+        let pid: u32 = value("pid")?.parse().ok()?;
         Some(Self {
+            pid,
             port: value("port")?.parse().ok().filter(|&port| port != 0)?,
+            tcp_token: value("tcp_token")
+                .filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned),
             #[cfg(unix)]
             socket_dir: value("socket_dir")
-                .filter(|dir| !dir.is_empty())
-                .map(PathBuf::from),
+                .filter(|dir| is_socket_dir_of(dir, pid))
+                .map(PathBuf::from)?,
         })
     }
 
     /// Replace `path` atomically, readable by the current user only.
     fn publish(&self, path: &Path) -> io::Result<()> {
         #[cfg(unix)]
-        let socket_dir = self
-            .socket_dir
-            .as_deref()
-            .map(Path::to_string_lossy)
-            .unwrap_or_default();
+        let socket_dir = self.socket_dir.to_string_lossy();
         #[cfg(not(unix))]
         let socket_dir = "";
 
-        let pid = std::process::id();
-        let tmp = path.with_file_name(format!("{META_FILE}.tmp.{pid}"));
-        let _ = fs::remove_file(&tmp);
+        let text = format!(
+            "pid={}\nport={}\ntcp_token={}\nsocket_dir={socket_dir}\n",
+            self.pid,
+            self.port,
+            self.tcp_token.as_deref().unwrap_or_default(),
+        );
+        let tmp = path.with_file_name(format!("{META_FILE}.tmp.{}", random_hex(8)?));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
-        options.open(&tmp)?.write_all(
-            format!("pid={pid}\nport={}\nsocket_dir={socket_dir}\n", self.port).as_bytes(),
-        )?;
-        fs::rename(&tmp, path)
+        let mut file = options.open(&tmp)?;
+        let published = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp, path));
+        if published.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        published
     }
 
     /// Whether something accepts connections there. The server treats a connection that closes
@@ -239,44 +406,53 @@ impl Endpoint {
     fn is_live(&self) -> bool {
         // Only the socket on Unix: after a crash the TCP port may belong to another program.
         #[cfg(unix)]
-        if let Some(path) = self.socket_path() {
-            return UnixStream::connect(path).is_ok();
+        {
+            UnixStream::connect(self.socket_path()).is_ok()
         }
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
+        #[cfg(not(unix))]
+        {
+            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+            TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
+        }
     }
 
     #[cfg(unix)]
-    fn socket_path(&self) -> Option<PathBuf> {
-        let dir = self.socket_dir.as_ref()?;
-        Some(dir.join(format!(".s.PGSQL.{}", self.port)))
+    fn socket_path(&self) -> PathBuf {
+        self.socket_dir.join(format!(".s.PGSQL.{}", self.port))
     }
 
-    /// Best-effort removal of the `/tmp/bg-<pid>-<seq>` socket a crashed owner left behind.
-    /// The path comes from a file, so anything that does not look exactly like ours is kept.
-    fn remove_stale_socket(&self) {
-        #[cfg(unix)]
+    /// The user owning the socket directory, if it is a real directory.
+    #[cfg(unix)]
+    fn socket_dir_owner(&self) -> Option<u32> {
+        let meta = fs::symlink_metadata(&self.socket_dir).ok()?;
+        meta.is_dir().then(|| meta.uid())
+    }
+
+    /// Whether nothing can be listening there. Other failures to connect may pass, so they do not
+    /// count.
+    #[cfg(unix)]
+    fn is_dead(&self) -> bool {
+        UnixStream::connect(self.socket_path()).is_err_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            )
+        })
+    }
+
+    /// Best-effort removal of the socket directory a crashed owner left behind. [`Self::read`]
+    /// has checked that the path is `/tmp/bg-<pid>-<hex>`; it must also be a directory of user
+    /// `uid` holding a socket nobody accepts on.
+    #[cfg(unix)]
+    fn remove_stale_socket(&self, uid: u32) {
+        let socket = self.socket_path();
+        if self.socket_dir_owner() == Some(uid)
+            && fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
+            && self.is_dead()
         {
-            let (Some(dir), Some(socket)) = (&self.socket_dir, self.socket_path()) else {
-                return;
-            };
-            let is_number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-            let ours = dir.parent() == Some(Path::new("/tmp"))
-                && dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.strip_prefix("bg-"))
-                    .and_then(|rest| rest.split_once('-'))
-                    .is_some_and(|(pid, seq)| is_number(pid) && is_number(seq));
-            if ours
-                && fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir())
-                && fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket())
-                && !self.is_live()
-            {
-                let _ = fs::remove_file(socket);
-                // Fails, harmlessly, if the directory holds anything else.
-                let _ = fs::remove_dir(dir);
-            }
+            let _ = fs::remove_file(socket);
+            // Fails, harmlessly, if the directory holds anything else.
+            let _ = fs::remove_dir(&self.socket_dir);
         }
     }
 }

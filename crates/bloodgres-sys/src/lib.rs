@@ -21,6 +21,7 @@ unsafe extern "C" {
     pub fn bloodgres_engine_close(engine: u64) -> i32;
     pub fn bloodgres_engine_snapshot(engine: u64, out_snap: *mut u64) -> i32;
     pub fn bloodgres_engine_branch(engine: u64, snap_id: u64, out_engine: *mut u64) -> i32;
+    pub fn bloodgres_engine_checkpoint(engine: u64) -> i32;
     pub fn bloodgres_engine_wal_bytes(engine: u64) -> u64;
 
     pub fn bloodgres_session_open(engine: u64, out_session: *mut u64) -> i32;

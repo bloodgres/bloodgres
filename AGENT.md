@@ -58,7 +58,7 @@ Blood is pre-alpha (`0.0.23`, pinned). Always respect these exact syntax and own
 - **Binary `NUMERIC` (`OID 1700`):** `[ndigits: u16 BE][weight: i16 BE][sign: u16 BE (0x0000/0x4000/0xC000)][dscale: i16 BE][digits: u16 BE; ndigits]` in base `10,000`.
 - **OID-0 Parameter Inference:** `laravel-rust-database` sends text, ULID, JSON, and vector parameters with `OID = 0`. `analyze_statement` MUST infer exact OIDs for `ParameterDescription`.
 - **Handshake & Stale Plans:** Reply `'N'` to `SSLRequest`, accept `SET TIME ZONE 'UTC'`, answer empty-query ping with `EmptyQueryResponse ('I')`, and emit SQLSTATE `0A000` with routine `'R' = "RevalidateCachedQuery"` when DDL invalidates a cached named statement's result shape.
-- **Unix Socket Paths:** Always keep socket paths well under Linux/macOS's 107-byte `sun_path` limit (e.g., `/tmp/bg-<pid>-<seq>/.s.PGSQL.<port>` with mode `0700`), and format URLs with a non-empty authority (`postgres://postgres@localhost:<port>/<db>?host=<dir>&sslmode=disable`) so `url::Url` in Laravel Rust accepts them.
+- **Unix Socket Paths:** Always keep socket paths well under Linux/macOS's 104-byte `sun_path` limit (e.g., atomic `0700` `/tmp/bg-<pid>-<8hex>/.s.PGSQL.<port>`), authenticate loopback TCP with a per-server 128-bit random token, and format URLs with a non-empty authority (`postgres://postgres@localhost:<port>/<db>?host=<dir>&sslmode=disable`) so `url::Url` in Laravel Rust accepts them.
 
 ---
 

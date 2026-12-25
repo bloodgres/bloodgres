@@ -27,6 +27,9 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Largest buffered response [`Session::feed`] will allocate for.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedStatus {
     Ok(usize),
@@ -36,8 +39,12 @@ pub enum FeedStatus {
 }
 
 /// Create the database directory if it is missing (mode `0700` on Unix) and canonicalize it.
-/// An existing directory keeps its permissions.
+/// An existing directory keeps its permissions. The directory itself must not be a symlink;
+/// its parents may be.
 pub(crate) fn prepare_db_dir(path: &Path) -> io::Result<PathBuf> {
+    // Without this, `link/` or `link/.` would be resolved before the symlink check sees it.
+    let path: PathBuf = path.components().collect();
+    let path = path.as_path();
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -52,6 +59,12 @@ pub(crate) fn prepare_db_dir(path: &Path) -> io::Result<PathBuf> {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
         Err(e) => return Err(e),
+    }
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "database directory must not be a symlink",
+        ));
     }
     path.canonicalize()
 }
@@ -128,6 +141,11 @@ struct EngineInner {
 
 impl Drop for EngineInner {
     fn drop(&mut self) {
+        // Closing checkpoints. After a trap the arena may be torn, and writing it out would
+        // replace a healthy `db.bg`, so the engine is leaked and recovery replays the WAL.
+        if self.poisoned.load(Ordering::Acquire) {
+            return;
+        }
         ensure_blood_thread();
         unsafe {
             let _ = sys::bloodgres_engine_close(self.handle);
@@ -187,8 +205,18 @@ impl Engine {
         })
     }
 
+    /// Whether a Blood runtime trap has made this engine unusable.
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.poisoned.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison(&self) {
+        self.inner.poisoned.store(true, Ordering::Release);
+    }
+
     fn check_not_poisoned(&self) -> Result<()> {
-        if self.inner.poisoned.load(Ordering::Acquire) {
+        if self.is_poisoned() {
             return Err(Error::Poisoned);
         }
         Ok(())
@@ -229,6 +257,21 @@ impl Engine {
                 poisoned: AtomicBool::new(false),
             }),
         })
+    }
+
+    /// Flush a durable checkpoint (`db.bg.tmp` -> `db.bg` + truncate `wal.bg`).
+    pub fn checkpoint(&self) -> Result<()> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+        let status = unsafe { sys::bloodgres_engine_checkpoint(self.inner.handle) };
+        if status == sys::BLOODGRES_TRAP {
+            self.inner.poisoned.store(true, Ordering::Release);
+            return Err(read_thread_trap());
+        }
+        if status != sys::BLOODGRES_OK {
+            return Err(Error::Abi(status));
+        }
+        Ok(())
     }
 
     /// Total compact redo-only committed WAL bytes written by this engine.
@@ -289,13 +332,14 @@ impl Session {
         };
 
         if status == sys::BLOODGRES_BUF_SMALL {
-            out.resize(needed as usize, 0);
+            grow_response(out, needed)?;
             needed = 0;
             // Drain buffered response without re-feeding `input`
+            let empty: [u8; 0] = [];
             status = unsafe {
                 sys::bloodgres_session_feed(
                     self.handle,
-                    std::ptr::null(),
+                    empty.as_ptr(),
                     0,
                     out.as_mut_ptr(),
                     out.len(),
@@ -309,7 +353,14 @@ impl Session {
                 self.engine.inner.poisoned.store(true, Ordering::Release);
                 Err(read_thread_trap())
             }
-            sys::BLOODGRES_OK => Ok(FeedStatus::Ok(needed as usize)),
+            sys::BLOODGRES_OK => match usize::try_from(needed) {
+                Ok(written) if written <= out.len() => Ok(FeedStatus::Ok(written)),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "engine reported more response bytes than the buffer holds",
+                )
+                .into()),
+            },
             sys::BLOODGRES_NEED_MORE => Ok(FeedStatus::NeedMore),
             sys::BLOODGRES_WOULD_BLOCK => Ok(FeedStatus::WouldBlock),
             sys::BLOODGRES_TERMINATED => Ok(FeedStatus::Terminated),
@@ -318,11 +369,33 @@ impl Session {
     }
 }
 
+/// Grow `out` to the `needed` bytes of a buffered response, up to [`MAX_RESPONSE_BYTES`].
+fn grow_response(out: &mut Vec<u8>, needed: u64) -> io::Result<()> {
+    let needed = usize::try_from(needed)
+        .ok()
+        .filter(|&n| n <= MAX_RESPONSE_BYTES)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("response of {needed} bytes exceeds the 64 MiB limit"),
+            )
+        })?;
+    out.try_reserve_exact(needed.saturating_sub(out.len()))
+        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+    out.resize(needed, 0);
+    Ok(())
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        // Do not re-enter a poisoned engine: a trap can leave its locks held.
+        if self.engine.is_poisoned() {
+            return;
+        }
         ensure_blood_thread();
-        unsafe {
-            let _ = sys::bloodgres_session_close(self.handle);
+        let status = unsafe { sys::bloodgres_session_close(self.handle) };
+        if status == sys::BLOODGRES_TRAP {
+            self.engine.inner.poisoned.store(true, Ordering::Release);
         }
     }
 }

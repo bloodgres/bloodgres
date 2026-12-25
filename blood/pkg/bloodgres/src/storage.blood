@@ -373,8 +373,19 @@ pub struct TxnState {
     pub ddl_ext_backup: Option<Vec<ExtensionEntry>>
     pub pending_wal: Vec<PendingWalOp>
     pub savepoints: Vec<SavepointState>
+    pub database_undo: Option<DatabaseUndo> = .None     // of CREATE / DROP DATABASE
     pub now_us: i64 = 0i64          // now() for the whole transaction
     pub queried: bool = false       // has run a statement, so its isolation level is settled
+}
+
+/// What CREATE DATABASE and DROP DATABASE changed. Each is a transaction of its own, so this is only
+/// needed when that cannot be written to the log, and nothing else has happened since.
+pub struct DatabaseUndo {
+    pub databases: Vec<str>                         // the list as it was
+    pub tables: Vec<(u64, TableDef)> = []           // what went with the database, and from where
+    pub types: Vec<(u64, PgTypeEntry)> = []
+    pub indexes: Vec<(u64, IndexDef)> = []
+    pub extensions: Vec<(u64, ExtensionEntry)> = []
 }
 
 pub struct SavepointState {
@@ -424,7 +435,10 @@ pub struct EngineState {
     pub wal_file_bytes: u64 = 0u64              // length of wal.bg
     pub wal_last_xid: u64 = 0u64                // transaction of the last frame written
     pub db_last_xid: u64 = 0u64                 // the last one db.bg contains
-    pub wal_tail_dirty: bool = false            // wal.bg may end in a frame whose write failed
+    pub wal_tail_dirty: bool = false            // wal.bg may end in a frame whose write failed, or not be on
+                                                // stable storage under its name (see clean_wal_tail)
+    pub wal_seed: u64 = 0u64                    // secret from which the salts follow
+    pub wal_salt: u64 = 0u64                    // that of the present wal.bg, which all its frames repeat
     pub checkpoint_at: u64 = CHECKPOINT_WAL_BYTES   // wal_file_bytes that makes a commit checkpoint
 }
 
@@ -772,6 +786,7 @@ pub fn release_session_advisory(mut st: EngineState, session_id: u32) {
 /// Roll back a transaction: undo uncommitted row versions & transactional DDL cleanly.
 pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
     let xid = txn.xid
+    if move txn.database_undo is .Some(undo) { undo_database_change(mut st, move undo) }
     // Restore transactional DDL snapshot if any DDL ran inside this txn.
     // Scoped to the transaction's own database so other databases are never rewound.
     let db = txn.snapshot.db_name.clone()
@@ -807,9 +822,67 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
     release_xact_advisory(mut st, xid)
 }
 
+/// Create database `name` for transaction `txn`, which must be nothing else.
+pub fn add_database(mut st: EngineState, mut txn: TxnState, name: str) {
+    txn.database_undo = .Some(DatabaseUndo { databases: clone_str_vec(st.databases) })
+    register_database(mut st, name)
+    st.catalog_epoch = st.catalog_epoch + 1u64
+}
+
+/// Drop database `name` and everything in it for transaction `txn`, which must be nothing else.
+pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
+    let undo = DatabaseUndo { databases: clone_str_vec(st.databases) }
+    let dead: Vec<u32> = []
+    let tables: Vec<TableDef> = []
+    let at: u64 = 0u64
+    for t in move std.mem.take(mut st.tables) {
+        if t.db_name == name { dead.push(t.oid); undo.tables.push((at, move t)) } else { tables.push(move t) }
+        at = at + 1u64
+    }
+    st.tables = move tables
+    let indexes: Vec<IndexDef> = []
+    at = 0u64
+    for ix in move std.mem.take(mut st.indexes) {
+        if dead.contains(ix.table_oid) { undo.indexes.push((at, move ix)) } else { indexes.push(move ix) }
+        at = at + 1u64
+    }
+    st.indexes = move indexes
+    let types: Vec<PgTypeEntry> = []
+    at = 0u64
+    for ty in move std.mem.take(mut st.types) {
+        if ty.db_name == name { undo.types.push((at, move ty)) } else { types.push(move ty) }
+        at = at + 1u64
+    }
+    st.types = move types
+    let exts: Vec<ExtensionEntry> = []
+    at = 0u64
+    for e in move std.mem.take(mut st.extensions) {
+        if e.db_name == name { undo.extensions.push((at, move e)) } else { exts.push(move e) }
+        at = at + 1u64
+    }
+    st.extensions = move exts
+    st.databases.retain { d => d != name }
+    st.catalog_epoch = st.catalog_epoch + 1u64
+    txn.database_undo = .Some(move undo)
+}
+
+/// Put everything back in its old place, first to last, so that each place is right when its turn
+/// comes. The indexes were kept with their contents.
+fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
+    let DatabaseUndo { databases, tables, types, indexes, extensions } = move undo
+    st.databases = move databases
+    for e in move tables { let (at, t) = move e; st.tables.insert(at, move t) catch { NotFound => {} } }
+    for e in move types { let (at, ty) = move e; st.types.insert(at, move ty) catch { NotFound => {} } }
+    for e in move indexes { let (at, ix) = move e; st.indexes.insert(at, move ix) catch { NotFound => {} } }
+    for e in move extensions { let (at, x) = move e; st.extensions.insert(at, move x) catch { NotFound => {} } }
+    st.catalog_epoch = st.catalog_epoch + 1u64
+}
+
 /// Rewind database `db`'s catalog to the backed-up copy for transaction `xid`: only objects `xid`
 /// itself created, dropped or altered change. Whatever other transactions committed since the
 /// backup is kept: rows, relations, indexes, types, extensions, and ALTERs and DROPs of any of them.
+/// Others can only mark an object dropped while `xid` is open, so one that is missing now went with its
+/// database (see remove_database). It must not come back: the log knows nothing of it any more.
 pub fn restore_db_catalog(
     mut st: EngineState,
     db: str,
@@ -829,12 +902,12 @@ pub fn restore_db_catalog(
     for t in st.tables { if t.db_name != db { restored.push(table_clone(t)) } }
     let bi: u64 = 0u64
     while bi < tables.len() {
-        let t = table_clone(tables[bi])
         for cur in st.tables {
-            if cur.db_name != db || cur.oid != t.oid || cur.created_xid != t.created_xid { continue }
-            t = table_without_xid(cur, tables[bi], xid)
+            if cur.db_name == db && cur.oid == tables[bi].oid && cur.created_xid == tables[bi].created_xid {
+                restored.push(table_without_xid(cur, tables[bi], xid))
+                break
+            }
         }
-        restored.push(move t)
         bi = bi + 1u64
     }
     // Relations created by other transactions since the backup stay.
@@ -873,29 +946,31 @@ fn restore_indexes(mut st: EngineState, xid: u64, held: Vec<u32>, back: Vec<Inde
 
 fn restore_types(mut st: EngineState, db: str, xid: u64, back: Vec<PgTypeEntry>) {
     let kept: Vec<PgTypeEntry> = []
+    let own: Vec<u32> = []
     for ty in move std.mem.take(mut st.types) {
-        if ty.db_name == db && ty.created_xid == xid { continue }
+        if ty.db_name == db && ty.created_xid == xid { own.push(ty.oid); continue }
         if ty.db_name == db && ty.dropped_xid == xid {
             ty.dropped_xid = 0u64
             for b in back { if b.oid == ty.oid && b.created_xid == ty.created_xid { ty.dropped_xid = b.dropped_xid } }
         }
         kept.push(move ty)
     }
-    for b in back { if b.created_xid == xid { kept.push(pg_type_clone(b)) } }
+    for b in back { if b.created_xid == xid && own.contains(b.oid) { kept.push(pg_type_clone(b)) } }
     st.types = move kept
 }
 
 fn restore_extensions(mut st: EngineState, db: str, xid: u64, back: Vec<ExtensionEntry>) {
     let kept: Vec<ExtensionEntry> = []
+    let own: Vec<str> = []
     for e in move std.mem.take(mut st.extensions) {
-        if e.db_name == db && e.created_xid == xid { continue }
+        if e.db_name == db && e.created_xid == xid { own.push(e.name.clone()); continue }
         if e.db_name == db && e.dropped_xid == xid {
             e.dropped_xid = 0u64
             for b in back { if b.name == e.name && b.created_xid == e.created_xid { e.dropped_xid = b.dropped_xid } }
         }
         kept.push(move e)
     }
-    for b in back { if b.created_xid == xid { kept.push(extension_clone(b)) } }
+    for b in back { if b.created_xid == xid && own.contains(b.name) { kept.push(extension_clone(b)) } }
     st.extensions = move kept
 }
 
@@ -967,8 +1042,10 @@ fn table_without_xid(cur: TableDef, back: TableDef, xid: u64) -> TableDef {
     if foreign { out.rows = merge_rows(cur.rows, none, xid) }
     else if cur.alters == back.alters { out.rows = merge_rows(cur.rows, back.rows, xid) }
     out.dropped_xid = if cur.dropped_xid != xid && cur.dropped_xid != 0u64 { cur.dropped_xid } else { back.dropped_xid }
-    // Sequences never move backwards past values already handed out.
+    // Sequences never move backwards past values already handed out. `cur` may still have the lower
+    // value of a RESTART that is being undone.
     if cur.next_seq > out.next_seq { out.next_seq = cur.next_seq }
+    if back.next_seq > out.next_seq { out.next_seq = back.next_seq }
     move out
 }
 
@@ -993,6 +1070,23 @@ pub fn refresh_table_copies(st: EngineState, mut tx: TxnState, ti: u64) {
         .None => {},
     }
     for i in 0u64..tx.savepoints.len() { refresh_index_copies(st, st.tables[ti].oid, mut tx.savepoints[i].indexes_snap, tx.xid) }
+}
+
+/// Before transaction `tx` sets the sequence of table `ti`: what others took from it since the
+/// copies were made must not be handed out again after a rollback.
+pub fn refresh_sequence_copies(st: EngineState, mut tx: TxnState, ti: u64) {
+    match std.mem.take(mut tx.ddl_backup) {
+        .Some(copies) => {
+            raise_sequence(st.tables[ti], mut copies)
+            tx.ddl_backup = .Some(move copies)
+        },
+        .None => {},
+    }
+    for i in 0u64..tx.savepoints.len() { raise_sequence(st.tables[ti], mut tx.savepoints[i].tables_snap) }
+}
+
+fn raise_sequence(cur: TableDef, mut copies: Vec<TableDef>) {
+    for c in mut copies { if c.oid == cur.oid && c.next_seq < cur.next_seq { c.next_seq = cur.next_seq } }
 }
 
 fn refresh_copy(cur: TableDef, mut copies: Vec<TableDef>, xid: u64) {
@@ -1166,6 +1260,19 @@ pub fn strip_schema(name: str) -> str {
     let parts = name.split(".")
     if parts.len() == 0u64 { return name.clone() }
     parts[parts.len() - 1u64].clone()
+}
+
+/// The column that `name`, as kept in an index or a CHECK, means: the one called exactly that, or
+/// else one that differs only in case. -1 if there is none.
+pub fn resolve_col(cols: Vec<ColumnDef>, name: str) -> i64 {
+    for i in 0u64..cols.len() { if cols[i].name == name { return i.to_i64() } }
+    find_col_idx(cols, name)
+}
+
+/// Does any of `names` mean column `ci`?
+pub fn any_names_col(cols: Vec<ColumnDef>, names: Vec<str>, ci: u64) -> bool {
+    for n in names { if resolve_col(cols, n) == ci.to_i64() { return true } }
+    false
 }
 
 pub fn find_col_idx(cols: Vec<ColumnDef>, raw_name: str) -> i64 {

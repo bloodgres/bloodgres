@@ -5,28 +5,39 @@ namespace bloodgres
 //
 //   db.bg   "BGDB0001" version:u32 next_xid:u64 next_oid:u32 catalog_epoch:u64
 //           last_wal_xid:u64 catalog crc32c:u32
-//   wal.bg  "BGWL0001" version:u32, then frames
-//   frame   frame_len:u32 xid:u64 op_count:u32 ops crc32c:u32      (frame_len is the whole frame)
+//   wal.bg  "BGWL0001" version:u32 salt:u64 crc32c:u32, then frames
+//   frame   frame_len:u32 xid:u64 op_count:u32 salt:u64 offset:u64 ops crc32c:u32
+//
+// `frame_len` is the whole frame, `offset` where in wal.bg it starts, and `salt` that of the header.
+// Every new log gets another salt, so bytes that merely look like a frame (a row may hold a copy of
+// one) are never taken for one, and a scan for frames compares two numbers per offset.
 //
 // A frame is written and synced before its transaction becomes visible, so nothing uncommitted is
 // ever on disk, and a write that fails turns the COMMIT into an error and a rollback.
 //
 // A checkpoint writes db.bg.tmp, syncs it, renames it over db.bg, syncs the directory, and only
-// then empties wal.bg. Power lost before the last step leaves frames that db.bg already contains:
-// `last_wal_xid` names the last of those, and recovery starts after it.
+// then puts an empty log in the place of wal.bg, in the same way. Power lost before that leaves
+// frames that db.bg already contains: `last_wal_xid` names the last of those, and recovery starts
+// after it.
 
 const DB_MAGIC: str = "BGDB0001"
 const WAL_MAGIC: str = "BGWL0001"
-const FORMAT_VERSION: u32 = 1u32
-const WAL_HEADER_BYTES: u64 = 12u64
+const DB_VERSION: u32 = 1u32
+const WAL_VERSION: u32 = 2u32           // 2: salt and offset in frames, restart flag in OP_SEQ_ADVANCE
+const WAL_HEADER_BYTES: u64 = 24u64
 const DB_LAST_XID_AT: u64 = 32u64
 const DB_HEADER_BYTES: u64 = 40u64
-const FRAME_HEADER_BYTES: u64 = 16u64
-const FRAME_MIN_BYTES: u64 = 20u64
+const FRAME_HEADER_BYTES: u64 = 32u64
+const FRAME_SALT_AT: u64 = 16u64
+const FRAME_OFFSET_AT: u64 = 24u64
+const FRAME_MIN_BYTES: u64 = 36u64
 const FRAME_MAX_BYTES: u64 = 1073741824u64
 const XID_LIMIT: u64 = 4611686018427387904u64
 const FILE_MODE: u32 = 384u32       // 0600
 const DIR_MODE: u32 = 448u32        // 0700
+
+/// Files hold `next_oid` below this, and allocate_oid stops before it.
+pub const OID_LIMIT: u32 = 4294967000u32
 
 /// WAL size at which a commit runs a checkpoint.
 pub const CHECKPOINT_WAL_BYTES: u64 = 4194304u64
@@ -280,7 +291,18 @@ priv fn get_tokens(mut r: std.bytes.Reader) -> Vec<Token> fails { PgError } {
     move out
 }
 
+/// The tokens of an expression or view. The parser relies on the end mark that closes them.
+priv fn get_expression(mut r: std.bytes.Reader) -> Vec<Token> fails { PgError } {
+    let out = get_tokens(mut r)?
+    if out.len() == 0u64 || out[out.len() - 1u64].kind != TOK_EOF { fail corrupted("an expression has no end") }
+    move out
+}
+
 priv fn flag(on: bool, bit: u8) -> u8 { if on { bit } else { 0u8 } }
+
+// What follows a table's definition in a catalog record.
+const DEF_WITH_ROWS: u8 = 1u8       // all its rows
+const DEF_RESTARTS: u8 = 2u8        // its sequence may go back
 
 priv fn put_table(mut out: std.bytes.Bytes, t: TableDef) {
     out.push_u32_le(t.oid)
@@ -337,11 +359,16 @@ priv fn get_table(mut r: std.bytes.Reader) -> TableDef fails { PgError } {
         })
     }
     if pk_col < -1i64 || pk_col >= cols.len().to_i64() { fail corrupted("a primary key is not a column") }
-    let view_toks = get_tokens(mut r)?
+    if pk_col >= 0i64 {
+        // It is also the row id.
+        let oid = cols[pk_col.to_u64()].oid
+        if oid != OID_INT8 && oid != OID_INT4 && oid != OID_INT2 && oid != OID_OID { fail corrupted("a clustering primary key is not an integer") }
+    }
+    let view_toks = if relkind == REL_VIEW { get_expression(mut r)? } else { get_tokens(mut r)? }
     let view_deps: Vec<u32> = []
     for _ in 0u64..get_uv(mut r)? { view_deps.push(get_u32(mut r)?) }
     let checks: Vec<Vec<Token>> = []
-    for _ in 0u64..get_uv(mut r)? { checks.push(get_tokens(mut r)?) }
+    for _ in 0u64..get_uv(mut r)? { checks.push(get_expression(mut r)?) }
     TableDef {
         oid,
         schema: move schema,
@@ -380,20 +407,48 @@ priv fn put_rows(st: EngineState, mut out: std.bytes.Bytes, t: TableDef, self_xi
     out.put_u64_le(count_at, n)
 }
 
-priv fn get_rows(mut r: std.bytes.Reader, width: u64) -> Vec<RowRecord> fails { PgError } {
+priv fn get_rows(mut r: std.bytes.Reader, defs: Vec<ColumnDef>) -> Vec<RowRecord> fails { PgError } {
     let rows: Vec<RowRecord> = []
     for _ in 0u64..get_u64(mut r)? {
         let row_id = get_iv(mut r)?
         if rows.len() > 0u64 && rows[rows.len() - 1u64].row_id >= row_id { fail corrupted("rows are out of order") }
-        rows.push(recovered_row(row_id, get_vals(mut r, width)?))
+        rows.push(recovered_row(row_id, get_vals(mut r, defs)?))
     }
     move rows
 }
 
-priv fn get_vals(mut r: std.bytes.Reader, width: u64) -> Vec<Val> fails { PgError } {
+priv fn get_vals(mut r: std.bytes.Reader, defs: Vec<ColumnDef>) -> Vec<Val> fails { PgError } {
     let cols: Vec<Val> = []
-    for _ in 0u64..width { cols.push(decode_val(mut r)?) }
+    for i in 0u64..defs.len() { cols.push(get_col_val(mut r, defs[i].oid)?) }
     move cols
+}
+
+/// A value of a column of type `oid`.
+priv fn get_col_val(mut r: std.bytes.Reader, oid: u32) -> Val fails { PgError } {
+    let v = decode_val(mut r)?
+    if !stored_as(v, oid) { fail corrupted("a value does not have the type of its column") }
+    move v
+}
+
+/// Is `v` the kind of value a column of type `oid` stores? This follows val_coerce, which stores
+/// what it gets for the types not listed here (bytea and time among them) and keeps the items of an
+/// array that already has the right element type.
+priv fn stored_as(v: Val, oid: u32) -> bool {
+    if v is Val.Null { return true }
+    if is_user_type(oid) { return v is Val.Enum(_, _) }
+    let elem = array_elem_oid(oid)
+    if elem != 0u32 { return v is Val.Array(have, _) && have == elem }
+    if oid == OID_BOOL { return v is Val.Bool(_) }
+    if oid == OID_INT8 || oid == OID_INT4 || oid == OID_INT2 || oid == OID_OID { return v is Val.Int(_) }
+    if oid == OID_FLOAT8 || oid == OID_FLOAT4 { return v is Val.Float(_) }
+    if oid == OID_NUMERIC { return v is Val.Numeric(_) }
+    if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_NAME || oid == OID_CHAR || oid == OID_JSON || oid == OID_TSVECTOR { return v is Val.Text(_) }
+    if oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ { return v is Val.Timestamp(_) }
+    if oid == OID_DATE { return v is Val.Date(_) }
+    if oid == OID_UUID { return v is Val.Uuid(_) }
+    if oid == OID_JSONB { return v is Val.Jsonb(_) }
+    if oid == OID_VECTOR { return v is Val.Vector(_) }
+    true
 }
 
 priv fn recovered_row(row_id: i64, move cols: Vec<Val>) -> RowRecord {
@@ -403,8 +458,9 @@ priv fn recovered_row(row_id: i64, move cols: Vec<Val>) -> RowRecord {
 /// The committed catalog. For a checkpoint (`full`) that is every object with its rows. For the
 /// commit of `self_xid` it is what that transaction changed: the definitions of the tables it
 /// created or altered, the rows of those it rewrote, and the indexes of every table concerned.
-/// Databases, extensions and types are few and always listed whole.
-priv fn put_catalog(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, full: bool) {
+/// Databases, extensions and types are few and always listed whole. `restarts` names the relations
+/// whose sequence the transaction set back.
+priv fn put_catalog(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, full: bool, restarts: Vec<u32>) {
     out.push_u32_le(st.next_oid)
     out.push_u64_le(st.catalog_epoch)
     put_strs(mut out, st.databases)
@@ -449,7 +505,7 @@ priv fn put_catalog(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, fu
     for i in defs {
         put_table(mut out, st.tables[i])
         let with_rows = full || rewritten_by(st.tables[i], self_xid)
-        out.push_byte(flag(with_rows, 1u8))
+        out.push_byte(flag(with_rows, DEF_WITH_ROWS) | flag(restarts.contains(st.tables[i].oid), DEF_RESTARTS))
         if with_rows { put_rows(st, mut out, st.tables[i], self_xid) }
     }
 
@@ -481,9 +537,18 @@ priv fn put_table_indexes(st: EngineState, mut out: std.bytes.Bytes, table_oid: 
     }
 }
 
+priv fn oid_in_range(next_oid: u32) -> bool { next_oid >= FIRST_USER_OID && next_oid < OID_LIMIT }
+
+priv fn same_column_types(a: Vec<ColumnDef>, b: Vec<ColumnDef>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i].oid != b[i].oid { return false } }
+    true
+}
+
 /// Bring the recovering state up to a catalog record. Indexes stay unbuilt until all is replayed.
 priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
     let next_oid = get_u32(mut r)?
+    if !oid_in_range(next_oid) { fail corrupted("the next OID is out of range") }
     if next_oid > st.next_oid { st.next_oid = next_oid }
     let epoch = get_u64(mut r)?
     if epoch >= XID_LIMIT { fail corrupted("the catalog epoch is out of range") }
@@ -533,12 +598,14 @@ priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgEr
     for _ in 0u64..get_uv(mut r)? {
         let t = get_table(mut r)?
         let at = live_table(st, t.oid, 0u64)
-        if get_u8(mut r)? != 0u8 {
-            t.rows = get_rows(mut r, t.cols.len())?
+        let flags = get_u8(mut r)?
+        if (flags & DEF_WITH_ROWS) != 0u8 {
+            t.rows = get_rows(mut r, t.cols)?
         } else {
-            if at < 0i64 || st.tables[at.to_u64()].cols.len() != t.cols.len() { fail corrupted("rows of table \"${t.name}\" are missing") }
+            if at < 0i64 || !same_column_types(st.tables[at.to_u64()].cols, t.cols) { fail corrupted("rows of table \"${t.name}\" are missing") }
             t.rows = std.mem.take(mut st.tables[at.to_u64()].rows)
         }
+        if at >= 0i64 && (flags & DEF_RESTARTS) == 0u8 && st.tables[at.to_u64()].next_seq > t.next_seq { t.next_seq = st.tables[at.to_u64()].next_seq }
         if at < 0i64 { st.tables.push(move t) } else { st.tables[at.to_u64()] = move t }
     }
 
@@ -568,6 +635,10 @@ priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgEr
 }
 
 // --- Redo operations ---
+
+// Flags of OP_SEQ_ADVANCE, before the value.
+const SEQ_OF_TABLE: u8 = 1u8        // the counter of a table, not a sequence of its own
+const SEQ_IS_RESTART: u8 = 2u8      // the value counts even if it is lower
 
 /// An operation's bytes after its tag and table OID, fixed when the statement ran.
 priv fn push_wal_op(mut tx: TxnState, op_tag: u8, table_oid: u32, move body: std.bytes.Bytes) {
@@ -619,6 +690,15 @@ pub fn wal_sequences(st: EngineState, mut tx: TxnState) {
     }
 }
 
+/// The statement set the sequence of relation `oid` to a value of its choice, maybe a lower one. Only
+/// a transaction that did this may move it back in the log: the others record the value they see,
+/// which can be that of a restart that is rolled back later.
+pub fn wal_sequence_restart(mut tx: TxnState, oid: u32) {
+    let body = std.bytes.Bytes.with_capacity(1u64)
+    body.push_byte(1u8)
+    push_wal_op(mut tx, OP_SEQ_ADVANCE, oid, move body)
+}
+
 /// The statement changed the catalog. What changed is worked out at commit (see put_catalog).
 pub fn wal_catalog_change(mut tx: TxnState) {
     push_wal_op(mut tx, OP_CATALOG_SYNC, 0u32, std.bytes.Bytes.new())
@@ -629,7 +709,7 @@ pub fn has_catalog_change(pending: Vec<PendingWalOp>) -> bool {
     false
 }
 
-/// The frame that commits `xid`, or no bytes if the transaction changed nothing. The catalog comes
+/// The frame that commits `xid` at the end of the log, or no bytes if the transaction changed nothing. The catalog comes
 /// first and describes the end of the transaction, so the operations it covers are left out, and
 /// so are those on tables that no longer exist.
 pub fn encode_frame(st: EngineState, pending: Vec<PendingWalOp>, xid: u64) -> std.bytes.Bytes fails { PgError } {
@@ -638,11 +718,15 @@ pub fn encode_frame(st: EngineState, pending: Vec<PendingWalOp>, xid: u64) -> st
     out.push_u32_le(0u32)
     out.push_u64_le(xid)
     out.push_u32_le(0u32)
+    out.push_u64_le(st.wal_salt)
+    out.push_u64_le(st.wal_file_bytes)
+    let restarts: Vec<u32> = []
+    for op in pending { if op.op_tag == OP_SEQ_ADVANCE && op.body.len() > 0u64 && !restarts.contains(op.table_oid) { restarts.push(op.table_oid) } }
     let ops: u32 = 0u32
     let ddl = has_catalog_change(pending)
     if ddl {
         out.push_byte(OP_CATALOG_SYNC)
-        put_catalog(st, mut out, xid, false)
+        put_catalog(st, mut out, xid, false, restarts)
         ops = 1u32
     }
     let sequences: Vec<u64> = []
@@ -669,7 +753,7 @@ pub fn encode_frame(st: EngineState, pending: Vec<PendingWalOp>, xid: u64) -> st
     for ti in sequences {
         out.push_byte(OP_SEQ_ADVANCE)
         out.push_u32_le(st.tables[ti].oid)
-        out.push_byte(flag(st.tables[ti].relkind == REL_TABLE, 1u8))
+        out.push_byte(flag(st.tables[ti].relkind == REL_TABLE, SEQ_OF_TABLE) | flag(restarts.contains(st.tables[ti].oid), SEQ_IS_RESTART))
         out.push_u64_le(st.tables[ti].next_seq.to_u64())
         ops = ops + 1u32
     }
@@ -699,9 +783,11 @@ priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) fails { PgEr
             ti = at.to_u64()
         }
         if tag == OP_SEQ_ADVANCE {
-            let is_table = get_u8(mut r)? != 0u8
+            let flags = get_u8(mut r)?
+            let is_table = (flags & SEQ_OF_TABLE) != 0u8
             if is_table != (st.tables[ti].relkind == REL_TABLE) { fail corrupted("the log advances the wrong sequence") }
-            st.tables[ti].next_seq = get_u64(mut r)?.to_i64()
+            let next = get_u64(mut r)?.to_i64()
+            if next > st.tables[ti].next_seq || (flags & SEQ_IS_RESTART) != 0u8 { st.tables[ti].next_seq = next }
             continue
         }
         let row_id = get_u64(mut r)?.to_i64()
@@ -714,7 +800,7 @@ priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) fails { PgEr
             1u8 => {
                 let .Some(n) = r.u16_le() else { fail cut_short() }
                 if n.to_u64() != width { fail corrupted("a logged row does not fit its table") }
-                let row = recovered_row(row_id, get_vals(mut r, width)?)
+                let row = recovered_row(row_id, get_vals(mut r, st.tables[ti].cols)?)
                 if known { st.tables[ti].rows[pos] = move row }
                 else { st.tables[ti].rows.insert(pos, move row) catch { NotFound => fail corrupted("a logged row has no place") } }
             },
@@ -722,12 +808,12 @@ priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) fails { PgEr
                 let mask = get_u64(mut r)?
                 if mask != 0u64 {
                     if width > 64u64 || (width < 64u64 && mask >> width != 0u64) { fail corrupted("the log changes an unknown column") }
-                    for c in 0u64..width { if (mask >> c & 1u64) == 1u64 { st.tables[ti].rows[pos].cols[c] = decode_val(mut r)? } }
+                    for c in 0u64..width { if (mask >> c & 1u64) == 1u64 { st.tables[ti].rows[pos].cols[c] = get_col_val(mut r, st.tables[ti].cols[c].oid)? } }
                 } else {
                     for _ in 0u64..get_uv(mut r)? {
                         let .Some(c) = r.u16_le() else { fail cut_short() }
                         if c.to_u64() >= width { fail corrupted("the log changes an unknown column") }
-                        st.tables[ti].rows[pos].cols[c.to_u64()] = decode_val(mut r)?
+                        st.tables[ti].rows[pos].cols[c.to_u64()] = get_col_val(mut r, st.tables[ti].cols[c.to_u64()].oid)?
                     }
                 }
             },
@@ -745,6 +831,7 @@ pub fn is_durable(st: EngineState) -> bool { st.path.len() > 0u64 && st.path != 
 priv fn db_file(path: str) -> str { "${path}/db.bg" }
 priv fn tmp_file(path: str) -> str { "${path}/db.bg.tmp" }
 priv fn wal_file(path: str) -> str { "${path}/wal.bg" }
+priv fn wal_tmp_file(path: str) -> str { "${path}/wal.bg.tmp" }
 
 priv fn io_error(kind: std.sys.IoKind, path: str) -> PgError {
     pg_err(SqlState.IoError, "${path}: ${std.sys.IoKind.message(kind)}")
@@ -767,23 +854,42 @@ priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     sync_dir(parent)?
 }
 
-priv fn wal_header() -> std.bytes.Bytes {
+priv fn wal_header(salt: u64) -> std.bytes.Bytes {
     let h = std.bytes.Bytes.with_capacity(WAL_HEADER_BYTES)
     h.push_str(WAL_MAGIC)
-    h.push_u32_le(FORMAT_VERSION)
+    h.push_u32_le(WAL_VERSION)
+    h.push_u64_le(salt)
+    h.push_u32_le(crc32c(h.view_of()))
     move h
 }
 
-/// Make wal.bg an empty log. An existing header is left alone, so there is always a whole one.
-priv fn reset_wal(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let file = wal_file(path)
-    let created = !std.sys.Fs.exists(file)?
-    let fd = open_file(file, std.sys.OpenHow.ReadWriteCreate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    if std.sys.Fs.size(fd)? <= WAL_HEADER_BYTES { let _ = std.sys.Fs.write_at(fd, 0u64, wal_header().view_of())? }
-    std.sys.Fs.truncate(fd, WAL_HEADER_BYTES)?
-    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-    if created { sync_dir(path)? }
+/// The finalizer of SplitMix64: every bit of `x` changes about half of the result.
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let z = x + 11400714819323198485u64
+    z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+    z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+    z ^ (z >> 31u64)
+}
+
+/// The salt of the next log: another one each time, and unknown to anyone without the engine's
+/// `wal_seed` (see engine_open_handle). 0 is that of an engine in memory.
+priv fn next_salt(st: EngineState) -> u64 {
+    mix64(mix64(mix64(mix64(st.wal_seed) ^ st.wal_salt) ^ st.next_xid) ^ st.wal_commits) | 1u64
+}
+
+/// Put an empty log with a new salt in the place of wal.bg. Until the rename the old one is whole
+/// and in use, so a full disk costs nothing. After it, `wal_tail_dirty` makes sure that nothing is
+/// committed to a file whose name might not survive.
+priv fn reset_wal(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let salt = next_salt(st)
+    write_synced(wal_tmp_file(st.path), wal_header(salt).view_of())?
+    std.sys.Fs.rename(wal_tmp_file(st.path), wal_file(st.path))?
+    st.wal_salt = salt
+    st.wal_file_bytes = WAL_HEADER_BYTES
+    st.wal_tail_dirty = true
+    sync_dir(st.path)?
+    st.wal_tail_dirty = false
 }
 
 /// Cut wal.bg down to its first `len` bytes.
@@ -806,21 +912,35 @@ priv fn changed_elsewhere(path: str) -> PgError {
     pg_err(SqlState.IoError, "${path} was changed by another engine or process that has it open")
 }
 
-/// Is wal.bg, `size` bytes long, as this engine left it? A failed append may have left more.
-priv fn wal_is_ours(st: EngineState, size: u64) -> bool {
-    size == st.wal_file_bytes || (st.wal_tail_dirty && size > st.wal_file_bytes)
+/// Fail if wal.bg is not as this engine left it: its salt, and its length. A failed append may have
+/// left more.
+priv fn check_wal_is_ours(st: EngineState, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
+    let size = std.sys.Fs.size(fd)?
+    let header = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0u64, WAL_HEADER_BYTES, mut header)?
+    let same_length = size == st.wal_file_bytes || (st.wal_tail_dirty && size > st.wal_file_bytes)
+    if !same_length || header.view_of() != wal_header(st.wal_salt).view_of() { fail changed_elsewhere(st.path) }
+}
+
+/// Before anything else is written: take out what a failed commit left at the end of wal.bg. While
+/// that cannot be done nothing may be committed behind it, and no checkpoint may be taken, because
+/// recovery would replay the failed commit on top.
+priv fn clean_wal_tail(mut st: EngineState, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !st.wal_tail_dirty { return }
+    cut_wal(fd, st.wal_file_bytes)?
+    sync_dir(st.path)?
+    st.wal_tail_dirty = false
 }
 
 /// Append a commit frame and wait until it is on stable storage. When that fails the frame is
-/// taken back out, now or before the next one is written. Only if the machine goes down before
-/// either succeeds can the transaction, reported as failed, turn up as committed.
+/// taken back out, now or before anything else is written. Only if the engine ends before either
+/// succeeds can the transaction, reported as failed, turn up as committed.
 priv fn append_wal(mut st: EngineState, frame: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
     if (db_last_xid_now(st.path)? ?? 0u64) != st.db_last_xid { fail changed_elsewhere(st.path) }
     let fd = open_file(wal_file(st.path), std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
-    let size = std.sys.Fs.size(fd)?
-    if !wal_is_ours(st, size) { fail changed_elsewhere(st.path) }
-    if size > st.wal_file_bytes { cut_wal(fd, st.wal_file_bytes)? }
+    check_wal_is_ours(st, fd)?
+    clean_wal_tail(mut st, fd)?
     try {
         let _ = std.sys.Fs.write_at(fd, st.wal_file_bytes, frame)?
         std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
@@ -830,7 +950,6 @@ priv fn append_wal(mut st: EngineState, frame: [u8]) needs { std.sys.Fs } fails 
             fail std.sys.io(kind, path)
         },
     }
-    st.wal_tail_dirty = false
     st.wal_file_bytes = st.wal_file_bytes + frame.len()
 }
 
@@ -862,14 +981,16 @@ pub fn checkpoint_if_due(mut st: EngineState) needs { std.sys.Fs } {
     engine_checkpoint(mut st) catch { PgError { .. } => { st.checkpoint_at = st.wal_file_bytes + CHECKPOINT_WAL_BYTES } }
 }
 
-/// Fail if replacing the files would lose what another engine committed to them. Missing ones hold
-/// nothing to lose.
-priv fn check_files_are_ours(st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
+/// Make sure that a checkpoint may replace the files. Fails if that would lose what another engine
+/// committed to them, or if a failed commit cannot be taken out of the log: power lost before the
+/// log is replaced would bring it back. Missing files hold nothing to lose.
+priv fn prepare_files(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
     if db_last_xid_now(st.path)? is .Some(xid) { if xid != st.db_last_xid { fail changed_elsewhere(st.path) } }
     if !std.sys.Fs.exists(wal_file(st.path))? { return }
-    let fd = open_file(wal_file(st.path), std.sys.OpenHow.Read)?
+    let fd = open_file(wal_file(st.path), std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move fd)
-    if !wal_is_ours(st, std.sys.Fs.size(fd)?) { fail changed_elsewhere(st.path) }
+    check_wal_is_ours(st, fd)?
+    clean_wal_tail(mut st, fd)?
 }
 
 /// Write everything committed to db.bg and empty the log. In memory there is nothing to do.
@@ -878,24 +999,22 @@ pub fn engine_checkpoint(mut st: EngineState) needs { std.sys.Fs } fails { PgErr
     if checkpoint_blocker(st) != 0u64 { fail pg_err(SqlState.ObjectInUse, "cannot checkpoint while a transaction is changing the catalog") }
     let image = std.bytes.Bytes.new()
     image.push_str(DB_MAGIC)
-    image.push_u32_le(FORMAT_VERSION)
+    image.push_u32_le(DB_VERSION)
     image.push_u64_le(st.next_xid)
     image.push_u32_le(st.next_oid)
     image.push_u64_le(st.catalog_epoch)
     image.push_u64_le(st.wal_last_xid)
-    put_catalog(st, mut image, 0u64, true)
+    put_catalog(st, mut image, 0u64, true, [])
     image.push_u32_le(crc32c(image.view_of()))
     try {
         ensure_dir(st.path)?
-        check_files_are_ours(st)?
+        prepare_files(mut st)?
         write_db_file(mut st, image.view_of())?
-        reset_wal(st.path)?
+        reset_wal(mut st)?
     } catch {
         std.sys.IoError { kind, path } => fail io_error(kind, path),
         _ => ?,
     }
-    st.wal_file_bytes = WAL_HEADER_BYTES
-    st.wal_tail_dirty = false
     st.checkpoint_at = CHECKPOINT_WAL_BYTES
 }
 
@@ -923,29 +1042,32 @@ priv struct Frame {
     op_count: u32
 }
 
-/// The frame at `at` if a whole one with a matching checksum and a transaction below `xid_limit` is
-/// there.
-priv fn frame_at(data: [u8], at: u64, xid_limit: u64) -> Option<Frame> {
-    if data.len() < FRAME_MIN_BYTES || at > data.len() - FRAME_MIN_BYTES { return .None }
+/// Does the header of a frame of this very log start at `at`? No other bytes have both numbers right.
+@overflow(wrap)
+priv fn is_frame_header(data: [u8], at: u64, salt: u64) -> bool {
+    data.len() >= FRAME_HEADER_BYTES && at <= data.len() - FRAME_HEADER_BYTES
+        && std.bytes.load_u64_le(data, at + FRAME_OFFSET_AT) == at && std.bytes.load_u64_le(data, at + FRAME_SALT_AT) == salt
+}
+
+/// The frame at `at` if a whole one with a matching checksum is there.
+priv fn frame_at(data: [u8], at: u64, salt: u64) -> Option<Frame> {
+    if !is_frame_header(data, at, salt) { return .None }
     let len = std.bytes.load_u32_le(data, at).to_u64()
     let xid = std.bytes.load_u64_le(data, at + 4u64)
     let op_count = std.bytes.load_u32_le(data, at + 12u64)
-    let tag = data[at + FRAME_HEADER_BYTES]
-    // Cheap tests first: all_torn_after tries every offset, and a checksum may span the whole log.
-    if len < FRAME_MIN_BYTES || len > data.len() - at || xid >= xid_limit || tag < OP_INSERT || tag > OP_CATALOG_SYNC { return .None }
+    if len < FRAME_MIN_BYTES || len > data.len() - at || xid >= XID_LIMIT { return .None }
     if op_count == 0u32 || op_count.to_u64() > len / 5u64 { return .None }
     let end = at + len - 4u64
     if crc32c(data[at..end]) != std.bytes.load_u32_le(data, end) { return .None }
     .Some(Frame { start: at, len, xid, op_count })
 }
 
-/// Is there no intact frame after the bad one at `at`? Every commit is synced before the next is
-/// written, so power loss can damage only the last frame. Anything intact behind the damage was
-/// committed, and must not be thrown away. `next_xid` is that of the log up to here; transactions
-/// far beyond it are taken for what they are, bytes out of the middle of a frame.
-priv fn all_torn_after(data: [u8], at: u64, next_xid: u64) -> bool {
-    let limit = next_xid + 4294967296u64
-    for i in at + 1u64..data.len() { if frame_at(data, i, limit) is .Some(_) { return false } }
+/// Is the bad frame at `at` the last thing that was written? Every commit is synced before the next
+/// is written, so power loss can damage only the last frame. If another one was begun behind it, the
+/// damaged one had been committed, and must not be thrown away. The other's header is proof enough,
+/// so no checksum is computed here and the time does not depend on what the bytes are.
+priv fn all_torn_after(data: [u8], at: u64, salt: u64) -> bool {
+    for i in at + 1u64..data.len() { if is_frame_header(data, i, salt) { return false } }
     true
 }
 
@@ -954,15 +1076,15 @@ priv fn all_zero(data: [u8]) -> bool {
     true
 }
 
-priv fn starts_with_header(data: [u8], magic: str, file: str) fails { PgError } {
+priv fn starts_with_header(data: [u8], magic: str, supported: u32, file: str) fails { PgError } {
     for i in 0u64..magic.len() { if data[i] != magic.byte(i) { fail corrupted("${file} is not a Bloodgres file") } }
     let version = std.bytes.load_u32_le(data, magic.len())
-    if version != FORMAT_VERSION { fail pg_err(SqlState.FeatureNotSupported, "${file} has format version ${version}, which is not supported") }
+    if version != supported { fail pg_err(SqlState.FeatureNotSupported, "${file} has format version ${version}, which is not supported") }
 }
 
 priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
     if data.len() < DB_HEADER_BYTES + 4u64 { fail corrupted("db.bg is too short") }
-    starts_with_header(data, DB_MAGIC, "db.bg")?
+    starts_with_header(data, DB_MAGIC, DB_VERSION, "db.bg")?
     let end = data.len() - 4u64
     if crc32c(data[0u64..end]) != std.bytes.load_u32_le(data, end) { fail corrupted("db.bg does not match its checksum") }
     let r = std.bytes.Reader.new(data[12u64..end])
@@ -971,7 +1093,8 @@ priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
     st.catalog_epoch = get_u64(mut r)?
     st.wal_last_xid = get_u64(mut r)?
     st.db_last_xid = st.wal_last_xid
-    if st.next_xid >= XID_LIMIT || st.catalog_epoch >= XID_LIMIT { fail corrupted("db.bg has a counter out of range") }
+    // Transaction 1 wrote everything recovered, and 0 stands for none.
+    if st.next_xid < 2u64 || !oid_in_range(st.next_oid) || st.next_xid >= XID_LIMIT || st.catalog_epoch >= XID_LIMIT { fail corrupted("db.bg has a counter out of range") }
     apply_catalog(mut st, mut r)?
     if !r.is_empty() { fail corrupted("db.bg has bytes left over") }
 }
@@ -980,19 +1103,24 @@ priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
 priv fn load_wal(mut st: EngineState, data: [u8]) -> u64 fails { PgError } {
     // Commits only follow a synced header, so a log without one holds none.
     if data.len() < WAL_HEADER_BYTES || (data.len() == WAL_HEADER_BYTES && all_zero(data)) { return 0u64 }
-    starts_with_header(data, WAL_MAGIC, "wal.bg")?
+    starts_with_header(data, WAL_MAGIC, WAL_VERSION, "wal.bg")?
+    let sum_at = WAL_HEADER_BYTES - 4u64
+    // With the wrong salt all frames would look torn.
+    if crc32c(data[0u64..sum_at]) != std.bytes.load_u32_le(data, sum_at) { fail corrupted("the header of wal.bg does not match its checksum") }
+    let salt = std.bytes.load_u64_le(data, 12u64)
+    st.wal_salt = salt
     let frames: Vec<Frame> = []
     let first: u64 = 0u64
     let at = WAL_HEADER_BYTES
     let next_xid = st.next_xid
-    while frame_at(data, at, XID_LIMIT) is .Some(f) {
+    while frame_at(data, at, salt) is .Some(f) {
         frames.push(f)
         if f.xid >= next_xid { next_xid = f.xid + 1u64 }
         // Up to here the checkpoint has it all.
         if f.xid == st.wal_last_xid { first = frames.len() }
         at = at + f.len
     }
-    if !all_torn_after(data, at, next_xid) { fail corrupted("wal.bg is damaged before its last commit") }
+    if !all_torn_after(data, at, salt) { fail corrupted("wal.bg is damaged before its last commit") }
     for i in 0u64..frames.len() {
         let f = frames[i]
         if i >= first { apply_frame(mut st, data[f.start + FRAME_HEADER_BYTES..f.start + f.len - 4u64], f.op_count)? }
@@ -1002,11 +1130,18 @@ priv fn load_wal(mut st: EngineState, data: [u8]) -> u64 fails { PgError } {
     at
 }
 
-/// Drop the rows replay deleted and fill every index.
-priv fn finish_recovery(mut st: EngineState) fails { PgError } {
+/// Drop the rows replay deleted and fill every index. An index is never a reason to refuse the
+/// data: a unique one that no longer fits its table could only refuse every write to it, so it is
+/// dropped. One that fits but cannot be filled stays unbuilt, and then queries, and the check of new
+/// rows against a unique one, read the table instead.
+priv fn finish_recovery(mut st: EngineState) {
     for t in mut st.tables { t.rows.retain { row => row.xmax == 0u64 } }
+    let misfits: Vec<u32> = []
+    for i in 0u64..st.indexes.len() { if st.indexes[i].unique && !index_enforceable(st, i) { misfits.push(st.indexes[i].oid) } }
+    if misfits.len() > 0u64 { st.indexes.retain { ix => !misfits.contains(ix.oid) } }
     for i in 0u64..st.indexes.len() {
-        if st.indexes[i].unique { let _ = index_build(mut st, i, 1u64)? } else { index_refill(mut st, i) }
+        if st.indexes[i].unique { let _ = index_build(mut st, i, 1u64) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {}; 0u64 } } }
+        else { index_refill(mut st, i) }
     }
     st.catalog_epoch = st.catalog_epoch + 1u64
 }
@@ -1017,14 +1152,21 @@ priv fn read_if_exists(file: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails 
 
 /// Open the database in directory `path`, recovering whatever was committed there, or an empty one
 /// in memory for "" and ":memory:". Damaged files are an error and are left exactly as they are.
-pub fn engine_state_open(move path: str) -> EngineState needs { std.sys.Fs } fails { PgError } {
+/// The salts of its logs follow from `seed`, which nobody who can choose what is stored may know.
+pub fn engine_state_open_seeded(move path: str, seed: u64) -> EngineState needs { std.sys.Fs } fails { PgError } {
     let st = engine_state_new(move path)
+    st.wal_seed = seed
     if !is_durable(st) { return move st }
     open_files(mut st) catch {
         std.sys.IoError { kind, path: file } => fail io_error(kind, file),
         _ => ?,
     }
     move st
+}
+
+/// The same with a known seed.
+pub fn engine_state_open(move path: str) -> EngineState needs { std.sys.Fs } fails { PgError } {
+    engine_state_open_seeded(move path, 0u64)?
 }
 
 priv fn open_files(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
@@ -1036,17 +1178,18 @@ priv fn open_files(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.IoE
         logged = data.len()
         good = load_wal(mut st, data.view_of())?
     }
-    finish_recovery(mut st)?
+    finish_recovery(mut st)
 
     // Everything was readable, so the files may now be tidied.
-    if std.sys.Fs.exists(tmp_file(st.path))? { std.sys.Fs.remove(tmp_file(st.path))? }
+    for file in [tmp_file(st.path), wal_tmp_file(st.path)] { if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } }
     if good < WAL_HEADER_BYTES {
-        reset_wal(st.path)?
-        good = WAL_HEADER_BYTES
-    } else if good < logged {
+        reset_wal(mut st)?
+        return
+    }
+    st.wal_file_bytes = good
+    if good < logged {
         let fd = open_file(wal_file(st.path), std.sys.OpenHow.ReadWrite)?
         defer std.sys.Fs.close_quiet(move fd)
         cut_wal(fd, good)?
     }
-    st.wal_file_bytes = good
 }
