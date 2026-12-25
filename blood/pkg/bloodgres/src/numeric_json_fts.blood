@@ -1,0 +1,2422 @@
+namespace bloodgres
+
+// Exact PostgreSQL NUMERIC, 1-D arrays, JSONB operators and full-text search.
+// Pure Blood, zero `unsafe`. Malformed input always becomes a PgError (or NULL / false for the
+// infallible operators), never a trap. Behaviour is pinned to PostgreSQL 16 golden output.
+
+// ================================================================================================
+// 1. NUMERIC
+//
+// A value is kept as its canonical PostgreSQL text ("12345.6789", "0.00", "NaN"). NumScan indexes
+// the digits of any accepted spelling, including exponents, without expanding them.
+// ================================================================================================
+
+const NUM_MAX_WEIGHT: i64 = 131072i64   // digits before the decimal point
+const NUM_MAX_SCALE: u64 = 16383u64     // digits after it
+const NUM_LIMB: u64 = 1000000000u64     // arithmetic limb: 9 decimal digits
+
+const NUM_FINITE: u8 = 0u8
+const NUM_NAN: u8 = 1u8
+const NUM_INF: u8 = 2u8
+
+@derive(Copy)
+pub struct NumScan {
+    pub ok: bool = false
+    pub kind: u8 = 0u8
+    pub neg: bool = false
+    pub zero: bool = true
+    pub int_at: u64 = 0u64      // digit runs inside the source bytes
+    pub int_len: u64 = 0u64
+    pub frac_at: u64 = 0u64
+    pub frac_len: u64 = 0u64
+    pub exp: i64 = 0i64
+    pub scale: u64 = 0u64       // display scale (dscale)
+    pub top: i64 = 0i64         // decimal exponent of the first non-zero digit
+    pub low: i64 = 0i64         // decimal exponent of the last non-zero digit
+}
+
+priv fn num_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn txt_is_space(c: u8) -> bool { c == ' ' || (c >= 9u8 && c <= 13u8) }
+
+priv fn num_scan(s: [u8]) -> NumScan {
+    let n = NumScan {}
+    let i: u64 = 0u64
+    let end: u64 = s.len()
+    while i < end && txt_is_space(s[i]) { i += 1u64 }
+    while end > i && txt_is_space(s[end - 1u64]) { end -= 1u64 }
+    let signed = false
+    if i < end && (s[i] == '-' || s[i] == '+') {
+        signed = true
+        n.neg = s[i] == '-'
+        i += 1u64
+    }
+    if i < end && !num_is_digit(s[i]) && s[i] != '.' {
+        if !signed && txt_eq_ci(s[i..end], "nan") {
+            n.ok = true
+            n.kind = NUM_NAN
+        } else if txt_eq_ci(s[i..end], "infinity") || txt_eq_ci(s[i..end], "inf") {
+            n.ok = true
+            n.kind = NUM_INF
+        }
+        return n
+    }
+    n.int_at = i
+    while i < end && num_is_digit(s[i]) { i += 1u64 }
+    n.int_len = i - n.int_at
+    if i < end && s[i] == '.' {
+        i += 1u64
+        n.frac_at = i
+        while i < end && num_is_digit(s[i]) { i += 1u64 }
+        n.frac_len = i - n.frac_at
+    }
+    if n.int_len + n.frac_len == 0u64 { return n }
+    if i < end && (s[i] == 'e' || s[i] == 'E') {
+        i += 1u64
+        let eneg = false
+        if i < end && (s[i] == '-' || s[i] == '+') {
+            eneg = s[i] == '-'
+            i += 1u64
+        }
+        if i >= end { return n }
+        while i < end && num_is_digit(s[i]) {
+            // Saturate far outside the representable range; num_parse reports the overflow.
+            if n.exp < 1000000000000i64 { n.exp = n.exp * 10i64 + (s[i] - '0').to_i64() }
+            i += 1u64
+        }
+        if eneg { n.exp = -n.exp }
+    }
+    if i != end { return n }
+    n.ok = true
+    let scale: i64 = n.frac_len.to_i64() - n.exp
+    n.scale = if scale > 0i64 { scale.to_u64() } else { 0u64 }
+    let total: u64 = n.int_len + n.frac_len
+    let a: u64 = 0u64
+    while a < total && num_raw_digit(s, n, a) == 0u8 { a += 1u64 }
+    if a < total {
+        n.zero = false
+        let z: u64 = total
+        while num_raw_digit(s, n, z - 1u64) == 0u8 { z -= 1u64 }
+        n.top = n.int_len.to_i64() - 1i64 - a.to_i64() + n.exp
+        n.low = n.int_len.to_i64() - z.to_i64() + n.exp
+    }
+    n
+}
+
+/// Digit `i` of the integer and fraction runs taken as one sequence.
+priv fn num_raw_digit(s: [u8], n: NumScan, i: u64) -> u8 {
+    if i < n.int_len { return s[n.int_at + i] - '0' }
+    s[n.frac_at + i - n.int_len] - '0'
+}
+
+/// Digit at decimal exponent `e` (0 = units, -1 = tenths); zero outside the written digits.
+priv fn num_digit(s: [u8], n: NumScan, e: i64) -> u8 {
+    let i: i64 = n.int_len.to_i64() - 1i64 - (e - n.exp)
+    if i < 0i64 || i.to_u64() >= n.int_len + n.frac_len { return 0u8 }
+    num_raw_digit(s, n, i.to_u64())
+}
+
+priv fn num_overflow() -> PgError {
+    pg_err(SqlState.NumericOverflow, "value overflows numeric format")
+}
+
+priv fn num_parse(s: str) -> NumScan fails { PgError } {
+    let n = num_scan(s)
+    if !n.ok { fail pg_err(SqlState.InvalidTextRep, "invalid input syntax for type numeric: \"${s}\"") }
+    if (!n.zero && n.top >= NUM_MAX_WEIGHT) || n.scale > NUM_MAX_SCALE { fail num_overflow() }
+    n
+}
+
+priv fn num_special_text(n: NumScan) -> str {
+    if n.kind == NUM_NAN { "NaN" } else if n.neg { "-Infinity" } else { "Infinity" }
+}
+
+/// Render ASCII digits (most significant first) whose last `scale` digits are the fraction.
+priv fn num_format(neg: bool, digits: std.bytes.Bytes, scale: u64) -> str fails { PgError } {
+    let d: [u8] = digits.view_of()
+    let len: u64 = d.len()
+    let nonzero = false
+    for c in d { if c != '0' { nonzero = true } }
+    let int_len: u64 = if len > scale { len - scale } else { 0u64 }
+    let i: u64 = 0u64
+    while i < int_len && d[i] == '0' { i += 1u64 }
+    if (int_len - i).to_i64() > NUM_MAX_WEIGHT { fail num_overflow() }
+    let out = std.bytes.Bytes.with_capacity(int_len - i + scale + 3u64)
+    if neg && nonzero { out.push_byte('-') }
+    if i == int_len { out.push_byte('0') }
+    out.push_bytes(d[i..int_len])
+    if scale > 0u64 {
+        out.push_byte('.')
+        let pad: u64 = len - int_len
+        while pad < scale {
+            out.push_byte('0')
+            pad += 1u64
+        }
+        out.push_bytes(d[int_len..len])
+    }
+    txt_from_bytes(out)
+}
+
+/// Round half away from zero to `scale` fraction digits (negative scales round to tens, ...).
+priv fn num_round(s: str, n: NumScan, scale: i64) -> str fails { PgError } {
+    let digits = std.bytes.Bytes.new()
+    digits.push_byte('0')   // room for a carry
+    let e: i64 = if n.zero || n.top < 0i64 { 0i64 } else { n.top }
+    if e < -scale { e = -scale }
+    while e >= -scale {
+        digits.push_byte(num_digit(s, n, e) + '0')
+        e -= 1i64
+    }
+    if num_digit(s, n, -scale - 1i64) >= 5u8 {
+        let i: u64 = digits.len() - 1u64
+        while digits.byte(i) == '9' {
+            digits.set(i, '0')
+            i -= 1u64
+        }
+        digits.set(i, digits.byte(i) + 1u8)
+    }
+    let z: i64 = scale
+    while z < 0i64 {
+        digits.push_byte('0')
+        z += 1i64
+    }
+    num_format(n.neg, digits, if scale > 0i64 { scale.to_u64() } else { 0u64 })?
+}
+
+/// Validate any accepted spelling and return PostgreSQL's canonical NUMERIC text.
+pub fn numeric_canonical(raw: str) -> str fails { PgError } {
+    let n = num_parse(raw)?
+    if n.kind != NUM_FINITE { return num_special_text(n) }
+    num_round(raw, n, n.scale.to_i64())?
+}
+
+/// Coerce to `numeric(precision, scale)`: round half away from zero, 22003 when it does not fit.
+pub fn numeric_fit(raw: str, precision: u64, scale: i64) -> str fails { PgError } {
+    let n = num_parse(raw)?
+    if n.kind == NUM_NAN { return "NaN" }
+    if n.kind == NUM_FINITE && scale >= -1000i64 && scale <= 1000i64 {
+        let out = num_round(raw, n, scale)?
+        let r = num_scan(out)
+        if r.zero || r.top < precision.to_i64() - scale { return move out }
+    }
+    fail pg_err(SqlState.NumericOverflow, "numeric field overflow")
+}
+
+/// NUMERIC -> BIGINT cast (rounds half away from zero, 22003 out of range).
+pub fn numeric_to_i64(raw: str) -> i64 fails { PgError } {
+    let n = num_parse(raw)?
+    if n.kind != NUM_FINITE { fail pg_err(SqlState.FeatureNotSupported, "cannot convert ${num_special_text(n)} to bigint") }
+    if !n.zero && n.top > 18i64 {
+        fail pg_err(SqlState.NumericOverflow, "bigint out of range")
+    }
+    try { std.num.parse_i64(num_round(raw, n, 0i64)?)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail pg_err(SqlState.NumericOverflow, "bigint out of range"),
+        PgError { state, message } => fail pg_err(state, message.clone()),
+    }
+}
+
+/// FLOAT8 -> NUMERIC cast: 15 significant digits, no trailing zeros, like PostgreSQL.
+pub fn numeric_from_f64(f: f64) -> str fails { PgError } {
+    if std.f64.is_nan(f) { return "NaN" }
+    if std.f64.is_infinite(f) { return if f < 0.0f64 { "-Infinity" } else { "Infinity" } }
+    let s = std.text.show(f)
+    let n = num_scan(s)
+    if n.zero { return "0" }
+    let r = num_round(s, n, 14i64 - n.top)?
+    let m = num_scan(r)
+    num_round(r, m, if m.low < 0i64 { -m.low } else { 0i64 })?
+}
+
+/// Encode decimal text as PostgreSQL binary NUMERIC (base 10,000 groups).
+/// `out` is untouched when `raw` is invalid.
+pub fn encode_pg_numeric_binary(raw: str, mut out: std.bytes.Bytes) fails { PgError } {
+    let n = num_parse(raw)?
+    if n.kind != NUM_FINITE || n.zero {
+        out.push_u32_be(0u32)
+        out.push_u16_be(if n.kind == NUM_FINITE { 0u16 } else if n.kind == NUM_NAN { 49152u16 } else if n.neg { 61440u16 } else { 53248u16 })
+        // PostgreSQL sends dscale 32 (a flag bit) for the infinities.
+        out.push_u16_be(if n.kind == NUM_FINITE { n.scale.to_u16() } else if n.kind == NUM_INF { 32u16 } else { 0u16 })
+        return
+    }
+    let weight: i64 = n.top >> 2i64     // arithmetic shift = floor division by 4
+    let last: i64 = n.low >> 2i64
+    out.push_u16_be((weight - last + 1i64).to_u16())
+    out.push_u16_be(weight.to_u16())
+    out.push_u16_be(if n.neg { 16384u16 } else { 0u16 })
+    out.push_u16_be(n.scale.to_u16())
+    let g: i64 = weight
+    while g >= last {
+        let group: u16 = 0u16
+        let k: i64 = 3i64
+        while k >= 0i64 {
+            group = group * 10u16 + num_digit(raw, n, g * 4i64 + k).to_u16()
+            k -= 1i64
+        }
+        out.push_u16_be(group)
+        g -= 1i64
+    }
+}
+
+/// Decode PostgreSQL binary NUMERIC to its exact text, keeping `dscale`.
+pub fn decode_pg_numeric_binary(data: [u8]) -> str fails { PgError } {
+    if data.len() < 8u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary numeric") }
+    let ndigits: u64 = read_u16_be(data, 0u64).to_u64()
+    let weight: i64 = read_i16_be(data, 2u64).to_i64()
+    let sign: u16 = read_u16_be(data, 4u64)
+    let dscale: u64 = read_u16_be(data, 6u64).to_u64()
+    if data.len() != 8u64 + ndigits * 2u64 { fail pg_err(SqlState.InvalidTextRep, "binary numeric length mismatch") }
+    if sign == 49152u16 { return "NaN" }
+    if sign == 53248u16 { return "Infinity" }
+    if sign == 61440u16 { return "-Infinity" }
+    if sign != 0u16 && sign != 16384u16 { fail pg_err(SqlState.InvalidTextRep, "invalid sign in binary numeric") }
+    if dscale > NUM_MAX_SCALE { fail pg_err(SqlState.InvalidTextRep, "invalid scale in binary numeric") }
+    let i: u64 = 0u64
+    while i < ndigits {
+        if read_u16_be(data, 8u64 + i * 2u64) >= 10000u16 { fail pg_err(SqlState.InvalidTextRep, "invalid digit in binary numeric") }
+        i += 1u64
+    }
+    let digits = std.bytes.Bytes.new()
+    let g: i64 = if weight > 0i64 { weight } else { 0i64 }
+    let stop: i64 = -((dscale + 3u64) / 4u64).to_i64()
+    while g >= stop {
+        let at: i64 = weight - g
+        let v: u16 = if at >= 0i64 && at < ndigits.to_i64() { read_u16_be(data, 8u64 + at.to_u64() * 2u64) } else { 0u16 }
+        num_push_padded(mut digits, v.to_u64(), 1000u64)
+        g -= 1i64
+    }
+    // Drop digits of the last group that lie beyond dscale, as numeric_recv does.
+    digits.truncate(digits.len() - ((4u64 - dscale % 4u64) % 4u64))
+    num_format(sign == 16384u16, digits, dscale)?
+}
+
+/// Push `v` in decimal, zero-padded to the width of `unit` (a power of ten).
+priv fn num_push_padded(mut out: std.bytes.Bytes, v: u64, unit: u64) {
+    let u: u64 = unit
+    while u > 0u64 {
+        out.push_byte((v / u % 10u64).to_u8() + '0')
+        u = u / 10u64
+    }
+}
+
+/// Exact NUMERIC ordering: -Infinity < finite < Infinity < NaN, and NaN = NaN.
+/// Text that is not a number falls back to byte order.
+pub fn cmp_numeric_str(a: str, b: str) -> i32 {
+    let x = num_scan(a)
+    let y = num_scan(b)
+    if !x.ok || !y.ok { return cmp_str(a, b) }
+    let rx = num_rank(x)
+    let ry = num_rank(y)
+    if rx != ry { return if rx < ry { -1i32 } else { 1i32 } }
+    if x.kind != NUM_FINITE || x.zero { return 0i32 }
+    let bigger: i32 = if x.neg { -1i32 } else { 1i32 }
+    if x.top != y.top { return if x.top > y.top { bigger } else { -bigger } }
+    let e: i64 = x.top
+    let stop: i64 = if x.low < y.low { x.low } else { y.low }
+    while e >= stop {
+        let dx = num_digit(a, x, e)
+        let dy = num_digit(b, y, e)
+        if dx != dy { return if dx > dy { bigger } else { -bigger } }
+        e -= 1i64
+    }
+    0i32
+}
+
+priv fn num_rank(n: NumScan) -> i32 {
+    if n.kind == NUM_NAN { return 3i32 }
+    let r: i32 = if n.kind == NUM_INF { 2i32 } else if n.zero { 0i32 } else { 1i32 }
+    if n.neg { -r } else { r }
+}
+
+/// Little-endian base-1e9 limbs of |value| * 10^scale (scale must cover every written digit).
+priv fn num_limbs(s: str, n: NumScan, scale: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if n.zero { return [0u64] }
+    let e: i64 = -(scale.to_i64())
+    while e <= n.top {
+        let limb: u64 = 0u64
+        let k: i64 = 8i64
+        while k >= 0i64 {
+            limb = limb * 10u64 + num_digit(s, n, e + k).to_u64()
+            k -= 1i64
+        }
+        out.push(limb)
+        e += 9i64
+    }
+    if out.len() == 0u64 { out.push(0u64) }
+    move out
+}
+
+priv fn num_from_limbs(neg: bool, limbs: Vec<u64>, scale: u64) -> str fails { PgError } {
+    let digits = std.bytes.Bytes.with_capacity(limbs.len() * 9u64)
+    let i: u64 = limbs.len()
+    while i > 0u64 {
+        i -= 1u64
+        num_push_padded(mut digits, limbs[i], 100000000u64)
+    }
+    num_format(neg, digits, scale)?
+}
+
+priv fn num_limb_at(v: Vec<u64>, i: u64) -> u64 {
+    if i < v.len() { v[i] } else { 0u64 }
+}
+
+priv fn num_add_signed(a: str, b: str, negate_b: bool) -> str fails { PgError } {
+    let x = num_parse(a)?
+    let y = num_parse(b)?
+    if negate_b { y.neg = !y.neg }
+    if x.kind != NUM_FINITE || y.kind != NUM_FINITE {
+        if x.kind == NUM_NAN || y.kind == NUM_NAN || (x.kind == y.kind && x.neg != y.neg) { return "NaN" }
+        return num_special_text(if x.kind == NUM_INF { x } else { y })
+    }
+    let scale: u64 = if x.scale > y.scale { x.scale } else { y.scale }
+    let p = num_limbs(a, x, scale)
+    let q = num_limbs(b, y, scale)
+    let len: u64 = if p.len() > q.len() { p.len() } else { q.len() }
+    let neg = x.neg
+    let subtract = x.neg != y.neg
+    if subtract {
+        // Order the magnitudes so the difference stays non-negative.
+        let i: u64 = len
+        while i > 0u64 {
+            i -= 1u64
+            let l = num_limb_at(p, i)
+            let r = num_limb_at(q, i)
+            if l == r { continue }
+            if l < r {
+                std.mem.swap(mut p, mut q)
+                neg = y.neg
+            }
+            break
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(len + 1u64)
+    let carry: u64 = 0u64
+    let k: u64 = 0u64
+    while k < len {
+        let l = num_limb_at(p, k)
+        let r = num_limb_at(q, k) + carry
+        if subtract {
+            carry = if l < r { 1u64 } else { 0u64 }
+            out.push(l + carry * NUM_LIMB - r)
+        } else {
+            let t = l + r
+            carry = t / NUM_LIMB
+            out.push(t % NUM_LIMB)
+        }
+        k += 1u64
+    }
+    if !subtract { out.push(carry) }
+    num_from_limbs(neg, out, scale)?
+}
+
+/// Exact decimal addition; the result scale is the larger operand scale.
+pub fn add_numeric_str(a: str, b: str) -> str fails { PgError } {
+    num_add_signed(a, b, false)?
+}
+
+/// Exact decimal subtraction; the result scale is the larger operand scale.
+pub fn sub_numeric_str(a: str, b: str) -> str fails { PgError } {
+    num_add_signed(a, b, true)?
+}
+
+/// Exact decimal multiplication; the result scale is the sum of the operand scales (rounded to
+/// PostgreSQL's 16383-digit limit when it exceeds that).
+pub fn mul_numeric_str(a: str, b: str) -> str fails { PgError } {
+    let x = num_parse(a)?
+    let y = num_parse(b)?
+    if x.kind != NUM_FINITE || y.kind != NUM_FINITE {
+        let nan = x.kind == NUM_NAN || y.kind == NUM_NAN || (x.kind == NUM_FINITE && x.zero) || (y.kind == NUM_FINITE && y.zero)
+        if nan { return "NaN" }
+        return if x.neg != y.neg { "-Infinity" } else { "Infinity" }
+    }
+    let scale: u64 = x.scale + y.scale
+    let p = num_limbs(a, x, x.scale)
+    let q = num_limbs(b, y, y.scale)
+    let out: Vec<u64> = Vec.filled(p.len() + q.len(), 0u64)
+    let i: u64 = 0u64
+    while i < p.len() {
+        let carry: u64 = 0u64
+        let j: u64 = 0u64
+        while j < q.len() {
+            let t: u64 = out[i + j] + p[i] * q[j] + carry   // < 1e18 + 2e9, fits u64
+            out[i + j] = t % NUM_LIMB
+            carry = t / NUM_LIMB
+            j += 1u64
+        }
+        out[i + q.len()] = carry
+        i += 1u64
+    }
+    let product = num_from_limbs(x.neg != y.neg, out, scale)?
+    if scale <= NUM_MAX_SCALE { return move product }
+    num_round(product, num_scan(product), NUM_MAX_SCALE.to_i64())?
+}
+
+// --- Shared byte/text helpers -----------------------------------------------------------------
+
+priv fn txt_eq_ci(s: [u8], lower: str) -> bool {
+    if s.len() != lower.len() { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s[i]
+        if c >= 'A' && c <= 'Z' { c += 32u8 }
+        if c != lower.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Bytes assembled from valid UTF-8 pieces, as text.
+priv fn txt_from_bytes(b: std.bytes.Bytes) -> str {
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+// ================================================================================================
+// 2. One-dimensional arrays. `Val.Array(elem_oid, items)` always carries the ELEMENT type OID.
+// ================================================================================================
+
+pub const OID_BOOL_ARR: u32 = 1000u32
+pub const OID_INT2_ARR: u32 = 1005u32
+pub const OID_INT4_ARR: u32 = 1007u32
+pub const OID_TEXT_ARR: u32 = 1009u32
+pub const OID_VARCHAR_ARR: u32 = 1015u32
+pub const OID_INT8_ARR: u32 = 1016u32
+pub const OID_FLOAT4_ARR: u32 = 1021u32
+pub const OID_FLOAT8_ARR: u32 = 1022u32
+pub const OID_OID_ARR: u32 = 1028u32
+pub const OID_NUMERIC_ARR: u32 = 1231u32
+pub const OID_UUID_ARR: u32 = 2951u32
+pub const OID_JSONB_ARR: u32 = 3807u32
+
+// (array OID, element OID); the unnamed ones are bytea, name, date, time, timestamp(tz), json.
+const ARR_TYPES: [(u32, u32); 19] = [
+    (OID_TEXT_ARR, OID_TEXT), (OID_INT8_ARR, OID_INT8), (OID_INT4_ARR, OID_INT4),
+    (OID_INT2_ARR, OID_INT2), (OID_BOOL_ARR, OID_BOOL), (OID_FLOAT4_ARR, OID_FLOAT4),
+    (OID_FLOAT8_ARR, OID_FLOAT8), (OID_OID_ARR, OID_OID), (OID_VARCHAR_ARR, OID_VARCHAR),
+    (OID_UUID_ARR, OID_UUID), (OID_NUMERIC_ARR, OID_NUMERIC), (OID_JSONB_ARR, OID_JSONB),
+    (1001u32, OID_BYTEA), (1003u32, OID_NAME), (1182u32, OID_DATE), (1183u32, OID_TIME),
+    (1115u32, OID_TIMESTAMP), (1185u32, OID_TIMESTAMPTZ), (199u32, OID_JSON),
+]
+
+/// Element type of an array type, or 0 when `arr_oid` is not a known array type.
+pub fn array_elem_oid(arr_oid: u32) -> u32 {
+    for p in ARR_TYPES { if p.0 == arr_oid { return p.1 } }
+    0u32
+}
+
+/// Array type of an element type, or 0 when it has none.
+pub fn elem_to_array_oid(elem_oid: u32) -> u32 {
+    for p in ARR_TYPES { if p.1 == elem_oid { return p.0 } }
+    0u32
+}
+
+/// Decode a binary array. Multi-dimensional arrays and lower bounds other than 1 are 0A000.
+pub fn decode_pg_array_binary(arr_oid: u32, data: [u8]) -> Vec<Val> fails { PgError } {
+    let elem = array_elem_oid(arr_oid)
+    if elem == 0u32 { fail pg_err(SqlState.FeatureNotSupported, "unsupported array type") }
+    if data.len() < 12u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary array") }
+    let ndim = read_u32_be(data, 0u64)
+    if read_u32_be(data, 4u64) > 1u32 { fail pg_err(SqlState.InvalidTextRep, "invalid array flags") }
+    if read_u32_be(data, 8u64) != elem { fail pg_err(SqlState.InvalidTextRep, "wrong element type in binary array") }
+    if ndim == 0u32 {
+        if data.len() != 12u64 { fail pg_err(SqlState.InvalidTextRep, "binary array length mismatch") }
+        return []
+    }
+    if ndim > 1u32 { fail pg_err(SqlState.FeatureNotSupported, "multidimensional arrays are not supported") }
+    if data.len() < 20u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary array") }
+    let count: u64 = read_u32_be(data, 12u64).to_u64()
+    if read_u32_be(data, 16u64) != 1u32 { fail pg_err(SqlState.FeatureNotSupported, "array lower bounds other than 1 are not supported") }
+    // Every element needs a 4-byte length, so a forged count cannot force a huge allocation.
+    if count > (data.len() - 20u64) / 4u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary array") }
+    let out: Vec<Val> = Vec.with_capacity(count)
+    let at: u64 = 20u64
+    let i: u64 = 0u64
+    while i < count {
+        if data.len() - at < 4u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary array") }
+        let len = read_u32_be(data, at)
+        at += 4u64
+        if len == 4294967295u32 {
+            out.push(Val.Null)
+        } else {
+            if len.to_u64() > data.len() - at { fail pg_err(SqlState.InvalidTextRep, "truncated binary array") }
+            out.push(decode_pg_param(elem, 1u16, data[at..at + len.to_u64()])?)
+            at += len.to_u64()
+        }
+        i += 1u64
+    }
+    if at != data.len() { fail pg_err(SqlState.InvalidTextRep, "binary array length mismatch") }
+    move out
+}
+
+pub fn encode_pg_array_binary(elem_oid: u32, items: Vec<Val>, mut out: std.bytes.Bytes) {
+    let has_null = false
+    for v in items { if val_is_null(v) { has_null = true } }
+    out.push_u32_be(if items.len() == 0u64 { 0u32 } else { 1u32 })
+    out.push_u32_be(if has_null { 1u32 } else { 0u32 })
+    out.push_u32_be(elem_oid)
+    if items.len() == 0u64 { return }
+    out.push_u32_be(items.len().to_u32())
+    out.push_u32_be(1u32)
+    for v in items { encode_pg_cell(v, elem_oid, 1u16, mut out) }
+}
+
+priv fn arr_malformed(s: str) -> PgError {
+    pg_err(SqlState.InvalidTextRep, "malformed array literal: \"${s}\"")
+}
+
+/// Parse array text such as `{1,NULL,"a \"b\""}` with PostgreSQL's quoting rules.
+pub fn parse_pg_array_text(elem_oid: u32, s: str) -> Vec<Val> fails { PgError } {
+    let b: [u8] = s
+    let end: u64 = b.len()
+    let i: u64 = 0u64
+    while i < end && txt_is_space(b[i]) { i += 1u64 }
+    if i < end && b[i] == '[' { fail pg_err(SqlState.FeatureNotSupported, "explicit array bounds are not supported") }
+    if i >= end || b[i] != '{' { fail arr_malformed(s) }
+    i += 1u64
+    let out: Vec<Val> = []
+    let cur = std.bytes.Bytes.new()
+    loop {
+        while i < end && txt_is_space(b[i]) { i += 1u64 }
+        if i >= end { fail arr_malformed(s) }
+        if b[i] == '}' && out.len() == 0u64 { break }
+        if b[i] == '{' { fail pg_err(SqlState.FeatureNotSupported, "multidimensional arrays are not supported") }
+        cur.clear()
+        let quoted = b[i] == '"'
+        let escaped = false
+        let keep: u64 = 0u64    // length up to the last significant byte (trailing blanks are dropped)
+        if quoted {
+            i += 1u64
+            while i < end && b[i] != '"' {
+                if b[i] == '\\' { i += 1u64 }
+                if i >= end { fail arr_malformed(s) }
+                cur.push_byte(b[i])
+                i += 1u64
+            }
+            if i >= end { fail arr_malformed(s) }
+            i += 1u64
+            while i < end && txt_is_space(b[i]) { i += 1u64 }
+            keep = cur.len()
+        } else {
+            while i < end && b[i] != ',' && b[i] != '}' {
+                if b[i] == '"' || b[i] == '{' { fail arr_malformed(s) }
+                let blank = txt_is_space(b[i])
+                if b[i] == '\\' {
+                    i += 1u64
+                    if i >= end { fail arr_malformed(s) }
+                    escaped = true
+                }
+                cur.push_byte(b[i])
+                if !blank { keep = cur.len() }
+                i += 1u64
+            }
+            if keep == 0u64 { fail arr_malformed(s) }
+            cur.truncate(keep)
+        }
+        if i >= end || (b[i] != ',' && b[i] != '}') { fail arr_malformed(s) }
+        if !quoted && !escaped && txt_eq_ci(cur, "null") {
+            out.push(Val.Null)
+        } else {
+            out.push(decode_pg_param(elem_oid, 0u16, cur)?)
+        }
+        if b[i] == '}' { break }
+        i += 1u64
+        // A comma must be followed by another element.
+        while i < end && txt_is_space(b[i]) { i += 1u64 }
+        if i < end && b[i] == '}' { fail arr_malformed(s) }
+    }
+    i += 1u64
+    while i < end && txt_is_space(b[i]) { i += 1u64 }
+    if i != end { fail arr_malformed(s) }
+    move out
+}
+
+pub fn format_pg_array_text(items: Vec<Val>, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let i: u64 = 0u64
+    let cell = std.bytes.Bytes.new()
+    while i < items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        if val_is_null(items[i]) {
+            out.push_str("NULL")
+        } else {
+            cell.clear()
+            encode_val_text(items[i], mut cell)
+            let quote = cell.len() == 0u64 || txt_eq_ci(cell, "null")
+            for c in cell.view_of() {
+                if c == '"' || c == '\\' || c == '{' || c == '}' || c == ',' || txt_is_space(c) { quote = true }
+            }
+            if quote { out.push_byte('"') }
+            for c in cell.view_of() {
+                if c == '"' || c == '\\' { out.push_byte('\\') }
+                out.push_byte(c)
+            }
+            if quote { out.push_byte('"') }
+        }
+        i += 1u64
+    }
+    out.push_byte('}')
+}
+
+/// `lhs = ANY(arr)` under three-valued logic. A NULL array operand is the caller's NULL.
+pub fn val_in_array(lhs: Val, arr: Vec<Val>) -> Val {
+    if arr.len() == 0u64 { return Val.Bool(false) }
+    if val_is_null(lhs) { return Val.Null }
+    let saw_null = false
+    for v in arr {
+        if val_is_null(v) {
+            saw_null = true
+        } else if val_cmp(lhs, v) == 0i32 {
+            return Val.Bool(true)
+        }
+    }
+    if saw_null { Val.Null } else { Val.Bool(false) }
+}
+
+/// btree ordering of two arrays: elementwise (NULL sorts last, NULL = NULL), then by length.
+pub fn cmp_val_arrays(a: Vec<Val>, b: Vec<Val>) -> i32 {
+    let i: u64 = 0u64
+    while i < a.len() && i < b.len() {
+        let na = val_is_null(a[i])
+        let nb = val_is_null(b[i])
+        let c: i32 = if na && nb { 0i32 } else if na { 1i32 } else if nb { -1i32 } else { val_cmp(a[i], b[i]) }
+        if c != 0i32 { return c }
+        i += 1u64
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+// ================================================================================================
+// 3. JSONB
+// ================================================================================================
+
+const JSON_MAX_DEPTH: u64 = 64u64
+
+pub enum JsonNode {
+    Null
+    Bool(bool)
+    Num(str)                // canonical NUMERIC text
+    Str(str)                // unescaped
+    Arr(Vec<JsonNode>)
+    Obj(Vec<JsonPair>)      // unique keys sorted by (byte length, bytes), as JSONB stores them
+}
+
+pub struct JsonPair {
+    pub key: str
+    pub val: JsonNode
+}
+
+priv fn json_bad() -> PgError { pg_err(SqlState.InvalidTextRep, "invalid input syntax for type json") }
+
+priv fn json_skip_ws(s: [u8], mut at: u64) {
+    while at < s.len() && (s[at] == ' ' || s[at] == '\n' || s[at] == '\r' || s[at] == '\t') { at += 1u64 }
+}
+
+/// Parse one RFC 8259 document. Nesting beyond 64 levels is refused, which bounds recursion.
+priv fn json_parse(s: str) -> JsonNode fails { PgError } {
+    let at: u64 = 0u64
+    let v = json_value(s, mut at, 0u64)?
+    json_skip_ws(s, mut at)
+    if at != s.len() { fail json_bad() }
+    move v
+}
+
+priv fn json_value(s: [u8], mut at: u64, depth: u64) -> JsonNode fails { PgError } {
+    json_skip_ws(s, mut at)
+    if at >= s.len() { fail json_bad() }
+    let c = s[at]
+    if c == '"' { return JsonNode.Str(json_string(s, mut at)?) }
+    if c == '{' || c == '[' {
+        if depth >= JSON_MAX_DEPTH { fail pg_err(SqlState.FeatureNotSupported, "JSON nesting exceeds 64 levels") }
+        at += 1u64
+        if c == '{' { return JsonNode.Obj(json_object(s, mut at, depth + 1u64)?) }
+        return JsonNode.Arr(json_array(s, mut at, depth + 1u64)?)
+    }
+    let start = at
+    while at < s.len() && ((s[at] >= '0' && s[at] <= '9') || (s[at] >= 'a' && s[at] <= 'z') || s[at] == '-' || s[at] == '+' || s[at] == '.' || s[at] == 'E') { at += 1u64 }
+    let word: [u8] = s[start..at]
+    if txt_eq_ci(word, "null") { return JsonNode.Null }
+    if txt_eq_ci(word, "true") { return JsonNode.Bool(true) }
+    if txt_eq_ci(word, "false") { return JsonNode.Bool(false) }
+    // JSON numbers are NUMERIC text minus a leading '+', bare dots and leading zeros.
+    let n = num_scan(word)
+    let ok = n.ok && n.kind == NUM_FINITE && word[0u64] != '+' && n.int_len > 0u64
+    if !ok || (n.int_len > 1u64 && word[n.int_at] == '0') || (n.frac_at > 0u64 && n.frac_len == 0u64) { fail json_bad() }
+    let text = std.text.from_utf8_slice(word) catch { std.Malformed { .. } => fail json_bad() }
+    JsonNode.Num(numeric_canonical(text)?)
+}
+
+priv fn json_array(s: [u8], mut at: u64, depth: u64) -> Vec<JsonNode> fails { PgError } {
+    let out: Vec<JsonNode> = []
+    json_skip_ws(s, mut at)
+    if at < s.len() && s[at] == ']' {
+        at += 1u64
+        return move out
+    }
+    loop {
+        out.push(json_value(s, mut at, depth)?)
+        if json_next(s, mut at, ']')? { break }
+    }
+    move out
+}
+
+/// Consume `,` (false) or the closing byte (true).
+priv fn json_next(s: [u8], mut at: u64, close: u8) -> bool fails { PgError } {
+    json_skip_ws(s, mut at)
+    if at >= s.len() || (s[at] != ',' && s[at] != close) { fail json_bad() }
+    at += 1u64
+    s[at - 1u64] == close
+}
+
+priv fn json_object(s: [u8], mut at: u64, depth: u64) -> Vec<JsonPair> fails { PgError } {
+    let pairs: Vec<JsonPair> = []
+    json_skip_ws(s, mut at)
+    if at < s.len() && s[at] == '}' {
+        at += 1u64
+        return move pairs
+    }
+    loop {
+        json_skip_ws(s, mut at)
+        if at >= s.len() || s[at] != '"' { fail json_bad() }
+        let key = json_string(s, mut at)?
+        json_skip_ws(s, mut at)
+        if at >= s.len() || s[at] != ':' { fail json_bad() }
+        at += 1u64
+        let val = json_value(s, mut at, depth)?
+        pairs.push(JsonPair { key: move key, val: move val })
+        if json_next(s, mut at, '}')? { break }
+    }
+    // Duplicate keys: the last one wins. A stable sort of the reversed list puts it first.
+    pairs.reverse()
+    pairs.sort_by { a, b => json_key_cmp(a.key, b.key) }
+    pairs.dedup_by { a, b => a.key == b.key }
+    move pairs
+}
+
+priv fn json_key_cmp(a: str, b: str) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    a.cmp(b)
+}
+
+priv fn json_hex4(s: [u8], at: u64) -> u32 fails { PgError } {
+    if s.len() < 4u64 || at > s.len() - 4u64 { fail json_bad() }
+    let v: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let nib = hex_nibble(s[at + i])
+        if nib < 0i32 { fail json_bad() }
+        v = (v << 4u32) | nib.to_u32()
+        i += 1u64
+    }
+    v
+}
+
+priv fn json_string(s: [u8], mut at: u64) -> str fails { PgError } {
+    at += 1u64
+    let out = std.bytes.Bytes.new()
+    loop {
+        if at >= s.len() || s[at] < 32u8 { fail json_bad() }
+        let c = s[at]
+        at += 1u64
+        if c == '"' { break }
+        if c != '\\' {
+            out.push_byte(c)
+            continue
+        }
+        if at >= s.len() { fail json_bad() }
+        let e = s[at]
+        at += 1u64
+        if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
+        else if e == 'n' { out.push_byte('\n') }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'r' { out.push_byte('\r') }
+        else if e == 'b' { out.push_byte(8u8) }
+        else if e == 'f' { out.push_byte(12u8) }
+        else if e == 'u' {
+            let cp = json_hex4(s, at)?
+            at += 4u64
+            if cp >= 55296u32 && cp < 56320u32 {
+                // A high surrogate must be followed by an escaped low one.
+                if at + 2u64 > s.len() || s[at] != '\\' || s[at + 1u64] != 'u' { fail json_bad() }
+                let lo = json_hex4(s, at + 2u64)?
+                if lo < 56320u32 || lo > 57343u32 { fail json_bad() }
+                at += 6u64
+                cp = 65536u32 + ((cp - 55296u32) << 10u32) + (lo - 56320u32)
+            } else if cp == 0u32 || (cp >= 56320u32 && cp <= 57343u32) {
+                fail pg_err(SqlState.InvalidTextRep, "unsupported Unicode escape sequence")
+            }
+            let _ = out.push_scalar(cp)
+        } else {
+            fail json_bad()
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => fail json_bad() }
+}
+
+priv fn json_push_string(s: str, mut out: std.bytes.Bytes) {
+    let hex = "0123456789abcdef"
+    let b: [u8] = s
+    out.push_byte('"')
+    for c in b {
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c >= 32u8 { out.push_byte(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == 8u8 { out.push_str("\\b") }
+        else if c == 12u8 { out.push_str("\\f") }
+        else {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Write a node the way PostgreSQL prints JSONB.
+priv fn json_render(v: JsonNode, mut out: std.bytes.Bytes) {
+    match v {
+        JsonNode.Null => out.push_str("null"),
+        JsonNode.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        JsonNode.Num(n) => out.push_str(n),
+        JsonNode.Str(s) => json_push_string(s, mut out),
+        JsonNode.Arr(xs) => {
+            out.push_byte('[')
+            let i: u64 = 0u64
+            while i < xs.len() {
+                if i > 0u64 { out.push_str(", ") }
+                json_render(xs[i], mut out)
+                i += 1u64
+            }
+            out.push_byte(']')
+        },
+        JsonNode.Obj(ps) => {
+            out.push_byte('{')
+            let i: u64 = 0u64
+            while i < ps.len() {
+                if i > 0u64 { out.push_str(", ") }
+                json_push_string(ps[i].key, mut out)
+                out.push_str(": ")
+                json_render(ps[i].val, mut out)
+                i += 1u64
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Validate a document and return PostgreSQL's JSONB text form (sorted unique keys, `": "` and
+/// `", "` separators, normalized numbers and escapes). Every `Val.Jsonb` holds this form.
+pub fn jsonb_canonical(doc: str) -> str fails { PgError } {
+    let v = json_parse(doc)?
+    let out = std.bytes.Bytes.with_capacity(doc.len() + 16u64)
+    json_render(v, mut out)
+    txt_from_bytes(out)
+}
+
+/// Index of `key` in an object's sorted pairs.
+priv fn json_find(ps: Vec<JsonPair>, key: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = ps.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        match json_key_cmp(ps[mid].key, key) {
+            .Equal => return .Some(mid),
+            .Less => { lo = mid + 1u64 },
+            .Greater => { hi = mid },
+        }
+    }
+    .None
+}
+
+priv fn json_to_val(v: JsonNode, as_text: bool) -> Val {
+    if as_text {
+        match v {
+            JsonNode.Null => return Val.Null,
+            JsonNode.Str(s) => return Val.Text(s.clone()),
+            _ => {},
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    json_render(v, mut out)
+    if as_text { Val.Text(txt_from_bytes(out)) } else { Val.Jsonb(txt_from_bytes(out)) }
+}
+
+/// `doc -> key` / `doc ->> key`: object field, or array element when `key` is an integer.
+/// Missing paths and malformed documents are SQL NULL. SQL's `-> 'text'` never indexes an array;
+/// use `jsonb_extract_index` when the right operand is an integer and object-only lookup matters.
+pub fn jsonb_extract(doc: str, key: str, as_text: bool) -> Val {
+    let v = json_parse(doc) catch { PgError { .. } => return Val.Null }
+    match v {
+        JsonNode.Obj(ps) => match json_find(ps, key) {
+            .Some(i) => json_to_val(ps[i].val, as_text),
+            .None => Val.Null,
+        },
+        JsonNode.Arr(_) => {
+            let i = std.num.parse_i64(key) catch { std.Malformed { .. } | std.Overflow { .. } => return Val.Null }
+            json_index(v, i, as_text)
+        },
+        _ => Val.Null,
+    }
+}
+
+/// `doc -> n` / `doc ->> n` with an integer operand; negative counts from the end.
+pub fn jsonb_extract_index(doc: str, index: i64, as_text: bool) -> Val {
+    let v = json_parse(doc) catch { PgError { .. } => return Val.Null }
+    json_index(v, index, as_text)
+}
+
+priv fn json_index(v: JsonNode, index: i64, as_text: bool) -> Val {
+    match v {
+        JsonNode.Arr(xs) => {
+            let len: i64 = xs.len().to_i64()
+            if index >= len || index < -len { return Val.Null }
+            json_to_val(xs[(if index < 0i64 { index + len } else { index }).to_u64()], as_text)
+        },
+        JsonNode.Obj(_) => Val.Null,
+        // PostgreSQL stores a top-level scalar as a one-element array.
+        _ => if index == 0i64 || index == -1i64 { json_to_val(v, as_text) } else { Val.Null },
+    }
+}
+
+priv fn json_scalar_eq(a: JsonNode, b: JsonNode) -> bool {
+    match a {
+        JsonNode.Null => b is JsonNode.Null,
+        JsonNode.Bool(x) => match b { JsonNode.Bool(y) => x == y, _ => false },
+        JsonNode.Num(x) => match b { JsonNode.Num(y) => cmp_numeric_str(x, y) == 0i32, _ => false },
+        JsonNode.Str(x) => match b { JsonNode.Str(y) => x == y, _ => false },
+        _ => false,
+    }
+}
+
+priv fn json_node_contains(a: JsonNode, b: JsonNode) -> bool {
+    match b {
+        JsonNode.Obj(want) => match a {
+            JsonNode.Obj(have) => {
+                for p in want {
+                    let found = match json_find(have, p.key) {
+                        .Some(i) => json_node_contains(have[i].val, p.val),
+                        .None => false,
+                    }
+                    if !found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        JsonNode.Arr(want) => match a {
+            JsonNode.Arr(have) => {
+                for w in want {
+                    let found = false
+                    for h in have {
+                        if json_node_contains(h, w) {
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { return false }
+                }
+                true
+            },
+            _ => false,
+        },
+        _ => json_scalar_eq(a, b),
+    }
+}
+
+/// `doc @> needle`. Malformed operands contain nothing.
+pub fn jsonb_contains(doc: str, needle: str) -> bool {
+    let a = json_parse(doc) catch { PgError { .. } => return false }
+    let b = json_parse(needle) catch { PgError { .. } => return false }
+    // Special case at the top level only: an array may contain a bare scalar.
+    match a {
+        JsonNode.Arr(xs) => {
+            for x in xs { if json_scalar_eq(x, b) { return true } }
+        },
+        _ => {},
+    }
+    json_node_contains(a, b)
+}
+
+/// `doc ? key` / `jsonb_exists`: an object key, a string array element, or an equal string.
+pub fn jsonb_has_key(doc: str, key: str) -> bool {
+    let v = json_parse(doc) catch { PgError { .. } => return false }
+    match v {
+        JsonNode.Obj(ps) => json_find(ps, key) is .Some(_),
+        JsonNode.Arr(xs) => {
+            for x in xs {
+                match x {
+                    JsonNode.Str(s) => if s == key { return true },
+                    _ => {},
+                }
+            }
+            false
+        },
+        JsonNode.Str(s) => s == key,
+        _ => false,
+    }
+}
+
+/// Array length, or NULL when the document is not an array (PostgreSQL raises 22023 there, so
+/// callers that need the error check `jsonb_typeof` first).
+pub fn jsonb_array_length(doc: str) -> Val {
+    let v = json_parse(doc) catch { PgError { .. } => return Val.Null }
+    match v {
+        JsonNode.Arr(xs) => Val.Int(xs.len().to_i64()),
+        _ => Val.Null,
+    }
+}
+
+/// `jsonb_typeof`, or "" for a malformed document.
+pub fn jsonb_typeof(doc: str) -> str {
+    let v = json_parse(doc) catch { PgError { .. } => return "" }
+    match v {
+        JsonNode.Null => "null",
+        JsonNode.Bool(_) => "boolean",
+        JsonNode.Num(_) => "number",
+        JsonNode.Str(_) => "string",
+        JsonNode.Arr(_) => "array",
+        JsonNode.Obj(_) => "object",
+    }
+}
+
+priv fn json_type_rank(v: JsonNode) -> i32 {
+    match v {
+        JsonNode.Null => 0i32,
+        JsonNode.Str(_) => 1i32,
+        JsonNode.Num(_) => 2i32,
+        JsonNode.Bool(_) => 3i32,
+        JsonNode.Arr(_) => 4i32,
+        JsonNode.Obj(_) => 5i32,
+    }
+}
+
+priv fn json_cmp_len(a: u64, b: u64) -> i32 {
+    if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn json_node_cmp(a: JsonNode, b: JsonNode) -> i32 {
+    let ra = json_type_rank(a)
+    let rb = json_type_rank(b)
+    if ra != rb { return if ra < rb { -1i32 } else { 1i32 } }
+    match a {
+        JsonNode.Bool(x) => match b { JsonNode.Bool(y) => if x == y { 0i32 } else if x { 1i32 } else { -1i32 }, _ => 0i32 },
+        JsonNode.Num(x) => match b { JsonNode.Num(y) => cmp_numeric_str(x, y), _ => 0i32 },
+        JsonNode.Str(x) => match b { JsonNode.Str(y) => cmp_str(x, y), _ => 0i32 },
+        JsonNode.Arr(xs) => match b {
+            JsonNode.Arr(ys) => {
+                let c = json_cmp_len(xs.len(), ys.len())
+                let i: u64 = 0u64
+                while c == 0i32 && i < xs.len() {
+                    c = json_node_cmp(xs[i], ys[i])
+                    i += 1u64
+                }
+                c
+            },
+            _ => 0i32,
+        },
+        JsonNode.Obj(ps) => match b {
+            JsonNode.Obj(qs) => {
+                let c = json_cmp_len(ps.len(), qs.len())
+                let i: u64 = 0u64
+                while c == 0i32 && i < ps.len() {
+                    c = cmp_str(ps[i].key, qs[i].key)
+                    if c == 0i32 { c = json_node_cmp(ps[i].val, qs[i].val) }
+                    i += 1u64
+                }
+                c
+            },
+            _ => 0i32,
+        },
+        JsonNode.Null => 0i32,
+    }
+}
+
+/// JSONB btree ordering and equality (key order, whitespace and `1` vs `1.0` do not matter).
+pub fn jsonb_cmp(a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let x = json_parse(a) catch { PgError { .. } => return cmp_str(a, b) }
+    let y = json_parse(b) catch { PgError { .. } => return cmp_str(a, b) }
+    // PostgreSQL quirk kept for on-disk order: an empty top-level array sorts before scalars.
+    if x is JsonNode.Arr(xs) && xs.len() == 0u64 && json_type_rank(y) < 4i32 { return -1i32 }
+    if y is JsonNode.Arr(ys) && ys.len() == 0u64 && json_type_rank(x) < 4i32 { return 1i32 }
+    json_node_cmp(x, y)
+}
+
+// ================================================================================================
+// 4. Full-text search
+//
+// tsvector and tsquery travel as PostgreSQL's own text forms: 'fox':3 'quick':1,2 and
+// 'quick' <-> 'fox' & !'lazi'. The parser recognises words, hyphenated compounds, (signed)
+// numbers, hosts, email addresses, URLs and file paths, and skips HTML tags and entities.
+// ================================================================================================
+
+const FTS_MAX_POS: u32 = 16383u32
+const FTS_MAX_POSITIONS: u64 = 255u64
+const FTS_MAX_LEXEME: u64 = 2046u64
+const FTS_POS_MASK: u32 = 65535u32      // weight (0 = D .. 3 = A) lives above the position
+
+// PostgreSQL's english.stop, sorted by bytes.
+const FTS_STOP: [str; 127] = [
+    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "as", "at",
+    "be", "because", "been", "before", "being", "below", "between", "both", "but", "by", "can", "did", "do",
+    "does", "doing", "don", "down", "during", "each", "few", "for", "from", "further", "had", "has", "have",
+    "having", "he", "her", "here", "hers", "herself", "him", "himself", "his", "how", "i", "if", "in", "into",
+    "is", "it", "its", "itself", "just", "me", "more", "most", "my", "myself", "no", "nor", "not", "now", "of",
+    "off", "on", "once", "only", "or", "other", "our", "ours", "ourselves", "out", "over", "own", "s", "same",
+    "she", "should", "so", "some", "such", "t", "than", "that", "the", "their", "theirs", "them", "themselves",
+    "then", "there", "these", "they", "this", "those", "through", "to", "too", "under", "until", "up", "very",
+    "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with", "you",
+    "your", "yours", "yourself", "yourselves",
+]
+
+priv fn fts_is_stop(w: str) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = 127u64
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        let c = cmp_str(FTS_STOP[mid], w)
+        if c == 0i32 { return true }
+        if c < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+// --- Snowball English (Porter2) stemmer -------------------------------------------------------
+
+// Each suffix table is ordered longest-first: the longest match decides, even if its rule fails.
+const STEM_IRREGULAR: [(str, str); 18] = [
+    ("skis", "ski"), ("skies", "sky"), ("dying", "die"), ("lying", "lie"), ("tying", "tie"),
+    ("idly", "idl"), ("gently", "gentl"), ("ugly", "ugli"), ("early", "earli"), ("only", "onli"),
+    ("singly", "singl"), ("sky", "sky"), ("news", "news"), ("howe", "howe"), ("atlas", "atlas"),
+    ("cosmos", "cosmos"), ("bias", "bias"), ("andes", "andes"),
+]
+const STEM_INVARIANT: [str; 8] = ["inning", "outing", "canning", "herring", "earring", "proceed", "exceed", "succeed"]
+const STEM_2: [(str, str); 24] = [
+    ("ational", "ate"), ("fulness", "ful"), ("iveness", "ive"), ("ization", "ize"), ("ousness", "ous"),
+    ("biliti", "ble"), ("lessli", "less"), ("tional", "tion"), ("alism", "al"), ("aliti", "al"),
+    ("ation", "ate"), ("entli", "ent"), ("fulli", "ful"), ("iviti", "ive"), ("ousli", "ous"),
+    ("abli", "able"), ("alli", "al"), ("anci", "ance"), ("ator", "ate"), ("enci", "ence"),
+    ("izer", "ize"), ("bli", "ble"), ("ogi", "og"), ("li", ""),
+]
+const STEM_3: [(str, str); 9] = [
+    ("ational", "ate"), ("tional", "tion"), ("alize", "al"), ("ative", ""), ("icate", "ic"),
+    ("iciti", "ic"), ("ical", "ic"), ("ness", ""), ("ful", ""),
+]
+const STEM_4: [(str, str); 18] = [
+    ("ement", ""), ("able", ""), ("ance", ""), ("ence", ""), ("ible", ""), ("ment", ""), ("ant", ""),
+    ("ate", ""), ("ent", ""), ("ion", ""), ("ism", ""), ("iti", ""), ("ive", ""), ("ize", ""), ("ous", ""),
+    ("al", ""), ("er", ""), ("ic", ""),
+]
+
+priv fn stem_vowel(c: u8) -> bool {
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'
+}
+
+priv fn stem_ends(w: std.bytes.Bytes, suffix: str) -> bool {
+    if w.len() < suffix.len() { return false }
+    let at = w.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if w.byte(at + i) != suffix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn stem_has_vowel(w: std.bytes.Bytes, end: u64) -> bool {
+    let i: u64 = 0u64
+    while i < end {
+        if stem_vowel(w.byte(i)) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Does w[..end] end in a short syllable?
+priv fn stem_short(w: std.bytes.Bytes, end: u64) -> bool {
+    if end < 2u64 || stem_vowel(w.byte(end - 1u64)) || !stem_vowel(w.byte(end - 2u64)) { return false }
+    if end == 2u64 { return true }
+    let c = w.byte(end - 1u64)
+    c != 'w' && c != 'x' && c != 'Y' && !stem_vowel(w.byte(end - 3u64))
+}
+
+/// End of the first vowel/non-vowel pair at or after `from`.
+priv fn stem_region(w: std.bytes.Bytes, from: u64) -> u64 {
+    let i: u64 = from
+    while i + 1u64 < w.len() {
+        if stem_vowel(w.byte(i)) && !stem_vowel(w.byte(i + 1u64)) { return i + 2u64 }
+        i += 1u64
+    }
+    w.len()
+}
+
+priv fn stem_replace(mut w: std.bytes.Bytes, cut: u64, with: str) {
+    w.truncate(w.len() - cut)
+    w.push_str(with)
+}
+
+/// Apply the first matching suffix of `table` when it starts at or after `min_at`.
+priv fn stem_table(mut w: std.bytes.Bytes, table: [(str, str)], min_at: u64, r2: u64) {
+    for row in table {
+        if !stem_ends(w, row.0) { continue }
+        let at = w.len() - row.0.len()
+        if at < min_at { return }
+        if row.0 == "ative" && at < r2 { return }
+        if at > 0u64 {
+            let p = w.byte(at - 1u64)
+            if row.0 == "ogi" && p != 'l' { return }
+            if row.0 == "ion" && p != 's' && p != 't' { return }
+            if row.0 == "li" {
+                let ok = p == 'c' || p == 'd' || p == 'e' || p == 'g' || p == 'h' || p == 'k' || p == 'm' || p == 'n' || p == 'r' || p == 't'
+                if !ok { return }
+            }
+        }
+        stem_replace(mut w, row.0.len(), row.1)
+        return
+    }
+}
+
+/// Snowball English stem of a lowercase word.
+priv fn fts_stem(word: str) -> str {
+    if word.len() <= 2u64 { return word.clone() }
+    for p in STEM_IRREGULAR { if p.0 == word { return p.1.clone() } }
+    let w = std.bytes.Bytes.with_capacity(word.len() + 2u64)
+    w.push_str(word)
+    // A consonantal y is marked as 'Y'.
+    let i: u64 = 0u64
+    while i < w.len() {
+        if w.byte(i) == 'y' && (i == 0u64 || stem_vowel(w.byte(i - 1u64))) { w.set(i, 'Y') }
+        i += 1u64
+    }
+    let r1: u64 = if word.starts_with("gener") || word.starts_with("arsen") { 5u64 } else if word.starts_with("commun") { 6u64 } else { stem_region(w, 0u64) }
+    let r2: u64 = stem_region(w, r1)
+
+    // Step 1a: plurals.
+    let n = w.len()
+    if stem_ends(w, "sses") {
+        w.truncate(n - 2u64)
+    } else if stem_ends(w, "ied") || stem_ends(w, "ies") {
+        w.truncate(if n > 4u64 { n - 2u64 } else { n - 1u64 })
+    } else if stem_ends(w, "s") && !stem_ends(w, "us") && !stem_ends(w, "ss") && stem_has_vowel(w, n - 2u64) {
+        w.truncate(n - 1u64)
+    }
+    for v in STEM_INVARIANT { if w.len() == v.len() && stem_ends(w, v) { return v.clone() } }
+
+    // Step 1b: -eed, -ed, -ing.
+    n = w.len()
+    let eed: u64 = if stem_ends(w, "eedly") { 5u64 } else if stem_ends(w, "eed") { 3u64 } else { 0u64 }
+    if eed > 0u64 {
+        if n - eed >= r1 { w.truncate(n - eed + 2u64) }
+    } else {
+        let cut: u64 = if stem_ends(w, "ingly") { 5u64 } else if stem_ends(w, "edly") { 4u64 } else if stem_ends(w, "ing") { 3u64 } else if stem_ends(w, "ed") { 2u64 } else { 0u64 }
+        if cut > 0u64 && stem_has_vowel(w, n - cut) {
+            w.truncate(n - cut)
+            n = w.len()
+            let last = w.byte(n - 1u64)
+            if stem_ends(w, "at") || stem_ends(w, "bl") || stem_ends(w, "iz") {
+                w.push_byte('e')
+            } else if n >= 2u64 && last == w.byte(n - 2u64) && (last == 'b' || last == 'd' || last == 'f' || last == 'g' || last == 'm' || last == 'n' || last == 'p' || last == 'r' || last == 't') {
+                w.truncate(n - 1u64)
+            } else if r1 >= n && stem_short(w, n) {
+                w.push_byte('e')
+            }
+        }
+    }
+
+    // Step 1c: terminal y after a non-initial consonant.
+    n = w.len()
+    if n > 2u64 && (w.byte(n - 1u64) == 'y' || w.byte(n - 1u64) == 'Y') && !stem_vowel(w.byte(n - 2u64)) { w.set(n - 1u64, 'i') }
+
+    stem_table(mut w, STEM_2, r1, r2)
+    stem_table(mut w, STEM_3, r1, r2)
+    stem_table(mut w, STEM_4, r2, r2)
+
+    // Step 5: terminal e and l.
+    n = w.len()
+    if n > 0u64 {
+        let at = n - 1u64
+        if w.byte(at) == 'e' && (at >= r2 || (at >= r1 && !stem_short(w, at))) {
+            w.truncate(at)
+        } else if w.byte(at) == 'l' && at >= r2 && at > 0u64 && w.byte(at - 1u64) == 'l' {
+            w.truncate(at)
+        }
+    }
+    let k: u64 = 0u64
+    while k < w.len() {
+        if w.byte(k) == 'Y' { w.set(k, 'y') }
+        k += 1u64
+    }
+    txt_from_bytes(w)
+}
+
+// --- Parser -----------------------------------------------------------------------------------
+
+/// One lexeme occurrence. `at` is the 1-based position (weight in the high bits, 0 = none).
+pub struct FtsLex {
+    pub lex: str
+    pub at: u32
+}
+
+/// Is `lang` a text search configuration this engine implements? Others behave like `simple`, so
+/// callers should refuse them with 0A000 instead of silently searching unstemmed text.
+pub fn fts_lang_supported(lang: str) -> bool {
+    let l = strip_schema(ascii_lower(lang))
+    l == "english" || l == "simple"
+}
+
+priv fn fts_is_english(lang: str) -> bool {
+    strip_schema(ascii_lower(lang)) == "english"
+}
+
+/// End of the alphanumeric run starting at `at`; `digits` reports whether it holds any digit.
+priv fn fts_word_end(s: str, at: u64, mut digits: bool) -> u64 {
+    let i: u64 = at
+    digits = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 128u8 {
+            if num_is_digit(c) { digits = true }
+            else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { break }
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            if !std.text.is_alphanumeric(d.c) { break }
+            i += d.len
+        }
+    }
+    i
+}
+
+priv fn fts_ascii_alnum(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let c = s.byte(at)
+    num_is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+priv fn fts_ascii_run(s: str, from: u64, to: u64) -> bool {
+    let i: u64 = from
+    while i < to {
+        if s.byte(i) >= 128u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// End of an ASCII host label, which may hold inner - and _. DNS caps names at 253 bytes; the
+/// same cap keeps this lookahead from going quadratic on text like `x_x_x_x...`.
+priv fn fts_label_end(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i - at < 253u64 && (fts_ascii_alnum(s, i) || (i < s.len() && (s.byte(i) == '-' || s.byte(i) == '_') && fts_ascii_alnum(s, i + 1u64))) { i += 1u64 }
+    i
+}
+
+/// Extend an ASCII run over `.label` parts (hosts, versions, decimals).
+priv fn fts_host_end(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() && s.byte(i) == '.' && fts_ascii_alnum(s, i + 1u64) { i = fts_label_end(s, i + 1u64) }
+    i
+}
+
+/// Is s[from..to] a dotted name whose last label could be a top-level domain?
+priv fn fts_is_domain(s: str, from: u64, to: u64) -> bool {
+    let i: u64 = to
+    while i > from && !num_is_digit(s.byte(i - 1u64)) && fts_ascii_alnum(s, i - 1u64) { i -= 1u64 }
+    to - i >= 2u64 && i > from && s.byte(i - 1u64) == '.'
+}
+
+/// End of the file path whose next '/' is at `at`, or `at` when no path starts there.
+priv fn fts_path_end(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '/' {
+            let more = fts_ascii_alnum(s, i + 1u64) || (i + 1u64 < s.len() && (s.byte(i + 1u64) == '_' || s.byte(i + 1u64) == '.'))
+            if !more { break }
+        } else if !fts_ascii_alnum(s, i) && c != '.' && c != '_' && c != '-' {
+            break
+        }
+        i += 1u64
+    }
+    while i > at && (s.byte(i - 1u64) == '.' || s.byte(i - 1u64) == '-' || s.byte(i - 1u64) == '/') { i -= 1u64 }
+    i
+}
+
+/// End of the RFC 3986 characters following a host.
+priv fn fts_url_end(s: str, at: u64) -> u64 {
+    let i: u64 = at
+    while i < s.len() {
+        let c = s.byte(i)
+        let bad = c <= 32u8 || c >= 127u8 || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}'
+        if bad { break }
+        i += 1u64
+    }
+    i
+}
+
+/// Emit the URL, path or protocol that begins with the ASCII run s[start..host], if there is one,
+/// and return where it ends (`start` when there is none).
+priv fn fts_emit_path(s: str, start: u64, host: u64, mut pos: u32, mut out: Vec<FtsLex>) -> u64 {
+    let end = host
+    let domain = fts_is_domain(s, start, host)
+    if domain && end + 1u64 < s.len() && s.byte(end) == ':' && num_is_digit(s.byte(end + 1u64)) {
+        end += 1u64
+        while end < s.len() && num_is_digit(s.byte(end)) { end += 1u64 }
+    }
+    if end < s.len() && s.byte(end) == '/' {
+        if domain {
+            let url = fts_url_end(s, end)
+            if url > end + 1u64 {
+                fts_emit(s, start, url, false, mut pos, mut out)
+                fts_emit(s, start, end, false, mut pos, mut out)
+                fts_emit(s, end, url, false, mut pos, mut out)
+                return url
+            }
+        } else {
+            let k: u64 = start
+            let dotted = false
+            while k < host && (num_is_digit(s.byte(k)) || s.byte(k) == '.') {
+                if s.byte(k) == '.' { dotted = true }
+                k += 1u64
+            }
+            // A decimal number never starts a path.
+            let path = if dotted && k == host { end } else { fts_path_end(s, end) }
+            if path > end {
+                fts_emit(s, start, path, false, mut pos, mut out)
+                return path
+            }
+        }
+    }
+    if end == host { return start }
+    fts_emit(s, start, end, false, mut pos, mut out)
+    end
+}
+
+priv fn fts_lower(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(to - from)
+    let i: u64 = from
+    while i < to {
+        let c = s.byte(i)
+        if c < 128u8 {
+            out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = out.push_scalar(std.text.lower_char(d.c))
+            i += d.len
+        }
+    }
+    txt_from_bytes(out)
+}
+
+/// Add the token s[from..to]. Every token takes a position, but stop words leave no lexeme.
+priv fn fts_emit(s: str, from: u64, to: u64, stem: bool, mut pos: u32, mut out: Vec<FtsLex>) {
+    let w = fts_lower(s, from, to)
+    if w.len() > FTS_MAX_LEXEME { return }
+    pos += 1u32
+    if stem {
+        if fts_is_stop(w) { return }
+        w = fts_stem(w)
+    }
+    out.push(FtsLex { lex: move w, at: pos })
+}
+
+/// Length of an HTML tag or entity at `at`, or 0.
+priv fn fts_markup_len(s: str, at: u64) -> u64 {
+    let tag = s.byte(at) == '<'
+    let i: u64 = at + 1u64
+    if tag && i < s.len() && s.byte(i) == '/' { i += 1u64 }
+    if !tag && i < s.len() && s.byte(i) == '#' { i += 1u64 }
+    if !fts_ascii_alnum(s, i) || (tag && num_is_digit(s.byte(i))) { return 0u64 }
+    while i < s.len() {
+        let c = s.byte(i)
+        if tag {
+            if c == '>' { return i + 1u64 - at }
+            if c == '<' { return 0u64 }
+        } else {
+            if c == ';' { return i + 1u64 - at }
+            if !fts_ascii_alnum(s, i) { return 0u64 }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Split text into lexemes with positions, in text order. Positions here are not capped.
+priv fn fts_lexize(english: bool, s: str) -> Vec<FtsLex> {
+    let out: Vec<FtsLex> = []
+    let pos: u32 = 0u32
+    let i: u64 = 0u64
+    let digits = false
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '<' || c == '&' {
+            let skip = fts_markup_len(s, i)
+            i += if skip > 0u64 { skip } else { 1u64 }
+            continue
+        }
+        let start = i
+        if c == '/' || c == '.' || c == '~' {
+            // Absolute paths, and at the start of the text also ./, ../ and ~/ ones.
+            let slash = i
+            while i == 0u64 && slash < s.len() && slash < 2u64 && s.byte(slash) == '.' { slash += 1u64 }
+            if i == 0u64 && c == '~' { slash += 1u64 }
+            let path = if slash < s.len() && s.byte(slash) == '/' { fts_path_end(s, slash) } else { slash }
+            if path > slash {
+                fts_emit(s, start, path, false, mut pos, mut out)
+                i = path
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if (c == '-' || c == '+') && i + 1u64 < s.len() && num_is_digit(s.byte(i + 1u64)) { i += 1u64 }
+        let end = fts_word_end(s, i, mut digits)
+        if end == i {
+            i = start + if c < 128u8 { 1u64 } else { std.text.decode_char(s, start).len }
+            continue
+        }
+        // Signed number, decimal, version, host or email address: one unstemmed token.
+        let host = fts_host_end(s, end)
+        let user = host
+        if start == i && fts_ascii_run(s, start, end) {
+            // my-site.com is a host, while well-known alone is a compound.
+            user = fts_label_end(s, end)
+            let wide = fts_host_end(s, user)
+            if fts_is_domain(s, start, wide) { host = wide }
+            if host > user { user = host }
+        }
+        if user < s.len() && s.byte(user) == '@' {
+            let mail = fts_host_end(s, fts_label_end(s, user + 1u64))
+            if fts_is_domain(s, user + 1u64, mail) {
+                fts_emit(s, start, mail, false, mut pos, mut out)
+                i = mail
+                continue
+            }
+        }
+        if host == end && !digits && s.len() - host >= 3u64 && s.byte(host) == ':' && s.byte(host + 1u64) == '/' && s.byte(host + 2u64) == '/' {
+            i = host + 3u64     // protocol
+            continue
+        }
+        if start == i && fts_ascii_run(s, start, host) {
+            let path = fts_emit_path(s, start, host, mut pos, mut out)
+            if path > start {
+                i = path
+                continue
+            }
+        }
+        if host > end || start < i {
+            fts_emit(s, start, host, false, mut pos, mut out)
+            i = host
+            continue
+        }
+        // Hyphenated compound: the whole word first, then each part.
+        let parts: Vec<(u64, u64, bool)> = [(start, end, digits)]
+        let any_digits = digits
+        let last = end
+        // Pure digits do not start a compound: 10-20 is 10 and -20.
+        let k: u64 = start
+        while k < end && num_is_digit(s.byte(k)) { k += 1u64 }
+        while k < end && last < s.len() && s.byte(last) == '-' {
+            let next = fts_word_end(s, last + 1u64, mut digits)
+            if next == last + 1u64 || num_is_digit(s.byte(last + 1u64)) { break }
+            parts.push((last + 1u64, next, digits))
+            any_digits = any_digits || digits
+            last = next
+        }
+        if parts.len() > 1u64 { fts_emit(s, start, last, english && !any_digits, mut pos, mut out) }
+        for p in parts { fts_emit(s, p.0, p.1, english && !p.2, mut pos, mut out) }
+        i = last
+    }
+    move out
+}
+
+// --- tsvector ---------------------------------------------------------------------------------
+
+pub struct FtsEntry {
+    pub lex: str
+    pub at: Vec<u32>    // ascending positions, weight in the high bits; empty when stripped
+}
+
+/// Sort occurrences into unique lexemes with deduplicated, capped position lists.
+priv fn fts_collect(move occ: Vec<FtsLex>) -> Vec<FtsEntry> {
+    for o in mut occ { if (o.at & FTS_POS_MASK) > FTS_MAX_POS { o.at = (o.at & ~FTS_POS_MASK) | FTS_MAX_POS } }
+    occ.sort_by { a, b => if a.lex == b.lex { (a.at & FTS_POS_MASK).cmp(b.at & FTS_POS_MASK) } else { a.lex.cmp(b.lex) } }
+    let out: Vec<FtsEntry> = []
+    for o in occ {
+        let n = out.len()
+        if n == 0u64 || out[n - 1u64].lex != o.lex { out.push(FtsEntry { lex: o.lex.clone(), at: [] }) }
+        let e = out.len() - 1u64
+        if o.at == 0u32 { continue }
+        let k = out[e].at.len()
+        if k > 0u64 && (out[e].at[k - 1u64] & FTS_POS_MASK) == (o.at & FTS_POS_MASK) {
+            if o.at > out[e].at[k - 1u64] { out[e].at[k - 1u64] = o.at }
+        } else if k < FTS_MAX_POSITIONS {
+            out[e].at.push(o.at)
+        }
+    }
+    move out
+}
+
+priv fn fts_push_quoted(lex: str, mut out: std.bytes.Bytes) {
+    let b: [u8] = lex
+    out.push_byte('\'')
+    for c in b {
+        if c == '\'' || c == '\\' { out.push_byte(c) }
+        out.push_byte(c)
+    }
+    out.push_byte('\'')
+}
+
+priv fn fts_render(entries: Vec<FtsEntry>) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = true
+    for e in entries {
+        if !first { out.push_byte(' ') }
+        first = false
+        fts_push_quoted(e.lex, mut out)
+        let sep: u8 = ':'
+        for p in e.at {
+            out.push_byte(sep)
+            out.push_u64((p & FTS_POS_MASK).to_u64())
+            let w = p >> 16u32
+            if w > 0u32 { out.push_byte('D' - w.to_u8()) }
+            sep = ','
+        }
+    }
+    txt_from_bytes(out)
+}
+
+/// Read a quoted or bare lexeme at `at`, stopping a bare one at blanks, ':' and query operators.
+priv fn fts_read_lexeme(b: [u8], mut at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let quoted = b[at] == '\''
+    if quoted { at += 1u64 }
+    while at < b.len() {
+        let c = b[at]
+        if quoted {
+            if c == '\'' {
+                at += 1u64
+                if at >= b.len() || b[at] != '\'' { break }
+            }
+        } else if txt_is_space(c) || c == ':' || c == '&' || c == '|' || c == '!' || c == '(' || c == ')' || c == '<' {
+            break
+        }
+        if c == '\\' && at + 1u64 < b.len() { at += 1u64 }
+        out.push_byte(b[at])
+        at += 1u64
+    }
+    txt_from_bytes(out)
+}
+
+/// Parse tsvector text. Unreadable bytes are skipped.
+priv fn fts_parse_vector(tsv: str) -> Vec<FtsEntry> {
+    let b: [u8] = tsv
+    let occ: Vec<FtsLex> = []
+    let i: u64 = 0u64
+    while i < b.len() {
+        if txt_is_space(b[i]) {
+            i += 1u64
+            continue
+        }
+        let before = i
+        let lex = fts_read_lexeme(b, mut i)
+        if i == before { i += 1u64 }
+        let any = false
+        while i < b.len() && (b[i] == ':' || b[i] == ',') {
+            i += 1u64
+            let p: u32 = 0u32
+            while i < b.len() && num_is_digit(b[i]) {
+                if p <= FTS_MAX_POS { p = p * 10u32 + (b[i] - '0').to_u32() }
+                i += 1u64
+            }
+            if p > FTS_MAX_POS { p = FTS_MAX_POS }
+            if i < b.len() && b[i] >= 'A' && b[i] <= 'D' {
+                p = p | (('D' - b[i]).to_u32() << 16u32)
+                i += 1u64
+            }
+            if (p & FTS_POS_MASK) > 0u32 {
+                occ.push(FtsLex { lex: lex.clone(), at: p })
+                any = true
+            }
+        }
+        if !any && lex.len() > 0u64 { occ.push(FtsLex { lex: move lex, at: 0u32 }) }
+    }
+    fts_collect(move occ)
+}
+
+/// `to_tsvector(lang, text)` in PostgreSQL's text form, e.g. `'fox':3 'quick':1,2`.
+pub fn eval_to_tsvector(lang: str, text: str) -> str {
+    fts_render(fts_collect(fts_lexize(fts_is_english(lang), text)))
+}
+
+/// `a || b` on tsvectors: b's positions continue after a's last one.
+pub fn tsvector_concat(a: str, b: str) -> str {
+    let occ: Vec<FtsLex> = []
+    let shift: u32 = 0u32
+    for e in fts_parse_vector(a) {
+        if e.at.len() == 0u64 { occ.push(FtsLex { lex: e.lex.clone(), at: 0u32 }) }
+        for p in e.at {
+            if (p & FTS_POS_MASK) > shift { shift = p & FTS_POS_MASK }
+            occ.push(FtsLex { lex: e.lex.clone(), at: p })
+        }
+    }
+    for e in fts_parse_vector(b) {
+        if e.at.len() == 0u64 { occ.push(FtsLex { lex: e.lex.clone(), at: 0u32 }) }
+        for p in e.at { occ.push(FtsLex { lex: e.lex.clone(), at: p + shift }) }
+    }
+    fts_render(fts_collect(move occ))
+}
+
+// --- tsquery construction ---------------------------------------------------------------------
+
+/// Join lexemes with `&`, or with `<->` / `<N>` by position distance. Returns the lexeme count.
+priv fn fts_push_terms(english: bool, text: str, phrase: bool, mut out: std.bytes.Bytes) -> u64 {
+    let lx = fts_lexize(english, text)
+    let i: u64 = 0u64
+    while i < lx.len() {
+        if i > 0u64 {
+            let gap = lx[i].at - lx[i - 1u64].at
+            if !phrase { out.push_str(" & ") }
+            else if gap == 1u32 { out.push_str(" <-> ") }
+            else {
+                out.push_str(" <")
+                out.push_u64(gap.to_u64())
+                out.push_str("> ")
+            }
+        }
+        fts_push_quoted(lx[i].lex, mut out)
+        i += 1u64
+    }
+    lx.len()
+}
+
+/// Is there a websearch OR operator at `at` (the word "or", then something to apply it to)?
+priv fn fts_web_or(b: [u8], at: u64) -> bool {
+    if b.len() - at < 3u64 || !txt_eq_ci(b[at..at + 2u64], "or") { return false }
+    let i: u64 = at + 2u64
+    let c = b[i]
+    if c == '-' || c == '_' || num_is_digit(c) || c >= 128u8 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { return false }
+    while i < b.len() && txt_is_space(b[i]) { i += 1u64 }
+    i < b.len()
+}
+
+/// websearch_to_tsquery: `"quoted phrase"`, `or`, `-negated`, everything else ANDed.
+priv fn fts_websearch(english: bool, q: str) -> str {
+    let b: [u8] = q
+    let out = std.bytes.Bytes.new()     // finished OR branches
+    let branch = std.bytes.Bytes.new()  // AND terms of the current branch
+    let i: u64 = 0u64
+    let nots: u64 = 0u64
+    let after_operand = false
+    while i < b.len() {
+        let c = b[i]
+        if txt_is_space(c) {
+            i += 1u64
+            continue
+        }
+        if after_operand && fts_web_or(b, i) {
+            i += 2u64
+            after_operand = false
+            if branch.len() > 0u64 {
+                if out.len() > 0u64 { out.push_str(" | ") }
+                out.push_bytes(branch)
+                branch.clear()
+            }
+            continue
+        }
+        if c == '-' {
+            nots += 1u64
+            after_operand = false
+        }
+        if c == '-' || c == '!' || c == '&' || c == '|' || c == '(' || c == ')' {
+            i += 1u64
+            continue
+        }
+        let from = i
+        if c == '"' {
+            from = i + 1u64
+            i = from
+            while i < b.len() && b[i] != '"' { i += 1u64 }
+        } else {
+            while i < b.len() && !txt_is_space(b[i]) && b[i] != '"' && b[i] != '!' && b[i] != '&' && b[i] != '|' && b[i] != '(' && b[i] != ')' { i += 1u64 }
+        }
+        let term = std.bytes.Bytes.new()
+        let n = fts_push_terms(english, std.text.from_utf8_slice(b[from..i]) catch { std.Malformed { .. } => "" }, true, mut term)
+        if c == '"' && i < b.len() { i += 1u64 }
+        if n > 0u64 {
+            if branch.len() > 0u64 { branch.push_str(" & ") }
+            let k: u64 = 0u64
+            while k < nots {
+                branch.push_byte('!')
+                k += 1u64
+            }
+            let wrap = nots > 0u64 && n > 1u64
+            if wrap { branch.push_str("( ") }
+            branch.push_bytes(term)
+            if wrap { branch.push_str(" )") }
+        }
+        nots = 0u64
+        after_operand = true
+    }
+    if branch.len() > 0u64 {
+        if out.len() > 0u64 { out.push_str(" | ") }
+        out.push_bytes(branch)
+    }
+    txt_from_bytes(out)
+}
+
+/// Build a tsquery in PostgreSQL's text form. `mode` is the SQL function name:
+/// `plainto_tsquery`, `phraseto_tsquery` or `websearch_to_tsquery`. An empty result (only stop
+/// words, or an unknown mode) matches nothing.
+pub fn eval_tsquery(mode: str, lang: str, query: str) -> str {
+    let m = strip_schema(ascii_lower(mode))
+    let english = fts_is_english(lang)
+    if m == "websearch_to_tsquery" { return fts_websearch(english, query) }
+    if m != "plainto_tsquery" && m != "phraseto_tsquery" { return "" }
+    let out = std.bytes.Bytes.new()
+    let _ = fts_push_terms(english, query, m == "phraseto_tsquery", mut out)
+    txt_from_bytes(out)
+}
+
+// --- tsquery evaluation -----------------------------------------------------------------------
+
+const TSQ_LEX: u8 = 0u8
+const TSQ_OR: u8 = 1u8
+const TSQ_AND: u8 = 2u8
+const TSQ_PHRASE: u8 = 3u8
+const TSQ_NOT: u8 = 4u8
+const TSQ_PAREN: u8 = 5u8
+
+pub struct TsqItem {
+    pub op: u8              // TSQ_*; operator values double as their precedence
+    pub lex: str = ""
+    pub dist: u32 = 0u32
+    pub prefix: bool = false
+    pub weights: u32 = 0u32 // accepted weights as bits (D = 1 .. A = 8), 0 = any
+}
+
+/// Pop operators binding at least as tightly as `prec` from the operator stack to the output.
+priv fn tsq_unwind(mut ops: Vec<(u8, u32)>, prec: u8, mut out: Vec<TsqItem>) {
+    while ops.len() > 0u64 {
+        let top = ops[ops.len() - 1u64]
+        if top.0 == TSQ_PAREN || top.0 < prec { return }
+        out.push(TsqItem { op: top.0, dist: top.1 })
+        ops.truncate(ops.len() - 1u64)
+    }
+}
+
+/// Parse tsquery text to postfix order without recursion. Malformed input yields no items.
+priv fn tsq_parse(tsq: str) -> Vec<TsqItem> {
+    let b: [u8] = tsq
+    let out: Vec<TsqItem> = []
+    let ops: Vec<(u8, u32)> = []
+    let operand_next = true
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if txt_is_space(c) {
+            i += 1u64
+            continue
+        }
+        if operand_next {
+            if c == '!' || c == '(' {
+                ops.push((if c == '!' { TSQ_NOT } else { TSQ_PAREN }, 0u32))
+                i += 1u64
+                continue
+            }
+            let item = TsqItem { op: TSQ_LEX }
+            item.lex = fts_read_lexeme(b, mut i)
+            if item.lex.len() == 0u64 { return [] }
+            if i < b.len() && b[i] == ':' {
+                i += 1u64
+                while i < b.len() && (b[i] == '*' || (b[i] >= 'A' && b[i] <= 'D')) {
+                    if b[i] == '*' { item.prefix = true } else { item.weights = item.weights | (1u32 << ('D' - b[i]).to_u32()) }
+                    i += 1u64
+                }
+            }
+            out.push(move item)
+            operand_next = false
+            continue
+        }
+        i += 1u64
+        if c == ')' {
+            tsq_unwind(mut ops, 0u8, mut out)
+            if ops.len() == 0u64 { return [] }
+            ops.truncate(ops.len() - 1u64)
+            continue
+        }
+        let op: u8 = if c == '&' { TSQ_AND } else if c == '|' { TSQ_OR } else if c == '<' { TSQ_PHRASE } else { return [] }
+        let dist: u32 = 1u32
+        if op == TSQ_PHRASE {
+            if i < b.len() && b[i] == '-' {
+                i += 1u64
+            } else {
+                dist = 0u32
+                let from = i
+                while i < b.len() && num_is_digit(b[i]) {
+                    if dist <= FTS_MAX_POS { dist = dist * 10u32 + (b[i] - '0').to_u32() }
+                    i += 1u64
+                }
+                if i == from || dist > 16384u32 { return [] }
+            }
+            if i >= b.len() || b[i] != '>' { return [] }
+            i += 1u64
+        }
+        tsq_unwind(mut ops, op, mut out)
+        ops.push((op, dist))
+        operand_next = true
+    }
+    if operand_next { return [] }
+    tsq_unwind(mut ops, 0u8, mut out)
+    if ops.len() > 0u64 { return [] }
+    move out
+}
+
+/// Truth of a query node. `hit` is its plain boolean value; the rest is its value as a phrase
+/// operand: positions where it matches, or (with `negate`) where it does not.
+priv struct TsqMatch {
+    hit: bool
+    yes: bool
+    negate: bool = false
+    width: u32 = 0u32
+    at: Vec<u32> = []
+}
+
+/// Range of entries a query lexeme selects.
+priv fn tsq_find(tsv: Vec<FtsEntry>, item: TsqItem) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = tsv.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cmp_str(tsv[mid].lex, item.lex) < 0i32 { lo = mid + 1u64 } else { hi = mid }
+    }
+    let end = lo
+    while end < tsv.len() && (tsv[end].lex == item.lex || (item.prefix && tsv[end].lex.starts_with(item.lex))) { end += 1u64 }
+    (lo, end)
+}
+
+priv fn tsq_match_lexeme(tsv: Vec<FtsEntry>, item: TsqItem) -> TsqMatch {
+    let (lo, end) = tsq_find(tsv, item)
+    let at: Vec<u32> = []
+    let hit = false
+    let k = lo
+    while k < end {
+        if tsv[k].at.len() == 0u64 && item.weights == 0u32 { hit = true }
+        for p in tsv[k].at {
+            if item.weights == 0u32 || (item.weights & (1u32 << (p >> 16u32))) != 0u32 { at.push(p & FTS_POS_MASK) }
+        }
+        k += 1u64
+    }
+    if end > lo + 1u64 {
+        at.sort()
+        at.dedup()
+    }
+    let yes = at.len() > 0u64
+    TsqMatch { hit: hit || yes, yes, at: move at }
+}
+
+// Phrase widths wrap instead of trapping: a query needs 260k chained <16384> to get there.
+
+/// Merge two ascending position lists, keeping positions found only left, only right, or in both.
+@overflow(wrap)
+priv fn tsq_merge(l: TsqMatch, r: TsqMatch, loff: u32, roff: u32, only_l: bool, only_r: bool, both: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < l.at.len() || j < r.at.len() {
+        let lp: u32 = if i < l.at.len() { l.at[i] + loff } else { std.u32.MAX }
+        let rp: u32 = if j < r.at.len() { r.at[j] + roff } else { std.u32.MAX }
+        if (lp < rp && only_l) || (lp > rp && only_r) || (lp == rp && both) { out.push(if lp < rp { lp } else { rp }) }
+        if lp <= rp { i += 1u64 }
+        if rp <= lp { j += 1u64 }
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn tsq_combine(op: u8, dist: u32, l: TsqMatch, r: TsqMatch) -> TsqMatch {
+    let m = TsqMatch { hit: if op == TSQ_OR { l.hit || r.hit } else { l.hit && r.hit }, yes: false }
+    let lw: u32 = if l.yes { l.width } else { 0u32 }
+    let rw: u32 = if r.yes { r.width } else { 0u32 }
+    let loff: u32 = 0u32
+    let roff: u32 = 0u32
+    if op != TSQ_OR && !(l.yes && r.yes) {
+        // One side is absent, so there is no span: width stays 0.
+    } else if op == TSQ_PHRASE {
+        loff = dist + rw
+        m.width = dist + lw + rw
+    } else {
+        m.width = if lw > rw { lw } else { rw }
+        loff = m.width - lw
+        roff = m.width - rw
+    }
+    if op == TSQ_OR {
+        if l.yes || r.yes {
+            let ln = l.yes && l.negate
+            let rn = r.yes && r.negate
+            // De Morgan keeps a negated union as the complement of a position list.
+            m.negate = ln || rn
+            m.at = if ln && rn { tsq_merge(l, r, loff, roff, false, false, true) }
+                else if ln { tsq_merge(l, r, loff, roff, true, false, false) }
+                else if rn { tsq_merge(l, r, loff, roff, false, true, false) }
+                else { tsq_merge(l, r, loff, roff, true, true, true) }
+            m.yes = m.negate || m.at.len() > 0u64
+        }
+    } else if l.yes && r.yes {
+        m.negate = l.negate && r.negate
+        m.at = if m.negate { tsq_merge(l, r, loff, roff, true, true, true) }
+            else if l.negate { tsq_merge(l, r, loff, roff, false, true, false) }
+            else if r.negate { tsq_merge(l, r, loff, roff, true, false, false) }
+            else { tsq_merge(l, r, loff, roff, false, false, true) }
+        m.yes = m.negate || m.at.len() > 0u64
+    }
+    if op == TSQ_PHRASE { m.hit = m.yes }
+    move m
+}
+
+priv fn tsq_negate(move m: TsqMatch) -> TsqMatch {
+    if !m.yes { return TsqMatch { hit: !m.hit, yes: true, negate: true, width: m.width } }
+    // Complementing "everywhere" leaves nothing; otherwise the same list flips meaning.
+    let yes = m.at.len() > 0u64 || !m.negate
+    TsqMatch { hit: !m.hit, yes, negate: !m.negate, width: m.width, at: move m.at }
+}
+
+/// `tsv @@ tsq`. An empty or malformed query matches nothing.
+pub fn tsvector_matches(tsv: str, tsq: str) -> bool {
+    let items = tsq_parse(tsq)
+    if items.len() == 0u64 { return false }
+    let entries = fts_parse_vector(tsv)
+    let stack: Vec<TsqMatch> = []
+    for item in items {
+        if item.op == TSQ_LEX {
+            stack.push(tsq_match_lexeme(entries, item))
+            continue
+        }
+        let r = stack.pop() catch { NotFound => return false }
+        if item.op == TSQ_NOT {
+            stack.push(tsq_negate(move r))
+            continue
+        }
+        let l = stack.pop() catch { NotFound => return false }
+        stack.push(tsq_combine(item.op, item.dist, l, r))
+    }
+    stack.len() == 1u64 && stack[0u64].hit
+}
+
+// --- Ranking ----------------------------------------------------------------------------------
+
+/// Default ts_rank weights for D, C, B, A.
+const RANK_WEIGHTS: [f32; 4] = [0.1f32, 0.2f32, 0.4f32, 1.0f32]
+
+priv fn rank_weight(p: u32) -> f32 {
+    let w: u64 = (p >> 16u32).to_u64()
+    RANK_WEIGHTS[if w < 4u64 { w } else { 3u64 }]
+}
+
+/// Contribution of single lexemes, averaged over the query (PostgreSQL's calc_rank_or).
+priv fn rank_or(tsv: Vec<FtsEntry>, items: Vec<TsqItem>) -> f32 {
+    let res: f32 = 0.0f32
+    for item in items {
+        let (k, end) = tsq_find(tsv, item)
+        while k < end {
+            let at: Vec<u32> = if tsv[k].at.len() == 0u64 { [0u32] } else { tsv[k].at.clone() }
+            let sum: f32 = 0.0f32
+            let best: f32 = -1.0f32
+            let best_at: f32 = 1.0f32
+            let nth: f32 = 1.0f32
+            for p in at {
+                let w = rank_weight(p)
+                sum += w / (nth * nth)
+                if w > best {
+                    best = w
+                    best_at = nth
+                }
+                nth += 1.0f32
+            }
+            res = (res.to_f64() + (best + sum - best / (best_at * best_at)).to_f64() / 1.64493406685f64).to_f32()
+            k += 1u64
+        }
+    }
+    if items.len() > 0u64 { res = res / items.len().to_f32() }
+    res
+}
+
+/// Closeness of every pair of query lexemes (PostgreSQL's calc_rank_and).
+priv fn rank_and(tsv: Vec<FtsEntry>, items: Vec<TsqItem>) -> f32 {
+    if items.len() < 2u64 { return rank_or(tsv, items) }
+    let res: f32 = -1.0f32
+    let seen: Vec<Vec<u32>> = []     // positions of the last entry each earlier lexeme selected
+    for item in items {
+        let (k, end) = tsq_find(tsv, item)
+        let cur: Vec<u32> = []
+        while k < end {
+            cur = tsv[k].at.clone()
+            let bare = cur.len() == 0u64
+            if bare { cur.push(FTS_MAX_POS) }
+            for other in seen {
+                for q in other {
+                    for p in cur {
+                        let a = p & FTS_POS_MASK
+                        let b = q & FTS_POS_MASK
+                        let dist: u32 = if a > b { a - b } else { b - a }
+                        if dist == 0u32 {
+                            if !bare { continue }
+                            dist = FTS_MAX_POS + 1u32
+                        }
+                        let near: f32 = if dist > 100u32 { 1e-30f32 } else {
+                            (1.0f64 / (1.005f64 + 0.05f64 * std.f64.exp(dist.to_f64() / 1.5f64 - 2.0f64))).to_f32()
+                        }
+                        let w: f32 = std.f64.sqrt((rank_weight(p) * rank_weight(q) * near).to_f64()).to_f32()
+                        res = if res < 0.0f32 { w } else { (1.0f64 - (1.0f64 - res.to_f64()) * (1.0f64 - w.to_f64())).to_f32() }
+                    }
+                }
+            }
+            k += 1u64
+        }
+        seen.push(move cur)
+    }
+    res
+}
+
+/// `ts_rank(tsv, tsq)` with default weights and no length normalization.
+pub fn ts_rank(tsv: str, tsq: str) -> f64 {
+    let items = tsq_parse(tsq)
+    if items.len() == 0u64 { return 0.0f64 }
+    let top = items[items.len() - 1u64].op
+    let entries = fts_parse_vector(tsv)
+    if entries.len() == 0u64 { return 0.0f64 }
+    items.retain { it => it.op == TSQ_LEX }
+    // PostgreSQL stores right operands first and keeps the first duplicate.
+    items.reverse()
+    items.sort_by { a, b => a.lex.cmp(b.lex) }
+    items.dedup_by { a, b => a.lex == b.lex }
+    let res = if top == TSQ_AND || top == TSQ_PHRASE { rank_and(entries, items) } else { rank_or(entries, items) }
+    if res < 0.0f32 { return 1e-20f32.to_f64() }
+    res.to_f64()
+}
+
+// --- Tests (expected values are PostgreSQL 16 output) -----------------------------------------
+
+priv fn txt_hex(b: std.bytes.Bytes) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < b.len() {
+        out.push_byte(hex.byte((b.byte(i) >> 4u8).to_u64()))
+        out.push_byte(hex.byte((b.byte(i) & 15u8).to_u64()))
+        i += 1u64
+    }
+    txt_from_bytes(out)
+}
+
+/// A call's text, or its SQLSTATE when it fails.
+priv fn txt_or_state(r: Result<str, PgError>) -> str {
+    match r {
+        .Ok(s) => s.clone(),
+        .Err(e) => sqlstate_code(e.state),
+    }
+}
+
+priv fn num_wire_hex(raw: str) -> str fails { PgError } {
+    let out = std.bytes.Bytes.new()
+    encode_pg_numeric_binary(raw, mut out)?
+    txt_hex(out)
+}
+
+test "numeric binary: golden bytes, exact round trips and malformed input" {
+    let golden: Vec<(str, str)> = [
+        ("12345.6789", "0003000100000004000109291a85"),
+        ("-0.0005", "0001ffff400000040005"),
+        ("99999999999999999999.12345678", "0007000400000008270f270f270f270f270f04d2162e"),
+        ("0.00", "0000000000000002"),
+        ("0.00010000", "0001ffff000000080001"),
+        ("100000000000000000000", "00010005000000000001"),
+        ("NaN", "00000000c0000000"),
+        ("Infinity", "00000000d0000020"),
+    ]
+    for g in golden {
+        assert num_wire_hex(g.0)? == g.1
+        let out = std.bytes.Bytes.new()
+        encode_pg_numeric_binary(g.0, mut out)?
+        assert decode_pg_numeric_binary(out.view_of())? == g.0
+    }
+    // Short header, missing digits, digit over 9999, bad sign.
+    assert (try { decode_pg_numeric_binary(b"\x00\x01")? }) is .Err(_)
+    assert (try { decode_pg_numeric_binary(b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x01")? }) is .Err(_)
+    assert (try { decode_pg_numeric_binary(b"\x00\x01\x00\x00\x00\x00\x00\x00\x27\x10")? }) is .Err(_)
+    assert (try { decode_pg_numeric_binary(b"\x00\x01\x00\x00\x12\x34\x00\x00\x00\x01")? }) is .Err(_)
+}
+
+test "numeric text: canonical form, rounding, casts, ordering and arithmetic" {
+    let canon: Vec<(str, str)> = [
+        (" +1.50e3 ", "1500"), ("1.5e-3", "0.0015"), ("-0.00", "0.00"), (".5", "0.5"), ("007.10", "7.10"),
+        ("", "22P02"), ("1.2.3", "22P02"), ("1e", "22P02"), ("--1", "22P02"), ("x", "22P02"), ("1e999999999999999999999", "22003"),
+    ]
+    for c in canon { assert txt_or_state(try numeric_canonical(c.0)) == c.1 }
+    assert numeric_fit("123.455", 5u64, 2i64)? == "123.46"
+    assert numeric_fit("1250", 3u64, -2i64)? == "1300"
+    assert txt_or_state(try numeric_fit("999.995", 5u64, 2i64)) == "22003"
+    assert numeric_to_i64("-2.5")? == -3i64
+    assert numeric_to_i64("-9223372036854775808")? == std.i64.MIN
+    let wide = try numeric_to_i64("9223372036854775808")
+    assert wide is .Err(e) && e.state == SqlState.NumericOverflow
+    assert numeric_from_f64(0.1f64)? == "0.1" && numeric_from_f64(0.0000001f64)? == "0.0000001"
+
+    let ordered: Vec<str> = ["-Infinity", "-1000000000000000000000", "-1.5", "0", "0.0001", "1.5", "2", "10", "Infinity", "NaN"]
+    let i: u64 = 0u64
+    while i < ordered.len() {
+        let j: u64 = 0u64
+        while j < ordered.len() {
+            let want: i32 = if i < j { -1i32 } else if i > j { 1i32 } else { 0i32 }
+            assert cmp_numeric_str(ordered[i], ordered[j]) == want
+            j += 1u64
+        }
+        i += 1u64
+    }
+    assert cmp_numeric_str("1.50", "1.5") == 0i32 && cmp_numeric_str("-0.0", "0") == 0i32
+
+    assert add_numeric_str("1.10", "2.9")? == "4.00"
+    assert add_numeric_str("99999999999999999999.99", "0.01")? == "100000000000000000000.00"
+    assert sub_numeric_str("1", "1.000")? == "0.000"
+    assert sub_numeric_str("0.1", "0.3")? == "-0.2"
+    assert mul_numeric_str("99999999999.99999999", "99999999999.99999999")? == "9999999999999999998000.0000000000000001"
+    assert mul_numeric_str("NaN", "0")? == "NaN"
+}
+
+priv fn arr_wire_hex(elem_oid: u32, items: Vec<Val>) -> str {
+    let out = std.bytes.Bytes.new()
+    encode_pg_array_binary(elem_oid, items, mut out)
+    txt_hex(out)
+}
+
+priv fn arr_text(items: Vec<Val>) -> str {
+    let out = std.bytes.Bytes.new()
+    format_pg_array_text(items, mut out)
+    txt_from_bytes(out)
+}
+
+priv fn arr_reparse(elem_oid: u32, s: str) -> str fails { PgError } {
+    arr_text(parse_pg_array_text(elem_oid, s)?)
+}
+
+test "arrays: binary and text codecs" {
+    let ints: Vec<Val> = [Val.Int(1i64), Val.Int(2i64), Val.Null]
+    assert arr_wire_hex(OID_INT4, ints) == "000000010000000100000017000000030000000100000004000000010000000400000002ffffffff"
+    assert arr_wire_hex(OID_INT4, []) == "000000000000000000000017"
+    assert arr_wire_hex(OID_TEXT, [Val.Text("a"), Val.Null]) == "00000001000000010000001900000002000000010000000161ffffffff"
+
+    let wire = std.bytes.Bytes.new()
+    encode_pg_array_binary(OID_INT4, ints, mut wire)
+    let back = decode_pg_array_binary(OID_INT4_ARR, wire.view_of())?
+    assert cmp_val_arrays(back, ints) == 0i32
+    // Every truncation is an error, never a trap.
+    let cut: u64 = 0u64
+    while cut < wire.len() {
+        let short = try { decode_pg_array_binary(OID_INT4_ARR, wire.view_of()[0u64..cut])? }
+        assert short is .Err(_)
+        cut += 1u64
+    }
+    // An element count far beyond the message must not allocate for it.
+    assert (try { decode_pg_array_binary(OID_INT4_ARR, b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x17\x7f\xff\xff\xff\x00\x00\x00\x01")? }) is .Err(_)
+
+    assert arr_reparse(OID_TEXT, "{ \"a b\" , c,NULL,\"NULL\",\"q\\\"\\\\x\",\"\"}")? == "{\"a b\",c,NULL,\"NULL\",\"q\\\"\\\\x\",\"\"}"
+    assert arr_reparse(OID_INT4, " {} ")? == "{}"
+    let bad: Vec<str> = ["", "1,2", "{1,2", "{1,,2}", "{1}x", "{\"a}", "{1,}"]
+    for b in bad { assert txt_or_state(try arr_reparse(OID_TEXT, b)) == "22P02" }
+    assert txt_or_state(try arr_reparse(OID_INT4, "{a}")) == "22P02"
+    assert txt_or_state(try arr_reparse(OID_INT4, "{{1},{2}}")) == "0A000"
+    assert array_elem_oid(OID_INT8_ARR) == OID_INT8 && elem_to_array_oid(OID_UUID) == OID_UUID_ARR
+    assert array_elem_oid(OID_INT8) == 0u32
+}
+
+test "arrays: = ANY three-valued logic and ordering" {
+    let with_null: Vec<Val> = [Val.Int(2i64), Val.Null]
+    assert val_in_array(Val.Int(2i64), with_null) is Val.Bool(b) && b
+    assert val_in_array(Val.Int(1i64), with_null) is Val.Null
+    assert val_in_array(Val.Int(1i64), [Val.Int(2i64)]) is Val.Bool(b) && !b
+    assert val_in_array(Val.Null, [Val.Int(2i64)]) is Val.Null
+    assert val_in_array(Val.Null, []) is Val.Bool(b) && !b
+    assert val_in_array(Val.Int(2i64), [Val.Text("2")]) is Val.Bool(b) && b
+    assert cmp_val_arrays([Val.Int(1i64), Val.Int(2i64)], [Val.Int(1i64), Val.Int(2i64), Val.Int(3i64)]) == -1i32
+    assert cmp_val_arrays([Val.Int(1i64), Val.Null], [Val.Int(1i64), Val.Int(2i64)]) == 1i32
+}
+
+test "jsonb: canonical text and malformed documents" {
+    assert jsonb_canonical("{\"b\":1,\"a\":{\"z\":[1,2.50,true,null]},\"b\":2,\"cc\":\"\\u00e9\\n\"}")? == "{\"a\": {\"z\": [1, 2.50, true, null]}, \"b\": 2, \"cc\": \"é\\n\"}"
+    assert jsonb_canonical(" 1.0E2 ")? == "100"
+    assert jsonb_canonical("\"\\/\"")? == "\"/\""
+    assert jsonb_canonical("\"\\ud83d\\ude00\"")? == "\"😀\""
+    let bad: Vec<str> = ["", "{", "[1,]", "{\"a\"}", "{\"a\":1,}", "01", "1.", "+1", "nul", "\"a", "\"\\x\"", "\"\\ud83d\"", "[1] 2", "{a:1}", "'a'", "\"\n\""]
+    for b in bad { assert txt_or_state(try jsonb_canonical(b)) == "22P02" }
+    // Nesting is bounded instead of overflowing the stack.
+    let deep = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 100000u64 {
+        deep.push_byte('[')
+        i += 1u64
+    }
+    assert txt_or_state(try jsonb_canonical(txt_from_bytes(deep))) == "0A000"
+}
+
+priv fn json_show(v: Val) -> str { if val_is_null(v) { "<null>" } else { val_to_str(v) } }
+
+test "jsonb: extraction, containment, keys, length and ordering" {
+    let doc = "{\"a\": [1, {\"b\": 2}], \"c\": \"x\", \"n\": null}"
+    assert json_show(jsonb_extract(doc, "c", true)) == "x" && json_show(jsonb_extract(doc, "c", false)) == "\"x\""
+    assert json_show(jsonb_extract(doc, "a", true)) == "[1, {\"b\": 2}]"
+    assert json_show(jsonb_extract(doc, "n", true)) == "<null>" && json_show(jsonb_extract(doc, "n", false)) == "null"
+    assert json_show(jsonb_extract(doc, "zz", false)) == "<null>" && json_show(jsonb_extract("{oops", "a", true)) == "<null>"
+    let list = "[1, \"x\", {\"k\": null}]"
+    assert json_show(jsonb_extract_index(list, -1i64, false)) == "{\"k\": null}"
+    assert json_show(jsonb_extract_index(list, 1i64, true)) == "x"
+    assert json_show(jsonb_extract_index(list, 3i64, true)) == "<null>" && json_show(jsonb_extract_index(list, std.i64.MIN, true)) == "<null>"
+    assert json_show(jsonb_extract_index(doc, 0i64, true)) == "<null>"
+
+    let yes: Vec<(str, str)> = [(doc.clone(), "{\"a\":[{\"b\":2}]}"), ("[1,[2,3]]", "[[3]]"), ("{\"a\":1}", "{\"a\":1.0}"), ("[1,2]", "1"), ("[1,1]", "[1,1,1]"), ("{\"a\":1}", "{}")]
+    for p in yes { assert jsonb_contains(p.0, p.1) }
+    let no: Vec<(str, str)> = [("\"x\"", "[\"x\"]"), ("[[1]]", "[1]"), ("{\"a\":{\"b\":1}}", "{\"b\":1}"), ("{\"a\":1}", "{\"a\":\"1\"}"), ("[1]", "{oops"), ("[]", "{}")]
+    for p in no { assert !jsonb_contains(p.0, p.1) }
+
+    assert jsonb_has_key(doc, "n") && !jsonb_has_key(doc, "b") && jsonb_has_key("[\"q\", 1]", "q") && !jsonb_has_key("[1]", "1")
+    assert jsonb_array_length(list) is Val.Int(n) && n == 3i64
+    assert jsonb_array_length(doc) is Val.Null
+    assert jsonb_typeof(doc) == "object" && jsonb_typeof("1.5") == "number" && jsonb_typeof("tru") == ""
+    // PostgreSQL's order: an empty array sorts below everything, then scalars < arrays < objects.
+    assert jsonb_cmp("{}", "[]") == 1i32 && jsonb_cmp("[1]", "{}") == -1i32 && jsonb_cmp("{\"b\":1,\"a\":2}", "{\"a\":2.0,\"b\":1}") == 0i32
+}
+
+test "fts: stemmer and to_tsvector" {
+    let stems: Vec<(str, str)> = [("running", "run"), ("happily", "happili"), ("generalizations", "general"), ("skies", "sky"), ("dying", "die"), ("sleeps", "sleep")]
+    for s in stems { assert fts_stem(s.0) == s.1 }
+    assert eval_to_tsvector("english", "The quick brown fox jumps over the lazy dog. The dog sleeps!") == "'brown':3 'dog':9,11 'fox':4 'jump':5 'lazi':8 'quick':2 'sleep':12"
+    assert eval_to_tsvector("english", "Well-known <b>stores</b> at www.example.com/a?b=1 mail joe@x.org -3.14 it's") == "'-3.14':11 '/a?b=1':8 'joe@x.org':10 'known':3 'mail':9 'store':4 'well':2 'well-known':1 'www.example.com':7 'www.example.com/a?b=1':6"
+    assert eval_to_tsvector("simple", "The Dogs É") == "'dogs':2 'the':1 'é':3"
+    assert eval_to_tsvector("english", "") == "" && eval_to_tsvector("english", "the of <br> &amp; ") == ""
+    assert tsvector_concat("'a':1 'b':2", "'b':1 'c':3") == "'a':1 'b':2,3 'c':5"
+    assert fts_lang_supported("english") && fts_lang_supported("simple") && !fts_lang_supported("klingon")
+}
+
+test "fts: queries, matching and ranking" {
+    assert eval_tsquery("plainto_tsquery", "english", "the lazy dogs") == "'lazi' & 'dog'"
+    assert eval_tsquery("phraseto_tsquery", "english", "fox of the dogs") == "'fox' <3> 'dog'"
+    assert eval_tsquery("websearch_to_tsquery", "english", "-\"lazy dogs\" cat or bird") == "!( 'lazi' <-> 'dog' ) & 'cat' | 'bird'"
+    assert eval_tsquery("plainto_tsquery", "english", "the of") == ""
+
+    let tsv = eval_to_tsvector("english", "the quick brown fox jumps over the quick dog")
+    let phrase = eval_tsquery("phraseto_tsquery", "english", "fox jumps")
+    assert tsvector_matches(tsv, phrase) && !tsvector_matches(eval_to_tsvector("english", "jumps fox"), phrase)
+    assert tsvector_matches("'running':1 'cat':2", "'run':*") && !tsvector_matches("'running':1", "'run'")
+    assert tsvector_matches("'cat':2", "!'dog' & ( 'cat' | 'bird' )") && !tsvector_matches("'cat':2 'dog':1", "!'dog' & 'cat'")
+    // Empty and malformed queries match nothing and never trap.
+    let bad: Vec<str> = ["", "&", "'a' &", "( 'a'", "'a' <", "!", ")"]
+    for q in bad { let _ = tsvector_matches("'a':1", q) }
+    assert !tsvector_matches("'a':1", "") && !tsvector_matches("'a':1", "'a' &")
+
+    let near = ts_rank(tsv, eval_tsquery("plainto_tsquery", "english", "quick fox"))
+    assert std.f64.abs(near - 0.18436234f64) < 0.000001f64
+    let many = ts_rank("'cat':1,2,3", "'cat'")
+    assert std.f64.abs(many - 0.082745634f64) < 0.000001f64
+    assert ts_rank("'cat':1", "'dog'") == 0.0f64 && ts_rank("", "'dog'") == 0.0f64
+}

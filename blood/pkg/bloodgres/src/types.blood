@@ -39,8 +39,10 @@ pub enum Val {
     Uuid(Vec<u8>)       // 16 raw bytes
     Timestamp(i64)      // microseconds since 2000-01-01 UTC
     Date(i32)           // days since 2000-01-01
-    Jsonb(str)          // validated JSON text
+    Jsonb(str)          // canonical JSONB text (see jsonb_canonical)
     Vector(Vec<f32>)    // pgvector dense float32 components
+    Numeric(str)        // canonical NUMERIC text with exact scale (see numeric_canonical)
+    Array(u32, Vec<Val>) // 1-D array: ELEMENT type OID and items
 }
 
 pub fn val_clone(v: Val) -> Val {
@@ -56,6 +58,8 @@ pub fn val_clone(v: Val) -> Val {
         Val.Date(d) => Val.Date(d),
         Val.Jsonb(s) => Val.Jsonb(s.clone()),
         Val.Vector(vs) => Val.Vector(clone_f32_vec(vs)),
+        Val.Numeric(s) => Val.Numeric(s.clone()),
+        Val.Array(elem, items) => Val.Array(elem, clone_val_vec(items)),
     }
 }
 
@@ -108,6 +112,8 @@ pub fn val_default_oid(v: Val) -> u32 {
         Val.Date(_) => OID_DATE,
         Val.Jsonb(_) => OID_JSONB,
         Val.Vector(_) => OID_VECTOR,
+        Val.Numeric(_) => OID_NUMERIC,
+        Val.Array(elem, _) => elem_to_array_oid(elem),
     }
 }
 
@@ -149,26 +155,7 @@ pub fn cosine_distance(a: Vec<f32>, b: Vec<f32>) -> f64 fails { PgError } {
     if a.len() != b.len() {
         fail pg_err(SqlState.InvalidTextRep, "different vector dimensions")
     }
-    let dot: f64 = 0.0f64
-    let na: f64 = 0.0f64
-    let nb: f64 = 0.0f64
-    let i: u64 = 0u64
-    while i < a.len() {
-        let av: f64 = a[i].to_f64()
-        let bv: f64 = b[i].to_f64()
-        dot = dot + (av * bv)
-        na = na + (av * av)
-        nb = nb + (bv * bv)
-        i = i + 1u64
-    }
-    let denom: f64 = std.f64.sqrt(na * nb)
-    if denom == 0.0f64 {
-        return 1.0f64
-    }
-    let sim: f64 = dot / denom
-    if sim > 1.0f64 { return 0.0f64 }
-    if sim < -1.0f64 { return 2.0f64 }
-    1.0f64 - sim
+    fast_cosine_distance(a, b)
 }
 
 /// L2 Euclidean distance (<->).
@@ -176,14 +163,7 @@ pub fn l2_distance(a: Vec<f32>, b: Vec<f32>) -> f64 fails { PgError } {
     if a.len() != b.len() {
         fail pg_err(SqlState.InvalidTextRep, "different vector dimensions")
     }
-    let sum: f64 = 0.0f64
-    let i: u64 = 0u64
-    while i < a.len() {
-        let d: f64 = a[i].to_f64() - b[i].to_f64()
-        sum = sum + (d * d)
-        i = i + 1u64
-    }
-    std.f64.sqrt(sum)
+    fast_l2_distance(a, b)
 }
 
 /// Parse pgvector text form "[0.1,0.2,0.3]".
@@ -336,7 +316,14 @@ pub fn decode_pg_param(oid: u32, format: u16, data: [u8]) -> Val fails { PgError
             let s = try { std.text.from_utf8_slice(data[1u64..data.len()])? } catch {
                 std.Malformed { .. } => fail pg_err(SqlState.InvalidTextRep, "invalid utf8 in jsonb"),
             }
-            return Val.Jsonb(move s)
+            return Val.Jsonb(jsonb_canonical(s)?)
+        }
+        if oid == OID_NUMERIC {
+            return Val.Numeric(decode_pg_numeric_binary(data)?)
+        }
+        let elem = array_elem_oid(oid)
+        if elem != 0u32 {
+            return Val.Array(elem, decode_pg_array_binary(oid, data)?)
         }
         if oid == OID_VECTOR {
             if data.len() < 4u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary pgvector") }
@@ -385,7 +372,14 @@ pub fn decode_pg_param(oid: u32, format: u16, data: [u8]) -> Val fails { PgError
         return Val.Uuid(parse_uuid_text(s)?)
     }
     if oid == OID_JSONB {
-        return Val.Jsonb(move s)
+        return Val.Jsonb(jsonb_canonical(s)?)
+    }
+    if oid == OID_NUMERIC {
+        return Val.Numeric(numeric_canonical(s)?)
+    }
+    let elem = array_elem_oid(oid)
+    if elem != 0u32 {
+        return Val.Array(elem, parse_pg_array_text(elem, s)?)
     }
     if oid == OID_VECTOR {
         return Val.Vector(parse_vector_text(s)?)
@@ -466,8 +460,19 @@ pub fn encode_pg_cell(v: Val, oid: u32, format: u16, mut out: std.bytes.Bytes) {
                     out.push_u16_be(0u16)
                 },
             }
+        } else if oid == OID_NUMERIC {
+            // Cells cannot fail: a value that is no number becomes NaN, never a wrong number.
+            let text = val_to_numeric(v) catch { PgError { .. } => "NaN" }
+            encode_pg_numeric_binary(text, mut out) catch { PgError { .. } => {} }
+        } else if array_elem_oid(oid) != 0u32 {
+            let elem = array_elem_oid(oid)
+            match v {
+                Val.Array(_, items) => encode_pg_array_binary(elem, items, mut out),
+                Val.Text(s) => encode_pg_array_binary(elem, parse_pg_array_text(elem, s) catch { PgError { .. } => [] }, mut out),
+                _ => encode_pg_array_binary(elem, [], mut out),
+            }
         } else {
-            // TEXT / VARCHAR / NAME / CHAR / JSON / NUMERIC
+            // TEXT / VARCHAR / NAME / CHAR / JSON
             encode_val_text(v, mut out)
         }
     } else {
@@ -501,6 +506,19 @@ pub fn encode_val_text(v: Val, mut out: std.bytes.Bytes) {
         Val.Date(d) => out.push_i64(d.to_i64()),
         Val.Jsonb(s) => out.push_str(s),
         Val.Vector(vs) => format_vector_text(vs, mut out),
+        Val.Numeric(s) => out.push_str(s),
+        Val.Array(_, items) => format_pg_array_text(items, mut out),
+    }
+}
+
+/// Canonical NUMERIC text of a numeric-like value (22P02 for anything else).
+pub fn val_to_numeric(v: Val) -> str fails { PgError } {
+    match v {
+        Val.Numeric(s) => s.clone(),
+        Val.Int(n) => std.text.show(n),
+        Val.Float(f) => numeric_from_f64(f)?,
+        Val.Text(s) => numeric_canonical(s)?,
+        _ => fail pg_err(SqlState.InvalidTextRep, "cannot coerce value to numeric"),
     }
 }
 
@@ -512,6 +530,7 @@ pub fn val_as_i64(v: Val) -> i64 {
         Val.Timestamp(us) => us,
         Val.Date(d) => d.to_i64(),
         Val.Text(s) => try { std.num.parse_i64(s.trim())? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 },
+        Val.Numeric(s) => numeric_to_i64(s) catch { PgError { .. } => 0i64 },
         _ => 0i64,
     }
 }
@@ -521,6 +540,7 @@ pub fn val_as_f64(v: Val) -> f64 {
         Val.Float(f) => f,
         Val.Int(n) => n.to_f64(),
         Val.Text(s) => try { std.num.parse_f64(s.trim())? } catch { std.Malformed { .. } => 0.0f64 },
+        Val.Numeric(s) => try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0f64 },
         _ => 0.0f64,
     }
 }
@@ -543,8 +563,23 @@ pub fn val_coerce(v: Val, target_oid: u32) -> Val fails { PgError } {
     if target_oid == OID_JSONB {
         match v {
             Val.Jsonb(s) => return Val.Jsonb(s.clone()),
-            Val.Text(s) => return Val.Jsonb(s.clone()),
-            _ => return Val.Jsonb(val_to_str(v)),
+            _ => return Val.Jsonb(jsonb_canonical(val_to_str(v))?),
+        }
+    }
+    if target_oid == OID_NUMERIC {
+        return Val.Numeric(val_to_numeric(v)?)
+    }
+    let elem = array_elem_oid(target_oid)
+    if elem != 0u32 {
+        match v {
+            Val.Array(from, items) => {
+                if from == elem { return val_clone(v) }
+                let cast: Vec<Val> = Vec.with_capacity(items.len())
+                for it in items { cast.push(val_coerce(it, elem)?) }
+                return Val.Array(elem, move cast)
+            },
+            Val.Text(s) => return Val.Array(elem, parse_pg_array_text(elem, s)?),
+            _ => fail pg_err(SqlState.InvalidTextRep, "cannot coerce value to array"),
         }
     }
     if target_oid == OID_UUID {
@@ -571,6 +606,7 @@ pub fn val_coerce(v: Val, target_oid: u32) -> Val fails { PgError } {
         match v {
             Val.Int(n) => return Val.Int(n),
             Val.Float(f) => return Val.Int(f.to_i64()),
+            Val.Numeric(s) => return Val.Int(numeric_to_i64(s)?),
             Val.Text(s) => {
                 let n = try { std.num.parse_i64(s.trim())? } catch {
                     std.Malformed { .. } => fail pg_err(SqlState.InvalidTextRep, "invalid integer"),
@@ -592,7 +628,7 @@ pub fn val_coerce(v: Val, target_oid: u32) -> Val fails { PgError } {
             _ => return Val.Timestamp(0i64),
         }
     }
-    if target_oid == OID_TEXT || target_oid == OID_VARCHAR || target_oid == OID_NAME || target_oid == OID_CHAR || target_oid == OID_JSON || target_oid == OID_NUMERIC {
+    if target_oid == OID_TEXT || target_oid == OID_VARCHAR || target_oid == OID_NAME || target_oid == OID_CHAR || target_oid == OID_JSON {
         return Val.Text(val_to_str(v))
     }
     val_clone(v)
@@ -603,31 +639,58 @@ pub fn val_cmp(a: Val, b: Val) -> i32 {
     match a {
         Val.Int(x) => {
             match b {
-                Val.Int(y) => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 },
-                Val.Float(y) => {
-                    let xf = x.to_f64()
-                    if xf < y { -1i32 } else if xf > y { 1i32 } else { 0i32 }
-                },
-                Val.Timestamp(y) => if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 },
+                Val.Int(y) => cmp_i64(x, y),
+                Val.Float(y) => cmp_f64(x.to_f64(), y),
+                Val.Timestamp(y) => cmp_i64(x, y),
+                Val.Numeric(y) => cmp_numeric_str(std.text.show(x), y),
                 _ => cmp_str(val_to_str(a), val_to_str(b)),
             }
         },
-        Val.Float(x) => {
-            let y = val_as_f64(b)
-            if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+        Val.Float(x) => cmp_f64(x, val_as_f64(b)),
+        // float8 wins over numeric, as in PostgreSQL; text operands compare by numeric value.
+        Val.Numeric(x) => match b {
+            Val.Float(y) => cmp_f64(val_as_f64(a), y),
+            _ => cmp_numeric_str(x, val_to_str(b)),
         },
-        Val.Timestamp(x) => {
-            let y = val_as_i64(b)
-            if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+        Val.Timestamp(x) => cmp_i64(x, val_as_i64(b)),
+        Val.Date(x) => match b {
+            Val.Date(y) => cmp_i64(x.to_i64(), y.to_i64()),
+            _ => cmp_str(val_to_str(a), val_to_str(b)),
         },
         Val.Bool(x) => {
             let y = match b { Val.Bool(v) => v, _ => false }
             if x == y { 0i32 } else if !x && y { -1i32 } else { 1i32 }
         },
-        Val.Text(x) => cmp_str(x, val_to_str(b)),
-        Val.Jsonb(x) => cmp_str(x, val_to_str(b)),
+        Val.Text(x) => match b {
+            Val.Text(y) => cmp_str(x, y),
+            Val.Numeric(y) => cmp_numeric_str(x, y),
+            Val.Jsonb(y) => jsonb_cmp(x, y),
+            Val.Array(_, _) => -val_cmp(b, a),
+            _ => cmp_str(x, val_to_str(b)),
+        },
+        Val.Jsonb(x) => jsonb_cmp(x, val_to_str(b)),
+        Val.Array(elem, xs) => match b {
+            Val.Array(_, ys) => cmp_val_arrays(xs, ys),
+            Val.Text(t) => match try parse_pg_array_text(elem, t) {
+                .Ok(ys) => cmp_val_arrays(xs, ys),
+                .Err(_) => cmp_str(val_to_str(a), t),
+            },
+            _ => cmp_str(val_to_str(a), val_to_str(b)),
+        },
         _ => cmp_str(val_to_str(a), val_to_str(b)),
     }
+}
+
+fn cmp_i64(x: i64, y: i64) -> i32 {
+    if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 }
+}
+
+/// PostgreSQL float ordering: NaN equals itself and sorts after everything else.
+fn cmp_f64(x: f64, y: f64) -> i32 {
+    if x < y { return -1i32 }
+    if x > y { return 1i32 }
+    let nx = std.f64.is_nan(x)
+    if nx == std.f64.is_nan(y) { 0i32 } else if nx { 1i32 } else { -1i32 }
 }
 
 pub fn cmp_str(a: str, b: str) -> i32 {
@@ -678,6 +741,15 @@ pub fn ascii_upper(s: str) -> str {
 /// Resolve SQL type keyword to (pg_type OID, is_auto_inc).
 pub fn resolve_sql_type(raw: str) -> (u32, bool) {
     let lo = ascii_lower(raw)
+    if lo.ends_with("[]") {
+        let (elem, _) = resolve_sql_type(lo[0u64..lo.len() - 2u64].trim())
+        return (elem_to_array_oid(elem), false)
+    }
+    if lo.starts_with("_") {
+        let (elem, _) = resolve_sql_type(lo[1u64..lo.len()])
+        // Only a real `_type` name is an array; `_anything` stays an unknown (text) type.
+        if elem != OID_TEXT || lo == "_text" { return (elem_to_array_oid(elem), false) }
+    }
     if lo == "bigserial" { return (OID_INT8, true) }
     if lo == "serial" { return (OID_INT4, true) }
     if lo == "smallserial" { return (OID_INT2, true) }
@@ -702,4 +774,71 @@ pub fn resolve_sql_type(raw: str) -> (u32, bool) {
     if lo == "name" { return (OID_NAME, false) }
     if lo == "char" { return (OID_CHAR, false) }
     (OID_TEXT, false)
+}
+
+// --- Tests ------------------------------------------------------------------------------------
+
+test "numeric and array params decode, encode and coerce through the wire codecs" {
+    let wire = std.bytes.Bytes.new()
+    encode_pg_cell(Val.Numeric("12345.6789"), OID_NUMERIC, 1u16, mut wire)
+    assert read_u32_be(wire, 0u64) == 14u32
+    let back = decode_pg_param(OID_NUMERIC, 1u16, wire.view_of()[4u64..wire.len()])?
+    assert back is Val.Numeric(s) && s == "12345.6789"
+    assert val_default_oid(back) == OID_NUMERIC
+
+    // NUMERIC cells also accept ints, floats and numeric text.
+    for v in [Val.Int(7i64), Val.Float(7.0f64), Val.Text("7")] {
+        wire.clear()
+        encode_pg_cell(v, OID_NUMERIC, 1u16, mut wire)
+        assert decode_pg_param(OID_NUMERIC, 1u16, wire.view_of()[4u64..wire.len()])? is Val.Numeric(s) && s == "7"
+    }
+
+    let arr = decode_pg_param(OID_INT8_ARR, 0u16, b"{1,NULL,3}")?
+    assert val_default_oid(arr) == OID_INT8_ARR
+    wire.clear()
+    encode_pg_cell(arr, OID_INT8_ARR, 1u16, mut wire)
+    let arr2 = decode_pg_param(OID_INT8_ARR, 1u16, wire.view_of()[4u64..wire.len()])?
+    assert val_to_str(arr2) == "{1,NULL,3}" && val_cmp(arr, arr2) == 0i32
+    let texts = val_coerce(arr, OID_TEXT_ARR)?
+    assert val_default_oid(texts) == OID_TEXT_ARR && val_to_str(texts) == "{1,NULL,3}"
+    assert val_to_str(val_coerce(Val.Text("{1.50,2}"), OID_NUMERIC_ARR)?) == "{1.50,2}"
+}
+
+test "numeric coercion and mixed-type comparison" {
+    assert val_to_str(val_coerce(Val.Text(" 1.50 "), OID_NUMERIC)?) == "1.50"
+    assert val_to_str(val_coerce(Val.Float(0.1f64), OID_NUMERIC)?) == "0.1"
+    assert val_as_i64(val_coerce(Val.Numeric("2.5"), OID_INT8)?) == 3i64
+    assert val_as_f64(val_coerce(Val.Numeric("2.5"), OID_FLOAT8)?) == 2.5f64
+    let bad = try val_coerce(Val.Text("abc"), OID_NUMERIC)
+    assert bad is .Err(e) && e.state == SqlState.InvalidTextRep
+    let wide = try val_coerce(Val.Numeric("9223372036854775808"), OID_INT8)
+    assert wide is .Err(e) && e.state == SqlState.NumericOverflow
+
+    assert val_cmp(Val.Numeric("10"), Val.Int(9i64)) == 1i32
+    assert val_cmp(Val.Int(9i64), Val.Numeric("10.0")) == -1i32
+    assert val_cmp(Val.Numeric("1.50"), Val.Text("1.5")) == 0i32
+    assert val_cmp(Val.Text("1.5"), Val.Numeric("1.50")) == 0i32
+    assert val_cmp(Val.Numeric("0.5"), Val.Float(0.5f64)) == 0i32
+    assert val_cmp(Val.Date(9i32), Val.Date(10i32)) == -1i32
+    let nan = 0.0f64 / 0.0f64
+    assert val_cmp(Val.Float(nan), Val.Float(1.0f64)) == 1i32 && val_cmp(Val.Float(nan), Val.Float(nan)) == 0i32
+    assert val_cmp(Val.Jsonb("{\"a\": 1, \"b\": 2}"), Val.Text("{\"b\":2,\"a\":1.0}")) == 0i32
+}
+
+test "jsonb params are validated and canonicalized" {
+    let v = decode_pg_param(OID_JSONB, 1u16, b"\x01{\"b\":1,\"a\":[1,2]}")?
+    assert val_to_str(v) == "{\"a\": [1, 2], \"b\": 1}"
+    let bad = try decode_pg_param(OID_JSONB, 0u16, b"{oops}")
+    assert bad is .Err(e) && e.state == SqlState.InvalidTextRep
+}
+
+test "sql type names resolve array spellings" {
+    assert resolve_sql_type("int4[]").0 == OID_INT4_ARR
+    assert resolve_sql_type("BIGINT[]").0 == OID_INT8_ARR
+    assert resolve_sql_type("text[]").0 == OID_TEXT_ARR
+    assert resolve_sql_type("_text").0 == OID_TEXT_ARR
+    assert resolve_sql_type("_int8").0 == OID_INT8_ARR
+    assert resolve_sql_type("_numeric").0 == OID_NUMERIC_ARR
+    assert resolve_sql_type("_custom").0 == OID_TEXT
+    assert resolve_sql_type("numeric").0 == OID_NUMERIC
 }

@@ -1,0 +1,582 @@
+namespace bloodgres
+
+// In-engine HNSW approximate nearest-neighbour index (pgvector `USING hnsw` equivalent).
+// Pure Blood, zero `unsafe`, fully deterministic: levels come from a seeded xorshift64, and
+// every distance tie breaks on node id / row_id, so the same inserts build the same graph.
+
+const HNSW_M: u64 = 16u64
+const HNSW_M0: u64 = 32u64               // layer-0 link cap (2 * M)
+const HNSW_EF_CONSTRUCTION: u64 = 64u64
+const HNSW_MAX_LEVEL: u64 = 12u64
+const HNSW_SEED: u64 = 11400714819323198485u64
+pub const HNSW_EF_SEARCH: u64 = 64u64
+
+pub struct HnswNode {
+    pub row_id: i64
+    pub deleted: bool
+    pub vec: Vec<f32>
+    pub links: Vec<Vec<u32>>    // links[level] = neighbour node ids; len() - 1 is the node's level
+}
+
+@derive(Copy)
+pub struct HnswRowRef {
+    pub row_id: i64
+    pub node: u32
+}
+
+@derive(Copy)
+pub struct HnswCand {
+    pub dist: f64
+    pub node: u32
+}
+
+pub struct HnswIndex {
+    pub dim: u64 = 0u64             // 0 = adopt the dimension of the first inserted vector
+    pub metric_l2: bool = false     // false = cosine distance (<=>), true = L2 (<->)
+    pub nodes: Vec<HnswNode> = []
+    pub refs: Vec<HnswRowRef> = []  // live nodes only, sorted by (row_id, node)
+    pub entry: u32 = 0u32
+    pub multi: bool = false         // some row_id has had several live nodes (MVCC versions)
+    pub rng: u64 = HNSW_SEED
+}
+
+// --- Distance kernels -------------------------------------------------------------------------
+
+/// Cosine distance `1 - cos(a, b)` in [0, 2]; a zero-norm operand yields 1.0.
+/// Infallible: callers check dimensions first (extra trailing components are ignored).
+@overflow(wrap)
+pub fn fast_cosine_distance(a: Vec<f32>, b: Vec<f32>) -> f64 {
+    let x: [f32] = a.view_of()
+    let y: [f32] = b.view_of()
+    let n: u64 = if x.len() < y.len() { x.len() } else { y.len() }
+    let dot0: f64 = 0.0f64
+    let dot1: f64 = 0.0f64
+    let na0: f64 = 0.0f64
+    let na1: f64 = 0.0f64
+    let nb0: f64 = 0.0f64
+    let nb1: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let a0: f64 = x[i].to_f64()
+        let a1: f64 = x[i + 1u64].to_f64()
+        let a2: f64 = x[i + 2u64].to_f64()
+        let a3: f64 = x[i + 3u64].to_f64()
+        let b0: f64 = y[i].to_f64()
+        let b1: f64 = y[i + 1u64].to_f64()
+        let b2: f64 = y[i + 2u64].to_f64()
+        let b3: f64 = y[i + 3u64].to_f64()
+        dot0 += a0 * b0 + a1 * b1
+        dot1 += a2 * b2 + a3 * b3
+        na0 += a0 * a0 + a1 * a1
+        na1 += a2 * a2 + a3 * a3
+        nb0 += b0 * b0 + b1 * b1
+        nb1 += b2 * b2 + b3 * b3
+        i += 4u64
+    }
+    while i < n {
+        let av: f64 = x[i].to_f64()
+        let bv: f64 = y[i].to_f64()
+        dot0 += av * bv
+        na0 += av * av
+        nb0 += bv * bv
+        i += 1u64
+    }
+    let denom: f64 = std.f64.sqrt((na0 + na1) * (nb0 + nb1))
+    if denom == 0.0f64 { return 1.0f64 }
+    let sim: f64 = (dot0 + dot1) / denom
+    if sim > 1.0f64 { return 0.0f64 }
+    if sim < -1.0f64 { return 2.0f64 }
+    1.0f64 - sim
+}
+
+/// Euclidean (L2) distance. Infallible: callers check dimensions first.
+@overflow(wrap)
+pub fn fast_l2_distance(a: Vec<f32>, b: Vec<f32>) -> f64 {
+    let x: [f32] = a.view_of()
+    let y: [f32] = b.view_of()
+    let n: u64 = if x.len() < y.len() { x.len() } else { y.len() }
+    let s0: f64 = 0.0f64
+    let s1: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i + 4u64 <= n {
+        let d0: f64 = x[i].to_f64() - y[i].to_f64()
+        let d1: f64 = x[i + 1u64].to_f64() - y[i + 1u64].to_f64()
+        let d2: f64 = x[i + 2u64].to_f64() - y[i + 2u64].to_f64()
+        let d3: f64 = x[i + 3u64].to_f64() - y[i + 3u64].to_f64()
+        s0 += d0 * d0 + d1 * d1
+        s1 += d2 * d2 + d3 * d3
+        i += 4u64
+    }
+    while i < n {
+        let d: f64 = x[i].to_f64() - y[i].to_f64()
+        s0 += d * d
+        i += 1u64
+    }
+    std.f64.sqrt(s0 + s1)
+}
+
+// NaN components would break heap ordering, so they sort as infinitely far away.
+priv fn hnsw_dist(idx: HnswIndex, a: Vec<f32>, b: Vec<f32>) -> f64 {
+    let d: f64 = if idx.metric_l2 { fast_l2_distance(a, b) } else { fast_cosine_distance(a, b) }
+    if std.f64.is_nan(d) { return std.f64.MAX }
+    d
+}
+
+// --- Binary heap over candidates --------------------------------------------------------------
+
+/// Heap order: nearest first for the frontier, farthest first for the result set.
+priv fn hnsw_before(a: HnswCand, b: HnswCand, farthest: bool) -> bool {
+    if a.dist == b.dist {
+        return if farthest { a.node > b.node } else { a.node < b.node }
+    }
+    if farthest { a.dist > b.dist } else { a.dist < b.dist }
+}
+
+@overflow(wrap)
+priv fn hnsw_heap_push(mut h: Vec<HnswCand>, c: HnswCand, farthest: bool) {
+    h.push(c)
+    let i: u64 = h.len() - 1u64
+    while i > 0u64 {
+        let p: u64 = (i - 1u64) / 2u64
+        if !hnsw_before(h[i], h[p], farthest) { return }
+        h.swap(i, p)
+        i = p
+    }
+}
+
+/// Remove the root. The heap must not be empty.
+@overflow(wrap)
+priv fn hnsw_heap_pop(mut h: Vec<HnswCand>, farthest: bool) -> HnswCand {
+    let root: HnswCand = h[0u64]
+    let n: u64 = h.len() - 1u64
+    h.swap(0u64, n)
+    h.truncate(n)
+    let i: u64 = 0u64
+    loop {
+        let best: u64 = i
+        let l: u64 = i * 2u64 + 1u64
+        if l < n && hnsw_before(h[l], h[best], farthest) { best = l }
+        if l + 1u64 < n && hnsw_before(h[l + 1u64], h[best], farthest) { best = l + 1u64 }
+        if best == i { break }
+        h.swap(i, best)
+        i = best
+    }
+    root
+}
+
+// --- Graph search -----------------------------------------------------------------------------
+
+/// Best-first search of one layer. Tombstones are always traversed (they keep the graph
+/// connected) but are only returned when `live_only` is false. Result is sorted nearest first.
+@overflow(wrap)
+priv fn hnsw_search_layer(idx: HnswIndex, q: Vec<f32>, eps: Vec<HnswCand>, ef: u64, level: u64, live_only: bool) -> Vec<HnswCand> {
+    let visited: Vec<u64> = Vec.filled(idx.nodes.len() / 64u64 + 1u64, 0u64)
+    let frontier: Vec<HnswCand> = []
+    let found: Vec<HnswCand> = []
+    let e: u64 = 0u64
+    while e < eps.len() {
+        let c = eps[e]
+        let w: u64 = c.node.to_u64() / 64u64
+        visited[w] = visited[w] | (1u64 << (c.node.to_u64() % 64u64))
+        hnsw_heap_push(mut frontier, c, false)
+        if !live_only || !idx.nodes[c.node.to_u64()].deleted { hnsw_heap_push(mut found, c, true) }
+        e += 1u64
+    }
+    while found.len() > ef { let _ = hnsw_heap_pop(mut found, true) }
+    while frontier.len() > 0u64 {
+        let c = hnsw_heap_pop(mut frontier, false)
+        if found.len() >= ef && c.dist > found[0u64].dist { break }
+        let links: view Vec<u32> = idx.nodes[c.node.to_u64()].links[level]
+        let li: u64 = 0u64
+        while li < links.len() {
+            let nb: u32 = links[li]
+            li += 1u64
+            let w: u64 = nb.to_u64() / 64u64
+            let bit: u64 = 1u64 << (nb.to_u64() % 64u64)
+            if (visited[w] & bit) != 0u64 { continue }
+            visited[w] = visited[w] | bit
+            let nc = HnswCand { dist: hnsw_dist(idx, q, idx.nodes[nb.to_u64()].vec), node: nb }
+            if found.len() < ef || nc.dist < found[0u64].dist {
+                hnsw_heap_push(mut frontier, nc, false)
+                if !live_only || !idx.nodes[nb.to_u64()].deleted {
+                    hnsw_heap_push(mut found, nc, true)
+                    if found.len() > ef { let _ = hnsw_heap_pop(mut found, true) }
+                }
+            }
+        }
+    }
+    hnsw_sort_cands(mut found)
+    move found
+}
+
+priv fn hnsw_sort_cands(mut v: Vec<HnswCand>) {
+    v.sort_by { a, b => if hnsw_before(a, b, false) { .Less } else if hnsw_before(b, a, false) { .Greater } else { .Equal } }
+}
+
+/// Diversity-aware neighbour selection: keep a candidate only when it is closer to the base
+/// than to every neighbour already kept, then backfill with the nearest skipped ones. Exact
+/// duplicates of a kept neighbour are never diverse, so a cluster of identical vectors cannot
+/// fill a list and cut off the rest of the graph.
+priv fn hnsw_select(idx: HnswIndex, cands: Vec<HnswCand>, m: u64) -> Vec<u32> {
+    let kept: Vec<u32> = Vec.with_capacity(m)
+    let skipped: Vec<u32> = []
+    for c in cands {
+        if kept.len() >= m { break }
+        let diverse = true
+        for k in kept {
+            let d = hnsw_dist(idx, idx.nodes[c.node.to_u64()].vec, idx.nodes[k.to_u64()].vec)
+            if d < c.dist || d == 0.0f64 {
+                diverse = false
+                break
+            }
+        }
+        if diverse { kept.push(c.node) } else { skipped.push(c.node) }
+    }
+    for s in skipped {
+        if kept.len() >= m { break }
+        kept.push(s)
+    }
+    move kept
+}
+
+/// Link `node` into `nb`'s neighbour list at `level`, re-selecting when the list overflows.
+priv fn hnsw_link(mut idx: HnswIndex, nb: u64, node: u32, level: u64) {
+    idx.nodes[nb].links[level].push(node)
+    let cap: u64 = if level == 0u64 { HNSW_M0 } else { HNSW_M }
+    if idx.nodes[nb].links[level].len() <= cap { return }
+    let cands: Vec<HnswCand> = Vec.with_capacity(cap + 1u64)
+    for l in idx.nodes[nb].links[level] {
+        cands.push(HnswCand { dist: hnsw_dist(idx, idx.nodes[nb].vec, idx.nodes[l.to_u64()].vec), node: l })
+    }
+    hnsw_sort_cands(mut cands)
+    let picked = hnsw_select(idx, cands, cap)
+    idx.nodes[nb].links[level] = move picked
+}
+
+/// xorshift64 level draw: P(level >= l) = M^-l with M = 16, i.e. runs of four zero bits.
+priv fn hnsw_draw_level(mut idx: HnswIndex) -> u64 {
+    let x = idx.rng
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    idx.rng = x
+    let bits: u64 = x >> 8u64
+    let level: u64 = 0u64
+    while level < HNSW_MAX_LEVEL && (bits & 15u64) == 0u64 {
+        level += 1u64
+        bits = bits >> 4u64
+    }
+    level
+}
+
+/// First position in `refs` whose row_id is >= `row_id`.
+priv fn hnsw_ref_lower_bound(idx: HnswIndex, row_id: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = idx.refs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if idx.refs[mid].row_id < row_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+// --- Public API -------------------------------------------------------------------------------
+
+pub fn hnsw_new(dim: u64, metric_l2: bool) -> HnswIndex {
+    HnswIndex { dim, metric_l2 }
+}
+
+pub fn hnsw_clone(idx: HnswIndex) -> HnswIndex {
+    idx.clone()
+}
+
+/// Number of live (non-tombstoned) nodes.
+pub fn hnsw_len(idx: HnswIndex) -> u64 {
+    idx.refs.len()
+}
+
+/// Insert or replace the vector of `row_id` (an existing entry is tombstoned first).
+/// A vector whose dimension differs from the index is ignored; check `hnsw_dim_ok` beforehand
+/// when that must surface as an SQL error.
+pub fn hnsw_insert(mut idx: HnswIndex, row_id: i64, vec: Vec<f32>) {
+    if !hnsw_dim_ok(idx, vec) { return }
+    hnsw_mark_deleted(mut idx, row_id)
+    // Rebuild once tombstones outnumber live nodes, so update-heavy tables stay bounded.
+    if idx.nodes.len() > 64u64 && idx.refs.len() * 2u64 < idx.nodes.len() {
+        idx = hnsw_compact(idx)
+    }
+    hnsw_add_version(mut idx, row_id, vec)
+}
+
+pub fn hnsw_dim_ok(idx: HnswIndex, vec: Vec<f32>) -> bool {
+    vec.len() > 0u64 && (idx.dim == 0u64 || vec.len() == idx.dim)
+}
+
+/// Does a live node of `row_id` already hold exactly this vector?
+pub fn hnsw_has(idx: HnswIndex, row_id: i64, vec: Vec<f32>) -> bool {
+    let at = hnsw_ref_lower_bound(idx, row_id)
+    while at < idx.refs.len() && idx.refs[at].row_id == row_id {
+        let held: view Vec<f32> = idx.nodes[idx.refs[at].node.to_u64()].vec
+        let i: u64 = 0u64
+        while i < vec.len() && i < held.len() && std.f32.to_bits(held[i]) == std.f32.to_bits(vec[i]) { i += 1u64 }
+        if i == vec.len() && i == held.len() { return true }
+        at += 1u64
+    }
+    false
+}
+
+/// Add a node for `row_id` while keeping its earlier ones, so both the old and new version of an
+/// uncommitted UPDATE stay reachable. Searches return each row once, at its nearest version.
+pub fn hnsw_add_version(mut idx: HnswIndex, row_id: i64, vec: Vec<f32>) {
+    if !hnsw_dim_ok(idx, vec) { return }
+    idx.dim = vec.len()
+    let id: u32 = idx.nodes.len().to_u32()
+    let level = hnsw_draw_level(mut idx)
+    let links: Vec<Vec<u32>> = Vec.with_capacity(level + 1u64)
+    let l: u64 = 0u64
+    while l <= level {
+        links.push([])
+        l += 1u64
+    }
+    idx.nodes.push(HnswNode { row_id, deleted: false, vec: clone_f32_vec(vec), links: move links })
+
+    let at = hnsw_ref_lower_bound(idx, row_id)
+    while at < idx.refs.len() && idx.refs[at].row_id == row_id {
+        idx.multi = true
+        at += 1u64
+    }
+    idx.refs.insert(at, HnswRowRef { row_id, node: id }) catch { NotFound => {} }
+    if id == 0u32 { return }
+
+    let entry = idx.entry
+    let top: u64 = idx.nodes[entry.to_u64()].links.len() - 1u64
+    let eps: Vec<HnswCand> = [HnswCand { dist: hnsw_dist(idx, vec, idx.nodes[entry.to_u64()].vec), node: entry }]
+    let lc: u64 = top
+    while lc > level {
+        eps = hnsw_search_layer(idx, vec, eps, 1u64, lc, false)
+        lc -= 1u64
+    }
+    loop {
+        eps = hnsw_search_layer(idx, vec, eps, HNSW_EF_CONSTRUCTION, lc, false)
+        let picked = hnsw_select(idx, eps, HNSW_M)
+        for nb in picked { hnsw_link(mut idx, nb.to_u64(), id, lc) }
+        idx.nodes[id.to_u64()].links[lc] = move picked
+        if lc == 0u64 { break }
+        lc -= 1u64
+    }
+    if level > top { idx.entry = id }
+}
+
+/// Tombstone every node of `row_id`. The nodes keep routing searches until the next compaction.
+pub fn hnsw_mark_deleted(mut idx: HnswIndex, row_id: i64) {
+    let at = hnsw_ref_lower_bound(idx, row_id)
+    while at < idx.refs.len() && idx.refs[at].row_id == row_id {
+        idx.nodes[idx.refs[at].node.to_u64()].deleted = true
+        let _ = idx.refs.remove(at) catch { NotFound => return }
+    }
+}
+
+/// Rebuild the graph from live nodes only.
+pub fn hnsw_compact(idx: HnswIndex) -> HnswIndex {
+    let out = hnsw_new(idx.dim, idx.metric_l2)
+    for n in idx.nodes {
+        if !n.deleted { hnsw_add_version(mut out, n.row_id, n.vec) }
+    }
+    move out
+}
+
+/// The `k` nearest live rows as `(row_id, distance)`, ascending by distance then row_id.
+/// `ef` widens the search beam (raised to `k` when smaller). A query of another dimension
+/// matches nothing.
+pub fn hnsw_search(idx: HnswIndex, query: Vec<f32>, k: u64, ef: u64) -> Vec<(i64, f64)> {
+    if k == 0u64 || idx.refs.len() == 0u64 || !hnsw_dim_ok(idx, query) { return [] }
+    let beam: u64 = if ef > k { ef } else { k }
+    // Superseded versions occupy beam slots, so widen it while any row may have several nodes.
+    if idx.multi && beam < idx.nodes.len() { beam = beam * 2u64 }
+    let cands: Vec<HnswCand> = []
+    if beam < idx.refs.len() {
+        let entry = idx.entry
+        let eps: Vec<HnswCand> = [HnswCand { dist: hnsw_dist(idx, query, idx.nodes[entry.to_u64()].vec), node: entry }]
+        let lc: u64 = idx.nodes[entry.to_u64()].links.len() - 1u64
+        while lc > 0u64 {
+            eps = hnsw_search_layer(idx, query, eps, 1u64, lc, false)
+            lc -= 1u64
+        }
+        cands = hnsw_search_layer(idx, query, eps, beam, 0u64, true)
+    }
+    let out = hnsw_top_rows(idx, cands, k)
+    if out.len() >= k || cands.len() == idx.refs.len() { return move out }
+    // The beam covers the whole index, or the graph walk came up short: scan exactly.
+    cands = Vec.with_capacity(idx.refs.len())
+    for r in idx.refs {
+        cands.push(HnswCand { dist: hnsw_dist(idx, query, idx.nodes[r.node.to_u64()].vec), node: r.node })
+    }
+    hnsw_top_rows(idx, cands, k)
+}
+
+/// Sort candidates by (distance, row_id) and keep the first `k` distinct rows.
+priv fn hnsw_top_rows(idx: HnswIndex, cands: Vec<HnswCand>, k: u64) -> Vec<(i64, f64)> {
+    let rows: Vec<(i64, f64)> = Vec.with_capacity(cands.len())
+    for c in cands { rows.push((idx.nodes[c.node.to_u64()].row_id, c.dist)) }
+    rows.sort_by { a, b => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { a.0.cmp(b.0) } }
+    let out: Vec<(i64, f64)> = []
+    for r in rows {
+        if out.len() >= k { break }
+        let dup = false
+        if idx.multi {
+            for o in out { if o.0 == r.0 { dup = true } }
+        }
+        if !dup { out.push(r) }
+    }
+    move out
+}
+
+// --- Tests ------------------------------------------------------------------------------------
+
+priv fn hnsw_test_vec(mut seed: u64, dim: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(dim)
+    let i: u64 = 0u64
+    while i < dim {
+        seed = seed ^ (seed << 13u64)
+        seed = seed ^ (seed >> 7u64)
+        seed = seed ^ (seed << 17u64)
+        out.push(((seed >> 40u64).to_f64() / 8388608.0f64 - 1.0f64).to_f32())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn hnsw_test_exact(idx: HnswIndex, vecs: Vec<Vec<f32>>, q: Vec<f32>, k: u64) -> Vec<(i64, f64)> {
+    let all: Vec<(i64, f64)> = []
+    let i: u64 = 0u64
+    while i < vecs.len() {
+        all.push((i.to_i64(), if idx.metric_l2 { fast_l2_distance(q, vecs[i]) } else { fast_cosine_distance(q, vecs[i]) }))
+        i += 1u64
+    }
+    all.sort_by { a, b => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { a.0.cmp(b.0) } }
+    all.truncate(k)
+    move all
+}
+
+/// (top-1 hits, recall@10 hits) over 50 queries against 500 32-dim vectors.
+priv fn hnsw_test_recall(metric_l2: bool) -> (u64, u64) {
+    let seed: u64 = 88172645463325252u64
+    let idx = hnsw_new(32u64, metric_l2)
+    let vecs: Vec<Vec<f32>> = []
+    let i: u64 = 0u64
+    while i < 500u64 {
+        let v = hnsw_test_vec(mut seed, 32u64)
+        hnsw_insert(mut idx, i.to_i64(), v)
+        vecs.push(move v)
+        i += 1u64
+    }
+    let top1: u64 = 0u64
+    let hits: u64 = 0u64
+    let q: u64 = 0u64
+    while q < 50u64 {
+        let query = hnsw_test_vec(mut seed, 32u64)
+        let want = hnsw_test_exact(idx, vecs, query, 10u64)
+        let got = hnsw_search(idx, query, 10u64, HNSW_EF_SEARCH)
+        if got.len() == 10u64 && got[0u64].0 == want[0u64].0 { top1 += 1u64 }
+        for w in want {
+            for g in got { if g.0 == w.0 && g.1 == w.1 { hits += 1u64 } }
+        }
+        q += 1u64
+    }
+    (top1, hits)
+}
+
+test "hnsw cosine: exact top-1 and recall@10 >= 95% against brute force" {
+    let (top1, hits) = hnsw_test_recall(false)
+    let _ = dbg(hits)
+    assert top1 == 50u64
+    assert hits >= 475u64
+}
+
+test "hnsw l2: exact top-1 and recall@10 >= 95% against brute force" {
+    let (top1, hits) = hnsw_test_recall(true)
+    let _ = dbg(hits)
+    assert top1 == 50u64
+    assert hits >= 475u64
+}
+
+test "hnsw tombstones, re-insert update, compaction and clone isolation" {
+    let seed: u64 = 1234567u64
+    let idx = hnsw_new(16u64, false)
+    let vecs: Vec<Vec<f32>> = []
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let v = hnsw_test_vec(mut seed, 16u64)
+        hnsw_insert(mut idx, i.to_i64(), v)
+        vecs.push(move v)
+        i += 1u64
+    }
+    assert hnsw_search(idx, vecs[7u64], 1u64, 64u64)[0u64].0 == 7i64
+    let before = hnsw_clone(idx)
+    hnsw_mark_deleted(mut idx, 7i64)
+    hnsw_mark_deleted(mut idx, 9999i64)
+    assert hnsw_len(idx) == 199u64
+    for r in hnsw_search(idx, vecs[7u64], 50u64, 64u64) { assert r.0 != 7i64 }
+    assert hnsw_search(before, vecs[7u64], 1u64, 64u64)[0u64].0 == 7i64
+
+    // Re-insert row 7 at row 3's position: it moves there and leaves its old spot.
+    hnsw_insert(mut idx, 7i64, vecs[3u64])
+    let near = hnsw_search(idx, vecs[3u64], 2u64, 64u64)
+    assert near[0u64].0 == 3i64 && near[1u64].0 == 7i64
+    assert hnsw_search(idx, vecs[7u64], 1u64, 64u64)[0u64].0 != 7i64
+
+    // Repeated updates never grow the graph past twice its live size (plus slack).
+    let u: u64 = 0u64
+    while u < 600u64 {
+        hnsw_insert(mut idx, (u % 5u64).to_i64(), vecs[u % 200u64])
+        u += 1u64
+    }
+    assert hnsw_len(idx) == 200u64
+    assert idx.nodes.len() <= 402u64
+    let q: u64 = 10u64
+    while q < 60u64 {
+        assert hnsw_search(idx, vecs[q], 1u64, 64u64)[0u64].1 < 0.000001f64
+        q += 1u64
+    }
+}
+
+test "hnsw edge cases: empty, k > n, all deleted, bad dims, duplicates, NaN" {
+    let idx = hnsw_new(0u64, true)
+    assert hnsw_search(idx, [1.0f32, 2.0f32], 5u64, 64u64).len() == 0u64
+    hnsw_insert(mut idx, 1i64, [1.0f32, 2.0f32])
+    hnsw_insert(mut idx, 2i64, [1.0f32, 2.0f32, 3.0f32])
+    assert hnsw_len(idx) == 1u64 && idx.dim == 2u64
+    assert hnsw_search(idx, [1.0f32], 5u64, 64u64).len() == 0u64
+    hnsw_insert(mut idx, 2i64, [4.0f32, 6.0f32])
+    let r = hnsw_search(idx, [1.0f32, 2.0f32], 5u64, 0u64)
+    assert r.len() == 2u64 && r[0u64].0 == 1i64 && r[0u64].1 == 0.0f64 && r[1u64].1 == 5.0f64
+    hnsw_mark_deleted(mut idx, 1i64)
+    hnsw_mark_deleted(mut idx, 2i64)
+    assert hnsw_search(idx, [1.0f32, 2.0f32], 5u64, 64u64).len() == 0u64
+    hnsw_insert(mut idx, 3i64, [0.0f32 / 0.0f32, 1.0f32])
+    assert hnsw_search(idx, [1.0f32, 2.0f32], 5u64, 64u64).len() == 1u64
+
+    // 300 identical vectors plus one outlier: everything stays reachable.
+    let dup = hnsw_new(2u64, true)
+    let i: i64 = 0i64
+    while i < 300i64 {
+        hnsw_insert(mut dup, i, [1.0f32, 1.0f32])
+        i += 1i64
+    }
+    hnsw_insert(mut dup, 300i64, [9.0f32, 9.0f32])
+    let near = hnsw_search(dup, [9.0f32, 9.0f32], 3u64, 64u64)
+    assert near.len() == 3u64 && near[0u64].0 == 300i64
+    assert hnsw_search(dup, [1.0f32, 1.0f32], 301u64, 64u64).len() == 301u64
+}
+
+test "hnsw versions: both survive, rows are reported once" {
+    let idx = hnsw_new(2u64, true)
+    hnsw_add_version(mut idx, 1i64, [0.0f32, 0.0f32])
+    hnsw_add_version(mut idx, 2i64, [5.0f32, 5.0f32])
+    hnsw_add_version(mut idx, 1i64, [5.0f32, 5.0f32])
+    let near = hnsw_search(idx, [5.0f32, 5.0f32], 2u64, 64u64)
+    assert near.len() == 2u64 && near[0u64].0 == 1i64 && near[1u64].0 == 2i64
+    assert hnsw_search(idx, [0.0f32, 0.0f32], 1u64, 64u64)[0u64].0 == 1i64
+    hnsw_mark_deleted(mut idx, 1i64)
+    assert hnsw_len(idx) == 1u64
+}
