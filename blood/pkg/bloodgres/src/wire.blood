@@ -13,13 +13,12 @@ pub const FEED_TERMINATED: i32 = 5i32
 
 pub struct PreparedStmt {
     pub name: str
-    pub meta: PreparedMeta
+    pub plan: u64           // position in Session.plans
 }
 
 pub struct BoundPortal {
     pub name: str
-    pub stmt_name: str
-    pub meta: PreparedMeta
+    pub plan: u64           // that of its statement when it was bound
     pub params: Vec<Val>
     pub result_formats: Vec<u16>
 }
@@ -31,6 +30,7 @@ pub struct Session {
     pub active_txn: Option<TxnState>
     pub stmts: Vec<PreparedStmt>
     pub portals: Vec<BoundPortal>
+    pub plans: Vec<Option<PreparedMeta>> = []   // shared by statements and portals; .None is a free place
     pub rx_buf: std.bytes.Bytes
     pub tx_buf: std.bytes.Bytes
     pub database: str          // from the StartupMessage
@@ -203,7 +203,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         match planning_wait(mut sess, mut st, snap, sql, hints) {
             PlanWait.Ready => {},
             PlanWait.Wait => return true,
-            PlanWait.Deadlock => return false,
+            PlanWait.Failed => return false,
         }
         let meta_res: Result<PreparedMeta, PgError> = try {
             Result.Ok(analyze_statement(st, snap, sql, hints)?)
@@ -215,7 +215,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         }
         match move meta_res {
             .Ok(meta) => {
-                upsert_stmt(mut sess.stmts, move stmt_name, move meta)
+                upsert_stmt(mut sess, move stmt_name, move meta)
                 write_simple_msg(mut sess.tx_buf, 49u8) // '1' ParseComplete
             },
             .Err(PgError { state, message }) => {
@@ -226,133 +226,26 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
     }
 
     // 'B' Bind
-    if tag == 66u8 {
-        let (portal_name, pos1) = read_cstr(body, 0u64)
-        let (stmt_name, pos2) = read_cstr(body, pos1)
-        let stmt_opt = find_stmt(sess.stmts, stmt_name)
-        let .Some(meta) = move stmt_opt else {
-            extended_error(mut sess, SqlState.InvalidSqlStatementName, "prepared statement '${stmt_name}' does not exist")
-            return false
-        }
-        // Stale cached plan detection after ALTER TABLE / DDL!
-        if stmt_name.len() > 0u64 && meta.catalog_epoch != st.catalog_epoch {
-            // Re-analyze if compatible, or return RevalidateCachedQuery if columns changed
-            let snap = current_session_snapshot(sess, st)
-            match planning_wait(mut sess, mut st, snap, meta.sql, meta.param_oids) {
-                PlanWait.Ready => {},
-                PlanWait.Wait => return true,
-                PlanWait.Deadlock => return false,
-            }
-            let re_res: Result<PreparedMeta, ()> = try { Result.Ok(analyze_statement(st, snap, meta.sql, meta.param_oids)?) } catch { PgError { .. } => Result.Err(()) }
-            match move re_res {
-                .Ok(fresh) => {
-                    if !same_result_shape(fresh.result_cols, meta.result_cols) {
-                        extended_error(mut sess, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
-                        return false
-                    }
-                    meta = move fresh
-                },
-                .Err(_) => {
-                    extended_error(mut sess, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
-                    return false
-                },
-            }
-        }
-        let off = pos2
-        if !has_bytes(body, off, 2u64) { return bad_bind(mut sess) }
-        let n_pfmt = read_u16_be(body, off).to_u64()
-        off = off + 2u64
-        if !has_bytes(body, off, n_pfmt * 2u64 + 2u64) { return bad_bind(mut sess) }
-        let pfmts: Vec<u16> = Vec.with_capacity(n_pfmt)
-        let i: u64 = 0u64
-        while i < n_pfmt {
-            pfmts.push(read_u16_be(body, off))
-            off = off + 2u64
-            i = i + 1u64
-        }
-        let n_pvals = read_u16_be(body, off).to_u64()
-        off = off + 2u64
-        let params: Vec<Val> = Vec.with_capacity(n_pvals)
-        let j: u64 = 0u64
-        while j < n_pvals {
-            if !has_bytes(body, off, 4u64) { return bad_bind(mut sess) }
-            let plen = read_i32_be(body, off)
-            off = off + 4u64
-            if plen < 0i32 {
-                params.push(Val.Null)
-            } else {
-                let ulen = plen.to_u64()
-                if !has_bytes(body, off, ulen) { return bad_bind(mut sess) }
-                let fmt = if pfmts.len() == 0u64 { 0u16 } else if pfmts.len() == 1u64 { pfmts[0u64] } else if j < pfmts.len() { pfmts[j] } else { 0u16 }
-                let oid = if j < meta.param_oids.len() { meta.param_oids[j] } else { OID_TEXT }
-                let dec: Result<Val, PgError> = try {
-                    Result.Ok(decode_pg_param(oid, fmt, body[off..off + ulen])?)
-                } catch {
-                    PgError { state, message } => {
-                        Result.Err(PgError { state, message: move message })
-                    },
-                }
-                match move dec {
-                    .Ok(v) => params.push(move v),
-                    .Err(PgError { state, message }) => {
-                        extended_error(mut sess, state, message)
-                        return false
-                    },
-                }
-                off = off + ulen
-            }
-            j = j + 1u64
-        }
-        let n_rfmt = if off + 2u64 <= body.len() { read_u16_be(body, off).to_u64() } else { 0u64 }
-        off = off + 2u64
-        let rfmts: Vec<u16> = Vec.with_capacity(n_rfmt)
-        let k: u64 = 0u64
-        while k < n_rfmt && off + 2u64 <= body.len() {
-            rfmts.push(read_u16_be(body, off))
-            off = off + 2u64
-            k = k + 1u64
-        }
-        upsert_portal(mut sess.portals, BoundPortal {
-            name: move portal_name,
-            stmt_name: move stmt_name,
-            meta: move meta,
-            params: move params,
-            result_formats: move rfmts,
-        })
-        write_simple_msg(mut sess.tx_buf, 50u8) // '2' BindComplete
-        return false
-    }
+    if tag == 66u8 { return bind_message(mut sess, mut st, body) }
 
     // 'D' Describe
     if tag == 68u8 {
-        let kind = body[0u64]
         let (name, _) = read_cstr(body, 1u64)
-        if kind == 83u8 {
-            // 'S' Statement
-            if find_stmt(sess.stmts, name) is .Some(meta) {
-                write_param_description(mut sess.tx_buf, meta.param_oids)
-                if meta.has_rows {
-                    // Statement describe reports binary format (1) for extended protocol columns?
-                    // Per PG spec, Describe('S') reports format=0; Describe('P') reports bound format.
-                    let zero_fmts: Vec<u16> = Vec.new()
-                    write_row_description(mut sess.tx_buf, meta.result_cols, zero_fmts)
-                } else {
-                    write_simple_msg(mut sess.tx_buf, 110u8) // 'n' NoData
-                }
-            } else {
-                extended_error(mut sess, SqlState.InvalidSqlStatementName, "prepared statement '${name}' does not exist")
-            }
+        let fmts: Vec<u16> = Vec.new()
+        let plan: u64 = 0u64
+        if body[0u64] == 83u8 {
+            // 'S' Statement: the formats are not known yet and reported as text.
+            let .Some(i) = find_stmt(sess.stmts, name) else { return no_such(mut sess, "prepared statement", name) }
+            plan = sess.stmts[i].plan
+            if sess.plans[plan] is .Some(meta) { write_param_description(mut sess.tx_buf, meta.param_oids) }
         } else {
-            // 'P' Portal
-            if find_portal(sess.portals, name) is .Some(portal) {
-                if portal.meta.has_rows {
-                    write_row_description(mut sess.tx_buf, portal.meta.result_cols, portal.result_formats)
-                } else {
-                    write_simple_msg(mut sess.tx_buf, 110u8) // 'n' NoData
-                }
-            } else {
-                extended_error(mut sess, SqlState.InvalidSqlStatementName, "portal '${name}' does not exist")
-            }
+            let .Some(i) = find_portal(sess.portals, name) else { return no_such(mut sess, "portal", name) }
+            plan = sess.portals[i].plan
+            fmts = sess.portals[i].result_formats.clone()
+        }
+        if sess.plans[plan] is .Some(meta) {
+            if meta.has_rows { write_row_description(mut sess.tx_buf, meta.result_cols, fmts) }
+            else { write_simple_msg(mut sess.tx_buf, 110u8) } // 'n' NoData
         }
         return false
     }
@@ -360,39 +253,26 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
     // 'E' Execute
     if tag == 69u8 {
         let (portal_name, _) = read_cstr(body, 0u64)
-        let p_opt = find_portal(sess.portals, portal_name)
-        let .Some(portal) = move p_opt else {
-            extended_error(mut sess, SqlState.InvalidSqlStatementName, "portal '${portal_name}' does not exist")
-            return false
-        }
-        let res = run_statement(mut sess, mut st, portal.meta.sql, portal.params)
-        match move res {
-            .Ok(out) => {
-                if out.would_block { return true }
-                if out.has_rows {
-                    // Encode with the described types so rows can never disagree with them.
-                    let cols = if portal.meta.result_cols.len() == out.cols.len() { cols_clone(portal.meta.result_cols) } else { cols_clone(out.cols) }
-                    write_data_rows(mut sess.tx_buf, cols, out.rows, portal.result_formats)
-                }
-                if out.tag.len() > 0u64 {
-                    write_command_complete(mut sess.tx_buf, out.tag)
-                } else {
-                    write_empty_query(mut sess.tx_buf)
-                }
-            },
-            .Err(PgError { state, message }) => {
-                extended_error(mut sess, state, message)
-            },
-        }
-        return false
+        let .Some(at) = find_portal(sess.portals, portal_name) else { return no_such(mut sess, "portal", portal_name) }
+        let plan = sess.portals[at].plan
+        // Lent to the statement and put back whatever becomes of it.
+        let .Some(meta) = std.mem.take(mut sess.plans[plan]) else { return false }
+        let params = std.mem.take(mut sess.portals[at].params)
+        let wait = execute_portal(mut sess, mut st, at, mut meta, params)
+        sess.portals[at].params = move params
+        sess.plans[plan] = .Some(move meta)
+        return wait
     }
 
     // 'C' Close
     if tag == 67u8 {
         let kind = body[0u64]
         let (name, _) = read_cstr(body, 1u64)
-        if kind == 83u8 { remove_stmt(mut sess.stmts, name) }
-        else { remove_portal(mut sess.portals, name) }
+        if kind == 83u8 {
+            if find_stmt(sess.stmts, name) is .Some(i) && (try sess.stmts.remove(i)) is .Ok(gone) { release_plan(mut sess, gone.plan) }
+        } else if find_portal(sess.portals, name) is .Some(i) && (try sess.portals.remove(i)) is .Ok(gone) {
+            release_plan(mut sess, gone.plan)
+        }
         write_simple_msg(mut sess.tx_buf, 51u8) // '3' CloseComplete
         return false
     }
@@ -411,6 +291,165 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
 
     write_error_response(mut sess.tx_buf, SqlState.FeatureNotSupported, "unsupported frontend message tag")
     false
+}
+
+/// Handle a Bind message. Returns true to wait.
+fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool {
+    let (portal_name, pos1) = read_cstr(body, 0u64)
+    let (stmt_name, pos2) = read_cstr(body, pos1)
+    let .Some(at) = find_stmt(sess.stmts, stmt_name) else { return no_such(mut sess, "prepared statement", stmt_name) }
+    if stmt_name.len() > 0u64 {
+        match revalidate(mut sess, mut st, at) {
+            PlanWait.Ready => {},
+            PlanWait.Wait => return true,
+            PlanWait.Failed => return false,
+        }
+    }
+    let plan = sess.stmts[at].plan
+    let bound: Result<BoundPortal, PgError> = try {
+        let .Some(meta) = sess.plans[plan] else { fail bad_bind() }
+        Result.Ok(read_bind(body, pos2, move portal_name, plan, meta.param_oids)?)
+    } catch {
+        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+    }
+    match move bound {
+        .Ok(portal) => {
+            if find_portal(sess.portals, portal.name) is .Some(i) {
+                let old = sess.portals[i].plan
+                sess.portals[i] = move portal
+                if old != plan { release_plan(mut sess, old) }
+            } else {
+                sess.portals.push(move portal)
+            }
+            write_simple_msg(mut sess.tx_buf, 50u8) // '2' BindComplete
+        },
+        .Err(PgError { state, message }) => extended_error(mut sess, state, message),
+    }
+    false
+}
+
+/// If the catalog has changed since statement `at` was analyzed, analyze it again. It may go on if its
+/// result has the same types; the statement then has the new plan.
+fn revalidate(mut sess: Session, mut st: EngineState, at: u64) -> PlanWait {
+    let plan = sess.stmts[at].plan
+    let sql = ""
+    let hints: Vec<u32> = []
+    if sess.plans[plan] is .Some(meta) {
+        if meta.catalog_epoch == st.catalog_epoch { return PlanWait.Ready }
+        sql = meta.sql.clone()
+        hints = clone_u32_vec(meta.param_oids)
+    }
+    let snap = current_session_snapshot(sess, st)
+    let wait = planning_wait(mut sess, mut st, snap, sql, hints)
+    if wait != PlanWait.Ready { return wait }
+    if move (try analyze_statement(st, snap, sql, hints)) is .Ok(fresh) {
+        let same = if sess.plans[plan] is .Some(meta) { same_result_shape(fresh.result_cols, meta.result_cols) } else { false }
+        if same {
+            sess.stmts[at].plan = add_plan(mut sess, move fresh)
+            release_plan(mut sess, plan)
+            return PlanWait.Ready
+        }
+    }
+    extended_error(mut sess, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
+    PlanWait.Failed
+}
+
+/// The rest of a Bind message from `off` on: parameter formats, parameters and result formats.
+fn read_bind(body: [u8], off: u64, move name: str, plan: u64, param_oids: Vec<u32>) -> BoundPortal fails { PgError } {
+    let at = off
+    let pfmts = read_formats(body, mut at)?
+    if !has_bytes(body, at, 2u64) { fail bad_bind() }
+    let count = read_u16_be(body, at).to_u64()
+    at = at + 2u64
+    let params: Vec<Val> = Vec.with_capacity(count)
+    for i in 0u64..count {
+        if !has_bytes(body, at, 4u64) { fail bad_bind() }
+        let len = read_i32_be(body, at)
+        at = at + 4u64
+        if len < 0i32 { params.push(Val.Null); continue }
+        if !has_bytes(body, at, len.to_u64()) { fail bad_bind() }
+        let oid = if i < param_oids.len() { param_oids[i] } else { OID_TEXT }
+        params.push(decode_pg_param(oid, col_format(pfmts, i), body[at..at + len.to_u64()])?)
+        at = at + len.to_u64()
+    }
+    // Clients have been known to leave the result formats out.
+    let fmts = read_formats(body, mut at) catch { PgError { .. } => [] }
+    BoundPortal { name: move name, plan, params: move params, result_formats: move fmts }
+}
+
+fn read_formats(body: [u8], mut at: u64) -> Vec<u16> fails { PgError } {
+    if !has_bytes(body, at, 2u64) { fail bad_bind() }
+    let count = read_u16_be(body, at).to_u64()
+    at = at + 2u64
+    if !has_bytes(body, at, count * 2u64) { fail bad_bind() }
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0u64..count { out.push(read_u16_be(body, at + i * 2u64)) }
+    at = at + count * 2u64
+    move out
+}
+
+/// Run portal `at`, whose plan and parameters are `meta` and `params`. Returns true to wait.
+fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs } {
+    if execute_point(mut sess, mut st, at, meta, params) { return false }
+    match run_prepared(mut sess, mut st, mut meta, params) {
+        .Ok(out) => {
+            if out.would_block { return true }
+            // Encode with the described types so rows can never disagree with them.
+            if out.has_rows { write_data_rows(mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
+            if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) } else { write_empty_query(mut sess.tx_buf) }
+        },
+        .Err(PgError { state, message }) => extended_error(mut sess, state, message),
+    }
+    false
+}
+
+/// Answer portal `at` by one search of the primary key, or return false and change nothing that the
+/// usual way would not. Like any statement it reads with a snapshot of its own in READ COMMITTED,
+/// and with that of its transaction otherwise. It writes nothing, so it needs no XID.
+fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: PreparedMeta, params: Vec<Val>) -> bool {
+    let .Some(plan) = meta.point else { return false }
+    if meta.catalog_epoch != st.catalog_epoch || plan.param >= params.len() || !has_database(st, sess.database) { return false }
+    let row_id: Option<i64> = match params[plan.param] {
+        Val.Int(n) => .Some(n),
+        Val.Null => .None,
+        _ => return false,
+    }
+    let xid: u64 = 0u64
+    if sess.active_txn is .Some(tx) {
+        if tx.aborted { return false }
+        xid = tx.xid
+    }
+    let .Some(ti) = point_table(st, plan, xid) else { return false }
+    end_wait(mut st, xid, sess.id)
+    let snap = current_session_snapshot(sess, st)
+    if !relation_visible(st, snap, st.tables[ti]) { return false }
+    let hit: Option<(u64, u64)> = if row_id is .Some(id) { point_row(st, snap, ti, id) } else { .None }
+
+    if hit is .Some(found) {
+        let row: view RowRecord = st.tables[ti].rows[found.0]
+        write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, if found.1 == 0u64 { row.cols } else { row.undo[found.1 - 1u64].cols }, sess.portals[at].result_formats)
+        write_command_complete(mut sess.tx_buf, "SELECT 1")
+    } else {
+        write_command_complete(mut sess.tx_buf, "SELECT 0")
+    }
+    match std.mem.take(mut sess.active_txn) {
+        .Some(tx) => {
+            tx.snapshot = move snap
+            tx.queried = true
+            sess.active_txn = .Some(move tx)
+        },
+        .None => {},
+    }
+    true
+}
+
+fn write_point_row(mut out: std.bytes.Bytes, picked: Vec<u64>, cols: Vec<ColDesc>, row: Vec<Val>, fmts: Vec<u16>) {
+    out.push_byte(68u8) // 'D'
+    let at = out.len()
+    out.push_u32_be(0u32)
+    out.push_u16_be(picked.len().to_u16())
+    for c in 0u64..picked.len() { encode_pg_cell(row[picked[c]], cols[c].type_oid, col_format(fmts, c), mut out) }
+    out.put_u32_be(at, (out.len() - at).to_u32())
 }
 
 /// Run a simple query. After a wait the same message is handled again: the statements before the one
@@ -487,7 +526,7 @@ fn batch_word(sql: str, n: u64) -> str {
 enum PlanWait {
     Ready
     Wait
-    Deadlock    // already reported
+    Failed      // already reported
 }
 
 /// Before Parse or Bind plans `sql`: must it wait for an open ALTER of a table it uses?
@@ -499,7 +538,7 @@ fn planning_wait(mut sess: Session, mut st: EngineState, snap: Snapshot, sql: st
     if begin_wait(mut st, xid, sess.id, holder) { return PlanWait.Wait }
     let PgError { state, message } = deadlock_error()
     extended_error(mut sess, state, message)
-    PlanWait.Deadlock
+    PlanWait.Failed
 }
 
 fn mark_aborted_if_in_tx(mut sess: Session) {
@@ -531,15 +570,16 @@ fn current_session_snapshot(sess: Session, st: EngineState) -> Snapshot {
 }
 
 fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs } {
-    let db = sess.database.clone()
-    let res: Result<ExecOutput, PgError> = try {
-        Result.Ok(execute_sql_for_session(mut st, mut sess.active_txn, sql, params, db, sess.id)?)
-    } catch {
-        PgError { state, message } => {
-            mark_aborted_if_in_tx(mut sess)
-            Result.Err(PgError { state, message: move message })
-        },
-    }
+    let res = try execute_sql_for_session(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
+    if res is .Err(_) { mark_aborted_if_in_tx(mut sess) }
+    move res
+}
+
+/// Run a prepared statement from its tokens.
+fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs } {
+    if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
+    let res = try execute_tokens(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
+    if res is .Err(_) { mark_aborted_if_in_tx(mut sess) }
     move res
 }
 
@@ -559,8 +599,10 @@ fn has_bytes(body: [u8], off: u64, n: u64) -> bool {
     off <= body.len() && n <= body.len() - off
 }
 
-fn bad_bind(mut sess: Session) -> bool {
-    extended_error(mut sess, SqlState.SyntaxError, "invalid Bind message format")
+fn bad_bind() -> PgError { pg_err(SqlState.SyntaxError, "invalid Bind message format") }
+
+fn no_such(mut sess: Session, what: str, name: str) -> bool {
+    extended_error(mut sess, SqlState.InvalidSqlStatementName, "${what} '${name}' does not exist")
     false
 }
 
@@ -585,90 +627,38 @@ fn read_startup_params(body: [u8], mut database: str, mut user: str) {
 }
 
 // --- Statement / Portal Tables ---
-fn upsert_stmt(mut list: Vec<PreparedStmt>, move name: str, move meta: PreparedMeta) {
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i].name == name {
-            list[i].meta = move meta
-            return
-        }
-        i = i + 1u64
+fn upsert_stmt(mut sess: Session, move name: str, move meta: PreparedMeta) {
+    let plan = add_plan(mut sess, move meta)
+    if find_stmt(sess.stmts, name) is .Some(i) {
+        let old = std.mem.replace(mut sess.stmts[i].plan, plan)
+        release_plan(mut sess, old)
+    } else {
+        sess.stmts.push(PreparedStmt { name: move name, plan })
     }
-    list.push(PreparedStmt { name: move name, meta: move meta })
 }
 
-fn find_stmt(list: Vec<PreparedStmt>, name: str) -> Option<PreparedMeta> {
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i].name == name { return .Some(prepared_meta_clone(list[i].meta)) }
-        i = i + 1u64
-    }
+fn find_stmt(list: Vec<PreparedStmt>, name: str) -> Option<u64> {
+    for i in 0u64..list.len() { if list[i].name == name { return .Some(i) } }
     .None
 }
 
-fn remove_stmt(mut list: Vec<PreparedStmt>, name: str) {
-    let kept: Vec<PreparedStmt> = Vec.with_capacity(list.len())
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i].name != name {
-            kept.push(PreparedStmt { name: list[i].name.clone(), meta: prepared_meta_clone(list[i].meta) })
-        }
-        i = i + 1u64
-    }
-    list = move kept
-}
-
-fn upsert_portal(mut list: Vec<BoundPortal>, move p: BoundPortal) {
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i].name == p.name {
-            list[i] = move p
-            return
-        }
-        i = i + 1u64
-    }
-    list.push(move p)
-}
-
-fn find_portal(list: Vec<BoundPortal>, name: str) -> Option<BoundPortal> {
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i].name == name {
-            let fmts: Vec<u16> = Vec.with_capacity(list[i].result_formats.len())
-            let fi: u64 = 0u64
-            while fi < list[i].result_formats.len() { fmts.push(list[i].result_formats[fi]); fi = fi + 1u64 }
-            return .Some(BoundPortal {
-                name: list[i].name.clone(),
-                stmt_name: list[i].stmt_name.clone(),
-                meta: prepared_meta_clone(list[i].meta),
-                params: clone_val_vec(list[i].params),
-                result_formats: move fmts,
-            })
-        }
-        i = i + 1u64
-    }
+fn find_portal(list: Vec<BoundPortal>, name: str) -> Option<u64> {
+    for i in 0u64..list.len() { if list[i].name == name { return .Some(i) } }
     .None
 }
 
-fn remove_portal(mut list: Vec<BoundPortal>, name: str) {
-    let kept: Vec<BoundPortal> = Vec.with_capacity(list.len())
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i].name != name {
-            let fmts: Vec<u16> = Vec.with_capacity(list[i].result_formats.len())
-            let fi: u64 = 0u64
-            while fi < list[i].result_formats.len() { fmts.push(list[i].result_formats[fi]); fi = fi + 1u64 }
-            kept.push(BoundPortal {
-                name: list[i].name.clone(),
-                stmt_name: list[i].stmt_name.clone(),
-                meta: prepared_meta_clone(list[i].meta),
-                params: clone_val_vec(list[i].params),
-                result_formats: move fmts,
-            })
-        }
-        i = i + 1u64
-    }
-    list = move kept
+fn add_plan(mut sess: Session, move meta: PreparedMeta) -> u64 {
+    let at: u64 = 0u64
+    while at < sess.plans.len() && sess.plans[at] is .Some(_) { at = at + 1u64 }
+    if at == sess.plans.len() { sess.plans.push(.Some(move meta)) } else { sess.plans[at] = .Some(move meta) }
+    at
+}
+
+/// Drop plan `at` once neither a statement nor a portal has it.
+fn release_plan(mut sess: Session, at: u64) {
+    for s in sess.stmts { if s.plan == at { return } }
+    for p in sess.portals { if p.plan == at { return } }
+    sess.plans[at] = .None
 }
 
 // --- Backend Wire Encoders ---
