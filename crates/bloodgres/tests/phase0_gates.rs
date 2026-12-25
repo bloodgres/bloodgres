@@ -50,8 +50,8 @@ impl<'a> FromSql<'a> for PgVector {
     ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         let dim = u16::from_be_bytes([raw[0], raw[1]]) as usize;
         let mut out = Vec::with_capacity(dim);
-        for chunk in raw[4..].chunks_exact(4) {
-            out.push(f32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        for chunk in raw[4..].as_chunks::<4>().0 {
+            out.push(f32::from_be_bytes(*chunk));
         }
         Ok(PgVector(out))
     }
@@ -388,10 +388,10 @@ async fn gate_0_5_10x_efficiency_benchmarks_vs_pg16() {
 fn read_self_rss_kb() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(tok) = rest.split_whitespace().next() {
-                return tok.parse().unwrap_or(0);
-            }
+        if let Some(rest) = line.strip_prefix("VmRSS:")
+            && let Some(tok) = rest.split_whitespace().next()
+        {
+            return tok.parse().unwrap_or(0);
         }
     }
     0
