@@ -1,0 +1,836 @@
+namespace bloodgres
+
+// End-to-end tests of the Phase 1 features as SQL sees them: exact NUMERIC, JSONB, full-text
+// search, enum types, unnest, and the btree and HNSW access paths under MVCC and rollback.
+// Helpers (t_run, t_state, t_returns, w_*) are in catalog.blood.
+
+const P1_DB: str = "postgres"
+
+/// Run statements that must succeed without waiting.
+fn p1_ok(mut st: EngineState, mut tx: Option<TxnState>, sqls: Vec<str>) fails { PgError } {
+    for sql in sqls {
+        let out = t_run(mut st, mut tx, P1_DB, sql) catch {
+            PgError { state, message } => { dbg("${sql}: ${message}"); fail pg_err(state, message.clone()) },
+        }
+        assert !out.would_block
+    }
+}
+
+/// Assert that `sql` returns `want` (rows joined by `;`, cells by `|`), reporting what it did return.
+fn p1_eq(mut st: EngineState, mut tx: Option<TxnState>, sql: str, want: str) fails { PgError } {
+    let got = t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows)
+    if got != want { dbg("${sql} -> ${got}, want ${want}") }
+    assert got == want
+}
+
+/// Rows a query examines, which tells an index lookup from a scan.
+fn p1_steps(st: EngineState, sql: str) -> u64 fails { PgError } {
+    let snap = engine_take_snapshot_in(st, 0u64, P1_DB)
+    let p = Parser { toks: lex_sql(sql)?, pos: 0u64 }
+    let pl = planner_new(st, snap, Vec.new(), false)
+    let plan = parse_query(mut p, mut pl, st)?
+    let cx = exec_cx_new()
+    let _ = run_query(plan, st, pl.env, mut cx, 0u64)?
+    cx.steps
+}
+
+test "NUMERIC(p, s) is applied on every write and arithmetic is exact" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table n (id bigserial primary key, a numeric(10, 4) default 1.5, b numeric)",
+        "insert into n (a, b) values ('0.01', 0.02), (0.00005, 1e3), (7, null)",
+        "insert into n (b) values (2)",
+    ])?
+    p1_eq(mut st, mut tx, "select a, b from n order by id", "0.0100|0.02;0.0001|1000;7.0000|NULL;1.5000|2")?
+    p1_ok(mut st, mut tx, ["update n set a = a + 0.00004 where id = 1", "insert into n (id, a) values (3, 9) on conflict (id) do update set a = excluded.a / 7"])?
+    p1_eq(mut st, mut tx, "select a from n where id in (1, 3) order by id", "0.0100;1.2857")?
+    assert t_state(mut st, mut tx, P1_DB, "update n set a = 1000000") == "22003"
+    assert t_state(mut st, mut tx, P1_DB, "insert into n (a) values ('abc')") == "22P02"
+
+    p1_eq(mut st, mut tx, "select 0.1 + 0.2 = 0.3, 0.1 + 0.2, 1 / 3.0, 10.0 / 4, -7.5 % 2, 1.10 * 3, -(1.50), 12345678901234567890 + 1", "t|0.3|0.33333333333333333333|2.5000000000000000|-1.5|3.30|-1.50|12345678901234567891")?
+    p1_eq(mut st, mut tx, "select 1.005::numeric(10, 2), cast('2.5' as numeric(3)), round(2.345, 2), round(-2.5), floor(-1.1), ceil(1.1), abs(-1.20)", "1.01|3|2.35|-3|-2|2|1.20")?
+    p1_eq(mut st, mut tx, "select 1.5::float8 + 0.25, 2 * 0.5::float8", "1.75|1.0")?
+    p1_ok(mut st, mut tx, ["create table m (v numeric(12, 2))", "insert into m values (0.10), (0.20), (0.40), (null)"])?
+    let agg = t_run(mut st, mut tx, P1_DB, "select sum(v), min(v), max(v), avg(v), cast(avg(v) as double precision), sum(v) = 0.7 from m")?
+    let row = t_dump(agg.rows)
+    assert row.starts_with("0.70|0.10|0.40|0.23333333333333333333|0.2333333333333333")
+    assert agg.cols[0u64].type_oid == OID_NUMERIC && agg.cols[3u64].type_oid == OID_NUMERIC && agg.cols[4u64].type_oid == OID_FLOAT8
+    assert t_state(mut st, mut tx, P1_DB, "select 1.0 / 0") == "22012" && t_state(mut st, mut tx, P1_DB, "select 1.0 % 0") == "22012"
+
+    // ALTER rounds in place; rolling it back must bring the lost digits back.
+    p1_ok(mut st, mut tx, ["create table r (v numeric(10, 4))", "insert into r values (1.2345)", "BEGIN", "alter table r alter column v type numeric(10, 2)"])?
+    p1_eq(mut st, mut tx, "select v from r", "1.23")?
+    p1_ok(mut st, mut tx, ["ROLLBACK"])?
+    p1_eq(mut st, mut tx, "select v from r", "1.2345")?
+}
+
+test "JSONB operators, functions and their errors" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table j (id bigserial primary key, m jsonb, raw json)",
+        "insert into j (m, raw) values ('{\"a\": {\"b\": [1, \"x\", null]}, \"n\": null, \"p\": 9, \"t\": true}', '{\"k\": \"v\"}'), ('[1, 2, {\"a\": 1}]', null), (null, null)",
+    ])?
+    p1_eq(mut st, mut tx, "select m->'a'->'b'->1, m->'a'->'b'->>1, m->'a'->'b'->>-1, m->'n', m->>'n', m->'zz', raw->>'k' from j where id = 1", "\"x\"|x|NULL|null|NULL|NULL|v")?
+    // A text key never indexes an array.
+    p1_eq(mut st, mut tx, "select m->0, m->'0', m->2->>'a' from j where id = 2", "1|NULL|1")?
+    p1_eq(mut st, mut tx, "select id from j where nullif(m->'p', 'null'::jsonb) > '6' and m->'p' < '10'", "1")?
+    p1_eq(mut st, mut tx, "select id from j where coalesce(m @> '{\"p\": 9.0}', false)", "1")?
+    p1_eq(mut st, mut tx, "select m @> '[2, 1]', '[1]'::jsonb <@ m, m ? 'x', '[\"q\"]'::jsonb ? 'q' from j where id = 2", "t|t|f|t")?
+    p1_eq(mut st, mut tx, "select jsonb_typeof(m), jsonb_exists(m, 'n'), (m->'p')::int + 1, (m->'t')::boolean from j where id = 1", "object|t|10|t")?
+    p1_eq(mut st, mut tx, "select jsonb_array_length(m) from j where id > 1 order by id", "3;NULL")?
+    p1_eq(mut st, mut tx, "select jsonb_set(jsonb_set('{}'::jsonb, '{\"theme\"}', '\"dark\"'), '{a,b}', '1'), jsonb_set('{\"a\":[1,2]}', '{a,-1}', '9'), jsonb_set('[1]', '{5}', '2'), jsonb_set('{\"a\":1}', '{b}', '2', false)", "{\"theme\": \"dark\"}|{\"a\": [1, 9]}|[1, 2]|{\"a\": 1}")?
+    p1_eq(mut st, mut tx, "select to_jsonb('a\"b'::text), to_jsonb(1.50), to_jsonb(true), to_jsonb('{1,2}'::int[]), to_jsonb('{\"a\": 1}'::json)", "\"a\\\"b\"|1.50|true|[1, 2]|{\"a\": 1}")?
+    p1_ok(mut st, mut tx, ["update j set m = jsonb_set(coalesce(m, '{}'::jsonb), '{t}', to_jsonb(id + 1)) where id = 3"])?
+    p1_eq(mut st, mut tx, "select m from j where id = 3", "{\"t\": 4}")?
+    let errors: Vec<(str, str)> = [
+        ("select jsonb_array_length('{}'::jsonb)", "22023"), ("select jsonb_array_length('1'::jsonb)", "22023"), ("select jsonb_set('1', '{a}', '2')", "22023"),
+        ("select jsonb_set('[1]', '{x}', '2')", "22P02"), ("select '{bad'::jsonb -> 'a'", "22P02"), ("select id from j where m @> 'nope'", "22P02"),
+        ("select id -> 'a' from j", "42883"), ("select m @> id from j", "42883"), ("select m || m from j", "0A000"), ("select ('\"x\"'::jsonb)::int", "22023"),
+    ]
+    for e in errors { assert t_state(mut st, mut tx, P1_DB, e.0) == e.1 }
+
+    // Untyped parameters take the operator's type.
+    let snap = engine_take_snapshot_in(st, 0u64, P1_DB)
+    let meta = analyze_statement(st, snap, "select m->$1 from j where nullif(m->'p', 'null'::jsonb) > $2 and m @> $3 and m ? $4 and jsonb_set(m, '{a}', $5) is not null", Vec.new())?
+    let want: Vec<u32> = [OID_TEXT, OID_JSONB, OID_JSONB, OID_TEXT, OID_JSONB]
+    for i in 0u64..5u64 { assert meta.param_oids[i] == want[i] }
+    assert meta.result_cols[0u64].type_oid == OID_JSONB
+}
+
+test "full-text search, expression indexes and parenthesized set operations" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table d (id bigserial primary key, title text, body text)",
+        "create index d_ft on d using gin ((to_tsvector('english', coalesce(\"title\", '')) || to_tsvector('english', coalesce(\"body\", ''))))",
+        "insert into d (title, body) values ('Query planner', 'fast vector index'), ('Cooking', 'the planner of queries'), ('100%', null)",
+    ])?
+    p1_eq(mut st, mut tx, "select id from d where to_tsvector('english', title) || to_tsvector('english', coalesce(body, '')) @@ plainto_tsquery('english', 'queries planner') order by id", "1;2")?
+    p1_eq(mut st, mut tx, "select id from d where to_tsvector(body) @@ phraseto_tsquery('vector index')", "1")?
+    p1_eq(mut st, mut tx, "select id from d where websearch_to_tsquery('english', '\"query planner\" -cooking') @@ to_tsvector('english', title)", "1")?
+    // Positions of the right operand follow the left one's, and text || text stays text.
+    p1_eq(mut st, mut tx, "select to_tsvector('simple', 'a b') || to_tsvector('simple', 'a'), 'a' || 'b'", "'a':1,3 'b':2|ab")?
+    let rank = t_run(mut st, mut tx, P1_DB, "select ts_rank(to_tsvector('english', body), plainto_tsquery('english', 'planner')) from d where id = 2")?
+    assert rank.cols[0u64].type_oid == OID_FLOAT4 && val_as_f64(rank.rows[0u64][0u64]) > 0.0f64
+    assert t_state(mut st, mut tx, P1_DB, "select to_tsvector('klingon', 'x')") == "0A000"
+    assert t_state(mut st, mut tx, P1_DB, "select id from d where title @@ plainto_tsquery('x')") == "42883"
+
+    p1_eq(mut st, mut tx, "select id from d where id in ((select id from d where title ilike 'q%') union (select id from d where body ilike '%planner%')) order by id", "1;2")?
+    p1_eq(mut st, mut tx, "select id from d where id not in ((select 1) union all (select 2 order by 1 limit 1))", "3")?
+    p1_eq(mut st, mut tx, "select ((select 1) + (select 2)), ((select 5)), 3 in ((select 1), 3), (((select 1) union (select 1)))", "3|5|t|1")?
+    p1_eq(mut st, mut tx, "select id from d where title like '100\\%' and title not like '100\\_' and 'a_b' like 'a\\_b' and 'axb' not like 'a\\_b'", "3")?
+
+    // Expression keys are 0 in pg_index, and the index goes with a column it reads.
+    p1_eq(mut st, mut tx, "select indkey, indnatts from pg_index i join pg_class c on c.oid = i.indexrelid where c.relname = 'd_ft'", "{0}|1")?
+    assert t_state(mut st, mut tx, P1_DB, "create index bad on d (lower(missing))") == "42703"
+    p1_ok(mut st, mut tx, ["alter table d drop column body"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_class where relname = 'd_ft'", "0")?
+}
+
+test "enum types: labels, ordering, catalogs, dependencies and rollback" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create type mood as enum ('sad', 'ok', 'happy')",
+        "create table e (id bigserial primary key, m mood not null default 'ok', unique (m))",
+        "insert into e (m) values ('happy'), ('sad'), (default)",
+    ])?
+    // Labels sort by declaration, not alphabetically.
+    p1_eq(mut st, mut tx, "select m from e order by m", "sad;ok;happy")?
+    p1_eq(mut st, mut tx, "select m from e where m > 'sad' and m in ('ok', 'happy') and 'happy' >= m order by m desc", "happy;ok")?
+    p1_eq(mut st, mut tx, "select min(m), max(m), 'ok'::mood < 'happy' from e", "sad|happy|t")?
+    p1_eq(mut st, mut tx, "select id from e where m = 'sad'", "2")?
+    assert t_state(mut st, mut tx, P1_DB, "insert into e (m) values ('meh')") == "22P02"
+    assert t_state(mut st, mut tx, P1_DB, "select id from e where m = 'meh'") == "22P02"
+    assert t_state(mut st, mut tx, P1_DB, "insert into e (m) values ('sad')") == "23505"
+    assert t_state(mut st, mut tx, P1_DB, "create type mood as enum ()") == "42710"
+    assert t_state(mut st, mut tx, P1_DB, "create table x (a nosuch)") == "42704"
+    p1_eq(mut st, mut tx, "select t.typname, t.typtype, e.enumlabel from pg_type t join pg_enum e on e.enumtypid = t.oid order by e.enumsortorder", "mood|e|sad;mood|e|ok;mood|e|happy")?
+    p1_eq(mut st, mut tx, "select format_type(atttypid, atttypmod) from pg_attribute where attname = 'm'", "mood")?
+    p1_eq(mut st, mut tx, "select data_type, udt_name from information_schema.columns where column_name = 'm'", "USER-DEFINED|mood")?
+
+    // Another database neither sees the type nor loses it to a rollback.
+    let far: Option<TxnState> = .None
+    let _ = t_run(mut st, mut far, P1_DB, "create database other")?
+    assert t_state(mut st, mut far, "other", "create table x (a mood)") == "42704"
+    let _ = t_run(mut st, mut far, "other", "create type mood as enum ('x')")?
+
+    p1_ok(mut st, mut tx, ["BEGIN", "create type gone as enum ('g')", "savepoint s", "alter type mood add value 'elated'", "drop type gone"])?
+    let peer: Option<TxnState> = .None
+    p1_ok(mut st, mut peer, ["create type peer_type as enum ('p')"])?
+    p1_ok(mut st, mut tx, ["rollback to savepoint s"])?
+    p1_eq(mut st, mut tx, "select 'g'::gone", "g")?
+    assert t_state(mut st, mut tx, P1_DB, "select 'elated'::mood") == "22P02"
+    p1_ok(mut st, mut tx, ["ROLLBACK"])?
+    assert t_state(mut st, mut tx, P1_DB, "select 'g'::gone") == "42704"
+    p1_eq(mut st, mut tx, "select 'p'::peer_type", "p")?
+    assert t_returns(mut st, mut far, "other", "select 'x'::mood", "x")?
+
+    assert t_state(mut st, mut tx, P1_DB, "drop type mood") == "2BP01"
+    p1_ok(mut st, mut tx, ["BEGIN", "drop type mood cascade"])?
+    p1_eq(mut st, mut tx, "select * from e order by id", "1;2;3")?
+    p1_ok(mut st, mut tx, ["ROLLBACK"])?
+    p1_eq(mut st, mut tx, "select m from e order by id", "happy;sad;ok")?
+    let listed = t_dump(t_run(mut st, mut tx, P1_DB, LARAVEL_POSTGRES_OBJECTS)?.rows)
+    assert listed == "DROP TABLE IF EXISTS \"public\".\"e\" CASCADE;DROP TYPE IF EXISTS \"public\".\"mood\" CASCADE;DROP TYPE IF EXISTS \"public\".\"peer_type\" CASCADE"
+    p1_ok(mut st, mut tx, ["drop table e", "drop type if exists public.mood cascade", "drop type if exists mood"])?
+    assert t_state(mut st, mut tx, P1_DB, "drop type mood") == "42704"
+}
+
+test "unnest WITH ORDINALITY, lateral use and Laravel's index introspection" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_eq(mut st, mut tx, "select k.v, k.n from unnest('{b,NULL,a}'::text[]) with ordinality as k(v, n) order by n", "b|1;NULL|2;a|3")?
+    p1_eq(mut st, mut tx, "select x from unnest(array[3, 1]) x order by x", "1;3")?
+    p1_ok(mut st, mut tx, [
+        "create table a (id bigserial primary key, tags int[] not null, name text)",
+        "insert into a (tags, name) values ('{10,20}', 'p'), ('{}', 'q'), ('{30}', 'r')",
+        "create unique index a_two on a (name, id)",
+    ])?
+    p1_eq(mut st, mut tx, "select a.name, t.v from a cross join unnest(a.tags) t(v) order by v", "p|10;p|20;r|30")?
+    p1_eq(mut st, mut tx, "select a.name, t.v from a left join lateral unnest(a.tags) t(v) on t.v > 10 order by a.id", "p|20;q|NULL;r|30")?
+    p1_eq(mut st, mut tx, "select name from a where 30 = any(tags)", "r")?
+    let query = "select ic.relname as name, (select string_agg(a.attname, ',' order by k.position) from unnest(i.indkey::int2[]) with ordinality as k(attnum, position) join pg_attribute a on a.attrelid = i.indrelid and a.attnum = k.attnum) as columns, i.indisunique::int as is_unique, i.indisprimary::int as is_primary from pg_index i join pg_class ic on ic.oid = i.indexrelid where i.indrelid = to_regclass('a') order by ic.relname"
+    p1_eq(mut st, mut tx, query, "a_pkey|id|1|1;a_two|name,id|1|0")?
+    assert t_state(mut st, mut tx, P1_DB, "select * from unnest('x'::text)") == "42883"
+    assert t_state(mut st, mut tx, P1_DB, "select * from generate_series(1, 2)") == "0A000"
+}
+
+/// Table t(id, k, s, u unique, e vector(2)) with btree indexes on k and (s, k), and 400 rows.
+fn p1_indexed(mut st: EngineState, mut tx: Option<TxnState>) fails { PgError } {
+    p1_ok(mut st, mut tx, [
+        "create extension if not exists vector",
+        "create table t (id bigserial primary key, k integer, s text, u text unique, e vector(2))",
+        "create index t_k on t (k)",
+        "create index t_sk on t (s, k desc nulls last)",
+    ])?
+    let sql = "insert into t (k, s, u, e) values "
+    for i in 0u64..400u64 {
+        if i > 0u64 { sql.push(", ") }
+        sql.push("(${i % 40u64}, 's${i % 10u64}', 'u${i}', '[${i + 1u64},${(i * 7u64) % 400u64}]')")
+    }
+    p1_ok(mut st, mut tx, [sql, "create index t_e on t using hnsw (e vector_l2_ops)"])?
+}
+
+test "equality filters use an index only when every match must satisfy them" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_indexed(mut st, mut tx)?
+    // Ten matches, each examined and projected once.
+    assert p1_steps(st, "select id from t where k = 7")? == 20u64
+    assert p1_steps(st, "select id from t where 7 = k and id > 0")? == 20u64
+    assert p1_steps(st, "select id from t where u = 'u5'")? == 2u64
+    assert p1_steps(st, "select id from t where id = 5 and k = 4")? == 2u64
+    assert p1_steps(st, "select id from t where s = 's3' and (k = 13 and u <> '')")? <= 20u64
+    assert p1_steps(st, "select id from t where k = null")? == 0u64
+    // These need the scan.
+    let scans: Vec<str> = ["k = 7 or s = 's1'", "not (k = 7)", "k = id", "k + 0 = 7", "coalesce(k = 7, true)", "case when k = 7 then true else false end", "(k = 7) is not true", "k > 7", "k = 7.0"]
+    for w in scans { assert p1_steps(st, "select id from t where ${w}")? >= 400u64 }
+    p1_eq(mut st, mut tx, "select count(*) from t where k = 7 or s = 's1'", "50")?
+    p1_eq(mut st, mut tx, "select count(*) from t where s = 's3' and k = 13", "10")?
+    // A key of another type gives the scan's answer.
+    p1_eq(mut st, mut tx, "select count(*) from t where k = 7.0", "10")?
+    p1_eq(mut st, mut tx, "select count(*) from t a where exists (select 1 from t b where b.u = a.u and b.k = 3)", "10")?
+    p1_ok(mut st, mut tx, ["update t set k = 1000 where u = 'u7'", "delete from t where k = 8"])?
+    p1_eq(mut st, mut tx, "select count(*) from t where k = 7", "9")?
+    p1_eq(mut st, mut tx, "select id from t where k = 1000", "8")?
+    p1_eq(mut st, mut tx, "select count(*) from t where k = 8", "0")?
+}
+
+test "nearest-neighbour queries use HNSW, stay exact in order and are never short" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_indexed(mut st, mut tx)?
+    let near = "select id from t order by e <-> '[200,200]' limit 5"
+    assert p1_steps(st, near)? <= 64u64
+    // A second sort key rules the index out, which makes the same query a scan.
+    let exact = t_dump(t_run(mut st, mut tx, P1_DB, "select id from t order by e <-> '[200,200]', id limit 5")?.rows)
+    p1_eq(mut st, mut tx, near, exact)?
+    let page = t_dump(t_run(mut st, mut tx, P1_DB, "select id from t order by e <-> '[200,200]', id limit 2 offset 3")?.rows)
+    p1_eq(mut st, mut tx, "select id from t order by '[200,200]' <-> e asc nulls last limit 2 offset 3", page)?
+    // Not answered by this index: the other metric, descending order, no limit.
+    assert p1_steps(st, "select id from t order by e <=> '[200,200]' limit 5")? >= 400u64
+    assert p1_steps(st, "select id from t order by e <-> '[200,200]' desc limit 5")? >= 400u64
+    assert p1_steps(st, "select id from t order by e <-> '[200,200]'")? >= 400u64
+    // A filter only far rows pass, more rows than match, and NULLs all fall back to the scan.
+    p1_eq(mut st, mut tx, "select id from t where id = 1 order by e <-> '[400,400]' limit 5", "1")?
+    p1_eq(mut st, mut tx, "select count(*) from (select id from t where k = 3 order by e <-> '[400,400]' limit 50) x", "10")?
+    p1_ok(mut st, mut tx, ["insert into t (k, e) values (1, null)"])?
+    p1_eq(mut st, mut tx, "select count(*) from (select id from t order by e <-> '[1,1]' limit 401) x", "401")?
+    // Deleted and moved rows never surface at their old place.
+    p1_ok(mut st, mut tx, ["delete from t where id in (select id from t order by e <-> '[200,200]', id limit 80)", "update t set e = '[200,200]' where id = 400"])?
+    assert t_dump(t_run(mut st, mut tx, P1_DB, near)?.rows).starts_with("400;")
+    let after = t_dump(t_run(mut st, mut tx, P1_DB, "select id from t order by e <-> '[200,200]', id limit 5")?.rows)
+    p1_eq(mut st, mut tx, near, after)?
+    assert t_state(mut st, mut tx, P1_DB, "insert into t (e) values ('[1,2,3]')") == "22P02"
+    assert t_state(mut st, mut tx, P1_DB, "select id from t order by e <-> '[1,2,3]' limit 1") == "22P02"
+    assert t_state(mut st, mut tx, P1_DB, "create index bad on t using hnsw (e vector_ip_ops)") == "0A000"
+    assert t_state(mut st, mut tx, P1_DB, "create index bad on t using hnsw (k vector_l2_ops)") == "0A000"
+}
+
+test "rollback keeps rows other sessions committed reachable and unique" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_indexed(mut st, mut tx)?
+    let modes: Vec<Vec<str>> = [
+        ["savepoint s", "insert into t (k, u) values (77, 'mine')"],
+        ["create table side (id bigint)", "savepoint s", "drop index t_k", "drop index t_e"],
+        ["savepoint s", "alter table t alter column k type bigint"],
+        ["savepoint s", "create index extra on t (u)", "alter table t rename column s to s2"],
+    ]
+    let round: u64 = 0u64
+    for whole in [false, true] {
+        for steps in modes {
+            round += 1u64
+            let a: Option<TxnState> = .None
+            p1_ok(mut st, mut a, ["BEGIN"])?
+            p1_ok(mut st, mut a, steps)?
+            let b: Option<TxnState> = .None
+            let peer = "insert into t (k, s, u, e) values (${1000u64 + round}, 'peer', 'peer${round}', '[-${round * 50u64},-9]')"
+            // An open ALTER TABLE keeps other writers out; everything else lets them commit.
+            let waits = t_run(mut st, mut b, P1_DB, peer)?.would_block
+            let last = steps[steps.len() - 1u64].clone()
+            assert waits == (last.contains("alter table") || last.contains("drop index"))
+            if !whole { p1_ok(mut st, mut a, ["rollback to savepoint s", "COMMIT"])? } else { p1_ok(mut st, mut a, ["ROLLBACK"])? }
+            if waits { p1_ok(mut st, mut b, [peer])? }
+            // Found through each index, and through no more rows than it should be.
+            p1_eq(mut st, mut b, "select u from t where k = ${1000u64 + round}", "peer${round}")?
+            assert p1_steps(st, "select u from t where k = ${1000u64 + round}")? == 2u64
+            p1_eq(mut st, mut b, "select u from t order by e <-> '[-${round * 50u64},-9]' limit 1", "peer${round}")?
+            assert p1_steps(st, "select u from t order by e <-> '[0,0]' limit 1")? <= 64u64
+            assert t_state(mut st, mut b, P1_DB, "insert into t (u) values ('peer${round}')") == "23505"
+            p1_eq(mut st, mut b, "select count(*) from t where k = 77", "0")?
+            p1_ok(mut st, mut b, ["drop table if exists side"])?
+        }
+    }
+    // An index another session creates meanwhile survives, too.
+    let a: Option<TxnState> = .None
+    p1_ok(mut st, mut a, ["BEGIN", "create table side (id bigint)", "savepoint s"])?
+    p1_ok(mut st, mut tx, ["create index by_peer on t (s)"])?
+    p1_ok(mut st, mut a, ["rollback to savepoint s", "ROLLBACK"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_class where relname = 'by_peer'", "1")?
+}
+
+test "values lost to ALTER or TRUNCATE are indexed again after rollback" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table v (id bigserial primary key, a numeric(8, 3))",
+        "create index v_a on v (a)",
+        "insert into v (a) values (1.234), (1.232), (5)",
+        "BEGIN", "savepoint s", "alter table v alter column a type numeric(8, 2)",
+    ])?
+    p1_eq(mut st, mut tx, "select id from v where a = 1.23 order by id", "1;2")?
+    p1_ok(mut st, mut tx, ["rollback to savepoint s"])?
+    p1_eq(mut st, mut tx, "select id from v where a = 1.234", "1")?
+    // Rounding makes two rows equal, which a unique index must notice.
+    p1_ok(mut st, mut tx, ["COMMIT", "create unique index v_u on v (a)"])?
+    assert t_state(mut st, mut tx, P1_DB, "alter table v alter column a type numeric(8, 2)") == "23505"
+    p1_eq(mut st, mut tx, "select id from v where a = 1.232", "2")?
+    p1_ok(mut st, mut tx, ["BEGIN", "truncate table v", "insert into v (a) values (1.234)"])?
+    p1_eq(mut st, mut tx, "select id from v where a = 1.234", "4")?
+    p1_ok(mut st, mut tx, ["ROLLBACK"])?
+    p1_eq(mut st, mut tx, "select id from v where a = 1.234", "1")?
+    // The primary key is looked up in the clustered rows, by itself and under ON CONFLICT.
+    assert t_state(mut st, mut tx, P1_DB, "insert into v (id, a) values (2, 9)") == "23505"
+    p1_ok(mut st, mut tx, ["delete from v where id = 2", "insert into v (id, a) values (2, 9)"])?
+    p1_eq(mut st, mut tx, "select id from v where a = 9 or a = 1.232", "2")?
+    p1_eq(mut st, mut tx, "select id from v where a = 9", "2")?
+    p1_ok(mut st, mut tx, ["insert into v (id, a) values (2, 8) on conflict (id) do update set a = excluded.a"])?
+    p1_eq(mut st, mut tx, "select a from v where id = 2", "8.000")?
+}
+
+test "a row id used twice hides neither row from an index" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_indexed(mut st, mut tx)?
+    let a: Option<TxnState> = .None
+    p1_ok(mut st, mut a, ["BEGIN", "delete from t where id = 6", "insert into t (id, k, u, e) values (6, 2000, 'again', '[-900,-900]')"])?
+    // The deleter sees its new row; everyone else still sees the old one with the same id.
+    p1_eq(mut st, mut a, "select u from t where k = 2000", "again")?
+    p1_eq(mut st, mut a, "select count(*) from t where u = 'u5'", "0")?
+    p1_eq(mut st, mut tx, "select u from t where id = 6", "u5")?
+    p1_eq(mut st, mut tx, "select id from t where u = 'u5'", "6")?
+    p1_eq(mut st, mut tx, "select u from t order by e <-> '[6,35]' limit 1", "u5")?
+    p1_eq(mut st, mut tx, "select count(*) from t where k = 2000", "0")?
+    p1_ok(mut st, mut a, ["COMMIT"])?
+    p1_eq(mut st, mut tx, "select u from t order by e <-> '[-900,-900]' limit 1", "again")?
+}
+
+test "statements that index or rewrite a table wait for its writers" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table w (id bigserial primary key, a int)", "insert into w (a) values (1)"])?
+    let a: Option<TxnState> = .None
+    p1_ok(mut st, mut a, ["BEGIN", "insert into w (a) values (2)"])?
+    let b: Option<TxnState> = .None
+    p1_ok(mut st, mut b, ["BEGIN"])?
+    let blocked: Vec<str> = ["create index w_a on w (a)", "alter table w add constraint w_u unique (a)", "alter table w alter column a type bigint"]
+    for sql in blocked {
+        assert t_run(mut st, mut b, P1_DB, sql)?.would_block
+        // Waiting leaves nothing behind, so the retry starts clean.
+        p1_eq(mut st, mut b, "select count(*) from pg_index", "1")?
+    }
+    p1_ok(mut st, mut a, ["COMMIT"])?
+    p1_ok(mut st, mut b, blocked)?
+    p1_ok(mut st, mut b, ["COMMIT"])?
+    p1_eq(mut st, mut b, "select id from w where a = 2", "2")?
+}
+
+test "random writes, ALTERs, savepoints and rollbacks: indexes agree with scans" {
+    let st = engine_state_new(":memory:")
+    let setup: Option<TxnState> = .None
+    p1_ok(mut st, mut setup, [
+        "create extension if not exists vector",
+        "create table z (id bigserial primary key, k integer, s text, u integer unique, e vector(2))",
+        "create index z_k on z (k)", "create index z_sk on z (s, k)", "create index z_e on z using hnsw (e vector_l2_ops)",
+    ])?
+    let sessions: Vec<Option<TxnState>> = [.None, .None]
+    let x: u64 = 12345u64
+    let checks: u64 = 0u64
+    for turn in 0u64..450u64 {
+        x = (x * 1103515245u64 + 12345u64) % 2147483648u64
+        let who = (x / 65536u64) % 2u64
+        let op = (x / 256u64) % 16u64
+        let k = (x / 4096u64) % 12u64
+        let id = (x / 1024u64) % 150u64 + 1u64
+        let sql = if op < 5u64 { "insert into z (k, s, u, e) values (${k}, 's${k % 3u64}', ${(x / 512u64) % 900u64}, '[${id},${k * 9u64}]') on conflict do nothing" }
+            else if op < 8u64 { "update z set k = ${(k + 1u64) % 12u64}, e = '[${k * 11u64},${id}]' where k = ${k} and id < ${id}" }
+            else if op == 8u64 { "update z set u = u + 1000 where id = ${id}" }
+            else if op == 9u64 { "delete from z where id = ${id}" }
+            else if op == 10u64 { "BEGIN" }
+            else if op == 11u64 { "savepoint s" }
+            else if op == 12u64 { "rollback to savepoint s" }
+            else if op == 13u64 { "ROLLBACK" }
+            else if op == 14u64 { "alter table z alter column k type ${if k < 6u64 { "bigint" } else { "integer" }}" }
+            else { "COMMIT" }
+        // Statements may fail or wait; what matters is that both access paths then agree.
+        let _ = t_state(mut st, mut sessions[who], P1_DB, sql)
+        if sessions[who] is .Some(open) && open.aborted { let _ = t_state(mut st, mut sessions[who], P1_DB, "ROLLBACK") }
+        for reader in 0u64..2u64 {
+            let pairs: Vec<(str, str)> = [
+                ("select id, u from z where k = ${k}", "select id, u from z where k + 0 = ${k}"),
+                ("select id from z where s = 's1' and k = ${k}", "select id from z where s || '' = 's1' and k + 0 = ${k}"),
+                ("select id from z where u = ${id}", "select id from z where u + 0 = ${id}"),
+            ]
+            for q in pairs {
+                let fast = t_dump(t_run(mut st, mut sessions[reader], P1_DB, q.0)?.rows)
+                let slow = t_dump(t_run(mut st, mut sessions[reader], P1_DB, q.1)?.rows)
+                if fast != slow { dbg("turn ${turn}: ${q.0} -> ${fast}, scan ${slow}") }
+                assert fast == slow
+                if fast.len() > 0u64 { checks += 1u64 }
+            }
+        }
+    }
+    assert checks > 500u64
+}
+
+/// Run `steps` as session A ("..." lines) and session B ("b: ..." lines) on a fresh table
+/// t(id, v numeric(10, 4)) holding 1.1111, 2.2222 and 3.3333, then compare `select <what> from t order by id`.
+fn p1_interleave(steps: Vec<str>, what: str, want: str) fails { PgError } {
+    let st = engine_state_new(":memory:")
+    let a: Option<TxnState> = .None
+    let b: Option<TxnState> = .None
+    p1_ok(mut st, mut a, ["create table t (id bigserial primary key, v numeric(10, 4))", "create index t_v on t (v)", "insert into t (v) values (1.1111), (2.2222), (3.3333)"])?
+    for s in steps {
+        if s.starts_with("b: ") { p1_ok(mut st, mut b, [s[3u64..].clone()])? } else { p1_ok(mut st, mut a, [s.clone()])? }
+    }
+    p1_eq(mut st, mut b, "select ${what} from t order by id", want)?
+    // The index agrees with the table about every value.
+    let by_index = t_dump(t_run(mut st, mut b, P1_DB, "select count(*) from t x where exists (select 1 from t y where y.v = x.v)")?.rows)
+    let by_scan = t_dump(t_run(mut st, mut b, P1_DB, "select count(v) from t")?.rows)
+    assert by_index == by_scan
+}
+
+test "rollback to a savepoint undoes only this transaction's own changes" {
+    p1_interleave(["BEGIN", "savepoint s", "b: update t set v = 5 where id = 1", "update t set v = 6 where id = 1", "rollback to savepoint s", "COMMIT"], "v", "5.0000;2.2222;3.3333")?
+    p1_interleave(["BEGIN", "savepoint s", "b: insert into t (v) values (4)", "delete from t where id = 4", "rollback to savepoint s", "COMMIT"], "v", "1.1111;2.2222;3.3333;4.0000")?
+    p1_interleave(["BEGIN", "update t set v = 7 where id = 2", "savepoint s", "update t set v = 8 where id = 2", "delete from t where id = 3", "insert into t (v) values (9)", "rollback to savepoint s", "COMMIT"], "v", "1.1111;7.0000;3.3333")?
+    p1_interleave(["BEGIN", "create table x (i int)", "b: update t set v = 5 where id = 1", "update t set v = 6 where id = 1", "ROLLBACK"], "v", "5.0000;2.2222;3.3333")?
+}
+
+test "rollback of an ALTER keeps what others committed after the savepoint or backup" {
+    let alters: Vec<str> = ["alter table t alter column v type numeric(10, 2)", "alter table t add column w int default 3", "alter table t rename column id to id2"]
+    for alter in alters {
+        p1_interleave(["BEGIN", "savepoint s", "b: insert into t (v) values (4)", alter.clone(), "rollback to savepoint s", "COMMIT"], "id, v", "1|1.1111;2|2.2222;3|3.3333;4|4.0000")?
+        p1_interleave(["BEGIN", "create table x (i int)", "b: insert into t (v) values (4)", alter.clone(), "ROLLBACK"], "id, v", "1|1.1111;2|2.2222;3|3.3333;4|4.0000")?
+        p1_interleave(["BEGIN", "savepoint s", "b: update t set v = 5 where id = 1", "b: delete from t where id = 2", "update t set v = 6 where id = 1", alter.clone(), "rollback to savepoint s", "COMMIT"], "id, v", "1|5.0000;3|3.3333")?
+    }
+    // Two ALTERs that end at the first layout have still rounded the values.
+    p1_interleave(["BEGIN", "savepoint s", alters[0u64].clone(), "alter table t alter column v type numeric(10, 4)", "rollback to savepoint s", "COMMIT"], "v", "1.1111;2.2222;3.3333")?
+    p1_interleave(["BEGIN", alters[0u64].clone(), "savepoint s", "alter table t alter column v type numeric(10, 0)", "rollback to savepoint s", "COMMIT"], "v", "1.11;2.22;3.33")?
+    // An ALTER another session committed meanwhile is not this transaction's to undo.
+    p1_interleave(["BEGIN", "savepoint s", "b: alter table t add column w int default 3", "b: insert into t (v, w) values (4, 4)", "update t set v = 6 where id = 1", "rollback to savepoint s", "COMMIT"], "v, w", "1.1111|3;2.2222|3;3.3333|3;4.0000|4")?
+    p1_interleave(["BEGIN", "create table x (i int)", "b: alter table t add column w int default 3", "b: insert into t (v, w) values (4, 4)", "alter table t rename column w to z", "ROLLBACK"], "v, w", "1.1111|3;2.2222|3;3.3333|3;4.0000|4")?
+}
+
+test "ALTER TYPE ignores deleted rows that do not fit the new type" {
+    p1_interleave(["insert into t (v) values (123456)", "delete from t where id = 4", "alter table t alter column v type numeric(4, 2)"], "v", "1.11;2.22;3.33")?
+}
+
+// --- Regression tests of the Phase 1 review findings ---
+
+/// What a statement did: "wait", a SQLSTATE, its rows (joined by `;`, cells by `|`), or "ok".
+fn p1_outcome(mut st: EngineState, mut tx: Option<TxnState>, sql: str) -> str {
+    let out = execute_sql_in_db(mut st, mut tx, sql, Vec.new(), P1_DB) catch {
+        PgError { state, .. } => return sqlstate_code(state),
+    }
+    if out.would_block { "wait" } else if out.has_rows { t_dump(out.rows) } else { "ok" }
+}
+
+/// Play sessions a, b and c against one engine. A step is `a: sql` for a statement that must
+/// succeed, or `a: sql => outcome` (see p1_outcome). A statement that waits is not retried by itself.
+fn p1_play(steps: Vec<str>) -> bool {
+    let st = engine_state_new(":memory:")
+    let txs: Vec<Option<TxnState>> = [.None, .None, .None]
+    for step in steps {
+        let who = (step.byte(0u64) - 97u8).to_u64()
+        let line = step[3u64..].clone()
+        let parts = line.split(" => ")
+        let got = p1_outcome(mut st, mut txs[who], parts[0u64])
+        let want = if parts.len() > 1u64 { parts[1u64].clone() } else { "ok" }
+        if got != want {
+            dbg("${step}: got ${got}")
+            return false
+        }
+    }
+    true
+}
+
+fn p1_repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0u64..n { out.push(s) }
+    move out
+}
+
+test "C1: type names of any length or shape fail cleanly" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let deep = p1_repeat("_", 8000u64)
+    let brackets = p1_repeat("[]", 8000u64)
+    for sql in ["select 1::${deep}int4", "select cast(1 as ${deep}int4)", "create table x (a ${deep}int4)", "select 1::\"int4${brackets}\"", "select 1::__int4"] {
+        assert p1_outcome(mut st, mut tx, sql) == "42704"
+    }
+    assert p1_outcome(mut st, mut tx, "select 1::int4${brackets}") == "0A000" || p1_outcome(mut st, mut tx, "select 1::int4${brackets}") == "42601"
+    p1_eq(mut st, mut tx, "select '{1,2}'::_int4, '{3}'::int4[]", "{1,2}|{3}")?
+}
+
+test "C2: a document of 70,001 words is indexed with saturated positions" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let doc = p1_repeat("lorem ", 70000u64)
+    let out = t_dump(t_run(mut st, mut tx, P1_DB, "select to_tsvector('simple', '${doc}zebra')")?.rows)
+    assert out.starts_with("'lorem':1,2,3") && out.ends_with(",254,255 'zebra':16383")   // at most 255 positions a word, as in PostgreSQL
+    let weighted = t_dump(t_run(mut st, mut tx, P1_DB, "select to_tsvector('simple', '${doc}zebra') @@ plainto_tsquery('simple', 'zebra lorem')")?.rows)
+    assert weighted == "t"
+}
+
+test "C3: nested WITH, subqueries and parentheses end in 54000" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let open = ""
+    let close = ""
+    for i in 0u64..3000u64 {
+        open.push("with a${i} as (")
+        close.push(") select 1")
+    }
+    assert p1_outcome(mut st, mut tx, "${open}select 1${close}") == "54000"
+    let parens = p1_repeat("(", 5000u64)
+    let closing = p1_repeat(")", 5000u64)
+    assert p1_outcome(mut st, mut tx, "select ${parens}1${closing}") == "54000"
+    assert p1_outcome(mut st, mut tx, "${parens}select 1${closing}") == "54000"
+    p1_eq(mut st, mut tx, "with a as (with b as (select 2 as x) select x from b) select x from a", "2")?
+}
+
+test "C4: rollback leaves the DDL other sessions committed alone" {
+    let schema: Vec<str> = ["a: create type mood as enum ('sad')", "a: create extension vector", "a: create table t (id int primary key, u int)", "a: create index t_u on t (u)", "a: create table own (id int)"]
+    let theirs: Vec<str> = [
+        "b: alter type mood add value 'happy'", "b: create extension hstore", "b: drop extension vector", "b: drop index t_u",
+        "b: create table made (id int)", "b: create index t_u2 on t (u)", "b: create type extra as enum ('x')", "b: drop type mood", "b: alter table t add column w int",
+    ]
+    let checks: Vec<str> = [
+        "b: select 'happy'::mood", "b: select extname from pg_extension order by 1", "b: select extname from pg_extension order by 1", "b: select relname from pg_class where relname like 't\\_u%'",
+        "b: select count(*) from made", "b: select count(*) from pg_index where indexrelid = 't_u2'::regclass", "b: select 'x'::extra", "b: select count(*) from pg_type where typname = 'mood'", "b: select count(w) from t",
+    ]
+    let wants: Vec<str> = ["happy", "hstore;vector", "", "", "0", "1", "x", "0", "0"]
+    for i in 0u64..theirs.len() {
+        // The other session commits after our savepoint, or after our backup of the catalog.
+        for own in ["a: alter table own add column x int", "a: create index own_id on own (id)", "a: create type tmp as enum ('t')", "a: insert into own values (1)"] {
+            for end in ["a: rollback to savepoint s", "a: rollback"] {
+                let steps: Vec<str> = clone_str_vec(schema)
+                for s in ["a: begin", "a: create table side (id int)", "a: savepoint s", own.clone(), theirs[i].clone(), end.clone(), "a: commit", "${checks[i]} => ${wants[i]}"] { steps.push(s.clone()) }
+                assert p1_play(steps)
+            }
+        }
+    }
+}
+
+test "C4: rollback undoes a transaction's own DDL on types, extensions and indexes" {
+    assert p1_play([
+        "a: create type mood as enum ('sad')", "a: create table t (id int primary key, m mood)", "a: create unique index t_m on t (m)", "a: insert into t values (1, 'sad')",
+        "a: begin", "a: alter type mood add value 'ok'", "a: savepoint s",
+        "a: alter type mood add value 'fine'", "a: alter type mood rename to feeling", "a: insert into t values (2, 'fine')", "a: create extension vector", "a: drop index t_m", "a: insert into t values (3, 'fine')",
+        // Nobody else sees any of it.
+        "b: select 'ok'::mood => 22P02", "b: select enumlabel from pg_enum => sad", "b: select count(*) from pg_extension => 0", "b: select count(*) from pg_class where relname = 't_m' => 1",
+        "b: alter type mood add value 'mine' => wait", "b: drop type mood cascade => wait", "b: create extension vector => wait",
+        "a: rollback to savepoint s",
+        "a: select enumlabel from pg_enum order by enumsortorder => sad;ok", "a: select count(*) from pg_extension => 0", "a: select id from t => 1",
+        "a: insert into t values (4, 'sad') => 23505", "a: rollback to savepoint s", "a: insert into t values (4, 'ok')", "a: commit",
+        "b: select id, m from t order by id => 1|sad;4|ok", "b: insert into t values (5, 'ok') => 23505",
+        // A DROP that commits removes the object for good, also when it was created in between.
+        "a: begin", "a: create extension vector", "a: savepoint s", "a: drop extension vector", "a: create extension vector", "a: rollback to savepoint s", "a: select count(*) from pg_extension => 1",
+        "a: drop extension vector", "a: drop index t_m", "a: commit", "b: select count(*) from pg_extension => 0", "b: insert into t values (6, 'ok')",
+    ])
+}
+
+test "C4: a savepoint brings back only what was dropped after it" {
+    let schema: Vec<str> = ["a: create table t (id int, k int, m int)", "a: create unique index i1 on t (k)", "a: create unique index i2 on t (m)", "a: create type e1 as enum ('x')", "a: create type e2 as enum ('x')",
+        "a: create extension vector", "a: create extension hstore", "a: insert into t values (1, 1, 1)", "a: begin", "a: drop index i1", "a: drop type e1", "a: drop extension vector", "a: savepoint s",
+        "a: drop index i2", "a: drop type e2", "a: drop extension hstore", "a: insert into t values (2, 1, 1)", "a: rollback to savepoint s", "a: insert into t values (2, 1, 2)"]
+    let done: Vec<str> = clone_str_vec(schema)
+    for s in ["a: commit", "b: select relname from pg_class where relname like 'i_' => i2", "b: select typname from pg_type where typname like 'e_' => e2", "b: select extname from pg_extension => hstore", "b: insert into t values (3, 1, 2) => 23505", "b: insert into t values (3, 1, 3)"] { done.push(s.clone()) }
+    assert p1_play(done)
+    let undone: Vec<str> = clone_str_vec(schema)
+    for s in ["a: rollback", "b: select count(*) from pg_class where relname like 'i_' => 2", "b: select count(*) from pg_type where typname like 'e_' => 2", "b: select count(*) from pg_extension => 2", "b: insert into t values (3, 1, 3) => 23505", "b: insert into t values (3, 3, 1) => 23505"] { undone.push(s.clone()) }
+    assert p1_play(undone)
+}
+
+test "H1: an uncommitted DROP INDEX keeps the index in force" {
+    let start: Vec<str> = ["a: create table t (id int primary key, k int)", "a: create unique index t_k on t (k)", "a: insert into t values (1, 10)", "a: begin", "a: drop index t_k", "b: insert into t values (2, 10) => wait", "b: select count(*) from pg_index where indexrelid = 't_k'::regclass => 1"]
+    let kept: Vec<str> = clone_str_vec(start)
+    for s in ["a: insert into t values (3, 10)", "a: rollback", "b: insert into t values (2, 10) => 23505", "b: insert into t values (2, 11)", "a: select id from t where k = 10 => 1", "a: insert into t values (3, 11) => 23505"] { kept.push(s.clone()) }
+    assert p1_play(kept)
+    let gone: Vec<str> = clone_str_vec(start)
+    for s in ["a: insert into t values (3, 10)", "a: commit", "b: insert into t values (2, 10)", "b: select count(*) from pg_class where relname = 't_k' => 0", "b: drop index t_k => 42704", "a: select count(*) from t where k = 10 => 3"] { gone.push(s.clone()) }
+    assert p1_play(gone)
+    // DROP INDEX itself waits for writers; dropped constraints behave the same.
+    assert p1_play(["a: create table t (id int primary key, k int unique)", "b: begin", "b: insert into t values (1, 1)", "a: alter table t drop constraint t_k_key => wait", "b: commit",
+        "a: begin", "a: alter table t drop constraint t_k_key", "b: insert into t values (2, 1) => wait", "a: rollback", "b: insert into t values (2, 1) => 23505"])
+}
+
+test "H2: readers wait for an uncommitted ALTER TABLE" {
+    for alter in ["alter table t add column x int default 5", "alter table t rename column v to w", "alter table t rename to u", "alter table t alter column v type bigint", "alter table t drop column v"] {
+        let steps: Vec<str> = ["a: create table t (id int primary key, v int)", "a: create table free (id int)", "a: insert into t values (1, 2)", "a: create view tv as select v from t", "a: drop view tv", "a: begin", "a: ${alter}"]
+        for q in ["select * from t", "select v from t where id = 1", "select 1 where exists (select 1 from t)", "with q as (select * from t) select * from q", "insert into free select id from t", "select * from t for update", "delete from free where id in (select id from t)", "update t set id = 3", "create view w as select id from t"] {
+            steps.push("b: ${q} => wait")
+        }
+        for s in ["b: select count(*) from free => 0", "b: select column_name from information_schema.columns where table_name = 't' order by ordinal_position => id;v", "a: rollback", "b: select * from t => 1|2"] { steps.push(s.clone()) }
+        assert p1_play(steps)
+    }
+    assert p1_play(["a: create table t (id int primary key, v int unique)", "a: begin", "a: alter table t rename column v to w", "b: select conkey from pg_constraint where contype = 'u' => {2}"])
+    assert p1_play(["a: create table t (id int)", "a: create view tv as select id from t", "a: begin", "a: alter table t add column x int", "b: select * from tv => wait", "a: select * from tv => ", "a: commit", "b: select * from tv => "])
+}
+
+test "H3: ON CONFLICT DO UPDATE that has to wait changes nothing twice" {
+    let schema: Vec<str> = ["a: create table c (id int primary key, n int, tag int unique)", "a: insert into c values (1, 0, 1), (2, 0, 2)", "b: begin", "b: insert into c values (9, 0, 99)"]
+    // The second row's new tag collides with b's uncommitted row, after the first was updated.
+    let write = "insert into c values (1, 0, 1), (5, 0, 5), (2, 0, 2) on conflict (id) do update set n = c.n + 1, tag = case when c.id = 2 then 99 else c.tag end"
+    for block in [false, true] {
+        let steps: Vec<str> = clone_str_vec(schema)
+        if block { steps.push("a: begin") }
+        for s in ["a: ${write} => wait", "a: ${write} => wait", "a: ${write} => wait"] { steps.push(s.clone()) }
+        if block { steps.push("a: select id, n from c order by id => 1|0;2|0") }
+        for s in ["b: rollback", "a: ${write}"] { steps.push(s.clone()) }
+        if block { steps.push("a: commit") }
+        steps.push("b: select id, n, tag from c order by id => 1|1|1;2|1|99;5|0|5")
+        assert p1_play(steps)
+    }
+    // A merge that moves the primary key is undone as well.
+    let moving = "insert into c values (1, 0, 1), (2, 0, 2) on conflict (id) do update set id = c.id + 10, n = c.n + 1, tag = case when c.id = 2 then 99 else c.tag end"
+    let steps: Vec<str> = clone_str_vec(schema)
+    for s in ["a: begin", "a: ${moving} => wait", "a: ${moving} => wait", "b: rollback", "a: ${moving}", "a: commit", "b: select id, n from c order by id => 11|1;12|1"] { steps.push(s.clone()) }
+    assert p1_play(steps)
+}
+
+test "H3: UPDATE and DELETE that have to wait change nothing twice" {
+    let schema: Vec<str> = ["a: create table c (id int primary key, n int, tag int unique)", "a: insert into c values (1, 0, 1), (2, 0, 2)", "a: begin", "b: begin"]
+    let key = "update c set n = n + 1, tag = case when id = 2 then 99 else tag end"
+    let by_key: Vec<str> = clone_str_vec(schema)
+    for s in ["b: insert into c values (9, 0, 99)", "a: ${key} => wait", "a: ${key} => wait", "a: select id, n from c order by id => 1|0;2|0", "b: rollback", "a: ${key}", "a: commit", "b: select id, n, tag from c order by id => 1|1|1;2|1|99"] { by_key.push(s.clone()) }
+    assert p1_play(by_key)
+    for end in ["rollback", "commit"] {
+        let by_row: Vec<str> = clone_str_vec(schema)
+        let second = if end == "commit" { "11" } else { "1" }
+        for s in ["b: update c set n = 10 where id = 2", "a: update c set n = n + 1 => wait", "a: update c set n = n + 1 => wait", "a: select id, n from c order by id => 1|0;2|0", "b: ${end}", "a: update c set n = n + 1", "a: commit", "b: select id, n from c order by id => 1|1;2|${second}"] { by_row.push(s.clone()) }
+        assert p1_play(by_row)
+    }
+    let gone: Vec<str> = clone_str_vec(schema)
+    for s in ["b: update c set n = 10 where id = 2", "a: delete from c returning id => wait", "a: select id from c order by id => 1;2", "b: rollback", "a: delete from c returning id => 1;2", "a: commit", "b: select count(*) from c => 0"] { gone.push(s.clone()) }
+    assert p1_play(gone)
+}
+
+test "a statement that waits hands back its sequence values" {
+    assert p1_play(["a: create table s (id bigserial primary key, k int unique)", "b: begin", "b: insert into s (k) values (7)", "a: insert into s (k) values (7) => wait", "a: insert into s (k) values (7) => wait", "a: insert into s (k) values (7) => wait",
+        "b: rollback", "a: insert into s (k) values (7) returning id => 2"])
+}
+
+test "H4: a circle of waiting transactions is a deadlock" {
+    let schema: Vec<str> = ["a: create table t (id int primary key, v int)", "a: insert into t values (1, 0), (2, 0), (3, 0)", "a: begin", "b: begin", "c: begin"]
+    let two: Vec<str> = clone_str_vec(schema)
+    for s in ["a: update t set v = 1 where id = 1", "b: update t set v = 2 where id = 2", "a: update t set v = 1 where id = 2 => wait", "b: update t set v = 2 where id = 1 => 40P01", "b: rollback", "a: update t set v = 1 where id = 2", "a: commit", "a: select v from t order by id => 1;1;0"] { two.push(s.clone()) }
+    assert p1_play(two)
+    let three: Vec<str> = clone_str_vec(schema)
+    for s in ["a: select id from t where id = 1 for update => 1", "b: select id from t where id = 2 for update => 2", "c: select id from t where id = 3 for update => 3", "a: delete from t where id = 2 => wait", "b: delete from t where id = 3 => wait", "a: delete from t where id = 2 => wait", "c: delete from t where id = 1 => 40P01", "c: rollback", "b: delete from t where id = 3", "b: commit", "a: delete from t where id = 2"] { three.push(s.clone()) }
+    assert p1_play(three)
+    // Advisory locks, ALTER TABLE and unique keys are part of the same graph.
+    let mixed: Vec<str> = clone_str_vec(schema)
+    for s in ["a: select count(*) from t => 3", "a: select pg_advisory_xact_lock(5) => ", "b: alter table t add column w int", "a: select * from t => wait", "b: select pg_advisory_xact_lock(5) => 40P01"] { mixed.push(s.clone()) }
+    assert p1_play(mixed)
+    // Two ALTERs, each read by the other, and two shared locks that both want to become exclusive.
+    assert p1_play(["a: create table x (id int)", "a: create table y (id int)", "a: begin", "b: begin", "a: alter table x add column n int", "b: alter table y add column n int", "a: select * from y => wait", "b: select * from x => 40P01", "b: rollback", "a: select * from y => ", "a: commit"])
+    let upgrade: Vec<str> = clone_str_vec(schema)
+    for s in ["a: select v from t where id = 1 for share => 0", "b: select v from t where id = 1 for share => 0", "a: update t set v = v + 1 where id = 1 => wait", "b: update t set v = v + 1 where id = 1 => 40P01", "b: rollback", "a: update t set v = v + 1 where id = 1", "a: commit", "b: select v from t where id = 1 => 1"] { upgrade.push(s.clone()) }
+    assert p1_play(upgrade)
+    // Waiting in one direction only is none, and neither is what a finished transaction waited for.
+    let chain: Vec<str> = clone_str_vec(schema)
+    for s in ["a: update t set v = 1 where id = 1", "b: update t set v = 2 where id = 1 => wait", "c: update t set v = 3 where id = 1 => wait", "b: rollback", "b: begin", "b: update t set v = 9 where id = 2", "a: update t set v = 1 where id = 2 => wait", "b: commit", "a: update t set v = 1 where id = 2", "a: commit"] { chain.push(s.clone()) }
+    assert p1_play(chain)
+}
+
+test "H5: stale rows cannot be locked and shared locks are shared" {
+    let schema: Vec<str> = ["a: create table t (id int primary key, v int)", "a: insert into t values (1, 0), (2, 0)"]
+    for change in ["update t set v = 5 where id = 1", "delete from t where id = 1", "update t set id = 9 where id = 1"] {
+        for level in ["repeatable read", "serializable"] {
+            for lock in ["update", "share"] {
+                let steps: Vec<str> = clone_str_vec(schema)
+                for s in ["a: begin isolation level ${level}", "a: select v from t where id = 1 => 0", "b: ${change}", "a: select v from t where id = 1 => 0", "a: select v from t where id = 2 for ${lock} => 0", "a: select v from t where id = 1 for ${lock} => 40001"] { steps.push(s.clone()) }
+                assert p1_play(steps)
+            }
+        }
+    }
+    let shared: Vec<str> = clone_str_vec(schema)
+    for s in ["a: begin", "b: begin", "a: select id from t where id = 1 for share => 1", "b: select id from t where id = 1 for share => 1", "c: select id from t where id = 1 for update => wait", "c: update t set v = 1 where id = 1 => wait", "c: delete from t where id = 1 => wait",
+        "c: select id from t order by id for update skip locked => 2", "c: select id from t where id = 1 for update nowait => 55P03", "a: update t set v = 1 where id = 1 => wait", "b: commit", "a: update t set v = 1 where id = 1", "b: select id from t where id = 1 for share => wait", "a: commit", "b: select v from t where id = 1 for share => 1"] { shared.push(s.clone()) }
+    assert p1_play(shared)
+}
+
+test "H6: a simple query of several statements is one transaction" {
+    let st = engine_state_new(":memory:")
+    let s = session_new(1u32)
+    let other = session_new(2u32)
+    w_connect(mut s, mut st, P1_DB)
+    w_connect(mut other, mut st, P1_DB)
+    let _ = w_ok(mut s, mut st, "create table t (id int primary key); create table l (id int)")
+    let failed = w_exchange(mut s, mut st, w_query("insert into t values (1); select 1/0; insert into t values (2)"))
+    assert std.text.join(failed.errors, ",") == "22012" && std.text.join(failed.tags, ",") == "INSERT 0 1"
+    assert s.active_txn is .None
+    assert w_ok(mut s, mut st, "select count(*) from t").rows[0u64] == "0"
+    // COMMIT ends the implicit transaction early, BEGIN makes it an ordinary block.
+    let _ = w_exchange(mut s, mut st, w_query("insert into t values (3); commit; insert into t values (4); select 1/0"))
+    assert std.text.join(w_ok(mut s, mut st, "select id from t").rows, ",") == "3"
+    let _ = w_ok(mut s, mut st, "insert into t values (5); begin; insert into t values (6)")
+    assert s.active_txn is .Some(_)
+    let _ = w_ok(mut s, mut st, "savepoint a; insert into t values (7)")
+    let _ = w_ok(mut s, mut st, "rollback to savepoint a; release savepoint a")
+    let _ = w_ok(mut s, mut st, "rollback")
+    assert std.text.join(w_ok(mut s, mut st, "select id from t").rows, ",") == "3"
+    // CREATE DATABASE still works in a batch, as do comments, E strings and empty statements.
+    let _ = w_ok(mut s, mut st, "create database one; create database two")
+    let odd = w_ok(mut s, mut st, "/* a; /* b; */ c; */ select E'x\\';y'; ; -- tail; \n select 'it''s; fine';")
+    assert std.text.join(odd.rows, ",") == "x';y,it's; fine"
+    // A wait in the middle keeps the earlier statements and does not repeat them.
+    let _ = w_ok(mut other, mut st, "begin; insert into t values (8)")
+    let waiting = w_query("insert into l values (1); insert into t values (8); select count(*) from l")
+    assert session_step(mut s, mut st, waiting.view_of()) == FEED_WOULD_BLOCK
+    let empty = std.bytes.Bytes.new()
+    assert session_step(mut s, mut st, empty.view_of()) == FEED_WOULD_BLOCK
+    let _ = w_ok(mut other, mut st, "rollback")
+    let done = w_exchange(mut s, mut st, empty)
+    assert std.text.join(done.tags, ",") == "INSERT 0 1,INSERT 0 1,SELECT 1" && done.rows[0u64] == "1"
+    assert s.active_txn is .None
+}
+
+test "H7, H8, H9: temporal text, text parameters and numeric ranges" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_eq(mut st, mut tx, "select '2026-12-25 10:30:00'::timestamptz::text, '2026-12-25 10:30:00.5+02'::timestamptz::text, '2024-02-29'::date::text, '1969-07-20'::date::text", "2026-12-25 10:30:00+00|2026-12-25 08:30:00.5+00|2024-02-29|1969-07-20")?
+    p1_ok(mut st, mut tx, ["create table e (id int primary key, at timestamptz, d date, plain timestamp)", "insert into e values (1, '2029-12-31 23:59:59.999999', '2029-12-31', '2029-12-31 01:02:03'), (2, '2030-01-01 00:00:01', '2030-01-02', null)"])?
+    for case in [("select id from e where at > $1", OID_TIMESTAMPTZ, "2030-01-01 00:00:00", "2"), ("select id from e where at <= $1", OID_TIMESTAMP, "2030-01-01", "1"), ("select id from e where d = $1", OID_DATE, "2030-01-02", "2")] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(case.2)
+        let param = decode_pg_param(case.1, 0u16, bytes.view_of())?
+        assert t_dump(execute_sql_in_db(mut st, mut tx, case.0, [move param], P1_DB)?.rows) == case.3
+    }
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("not a date")
+    assert (try decode_pg_param(OID_DATE, 0u16, bad.view_of())) is .Err(_)
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, P1_DB)
+    assert w_ok(mut s, mut st, "select at, d, plain from e where id = 1").rows[0u64] == "2029-12-31 23:59:59.999999+00|2029-12-31|2029-12-31 01:02:03"
+
+    p1_ok(mut st, mut tx, ["create table n (s smallint, i integer, b bigint)", "insert into n values (-32768, -2147483648, 1), (32767, 2147483647, 2)"])?
+    for sql in ["insert into n (s) values (32768)", "insert into n (s) values ('-32769')", "insert into n (i) values (2147483648)", "update n set i = b * 3000000000", "select 40000::int2", "select '2147483648'::int4", "select 'NaN'::float8::bigint", "select 'Infinity'::float8::int4", "select 1e30::float8::bigint", "select 32767.5::float8::int2"] {
+        assert p1_outcome(mut st, mut tx, sql) == "22003"
+    }
+    p1_eq(mut st, mut tx, "select 2.7::float8::bigint, (-2.7)::float8::int4, 2.5::float8::int4, (-2.5)::float8::int4, 0.49::float8::int2", "3|-3|3|-3|0")?
+}
+
+test "H10: DEFAULT expressions are evaluated, kept current or refused" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create sequence tickets start with 100",
+        "create table d (id bigserial primary key, a int default (1 + 2), x text, b int default -5 not null, c boolean default true, t text default 'a' || 'b', j jsonb default '{}'::jsonb, n numeric(6, 2) default 1.005, nil int default null, k bigint default nextval('tickets'::regclass), at timestamptz default now(), d date default current_date, ts timestamp(0) default CURRENT_TIMESTAMP(0), u text default 'q' unique)",
+        "insert into d (x) values ('first')",
+    ])?
+    p1_eq(mut st, mut tx, "select a, x, b, c, t, j, n, nil, k, u from d", "3|first|-5|t|ab|{}|1.01|NULL|100|q")?
+    let before = t_dump(t_run(mut st, mut tx, P1_DB, "select at, d from d")?.rows)
+    st.now_pg_us = st.now_pg_us + 86400000000i64 * 3i64
+    p1_ok(mut st, mut tx, ["insert into d (x, u) values ('later', 'r')"])?
+    assert t_dump(t_run(mut st, mut tx, P1_DB, "select at, d from d where x = 'first'")?.rows) == before
+    p1_eq(mut st, mut tx, "select x, k from d where at = now() and d = now()::date", "later|101")?
+    // now() stands still inside a transaction, also for defaults.
+    p1_ok(mut st, mut tx, ["begin", "insert into d (x, u) values ('one', 's')"])?
+    st.now_pg_us = st.now_pg_us + 5000000i64
+    p1_ok(mut st, mut tx, ["insert into d (x, u) values ('two', 't')", "commit"])?
+    p1_eq(mut st, mut tx, "select count(distinct at) from d where x in ('one', 'two')", "1")?
+
+    for bad in ["gen_random_uuid()", "random()", "now() + 1", "(select 1)", "x", "lower(x)", "now()::date"] {
+        assert p1_outcome(mut st, mut tx, "create table z (x text, y timestamptz default ${bad})") == "0A000"
+    }
+    assert p1_outcome(mut st, mut tx, "create table z (y int default 'abc')") == "22P02"
+    assert p1_outcome(mut st, mut tx, "create table z (y int default nextval('nowhere'))") == "42P01"
+    assert p1_outcome(mut st, mut tx, "create table z (y int frobnicate)") == "42601"
+    assert p1_outcome(mut st, mut tx, "drop sequence tickets") == "2BP01"
+    p1_eq(mut st, mut tx, "select column_name, column_default from information_schema.columns where table_name = 'd' and column_name in ('id', 'a', 'at', 'd', 'k') order by ordinal_position", "id|nextval('d_id_seq'::regclass);a|3;k|nextval('tickets'::regclass);at|CURRENT_TIMESTAMP;d|CURRENT_DATE")?
+    // SET and DROP DEFAULT, and existing rows of ADD COLUMN.
+    p1_ok(mut st, mut tx, ["alter table d alter a set default (2 * 4)", "alter table d alter k drop default", "alter table d add column added timestamptz default now()", "insert into d (x, u) values ('new', 'v')"])?
+    p1_eq(mut st, mut tx, "select a, k, count(*) over_all from d where x = 'new' and added = now() group by a, k", "8|NULL|1")?
+    p1_eq(mut st, mut tx, "select count(added), count(distinct added) from d", "5|1")?
+}
+
+test "H12: settings and options are honoured or refused" {
+    assert p1_play([
+        "a: create table t (id int)", "a: begin", "a: set transaction isolation level repeatable read", "a: show transaction_isolation => repeatable read", "a: show transaction isolation level => repeatable read",
+        "a: select count(*) from t => 0", "b: insert into t values (1)", "a: select count(*) from t => 0", "a: set transaction isolation level serializable => 25001", "a: rollback",
+        "a: show transaction_isolation => read committed", "a: begin; ", "a: set transaction isolation level serializable, read write", "a: show transaction_isolation => serializable", "a: commit",
+        "a: begin isolation level nonsense => 42601", "a: set transaction isolation level read committed", "a: set search_path to public",
+        "a: set session characteristics as transaction isolation level repeatable read", "a: begin", "a: show transaction_isolation => repeatable read", "a: commit",
+        "a: set default_transaction_isolation = 'read committed'", "a: show transaction_isolation => read committed", "a: show default_transaction_isolation => read committed",
+    ])
+    assert p1_play([
+        "a: create table t (id bigserial primary key, v varchar(3))", "a: alter sequence t_id_seq restart with 50", "a: insert into t (v) values ('abc') returning id => 50", "a: insert into t (v) values ('ab   ') returning v || '.' => ab .",
+        "a: insert into t (v) values ('abcd') => 22001", "a: update t set v = 'wxyz' => 22001", "a: insert into t (v) values ('\u{e9}\u{e9}\u{e9}')", "a: alter table t alter v type varchar(2) => 22001", "a: alter table t alter v type varchar(2) using left(v, 2) => 0A000",
+        "a: alter sequence t_id_seq restart", "a: alter sequence nope restart => 42P01", "a: alter sequence if exists nope restart", "a: alter sequence t_id_seq increment by 2 => 0A000", "a: alter sequence t_id_seq restart with 0 => 22023",
+        "a: begin", "a: alter sequence t_id_seq owned by t.id", "a: commit",
+        "a: create table i (id int generated by default as identity (start with 7))", "a: insert into i default values", "a: select id from i => 7",
+        "a: create index h on t using hash (v) => 0A000", "a: create index h on t using brin (v) => 0A000", "a: create index b on t using btree (v)", "a: create table g (j jsonb)", "a: create index g_j on g using gin (j)",
+        "a: alter index b rename to b2", "a: select count(*) from pg_class where relname in ('b', 'b2') => 1", "a: drop index b2", "a: alter index if exists b2 rename to b3", "a: alter index b2 rename to b3 => 42P01",
+        "a: begin", "a: alter index g_j rename to g_k", "a: rollback", "a: drop index g_j", "a: alter view v rename to w => 0A000", "a: alter table t owner to someone",
+        "a: create table z (v varchar(0)) => 22023", "a: select 'x'::varchar(0) => 22023",
+    ])
+}
+
+test "quick wins: vectors, JSON keys, modulo and unterminated input" {
+    assert p1_play([
+        "a: create extension vector", "a: create table v (id int primary key, \"Emb\" vector(2), loose vector)", "a: create index v_e on v using hnsw (\"Emb\" vector_l2_ops)", "a: create index v_l on v using hnsw (loose vector_l2_ops)",
+        "a: insert into v values (1, '[1,2,3]', null) => 22P02", "a: insert into v values (1, '[1,2]', '[1,2,3]')", "a: insert into v values (2, '[5,6]', '[1,2]') => 22P02", "a: select id from v => 1",
+        "a: delete from v", "a: insert into v values (2, '[5,6]', '[1,2]')", "a: select id from v order by \"Emb\" <-> '[5,5]' limit 1 => 2", "a: select id from v order by loose <-> '[5,5]' limit 1 => 2",
+        "a: create table w (e vector(0)) => 22P02", "a: select '[1]'::vector(0) => 22P02", "a: select '[]'::vector => 22P02", "a: select '[1,,2]'::vector => 22P02", "a: select '[NaN]'::vector => 22P02", "a: select '[1,Infinity]'::vector => 22P02",
+        "a: select '{\"b\": 1, \"aa\": 1}'::jsonb < '{\"b\": 1, \"c\": 1}'::jsonb => f", "a: select '{\"aa\": 1, \"b\": 1}'::jsonb => {\"b\": 1, \"aa\": 1}",
+        "a: select 1e130000::numeric % 7 => 4", "a: select -7.5 % 2 => -1.5",
+        "a: select 'open => 42601", "a: select 1 /* open => 42601", "a: select 1 /* a /* b */ => 42601", "a: select 1 /* a /* b */ c */ => 1",
+    ])
+}
