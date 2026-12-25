@@ -1,0 +1,1635 @@
+namespace bloodgres
+
+// SELECT planner + executor: WITH [RECURSIVE], set operations, joins, derived tables,
+// views, GROUP BY / HAVING / aggregates, DISTINCT [ON], ORDER BY, LIMIT/OFFSET.
+// One planner serves both Parse/Describe and Execute so their column types always agree.
+
+pub const JOIN_CROSS: u8 = 0u8
+pub const JOIN_INNER: u8 = 1u8
+pub const JOIN_LEFT: u8 = 2u8
+pub const JOIN_RIGHT: u8 = 3u8
+pub const JOIN_FULL: u8 = 4u8
+
+pub const SRC_TABLE: u8 = 1u8
+pub const SRC_VIRTUAL: u8 = 2u8
+pub const SRC_CTE: u8 = 3u8
+pub const SRC_SUB: u8 = 4u8
+
+pub const SET_LEAF: u8 = 0u8
+pub const SET_UNION: u8 = 1u8
+pub const SET_INTERSECT: u8 = 2u8
+pub const SET_EXCEPT: u8 = 3u8
+
+pub const DISTINCT_NONE: u8 = 0u8
+pub const DISTINCT_ALL_COLS: u8 = 1u8
+pub const DISTINCT_ON_KEYS: u8 = 2u8
+
+const MAX_RECURSIVE_ROWS: u64 = 100000u64
+const MAX_JOIN_ROWS: u64 = 2000000u64
+
+@derive(Copy)
+pub struct SortKey {
+    pub col: u64
+    pub desc: bool
+    pub nulls_first: bool
+}
+
+pub struct FromItem {
+    pub join: u8
+    pub on: ExprProg
+    pub src: u8
+    pub index: u64               // table / virtual relation / CTE slot
+    pub sub: Vec<QueryPlan>      // derived table or view (SRC_SUB)
+    pub width: u64
+    pub offset: u64
+}
+
+pub struct GroupKey {
+    pub target: i64              // >= 0: group by that output expression
+    pub prog: ExprProg
+}
+
+pub struct CorePlan {
+    pub from: Vec<FromItem>
+    pub where_prog: ExprProg
+    pub has_agg: bool
+    pub input_width: u64
+    pub group: Vec<GroupKey>
+    pub aggs: Vec<AggSpec>
+    pub having: ExprProg
+    pub targets: Vec<ExprProg>   // visible columns followed by hidden sort keys
+    pub cols: Vec<ColDesc>       // visible columns only
+    pub distinct: u8
+    pub distinct_on: Vec<u64>    // indices into targets
+    pub const_rows: Vec<Vec<ExprProg>>  // VALUES lists
+}
+
+pub struct SetNode {
+    pub op: u8
+    pub all: bool
+    pub core: Vec<CorePlan>      // SET_LEAF: a SELECT core ...
+    pub query: Vec<QueryPlan>    // ... or a parenthesized query
+    pub kids: Vec<SetNode>
+}
+
+pub struct CtePlan {
+    pub slot: u64
+    pub base: Vec<QueryPlan>
+    pub recursive: Vec<QueryPlan>
+    pub union_all: bool
+}
+
+pub struct QueryPlan {
+    pub ctes: Vec<CtePlan>
+    pub body: SetNode
+    pub order: Vec<SortKey>
+    pub limit: ExprProg
+    pub offset: ExprProg
+    pub cols: Vec<ColDesc>
+    pub for_update: bool
+    pub skip_locked: bool
+    pub nowait: bool
+}
+
+pub fn cols_clone(cols: Vec<ColDesc>) -> Vec<ColDesc> {
+    let out: Vec<ColDesc> = Vec.with_capacity(cols.len())
+    for c in cols { out.push(col_desc_clone(c)) }
+    move out
+}
+
+fn column_defs_of(cols: Vec<ColDesc>) -> Vec<ColumnDef> {
+    let out: Vec<ColumnDef> = Vec.with_capacity(cols.len())
+    for c in cols {
+        out.push(ColumnDef {
+            name: c.name.clone(),
+            oid: c.type_oid,
+            typmod: -1i32,
+            not_null: false,
+            is_pk: false,
+            auto_inc: false,
+            default_val: Val.Null,
+        })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Parsing / planning
+// ---------------------------------------------------------------------------
+
+pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan fails { PgError } {
+    let saved_ctes = pl.ctes.len()
+    let ctes: Vec<CtePlan> = Vec.new()
+    if p_eat_kw(mut p, "with") {
+        let recursive = p_eat_kw(mut p, "recursive")
+        while true {
+            ctes.push(parse_cte(mut p, mut pl, st, recursive)?)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+
+    let order: Vec<SortKey> = Vec.new()
+    let body = parse_set_expr(mut p, mut pl, st, mut order)?
+    let cols = set_cols(body)
+    if cols.len() > 1664u64 { fail pg_err(SqlState.ProgramLimitExceeded, "target lists can have at most 1664 entries") }
+
+    // ORDER BY after a set operation or parenthesized query: output names/positions only.
+    if order.len() == 0u64 && p_eat_kw(mut p, "order") {
+        if !p_eat_kw(mut p, "by") { fail pg_err(SqlState.SyntaxError, "expected BY after ORDER") }
+        while true {
+            let col = parse_output_ref(mut p, cols)?
+            if col < 0i64 {
+                fail pg_err(SqlState.FeatureNotSupported, "ORDER BY on a set operation must name an output column")
+            }
+            order.push(parse_sort_direction(mut p, col.to_u64()))
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+
+    let limit = empty_prog()
+    let offset = empty_prog()
+    let for_update = false
+    let skip_locked = false
+    let nowait = false
+    while true {
+        if p_eat_kw(mut p, "limit") {
+            if !p_eat_kw(mut p, "all") { limit = parse_row_count(mut p, mut pl, st)? }
+        } else if p_eat_kw(mut p, "offset") {
+            offset = parse_row_count(mut p, mut pl, st)?
+            let _ = p_eat_kw(mut p, "row") || p_eat_kw(mut p, "rows")
+        } else if p_eat_kw(mut p, "for") {
+            let _ = p_eat_kw(mut p, "no")
+            let _ = p_eat_kw(mut p, "key")
+            if !p_eat_kw(mut p, "update") && !p_eat_kw(mut p, "share") {
+                fail pg_err(SqlState.SyntaxError, "expected UPDATE or SHARE after FOR")
+            }
+            for_update = true
+            if p_eat_kw(mut p, "of") { let _ = p_parse_qualified_name(mut p)? }
+            if p_eat_kw(mut p, "skip") {
+                if !p_eat_kw(mut p, "locked") { fail pg_err(SqlState.SyntaxError, "expected LOCKED") }
+                skip_locked = true
+            } else if p_eat_kw(mut p, "nowait") {
+                nowait = true
+            }
+        } else {
+            break
+        }
+    }
+    pl.ctes.truncate(saved_ctes)
+
+    QueryPlan {
+        ctes: move ctes,
+        body: move body,
+        order: move order,
+        limit: move limit,
+        offset: move offset,
+        cols: move cols,
+        for_update,
+        skip_locked,
+        nowait,
+    }
+}
+
+fn set_cols(node: SetNode) -> Vec<ColDesc> {
+    if node.op != SET_LEAF { return set_cols(node.kids[0u64]) }
+    if node.core.len() > 0u64 { return cols_clone(node.core[0u64].cols) }
+    cols_clone(node.query[0u64].cols)
+}
+
+fn parse_cte(mut p: Parser, mut pl: Planner, st: EngineState, recursive: bool) -> CtePlan fails { PgError } {
+    let name = ascii_lower(p_expect_ident(mut p)?)
+    let aliases = parse_alias_list(mut p)?
+    if !p_eat_kw(mut p, "as") { fail pg_err(SqlState.SyntaxError, "expected AS in WITH") }
+    let _ = p_eat_kw(mut p, "not")
+    let _ = p_eat_kw(mut p, "materialized")
+    if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.SyntaxError, "expected '(' in WITH") }
+    if p_is_kw(p, "insert") || p_is_kw(p, "update") || p_is_kw(p, "delete") {
+        fail pg_err(SqlState.FeatureNotSupported, "data-modifying statements in WITH are not supported")
+    }
+    let slot = pl.cte_count
+    pl.cte_count = pl.cte_count + 1u64
+
+    let base: Vec<QueryPlan> = Vec.new()
+    let rec: Vec<QueryPlan> = Vec.new()
+    let union_all = false
+    if recursive && references_name(p, name) {
+        // non-recursive term
+        let order: Vec<SortKey> = Vec.new()
+        let term = parse_set_term(mut p, mut pl, st, false, mut order)?
+        let base_cols = set_cols(term)
+        base.push(wrap_set_node(move term, move base_cols))
+        if !p_eat_kw(mut p, "union") { fail pg_err(SqlState.SyntaxError, "recursive query must be 'non-recursive-term UNION [ALL] recursive-term'") }
+        union_all = p_eat_kw(mut p, "all")
+        if !union_all { let _ = p_eat_kw(mut p, "distinct") }
+        bind_cte(mut pl, name, slot, base[0u64].cols, aliases)?
+        rec.push(parse_query(mut p, mut pl, st)?)
+        if rec[0u64].cols.len() != base[0u64].cols.len() {
+            fail pg_err(SqlState.SyntaxError, "each UNION query must have the same number of columns")
+        }
+    } else {
+        base.push(parse_query(mut p, mut pl, st)?)
+        bind_cte(mut pl, name, slot, base[0u64].cols, aliases)?
+    }
+    if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing WITH query") }
+    CtePlan { slot, base: move base, recursive: move rec, union_all }
+}
+
+fn wrap_set_node(move node: SetNode, move cols: Vec<ColDesc>) -> QueryPlan {
+    QueryPlan {
+        ctes: Vec.new(),
+        body: move node,
+        order: Vec.new(),
+        limit: empty_prog(),
+        offset: empty_prog(),
+        cols: move cols,
+        for_update: false,
+        skip_locked: false,
+        nowait: false,
+    }
+}
+
+fn bind_cte(mut pl: Planner, name: str, slot: u64, cols: Vec<ColDesc>, aliases: Vec<str>) fails { PgError } {
+    let defs = column_defs_of(cols)
+    if aliases.len() > defs.len() {
+        fail pg_err(SqlState.SyntaxError, "WITH query has fewer columns than specified")
+    }
+    let i: u64 = 0u64
+    while i < aliases.len() {
+        defs[i].name = aliases[i].clone()
+        i = i + 1u64
+    }
+    pl.ctes.push(CteBinding { name: name.clone(), slot, cols: move defs })
+}
+
+/// Does the parenthesized query starting at the cursor mention `name`?
+fn references_name(p: Parser, name: str) -> bool {
+    let depth: u64 = 0u64
+    let i = p.pos
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind == TOK_SYM && t.text == "(" { depth = depth + 1u64 }
+        else if t.kind == TOK_SYM && t.text == ")" {
+            if depth == 0u64 { return false }
+            depth = depth - 1u64
+        } else if t.kind == TOK_IDENT && ascii_lower(t.text) == name {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn parse_alias_list(mut p: Parser) -> Vec<str> fails { PgError } {
+    let out: Vec<str> = Vec.new()
+    if p_eat_sym(mut p, "(") {
+        while true {
+            out.push(p_expect_ident(mut p)?)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing column alias list") }
+    }
+    move out
+}
+
+/// UNION / EXCEPT (left associative) over INTERSECT terms.
+fn parse_set_expr(mut p: Parser, mut pl: Planner, st: EngineState, mut order: Vec<SortKey>) -> SetNode fails { PgError } {
+    let node = parse_intersect_expr(mut p, mut pl, st, true, mut order)?
+    let n: u64 = 0u64
+    while p_is_kw(p, "union") || p_is_kw(p, "except") {
+        n = n + 1u64
+        if n > MAX_NESTING { fail pg_err(SqlState.ProgramLimitExceeded, "too many set operations") }
+        let op = if p_eat_kw(mut p, "union") { SET_UNION } else { p.pos = p.pos + 1u64; SET_EXCEPT }
+        let all = p_eat_kw(mut p, "all")
+        if !all { let _ = p_eat_kw(mut p, "distinct") }
+        let none: Vec<SortKey> = Vec.new()
+        let right = parse_intersect_expr(mut p, mut pl, st, false, mut none)?
+        node = combine_nodes(op, all, move node, move right)?
+    }
+    move node
+}
+
+fn parse_intersect_expr(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut order: Vec<SortKey>) -> SetNode fails { PgError } {
+    let node = parse_set_term(mut p, mut pl, st, first, mut order)?
+    let n: u64 = 0u64
+    while p_eat_kw(mut p, "intersect") {
+        n = n + 1u64
+        if n > MAX_NESTING { fail pg_err(SqlState.ProgramLimitExceeded, "too many set operations") }
+        let all = p_eat_kw(mut p, "all")
+        if !all { let _ = p_eat_kw(mut p, "distinct") }
+        let none: Vec<SortKey> = Vec.new()
+        let right = parse_set_term(mut p, mut pl, st, false, mut none)?
+        node = combine_nodes(SET_INTERSECT, all, move node, move right)?
+    }
+    move node
+}
+
+fn combine_nodes(op: u8, all: bool, move left: SetNode, move right: SetNode) -> SetNode fails { PgError } {
+    let lc = set_cols(left)
+    let rc = set_cols(right)
+    if lc.len() != rc.len() {
+        fail pg_err(SqlState.SyntaxError, "each UNION query must have the same number of columns")
+    }
+    let kids: Vec<SetNode> = Vec.new()
+    kids.push(move left)
+    kids.push(move right)
+    SetNode { op, all, core: Vec.new(), query: Vec.new(), kids: move kids }
+}
+
+fn parse_set_term(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut order: Vec<SortKey>) -> SetNode fails { PgError } {
+    if p_is_sym(p, "(") {
+        p.pos = p.pos + 1u64
+        let sub = plan_nested_same_level(mut p, mut pl, st)?
+        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')'") }
+        let query: Vec<QueryPlan> = Vec.new()
+        query.push(move sub)
+        return SetNode { op: SET_LEAF, all: false, core: Vec.new(), query: move query, kids: Vec.new() }
+    }
+    let core: Vec<CorePlan> = Vec.new()
+    core.push(parse_core(mut p, mut pl, st, first, mut order)?)
+    SetNode { op: SET_LEAF, all: false, core: move core, query: Vec.new(), kids: Vec.new() }
+}
+
+/// A parenthesized set term shares the enclosing query's scope level.
+fn plan_nested_same_level(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan fails { PgError } {
+    pl.nesting = pl.nesting + 1u64
+    if pl.nesting > MAX_NESTING { fail pg_err(SqlState.ProgramLimitExceeded, "statement is too deeply nested") }
+    let plan = parse_query(mut p, mut pl, st)?
+    pl.nesting = pl.nesting - 1u64
+    move plan
+}
+
+/// Index of the depth-0 FROM that ends a select list, or the list's end.
+fn scan_select_list_end(p: Parser) -> u64 {
+    let depth: u64 = 0u64
+    let i = p.pos
+    while i < p.toks.len() {
+        let t = p.toks[i]
+        if t.kind == TOK_EOF { return i }
+        if t.kind == TOK_SYM {
+            if t.text == "(" || t.text == "[" { depth = depth + 1u64 }
+            else if t.text == ")" || t.text == "]" {
+                if depth == 0u64 { return i }
+                depth = depth - 1u64
+            } else if t.text == ";" && depth == 0u64 { return i }
+        } else if t.kind == TOK_IDENT && t.num == 0i64 && depth == 0u64 {
+            let w = ascii_lower(t.text)
+            if w == "from" {
+                // `a IS [NOT] DISTINCT FROM b` is an operator, not the FROM clause.
+                let distinct_from = i >= 2u64 && p_kw_at(p, i - 1u64, "distinct") && (p_kw_at(p, i - 2u64, "is") || p_kw_at(p, i - 2u64, "not"))
+                if !distinct_from { return i }
+            } else if w == "where" || w == "group" || w == "having" || w == "order" || w == "limit" || w == "offset" || w == "union" || w == "intersect" || w == "except" || w == "for" || w == "returning" {
+                return i
+            }
+        }
+        i = i + 1u64
+    }
+    i
+}
+
+fn skip_parens(mut p: Parser) fails { PgError } {
+    if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.SyntaxError, "expected '('") }
+    let depth: u64 = 1u64
+    while p.pos < p.toks.len() && p.toks[p.pos].kind != TOK_EOF {
+        if p_is_sym(p, "(") { depth = depth + 1u64 }
+        else if p_is_sym(p, ")") {
+            depth = depth - 1u64
+            if depth == 0u64 { p.pos = p.pos + 1u64; return }
+        }
+        p.pos = p.pos + 1u64
+    }
+    fail pg_err(SqlState.SyntaxError, "unbalanced parentheses")
+}
+
+fn parse_values_core(mut p: Parser, mut pl: Planner, st: EngineState) -> CorePlan fails { PgError } {
+    let rows: Vec<Vec<ExprProg>> = Vec.new()
+    let cols: Vec<ColDesc> = Vec.new()
+    pl.scopes.push(scope_new())
+    let outer_allowed = pl.agg_allowed
+    pl.agg_allowed = false
+    while true {
+        if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.SyntaxError, "expected '(' in VALUES") }
+        let row: Vec<ExprProg> = Vec.new()
+        while true {
+            row.push(compile_expr(mut p, mut pl, st)?)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' in VALUES") }
+        if rows.len() == 0u64 {
+            let i: u64 = 0u64
+            while i < row.len() {
+                let oid = if row[i].result_oid == OID_UNSPECIFIED { OID_TEXT } else { row[i].result_oid }
+                cols.push(col_desc_new("column${i + 1u64}", oid))
+                i = i + 1u64
+            }
+        } else if row.len() != cols.len() {
+            fail pg_err(SqlState.SyntaxError, "VALUES lists must all be the same length")
+        }
+        rows.push(move row)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    pl.agg_allowed = outer_allowed
+    let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+    CorePlan {
+        from: Vec.new(),
+        where_prog: empty_prog(),
+        has_agg: false,
+        input_width: 0u64,
+        group: Vec.new(),
+        aggs: Vec.new(),
+        having: empty_prog(),
+        targets: Vec.new(),
+        cols: move cols,
+        distinct: DISTINCT_NONE,
+        distinct_on: Vec.new(),
+        const_rows: move rows,
+    }
+}
+
+fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut order: Vec<SortKey>) -> CorePlan fails { PgError } {
+    if p_eat_kw(mut p, "values") {
+        return parse_values_core(mut p, mut pl, st)?
+    }
+    if !p_eat_kw(mut p, "select") { fail pg_err(SqlState.SyntaxError, "expected SELECT") }
+    let distinct = DISTINCT_NONE
+    let on_pos: u64 = 0u64
+    if p_eat_kw(mut p, "distinct") {
+        distinct = DISTINCT_ALL_COLS
+        if p_eat_kw(mut p, "on") {
+            distinct = DISTINCT_ON_KEYS
+            on_pos = p.pos
+            skip_parens(mut p)?
+        }
+    } else {
+        let _ = p_eat_kw(mut p, "all")
+    }
+
+    let outer_allowed = pl.agg_allowed
+    let outer_aggs = std.mem.take(mut pl.aggs)
+    pl.agg_allowed = false
+    pl.scopes.push(scope_new())
+
+    // FROM first, so the select list can resolve against it.
+    let list_start = p.pos
+    let list_end = scan_select_list_end(p)
+    let from: Vec<FromItem> = Vec.new()
+    let after_from = list_end
+    if p_kw_at(p, list_end, "from") {
+        p.pos = list_end + 1u64
+        parse_from_clause(mut p, mut pl, st, mut from)?
+        after_from = p.pos
+    }
+    let width = current_width(pl)
+
+    p.pos = list_start
+    pl.agg_allowed = true
+    let targets: Vec<ExprProg> = Vec.new()
+    let cols: Vec<ColDesc> = Vec.new()
+    while p.pos < list_end {
+        parse_target(mut p, mut pl, st, mut targets, mut cols)?
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    if p.pos != list_end {
+        let near = p.toks[p.pos].text.clone()
+        fail pg_err(SqlState.SyntaxError, "syntax error at or near '${near}'")
+    }
+    if p_is_kw(p, "into") { fail pg_err(SqlState.FeatureNotSupported, "SELECT INTO is not supported") }
+
+    let distinct_on: Vec<u64> = Vec.new()
+    if distinct == DISTINCT_ON_KEYS {
+        p.pos = on_pos
+        if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.SyntaxError, "expected '(' after DISTINCT ON") }
+        while true {
+            let prog = compile_expr(mut p, mut pl, st)?
+            distinct_on.push(targets.len())
+            targets.push(move prog)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing DISTINCT ON") }
+    }
+    p.pos = after_from
+
+    pl.agg_allowed = false
+    let where_prog = empty_prog()
+    if p_eat_kw(mut p, "where") {
+        where_prog = compile_expr(mut p, mut pl, st)?
+    }
+
+    let group: Vec<GroupKey> = Vec.new()
+    if p_eat_kw(mut p, "group") {
+        if !p_eat_kw(mut p, "by") { fail pg_err(SqlState.SyntaxError, "expected BY after GROUP") }
+        while true {
+            group.push(parse_group_key(mut p, mut pl, st, targets, cols)?)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    pl.agg_allowed = true
+    let having = empty_prog()
+    if p_eat_kw(mut p, "having") {
+        having = compile_expr(mut p, mut pl, st)?
+    }
+    if p_is_kw(p, "window") { fail pg_err(SqlState.FeatureNotSupported, "window functions are not supported") }
+
+    // ORDER BY of a plain SELECT may use any input expression (hidden output columns).
+    if first && p_eat_kw(mut p, "order") {
+        if !p_eat_kw(mut p, "by") { fail pg_err(SqlState.SyntaxError, "expected BY after ORDER") }
+        while true {
+            let col = parse_output_ref(mut p, cols)?
+            if col < 0i64 {
+                let prog = compile_expr(mut p, mut pl, st)?
+                col = targets.len().to_i64()
+                targets.push(move prog)
+            }
+            order.push(parse_sort_direction(mut p, col.to_u64()))
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+
+    let aggs = std.mem.take(mut pl.aggs)
+    pl.aggs = move outer_aggs
+    pl.agg_allowed = outer_allowed
+
+    let has_agg = aggs.len() > 0u64 || group.len() > 0u64 || having.code.len() > 0u64
+    if has_agg {
+        check_grouping(st, pl, from, width, targets, having, group)?
+    }
+    let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+
+    CorePlan {
+        from: move from,
+        where_prog: move where_prog,
+        has_agg,
+        input_width: width,
+        group: move group,
+        aggs: move aggs,
+        having: move having,
+        targets: move targets,
+        cols: move cols,
+        distinct,
+        distinct_on: move distinct_on,
+        const_rows: Vec.new(),
+    }
+}
+
+/// A bare output column name or 1-based position (ORDER BY / GROUP BY shorthand); -1 otherwise.
+fn parse_output_ref(mut p: Parser, cols: Vec<ColDesc>) -> i64 fails { PgError } {
+    let t = p.toks[p.pos]
+    let next = p.pos + 1u64
+    let ends = next >= p.toks.len() || p.toks[next].kind == TOK_EOF || p_sym_at(p, next, ",") || p_sym_at(p, next, ")") || p_sym_at(p, next, ";")
+        || p_kw_at(p, next, "asc") || p_kw_at(p, next, "desc") || p_kw_at(p, next, "nulls") || p_kw_at(p, next, "limit") || p_kw_at(p, next, "offset") || p_kw_at(p, next, "for") || p_kw_at(p, next, "having")
+    if !ends { return -1i64 }
+    if t.kind == TOK_INT {
+        if t.num < 1i64 || t.num.to_u64() > cols.len() {
+            fail pg_err(SqlState.SyntaxError, "ORDER/GROUP BY position is not in select list")
+        }
+        p.pos = next
+        return t.num - 1i64
+    }
+    if t.kind != TOK_IDENT { return -1i64 }
+    let want = ascii_lower(t.text)
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if ascii_lower(cols[i].name) == want {
+            p.pos = next
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+fn parse_sort_direction(mut p: Parser, col: u64) -> SortKey {
+    let desc = p_eat_kw(mut p, "desc")
+    if !desc { let _ = p_eat_kw(mut p, "asc") }
+    // PostgreSQL default: NULLS LAST for ASC, NULLS FIRST for DESC.
+    let nulls_first = desc
+    if p_eat_kw(mut p, "nulls") {
+        if p_eat_kw(mut p, "first") { nulls_first = true }
+        else if p_eat_kw(mut p, "last") { nulls_first = false }
+    }
+    SortKey { col, desc, nulls_first }
+}
+
+fn parse_group_key(mut p: Parser, mut pl: Planner, st: EngineState, targets: Vec<ExprProg>, cols: Vec<ColDesc>) -> GroupKey fails { PgError } {
+    // GROUP BY prefers input columns over output aliases.
+    let t = p.toks[p.pos]
+    let is_input = false
+    if t.kind == TOK_IDENT && pl.scopes.len() > 0u64 {
+        let want = ascii_lower(t.text)
+        for c in pl.scopes[pl.scopes.len() - 1u64].cols {
+            if c.name == want { is_input = true }
+        }
+    }
+    if !is_input {
+        let col = parse_output_ref(mut p, cols)?
+        if col >= 0i64 {
+            let _ = targets
+            return GroupKey { target: col, prog: empty_prog() }
+        }
+    }
+    let prog = compile_expr(mut p, mut pl, st)?
+    GroupKey { target: -1i64, prog: move prog }
+}
+
+/// Every column referenced outside an aggregate must be grouped (SQLSTATE 42803).
+fn check_grouping(
+    st: EngineState,
+    pl: Planner,
+    from: Vec<FromItem>,
+    width: u64,
+    targets: Vec<ExprProg>,
+    having: ExprProg,
+    group: Vec<GroupKey>,
+) fails { PgError } {
+    let grouped: Vec<bool> = Vec.new()
+    for _ in 0u64..width { grouped.push(false) }
+    for g in group {
+        if g.target >= 0i64 {
+            mark_grouped_column(targets[g.target.to_u64()], mut grouped)
+        } else {
+            mark_grouped_column(g.prog, mut grouped)
+        }
+    }
+    // A grouped primary key determines every column of its table.
+    for item in from {
+        if item.src != SRC_TABLE { continue }
+        let pk = st.tables[item.index].pk_col
+        if pk >= 0i32 && item.offset + pk.to_u64() < width && grouped[item.offset + pk.to_u64()] {
+            for i in item.offset..item.offset + item.width { grouped[i] = true }
+        }
+    }
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        check_grouped_prog(targets[ti], width, grouped, targets, group)?
+        ti = ti + 1u64
+    }
+    check_grouped_prog(having, width, grouped, targets, group)?
+    let _ = pl
+}
+
+fn mark_grouped_column(prog: ExprProg, mut grouped: Vec<bool>) {
+    if prog.code.len() == 1u64 && prog.code[0u64].op == OP_LOAD_COL {
+        let idx = prog.code[0u64].arg.to_u64()
+        if idx < grouped.len() { grouped[idx] = true }
+    }
+}
+
+fn subexpr_matches(prog: ExprProg, at: u64, key: ExprProg) -> bool {
+    let n = key.code.len()
+    if n == 0u64 || at + n > prog.code.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let a = prog.code[at + i]
+        let b = key.code[i]
+        if a.op != b.op || a.aux != b.aux { return false }
+        if a.op == OP_PUSH_CONST {
+            if val_cmp_nullable(prog.consts[a.arg.to_u64()], key.consts[b.arg.to_u64()]) != 0i32 { return false }
+        } else if a.op == OP_JUMP || a.op == OP_JUMP_IF_NOT_TRUE {
+            if a.arg.to_u64() != b.arg.to_u64() + at { return false }
+        } else if a.arg != b.arg {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn check_grouped_prog(prog: ExprProg, width: u64, grouped: Vec<bool>, targets: Vec<ExprProg>, group: Vec<GroupKey>) fails { PgError } {
+    let i: u64 = 0u64
+    while i < prog.code.len() {
+        let skip: u64 = 0u64
+        for g in group {
+            let n = if g.target >= 0i64 {
+                if subexpr_matches(prog, i, targets[g.target.to_u64()]) { targets[g.target.to_u64()].code.len() } else { 0u64 }
+            } else {
+                if subexpr_matches(prog, i, g.prog) { g.prog.code.len() } else { 0u64 }
+            }
+            if n > skip { skip = n }
+        }
+        if skip > 0u64 {
+            i = i + skip
+            continue
+        }
+        let ins = prog.code[i]
+        if ins.op == OP_LOAD_COL {
+            let idx = ins.arg.to_u64()
+            if idx < width && !grouped[idx] {
+                fail pg_err(SqlState.GroupingError, "column must appear in the GROUP BY clause or be used in an aggregate function")
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+fn parse_target(mut p: Parser, mut pl: Planner, st: EngineState, mut targets: Vec<ExprProg>, mut cols: Vec<ColDesc>) fails { PgError } {
+    // `*` and `rel.*`
+    let star_rel = ""
+    let is_star = false
+    if p_eat_sym(mut p, "*") {
+        is_star = true
+    } else if p.toks[p.pos].kind == TOK_IDENT && p_sym_at(p, p.pos + 1u64, ".") && p_sym_at(p, p.pos + 2u64, "*") {
+        star_rel = ascii_lower(p.toks[p.pos].text)
+        p.pos = p.pos + 3u64
+        is_star = true
+    } else if p.toks[p.pos].kind == TOK_IDENT && p_sym_at(p, p.pos + 1u64, ".") && p_sym_at(p, p.pos + 3u64, ".") && p_sym_at(p, p.pos + 4u64, "*") {
+        star_rel = ascii_lower(p.toks[p.pos + 2u64].text)
+        p.pos = p.pos + 5u64
+        is_star = true
+    }
+    if is_star {
+        if pl.scopes.len() == 0u64 { fail pg_err(SqlState.SyntaxError, "SELECT * with no tables specified is not valid") }
+        let level = pl.scopes.len() - 1u64
+        let matched: u64 = 0u64
+        let i: u64 = 0u64
+        while i < pl.scopes[level].cols.len() {
+            let c = pl.scopes[level].cols[i]
+            let wanted = if star_rel.len() == 0u64 { !c.qualified_only } else { c.rel == star_rel }
+            if wanted {
+                let prog = empty_prog()
+                emit_op(mut prog, OP_LOAD_COL, 0u8, i.to_u32())
+                prog.result_oid = c.oid
+                targets.push(move prog)
+                cols.push(col_desc_new(c.label.clone(), c.oid))
+                matched = matched + 1u64
+            }
+            i = i + 1u64
+        }
+        if matched == 0u64 {
+            if star_rel.len() > 0u64 { fail pg_err(SqlState.UndefinedTable, "missing FROM-clause entry for table '${star_rel}'") }
+            fail pg_err(SqlState.SyntaxError, "SELECT * with no tables specified is not valid")
+        }
+        return
+    }
+
+    let start = p.pos
+    let prog = compile_expr(mut p, mut pl, st)?
+    let alias = derive_column_name(p, pl, prog, start, p.pos)
+    if p_eat_kw(mut p, "as") {
+        alias = p_expect_ident(mut p)?
+    } else if p.toks[p.pos].kind == TOK_IDENT && (p.toks[p.pos].num == 1i64 || !is_clause_kw(ascii_lower(p.toks[p.pos].text))) {
+        alias = p_expect_ident(mut p)?
+    }
+    let oid = if prog.result_oid == OID_UNSPECIFIED { OID_TEXT } else { prog.result_oid }
+    targets.push(move prog)
+    cols.push(col_desc_new(move alias, oid))
+}
+
+/// PostgreSQL's default output column name for an unaliased expression.
+fn derive_column_name(p: Parser, pl: Planner, prog: ExprProg, start: u64, end: u64) -> str {
+    if prog.code.len() > 0u64 && prog.code[0u64].op == OP_LOAD_COL && pl.scopes.len() > 0u64 {
+        let idx = prog.code[0u64].arg.to_u64()
+        let level = pl.scopes.len() - 1u64
+        let only_casts = prog.code.len() == 1u64 || (prog.code.len() == 2u64 && prog.code[1u64].op == OP_CAST)
+        if only_casts && idx < pl.scopes[level].cols.len() { return pl.scopes[level].cols[idx].label.clone() }
+    }
+    let t = p.toks[start]
+    if t.kind == TOK_IDENT {
+        let w = ascii_lower(t.text)
+        if start + 1u64 < end && p_sym_at(p, start + 1u64, "(") { return move w }
+        if w == "case" { return "case" }
+        if w == "current_schema" || w == "current_user" || w == "current_timestamp" || w == "session_user" || w == "current_catalog" { return move w }
+        // name / rel.name (correlated reference)
+        let i = start
+        while i + 2u64 < end && p_sym_at(p, i + 1u64, ".") { i = i + 2u64 }
+        if i + 1u64 == end { return p.toks[i].text.clone() }
+        if i + 3u64 < end && p_sym_at(p, i + 1u64, ".") && p_sym_at(p, i + 3u64, "(") { return ascii_lower(p.toks[i + 2u64].text) }
+    }
+    "?column?"
+}
+
+pub fn is_clause_kw(w: str) -> bool {
+    w == "from" || w == "where" || w == "order" || w == "limit" || w == "offset" || w == "for" || w == "group" || w == "having" || w == "returning"
+        || w == "union" || w == "intersect" || w == "except" || w == "join" || w == "inner" || w == "left" || w == "right" || w == "full"
+        || w == "cross" || w == "natural" || w == "on" || w == "using" || w == "window" || w == "fetch" || w == "as" || w == "set"
+        || w == "values" || w == "select" || w == "then" || w == "when" || w == "else" || w == "end" || w == "do" || w == "and" || w == "or"
+}
+
+fn parse_row_count(mut p: Parser, mut pl: Planner, st: EngineState) -> ExprProg fails { PgError } {
+    pl.scopes.push(scope_new())
+    let outer_allowed = pl.agg_allowed
+    pl.agg_allowed = false
+    let prog = compile_expr(mut p, mut pl, st)?
+    infer_param(mut pl, mut prog, 0u64, prog.code.len(), OID_INT8)
+    pl.agg_allowed = outer_allowed
+    let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+    move prog
+}
+
+fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Vec<FromItem>) fails { PgError } {
+    parse_from_item(mut p, mut pl, st, mut from, JOIN_CROSS)?
+    let saw_comma = false
+    while true {
+        let join = JOIN_CROSS
+        let needs_on = false
+        if p_eat_sym(mut p, ",") {
+            saw_comma = true
+        } else if p_eat_kw(mut p, "cross") {
+            if !p_eat_kw(mut p, "join") { fail pg_err(SqlState.SyntaxError, "expected JOIN") }
+        } else if p_is_kw(p, "natural") {
+            fail pg_err(SqlState.FeatureNotSupported, "NATURAL JOIN is not supported")
+        } else if p_is_kw(p, "join") || p_is_kw(p, "inner") || p_is_kw(p, "left") || p_is_kw(p, "right") || p_is_kw(p, "full") {
+            join = JOIN_INNER
+            if p_eat_kw(mut p, "left") { join = JOIN_LEFT }
+            else if p_eat_kw(mut p, "right") { join = JOIN_RIGHT }
+            else if p_eat_kw(mut p, "full") { join = JOIN_FULL }
+            else { let _ = p_eat_kw(mut p, "inner") }
+            if join != JOIN_INNER { let _ = p_eat_kw(mut p, "outer") }
+            if !p_eat_kw(mut p, "join") { fail pg_err(SqlState.SyntaxError, "expected JOIN") }
+            needs_on = true
+            if saw_comma && (join == JOIN_RIGHT || join == JOIN_FULL) {
+                fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN after a comma join is not supported")
+            }
+        } else {
+            break
+        }
+        parse_from_item(mut p, mut pl, st, mut from, join)?
+        if needs_on {
+            if p_is_kw(p, "using") { fail pg_err(SqlState.FeatureNotSupported, "JOIN ... USING is not supported") }
+            if !p_eat_kw(mut p, "on") { fail pg_err(SqlState.SyntaxError, "expected ON after JOIN") }
+            let cond = compile_expr(mut p, mut pl, st)?
+            from[from.len() - 1u64].on = move cond
+        }
+    }
+}
+
+fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Vec<FromItem>, join: u8) fails { PgError } {
+    if from.len() >= 32u64 { fail pg_err(SqlState.ProgramLimitExceeded, "too many relations in FROM") }
+    if p_is_kw(p, "lateral") { fail pg_err(SqlState.FeatureNotSupported, "LATERAL is not supported") }
+    let _ = p_eat_kw(mut p, "only")
+    let src = SRC_SUB
+    let index: u64 = 0u64
+    let sub: Vec<QueryPlan> = Vec.new()
+    let rel = ""
+    let defs: Vec<ColumnDef> = Vec.new()
+
+    if p_is_sym(p, "(") {
+        if !(p_kw_at(p, p.pos + 1u64, "select") || p_kw_at(p, p.pos + 1u64, "with") || p_kw_at(p, p.pos + 1u64, "values") || p_sym_at(p, p.pos + 1u64, "(")) {
+            fail pg_err(SqlState.FeatureNotSupported, "parenthesized join trees are not supported")
+        }
+        p.pos = p.pos + 1u64
+        // Not LATERAL: hide sibling FROM columns while keeping the scope depth.
+        let siblings = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+        pl.scopes.push(scope_new())
+        let plan = plan_nested(mut p, mut pl, st)?
+        let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+        pl.scopes.push(move siblings)
+        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing subquery in FROM") }
+        defs = column_defs_of(plan.cols)
+        sub.push(move plan)
+    } else {
+        let schema = ""
+        let name = p_expect_ident(mut p)?
+        if p_eat_sym(mut p, ".") {
+            schema = ascii_lower(name)
+            name = p_expect_ident(mut p)?
+        }
+        name = ascii_lower(name)
+        if p_is_sym(p, "(") { fail pg_err(SqlState.FeatureNotSupported, "set-returning functions in FROM are not supported") }
+        rel = name.clone()
+
+        let cte: i64 = -1i64
+        if schema.len() == 0u64 {
+            let i = pl.ctes.len()
+            while i > 0u64 {
+                i = i - 1u64
+                if pl.ctes[i].name == name { cte = i.to_i64(); break }
+            }
+        }
+        if cte >= 0i64 {
+            let binding = pl.ctes[cte.to_u64()]
+            src = SRC_CTE
+            index = binding.slot
+            for c in binding.cols { defs.push(col_def_clone(c)) }
+        } else {
+            let full = if schema.len() > 0u64 { "${schema}.${name}" } else { name.clone() }
+            let virt = materialize_virtual_table(st, pl.env.snap, pl.env.snap.db_name, full)
+            if move virt is .Some(table) {
+                let (vcols, vrows) = move table
+                src = SRC_VIRTUAL
+                index = pl.env.vrels.len()
+                for c in vcols { defs.push(col_def_clone(c)) }
+                pl.env.vrels.push(VRel { key: full.clone(), cols: move vcols, rows: move vrows })
+            } else {
+                if schema.len() > 0u64 && schema != "public" {
+                    fail pg_err(SqlState.UndefinedTable, "relation '${full}' does not exist")
+                }
+                let tidx = find_table_idx(st, pl.env.snap, name)
+                if tidx < 0i64 { fail pg_err(SqlState.UndefinedTable, "relation '${name}' does not exist") }
+                let ti = tidx.to_u64()
+                pl.deps.push(st.tables[ti].oid)
+                if st.tables[ti].relkind == REL_VIEW {
+                    let plan = plan_view(mut pl, st, ti)?
+                    // Output names come from CREATE VIEW (it may rename the query's columns).
+                    for c in st.tables[ti].cols { defs.push(col_def_clone(c)) }
+                    sub.push(move plan)
+                } else if st.tables[ti].relkind == REL_SEQUENCE {
+                    fail pg_err(SqlState.FeatureNotSupported, "selecting from a sequence is not supported")
+                } else {
+                    src = SRC_TABLE
+                    index = ti
+                    for c in st.tables[ti].cols { defs.push(col_def_clone(c)) }
+                }
+            }
+        }
+    }
+
+    let _ = p_eat_kw(mut p, "as")
+    if p.toks[p.pos].kind == TOK_IDENT && (p.toks[p.pos].num == 1i64 || !is_clause_kw(ascii_lower(p.toks[p.pos].text))) {
+        rel = p_expect_ident(mut p)?
+        let aliases = parse_alias_list(mut p)?
+        if aliases.len() > defs.len() { fail pg_err(SqlState.SyntaxError, "too many column aliases") }
+        let i: u64 = 0u64
+        while i < aliases.len() {
+            defs[i].name = aliases[i].clone()
+            i = i + 1u64
+        }
+    }
+
+    let offset = current_width(pl)
+    let level = pl.scopes.len() - 1u64
+    for d in defs { scope_push_col(mut pl.scopes[level], rel, d.name, d.oid, false) }
+    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width: defs.len(), offset })
+}
+
+/// Plan a view body in an isolated name scope.
+fn plan_view(mut pl: Planner, st: EngineState, ti: u64) -> QueryPlan fails { PgError } {
+    pl.view_depth = pl.view_depth + 1u64
+    if pl.view_depth > 16u64 { fail pg_err(SqlState.ProgramLimitExceeded, "views are nested too deeply") }
+    let p = Parser { toks: toks_clone(st.tables[ti].view_toks), pos: 0u64 }
+    let outer_scopes = std.mem.take(mut pl.scopes)
+    let outer_ctes = std.mem.take(mut pl.ctes)
+    // Keep the runtime scope depth: the view body is one level below its caller.
+    pl.scopes.push(scope_new())
+    let plan = plan_nested(mut p, mut pl, st)?
+    pl.scopes = move outer_scopes
+    pl.ctes = move outer_ctes
+    pl.view_depth = pl.view_depth - 1u64
+    move plan
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+/// Run a query as a derived table / subquery. `max_rows > 0` allows early exit (EXISTS).
+pub fn run_subquery(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
+    if plan.for_update {
+        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is only supported on a top-level single-table SELECT")
+    }
+    run_query(plan, st, env, mut cx, max_rows)?
+}
+
+pub fn run_query(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
+    for c in plan.ctes {
+        run_cte(c, st, env, mut cx)?
+    }
+    let limited = plan.limit.code.len() > 0u64 || plan.offset.code.len() > 0u64
+    let early = if plan.order.len() == 0u64 && !limited { max_rows } else { 0u64 }
+    let rows = run_set(plan.body, st, env, mut cx, early)?
+
+    if plan.order.len() > 0u64 { sort_rows(mut rows, plan.order)? }
+    if plan.body.op == SET_LEAF && plan.body.core.len() > 0u64 {
+        apply_distinct(mut rows, plan.body.core[0u64])?
+    }
+    apply_limit(mut rows, plan, st, env, mut cx)?
+
+    let width = plan.cols.len()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        rows[i].truncate(width)
+        i = i + 1u64
+    }
+    move rows
+}
+
+fn row_count_value(prog: ExprProg, what: str, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> i64 fails { PgError } {
+    let empty: Vec<Val> = Vec.new()
+    let v = eval_prog(prog, empty, st, env, mut cx)?
+    if val_is_null(v) { return -1i64 }
+    let n = val_as_i64(v)
+    if n < 0i64 { fail pg_err(SqlState.InvalidArgument, "${what} must not be negative") }
+    n
+}
+
+fn apply_limit(mut rows: Vec<Vec<Val>>, plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    if plan.limit.code.len() == 0u64 && plan.offset.code.len() == 0u64 { return }
+    let skip: u64 = 0u64
+    if plan.offset.code.len() > 0u64 {
+        let n = row_count_value(plan.offset, "OFFSET", st, env, mut cx)?
+        if n > 0i64 { skip = n.to_u64() }
+    }
+    let take = rows.len()
+    if plan.limit.code.len() > 0u64 {
+        let n = row_count_value(plan.limit, "LIMIT", st, env, mut cx)?
+        if n >= 0i64 { take = n.to_u64() }
+    }
+    if skip > 0u64 {
+        let out: Vec<Vec<Val>> = Vec.new()
+        let i = skip
+        while i < rows.len() && out.len() < take {
+            out.push(clone_val_vec(rows[i]))
+            i = i + 1u64
+        }
+        rows = move out
+    } else {
+        rows.truncate(take)
+    }
+}
+
+fn clone_rows(rows: Vec<Vec<Val>>) -> Vec<Vec<Val>> {
+    let out: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for r in rows { out.push(clone_val_vec(r)) }
+    move out
+}
+
+fn set_cte_rows(mut cx: ExecCx, slot: u64, move rows: Vec<Vec<Val>>) {
+    while cx.ctes.len() <= slot { cx.ctes.push(Vec.new()) }
+    cx.ctes[slot] = move rows
+}
+
+fn run_cte(c: CtePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    let base = run_query(c.base[0u64], st, env, mut cx, 0u64)?
+    if c.recursive.len() == 0u64 {
+        set_cte_rows(mut cx, c.slot, move base)
+        return
+    }
+    if !c.union_all { dedupe_rows(mut base, c.base[0u64].cols.len())? }
+    let result = clone_rows(base)
+    let working = move base
+    while working.len() > 0u64 {
+        set_cte_rows(mut cx, c.slot, move working)
+        let produced = run_query(c.recursive[0u64], st, env, mut cx, 0u64)?
+        if !c.union_all {
+            dedupe_rows(mut produced, c.base[0u64].cols.len())?
+            subtract_rows(mut produced, result, false, false)?
+        }
+        charge_steps(mut cx, produced.len() + 1u64)?
+        for r in produced { result.push(clone_val_vec(r)) }
+        if result.len() > MAX_RECURSIVE_ROWS {
+            fail pg_err(SqlState.ProgramLimitExceeded, "recursive query exceeded ${MAX_RECURSIVE_ROWS} rows")
+        }
+        working = move produced
+    }
+    set_cte_rows(mut cx, c.slot, move result)
+}
+
+fn run_set(node: SetNode, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
+    if node.op == SET_LEAF {
+        if node.core.len() > 0u64 { return run_core(node.core[0u64], st, env, mut cx, max_rows)? }
+        return run_query(node.query[0u64], st, env, mut cx, max_rows)?
+    }
+    let left = run_set(node.kids[0u64], st, env, mut cx, 0u64)?
+    let right = run_set(node.kids[1u64], st, env, mut cx, 0u64)?
+    // A plain SELECT DISTINCT leaf dedupes before combining.
+    if node.kids[0u64].op == SET_LEAF && node.kids[0u64].core.len() > 0u64 { apply_distinct(mut left, node.kids[0u64].core[0u64])? }
+    if node.kids[1u64].op == SET_LEAF && node.kids[1u64].core.len() > 0u64 { apply_distinct(mut right, node.kids[1u64].core[0u64])? }
+    let width = if left.len() > 0u64 { left[0u64].len() } else { 0u64 }
+    if node.op == SET_UNION {
+        for r in right { left.push(clone_val_vec(r)) }
+        if !node.all { dedupe_rows(mut left, width)? }
+        return move left
+    }
+    subtract_rows(mut left, right, node.op == SET_INTERSECT, node.all)?
+    if !node.all { dedupe_rows(mut left, width)? }
+    move left
+}
+
+/// Keep left rows that are (INTERSECT) / are not (EXCEPT) matched in `right`.
+/// With `all`, every right row matches at most once (multiset semantics).
+fn subtract_rows(mut left: Vec<Vec<Val>>, right: Vec<Vec<Val>>, keep_matched: bool, all: bool) fails { PgError } {
+    let used: Vec<bool> = Vec.new()
+    for _ in 0u64..right.len() { used.push(false) }
+    let width = if left.len() > 0u64 { left[0u64].len() } else { 0u64 }
+    let keys = all_columns_keys(width)
+    let order = sort_indices(right, keys)?
+    let out: Vec<Vec<Val>> = Vec.new()
+    for row in left {
+        // binary search for the first equal row
+        let lo: u64 = 0u64
+        let hi = order.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if compare_rows(right[order[mid]], row, keys) < 0i32 { lo = mid + 1u64 } else { hi = mid }
+        }
+        let matched = false
+        while lo < order.len() && compare_rows(right[order[lo]], row, keys) == 0i32 {
+            if !all { matched = true; break }
+            if !used[order[lo]] {
+                used[order[lo]] = true
+                matched = true
+                break
+            }
+            lo = lo + 1u64
+        }
+        if matched == keep_matched { out.push(clone_val_vec(row)) }
+    }
+    left = move out
+}
+
+pub fn all_columns_keys(width: u64) -> Vec<SortKey> {
+    let keys: Vec<SortKey> = Vec.new()
+    for i in 0u64..width { keys.push(SortKey { col: i, desc: false, nulls_first: false }) }
+    move keys
+}
+
+pub fn compare_rows(a: Vec<Val>, b: Vec<Val>, keys: Vec<SortKey>) -> i32 {
+    for k in keys {
+        if k.col >= a.len() || k.col >= b.len() { continue }
+        let an = val_is_null(a[k.col])
+        let bn = val_is_null(b[k.col])
+        if an && bn { continue }
+        if an { return if k.nulls_first { -1i32 } else { 1i32 } }
+        if bn { return if k.nulls_first { 1i32 } else { -1i32 } }
+        let c = val_cmp(a[k.col], b[k.col])
+        if c != 0i32 {
+            return if k.desc { 0i32 - c } else { c }
+        }
+    }
+    0i32
+}
+
+/// Stable bottom-up merge sort over row indices (no closures, no hashing).
+pub fn sort_indices(rows: Vec<Vec<Val>>, keys: Vec<SortKey>) -> Vec<u64> fails { PgError } {
+    let n = rows.len()
+    let src: Vec<u64> = Vec.with_capacity(n)
+    let dst: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { src.push(i); dst.push(i) }
+    let width: u64 = 1u64
+    while width < n {
+        let lo: u64 = 0u64
+        while lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + 2u64 * width < n { lo + 2u64 * width } else { n }
+            let a = lo
+            let b = mid
+            let out = lo
+            while out < hi {
+                if a < mid && (b >= hi || compare_rows(rows[src[a]], rows[src[b]], keys) <= 0i32) {
+                    dst[out] = src[a]
+                    a = a + 1u64
+                } else {
+                    dst[out] = src[b]
+                    b = b + 1u64
+                }
+                out = out + 1u64
+            }
+            lo = hi
+        }
+        for i in 0u64..n { src[i] = dst[i] }
+        width = width * 2u64
+    }
+    move src
+}
+
+pub fn sort_rows(mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>) fails { PgError } {
+    if rows.len() < 2u64 { return }
+    let order = sort_indices(rows, keys)?
+    let out: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for i in order { out.push(clone_val_vec(rows[i])) }
+    rows = move out
+}
+
+/// Remove rows equal on `keys`, keeping the first occurrence in the current order.
+fn dedupe_by_keys(mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>) fails { PgError } {
+    if rows.len() < 2u64 { return }
+    let order = sort_indices(rows, keys)?
+    let keep: Vec<bool> = Vec.new()
+    for _ in 0u64..rows.len() { keep.push(true) }
+    for i in 1u64..order.len() {
+        if compare_rows(rows[order[i - 1u64]], rows[order[i]], keys) == 0i32 { keep[order[i]] = false }
+    }
+    let out: Vec<Vec<Val>> = Vec.new()
+    for i in 0u64..rows.len() {
+        if keep[i] { out.push(clone_val_vec(rows[i])) }
+    }
+    rows = move out
+}
+
+pub fn dedupe_rows(mut rows: Vec<Vec<Val>>, width: u64) fails { PgError } {
+    dedupe_by_keys(mut rows, all_columns_keys(width))?
+}
+
+fn apply_distinct(mut rows: Vec<Vec<Val>>, core: CorePlan) fails { PgError } {
+    if core.distinct == DISTINCT_ALL_COLS {
+        dedupe_rows(mut rows, core.cols.len())?
+    } else if core.distinct == DISTINCT_ON_KEYS {
+        let keys: Vec<SortKey> = Vec.new()
+        for k in core.distinct_on { keys.push(SortKey { col: k, desc: false, nulls_first: false }) }
+        dedupe_by_keys(mut rows, keys)?
+    }
+}
+
+fn null_row(width: u64) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(width)
+    for _ in 0u64..width { out.push(Val.Null) }
+    move out
+}
+
+fn concat_rows(a: Vec<Val>, b: Vec<Val>) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(a.len() + b.len())
+    for v in a { out.push(val_clone(v)) }
+    for v in b { out.push(val_clone(v)) }
+    move out
+}
+
+/// Visible rows of a base table (the access path: indexes plug in here).
+/// `filter` is applied during the scan; a primary-key equality probes instead of scanning.
+pub fn scan_table(
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    ti: u64,
+    filter: ExprProg,
+    max_rows: u64,
+    mut row_ids: Vec<i64>,
+) -> Vec<Vec<Val>> fails { PgError } {
+    let out: Vec<Vec<Val>> = Vec.new()
+    let lo: u64 = 0u64
+    let hi = st.tables[ti].rows.len()
+    let probe = try_pk_point_lookup(st.tables[ti].pk_col, filter, env.params)
+    if probe is .Some(target_id) {
+        lo = lower_bound_row_id(st.tables[ti].rows, target_id)
+        hi = lo
+        while hi < st.tables[ti].rows.len() && st.tables[ti].rows[hi].row_id == target_id { hi = hi + 1u64 }
+    }
+    let ri = lo
+    while ri < hi {
+        charge_steps(mut cx, 1u64)?
+        if row_visible_cols(st, env.snap, st.tables[ti].rows[ri]) is .Some(cols_v) {
+            if eval_pred(filter, cols_v, st, env, mut cx)? {
+                row_ids.push(st.tables[ti].rows[ri].row_id)
+                out.push(move cols_v)
+                if max_rows > 0u64 && out.len() >= max_rows { break }
+            }
+        }
+        ri = ri + 1u64
+    }
+    move out
+}
+
+fn scan_source(item: FromItem, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
+    if item.src == SRC_TABLE {
+        let ids: Vec<i64> = Vec.new()
+        return scan_table(st, env, mut cx, item.index, empty_prog(), 0u64, mut ids)?
+    }
+    if item.src == SRC_VIRTUAL {
+        charge_steps(mut cx, env.vrels[item.index].rows.len())?
+        return clone_rows(env.vrels[item.index].rows)
+    }
+    if item.src == SRC_CTE {
+        if item.index >= cx.ctes.len() { return Vec.new() }
+        charge_steps(mut cx, cx.ctes[item.index].len())?
+        return clone_rows(cx.ctes[item.index])
+    }
+    // Derived table / view: one scope level below, with no sibling row.
+    cx.outer.push(Vec.new())
+    let rows = run_subquery(item.sub[0u64], st, env, mut cx, 0u64)?
+    let _ = try cx.outer.pop()
+    move rows
+}
+
+fn join_rows(
+    left: Vec<Vec<Val>>,
+    left_width: u64,
+    right: Vec<Vec<Val>>,
+    item: FromItem,
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+) -> Vec<Vec<Val>> fails { PgError } {
+    let out: Vec<Vec<Val>> = Vec.new()
+    let right_used: Vec<bool> = Vec.new()
+    for _ in 0u64..right.len() { right_used.push(false) }
+    for l in left {
+        let matched = false
+        let ri: u64 = 0u64
+        while ri < right.len() {
+            charge_steps(mut cx, 1u64)?
+            let joined = concat_rows(l, right[ri])
+            if eval_pred(item.on, joined, st, env, mut cx)? {
+                matched = true
+                right_used[ri] = true
+                out.push(move joined)
+                if out.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
+            }
+            ri = ri + 1u64
+        }
+        if !matched && (item.join == JOIN_LEFT || item.join == JOIN_FULL) {
+            out.push(concat_rows(l, null_row(item.width)))
+        }
+    }
+    if item.join == JOIN_RIGHT || item.join == JOIN_FULL {
+        let pad = null_row(left_width)
+        for ri in 0u64..right.len() {
+            if !right_used[ri] { out.push(concat_rows(pad, right[ri])) }
+        }
+    }
+    move out
+}
+
+fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
+    if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
+        let ids: Vec<i64> = Vec.new()
+        let early = if core.has_agg || core.distinct != DISTINCT_NONE { 0u64 } else { max_rows }
+        return scan_table(st, env, mut cx, core.from[0u64].index, core.where_prog, early, mut ids)?
+    }
+    let rows: Vec<Vec<Val>> = Vec.new()
+    if core.from.len() == 0u64 {
+        rows.push(Vec.new())
+    } else {
+        rows = scan_source(core.from[0u64], st, env, mut cx)?
+        let width = core.from[0u64].width
+        for i in 1u64..core.from.len() {
+            let right = scan_source(core.from[i], st, env, mut cx)?
+            rows = join_rows(rows, width, right, core.from[i], st, env, mut cx)?
+            width = width + core.from[i].width
+        }
+    }
+    if core.where_prog.code.len() > 0u64 {
+        let kept: Vec<Vec<Val>> = Vec.new()
+        for r in rows {
+            if eval_pred(core.where_prog, r, st, env, mut cx)? { kept.push(clone_val_vec(r)) }
+        }
+        rows = move kept
+    }
+    move rows
+}
+
+fn run_core(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
+    let out: Vec<Vec<Val>> = Vec.new()
+    if core.const_rows.len() > 0u64 {
+        let empty: Vec<Val> = Vec.new()
+        for exprs in core.const_rows {
+            let row: Vec<Val> = Vec.new()
+            for e in exprs { row.push(eval_prog(e, empty, st, env, mut cx)?) }
+            out.push(move row)
+        }
+        return move out
+    }
+    let rows = input_rows(core, st, env, mut cx, max_rows)?
+    if core.has_agg {
+        rows = aggregate_rows(core, rows, st, env, mut cx)?
+    }
+    for r in rows {
+        charge_steps(mut cx, 1u64)?
+        out.push(project_row(core.targets, r, st, env, mut cx)?)
+        if max_rows > 0u64 && !core.has_agg && core.distinct == DISTINCT_NONE && out.len() >= max_rows { break }
+    }
+    move out
+}
+
+pub fn project_row(targets: Vec<ExprProg>, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Val> fails { PgError } {
+    let out: Vec<Val> = Vec.with_capacity(targets.len())
+    let i: u64 = 0u64
+    while i < targets.len() {
+        out.push(eval_prog(targets[i], row, st, env, mut cx)?)
+        i = i + 1u64
+    }
+    move out
+}
+
+fn aggregate_rows(core: CorePlan, rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
+    let keys: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let key: Vec<Val> = Vec.new()
+        let gi: u64 = 0u64
+        while gi < core.group.len() {
+            let target = core.group[gi].target
+            if target >= 0i64 {
+                key.push(eval_prog(core.targets[target.to_u64()], r, st, env, mut cx)?)
+            } else {
+                key.push(eval_prog(core.group[gi].prog, r, st, env, mut cx)?)
+            }
+            gi = gi + 1u64
+        }
+        keys.push(move key)
+    }
+
+    // Group = run of equal keys in sorted order; emit groups by first member.
+    let groups: Vec<Vec<u64>> = Vec.new()
+    if core.group.len() == 0u64 {
+        let all: Vec<u64> = Vec.new()
+        for i in 0u64..rows.len() { all.push(i) }
+        groups.push(move all)
+    } else {
+        let sk = all_columns_keys(core.group.len())
+        let order = sort_indices(keys, sk)?
+        let runs: Vec<Vec<u64>> = Vec.new()
+        let firsts: Vec<Vec<Val>> = Vec.new()
+        let cur: Vec<u64> = Vec.new()
+        for i in 0u64..order.len() {
+            if i > 0u64 && compare_rows(keys[order[i - 1u64]], keys[order[i]], sk) != 0i32 {
+                runs.push(std.mem.take(mut cur))
+            }
+            if cur.len() == 0u64 { firsts.push([Val.Int(order[i].to_i64())]) }
+            cur.push(order[i])
+        }
+        if cur.len() > 0u64 { runs.push(move cur) }
+        let emit = sort_indices(firsts, all_columns_keys(1u64))?
+        for g in emit {
+            let members: Vec<u64> = Vec.new()
+            for m in runs[g] { members.push(m) }
+            groups.push(move members)
+        }
+    }
+
+    let out: Vec<Vec<Val>> = Vec.new()
+    for members in groups {
+        let row = if members.len() > 0u64 { clone_val_vec(rows[members[0u64]]) } else { null_row(core.input_width) }
+        let ai: u64 = 0u64
+        while ai < core.aggs.len() {
+            row.push(eval_aggregate(core.aggs[ai], rows, members, st, env, mut cx)?)
+            ai = ai + 1u64
+        }
+        if eval_pred(core.having, row, st, env, mut cx)? { out.push(move row) }
+    }
+    move out
+}
+
+fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val fails { PgError } {
+    let nargs = spec.args.len()
+    let inputs: Vec<Vec<Val>> = Vec.new()
+    for m in members {
+        charge_steps(mut cx, 1u64)?
+        if !eval_pred(spec.filter, rows[m], st, env, mut cx)? { continue }
+        let tuple: Vec<Val> = Vec.new()
+        let i: u64 = 0u64
+        while i < nargs {
+            tuple.push(eval_prog(spec.args[i], rows[m], st, env, mut cx)?)
+            i = i + 1u64
+        }
+        // NULL inputs are ignored by every aggregate except array_agg.
+        if spec.kind != AGG_ARRAY && nargs > 0u64 && val_is_null(tuple[0u64]) { continue }
+        let j: u64 = 0u64
+        while j < spec.order.len() {
+            tuple.push(eval_prog(spec.order[j], rows[m], st, env, mut cx)?)
+            j = j + 1u64
+        }
+        inputs.push(move tuple)
+    }
+    if spec.distinct { dedupe_rows(mut inputs, nargs)? }
+    if spec.order.len() > 0u64 {
+        let keys: Vec<SortKey> = Vec.new()
+        for j in 0u64..spec.order.len() {
+            let desc = spec.order_desc[j]
+            keys.push(SortKey { col: nargs + j, desc, nulls_first: desc })
+        }
+        sort_rows(mut inputs, keys)?
+    }
+
+    let n = inputs.len()
+    if spec.kind == AGG_COUNT_STAR || spec.kind == AGG_COUNT { return Val.Int(n.to_i64()) }
+    if n == 0u64 { return Val.Null }
+    if spec.kind == AGG_SUM || spec.kind == AGG_AVG {
+        if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 {
+            let total: i64 = 0i64
+            for t in inputs { total = checked_i64_add(total, val_as_i64(t[0u64]))? }
+            return Val.Int(total)
+        }
+        let total: f64 = 0.0f64
+        for t in inputs { total = total + val_as_f64(t[0u64]) }
+        if spec.kind == AGG_SUM { return Val.Float(total) }
+        return Val.Float(total / n.to_f64())
+    }
+    if spec.kind == AGG_MIN || spec.kind == AGG_MAX {
+        let best: u64 = 0u64
+        for i in 1u64..n {
+            let c = val_cmp(inputs[i][0u64], inputs[best][0u64])
+            if (spec.kind == AGG_MIN && c < 0i32) || (spec.kind == AGG_MAX && c > 0i32) { best = i }
+        }
+        return val_clone(inputs[best][0u64])
+    }
+    if spec.kind == AGG_BOOL_AND || spec.kind == AGG_BOOL_OR {
+        let acc = spec.kind == AGG_BOOL_AND
+        for t in inputs {
+            let b = val_is_true(t[0u64])
+            if spec.kind == AGG_BOOL_AND { acc = acc && b } else { acc = acc || b }
+        }
+        return Val.Bool(acc)
+    }
+    if spec.kind == AGG_STRING {
+        let buf = std.bytes.Bytes.new()
+        for i in 0u64..n {
+            if i > 0u64 && !val_is_null(inputs[i][1u64]) { encode_val_text(inputs[i][1u64], mut buf) }
+            encode_val_text(inputs[i][0u64], mut buf)
+        }
+        return Val.Text(try { buf.to_str()? } catch { std.Malformed { .. } => "" })
+    }
+    let items: Vec<Val> = Vec.new()
+    for t in inputs { items.push(val_clone(t[0u64])) }
+    Val.Text(array_text(items))
+}
+
+// ---------------------------------------------------------------------------
+// Top-level SELECT (incl. FOR UPDATE [SKIP LOCKED | NOWAIT])
+// ---------------------------------------------------------------------------
+
+pub fn expect_statement_end(p: Parser) fails { PgError } {
+    let i = p.pos
+    while i < p.toks.len() && p.toks[i].kind == TOK_SYM && p.toks[i].text == ";" { i = i + 1u64 }
+    if i < p.toks.len() && p.toks[i].kind != TOK_EOF {
+        let near = p.toks[i].text.clone()
+        fail pg_err(SqlState.SyntaxError, "syntax error or unsupported syntax at or near '${near}'")
+    }
+}
+
+pub fn select_output(move cols: Vec<ColDesc>, move rows: Vec<Vec<Val>>) -> ExecOutput {
+    let cnt = rows.len()
+    ExecOutput { tag: "SELECT ${cnt}", cols: move cols, rows: move rows, has_rows: true, would_block: false }
+}
+
+pub fn exec_select(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, params: Vec<Val>) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: move toks, pos: 0u64 }
+    let pl = planner_new(st, tx.snapshot, params, false)
+    let plan = parse_query(mut p, mut pl, st)?
+    expect_statement_end(p)?
+    let cx = exec_cx_new()
+    if plan.for_update {
+        return exec_locking_select(mut st, tx.xid, plan, pl.env, mut cx)?
+    }
+    let rows = run_query(plan, st, pl.env, mut cx, 0u64)?
+    select_output(cols_clone(plan.cols), move rows)
+}
+
+fn exec_locking_select(mut st: EngineState, xid: u64, plan: QueryPlan, env: QueryEnv, mut cx: ExecCx) -> ExecOutput fails { PgError } {
+    if plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 || plan.ctes.len() > 0u64 {
+        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is only supported on a single-table SELECT")
+    }
+    if plan.body.core[0u64].from.len() != 1u64 || plan.body.core[0u64].from[0u64].src != SRC_TABLE || plan.body.core[0u64].has_agg || plan.body.core[0u64].distinct != DISTINCT_NONE {
+        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is only supported on a single-table SELECT")
+    }
+    let ti = plan.body.core[0u64].from[0u64].index
+    let ids: Vec<i64> = Vec.new()
+    let matched = scan_table(st, env, mut cx, ti, plan.body.core[0u64].where_prog, 0u64, mut ids)?
+
+    // Project, carrying each row_id as a trailing hidden column through the sort.
+    let projected: Vec<Vec<Val>> = Vec.new()
+    for i in 0u64..matched.len() {
+        let row = project_row(plan.body.core[0u64].targets, matched[i], st, env, mut cx)?
+        row.push(Val.Int(ids[i]))
+        projected.push(move row)
+    }
+    if plan.order.len() > 0u64 { sort_rows(mut projected, plan.order)? }
+
+    let offset: i64 = 0i64
+    if plan.offset.code.len() > 0u64 { offset = row_count_value(plan.offset, "OFFSET", st, env, mut cx)? }
+    let limit: i64 = -1i64
+    if plan.limit.code.len() > 0u64 { limit = row_count_value(plan.limit, "LIMIT", st, env, mut cx)? }
+
+    let table_oid = st.tables[ti].oid
+    let out: Vec<Vec<Val>> = Vec.new()
+    let skipped: i64 = 0i64
+    let width = plan.cols.len()
+    for i in 0u64..projected.len() {
+        if limit >= 0i64 && out.len() >= limit.to_u64() { break }
+        let rid = val_as_i64(projected[i][projected[i].len() - 1u64])
+        let holder = acquire_row_lock(mut st, table_oid, rid, xid)
+        if holder != 0u64 {
+            if plan.skip_locked { continue }
+            if plan.nowait { fail pg_err(SqlState.LockNotAvailable, "could not obtain lock on row") }
+            // Resumable lock wait: the caller yields and retries under a fresh snapshot.
+            return exec_would_block()
+        }
+        if skipped < offset {
+            skipped = skipped + 1i64
+            continue
+        }
+        let row = clone_val_vec(projected[i])
+        row.truncate(width)
+        out.push(move row)
+    }
+    select_output(cols_clone(plan.cols), move out)
+}
+
+/// Detect canonical OLTP pattern `LoadCol(pk_col), PushConst/LoadParam, Eq` for O(log N) PK bypass.
+pub fn try_pk_point_lookup(pk_col: i32, prog: ExprProg, params: Vec<Val>) -> Option<i64> {
+    if pk_col < 0i32 || prog.code.len() != 3u64 { return .None }
+    let i0 = prog.code[0u64]
+    let i1 = prog.code[1u64]
+    let i2 = prog.code[2u64]
+    if i2.op != OP_EQ { return .None }
+    if i0.op == OP_LOAD_COL && i0.arg == pk_col.to_u32() {
+        if i1.op == OP_PUSH_CONST {
+            return exact_int(prog.consts[i1.arg.to_u64()])
+        }
+        if i1.op == OP_LOAD_PARAM && i1.arg.to_u64() < params.len() { return exact_int(params[i1.arg.to_u64()]) }
+    }
+    .None
+}
+
+fn exact_int(v: Val) -> Option<i64> {
+    match v {
+        Val.Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+/// First index whose row_id is >= `row_id` (rows may repeat an id after delete + re-insert).
+pub fn lower_bound_row_id(rows: Vec<RowRecord>, row_id: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].row_id < row_id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}

@@ -121,6 +121,24 @@ pub struct TableDef {
     pub rows: Vec<RowRecord>
     pub created_xid: u64        // transactional DDL: table visible only if created_xid is visible
     pub dropped_xid: u64        // transactional DDL: table hidden if dropped_xid is visible
+    pub db_name: str            // owning database (multi-DB isolation)
+    pub relkind: u8             // REL_TABLE | REL_VIEW | REL_SEQUENCE
+    pub view_toks: Vec<Token>   // view body (REL_VIEW only)
+    pub view_deps: Vec<u32>     // relation OIDs a view reads (for DROP ... CASCADE)
+    pub checks: Vec<Vec<Token>> // CHECK constraint expressions
+}
+
+pub const REL_TABLE: u8 = 114u8    // 'r'
+pub const REL_VIEW: u8 = 118u8     // 'v'
+pub const REL_SEQUENCE: u8 = 83u8  // 'S'
+pub const REL_INDEX: u8 = 105u8    // 'i'
+
+/// Session- or transaction-level `pg_advisory_lock` holder (`xid == 0` means session-level).
+pub struct AdvisoryLock {
+    pub db_name: str
+    pub key: i64
+    pub session_id: u32
+    pub xid: u64
 }
 
 pub fn table_clone(t: TableDef) -> TableDef {
@@ -147,7 +165,30 @@ pub fn table_clone(t: TableDef) -> TableDef {
         rows: move rs,
         created_xid: t.created_xid,
         dropped_xid: t.dropped_xid,
+        db_name: t.db_name.clone(),
+        relkind: t.relkind,
+        view_toks: toks_clone(t.view_toks),
+        view_deps: clone_u32_vec(t.view_deps),
+        checks: checks_clone(t.checks),
     }
+}
+
+pub fn clone_u32_vec(src: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len())
+    for x in src { out.push(x) }
+    move out
+}
+
+pub fn clone_str_vec(src: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    for x in src { out.push(x.clone()) }
+    move out
+}
+
+pub fn checks_clone(src: Vec<Vec<Token>>) -> Vec<Vec<Token>> {
+    let out: Vec<Vec<Token>> = Vec.with_capacity(src.len())
+    for c in src { out.push(toks_clone(c)) }
+    move out
 }
 
 pub struct PgTypeEntry {
@@ -186,6 +227,7 @@ pub struct Snapshot {
     pub self_xid: u64
     pub xmax: u64
     pub active_xids: Vec<u64>
+    pub db_name: str
 }
 
 pub fn snapshot_clone(s: Snapshot) -> Snapshot {
@@ -195,7 +237,7 @@ pub fn snapshot_clone(s: Snapshot) -> Snapshot {
         xs.push(s.active_xids[i])
         i = i + 1u64
     }
-    Snapshot { self_xid: s.self_xid, xmax: s.xmax, active_xids: move xs }
+    Snapshot { self_xid: s.self_xid, xmax: s.xmax, active_xids: move xs, db_name: s.db_name.clone() }
 }
 
 /// Compact redo-only committed WAL record (no 8 KiB FPI bloat, no uncommitted writes).
@@ -238,6 +280,7 @@ pub struct DbSnapshot {
     pub types: Vec<PgTypeEntry>
     pub indexes: Vec<IndexDef>
     pub extensions: Vec<str>
+    pub databases: Vec<str>
 }
 
 pub struct EngineState {
@@ -251,7 +294,9 @@ pub struct EngineState {
     pub tables: Vec<TableDef>
     pub types: Vec<PgTypeEntry>
     pub indexes: Vec<IndexDef>
-    pub extensions: Vec<str>
+    pub extensions: Vec<str>        // entries are "<database>/<extension>" (see ext_key)
+    pub databases: Vec<str>
+    pub advisory: Vec<AdvisoryLock>
     pub snapshots: Vec<DbSnapshot>
     pub wal_bytes_written: u64
     pub wal_commits: u64
@@ -272,11 +317,33 @@ pub fn engine_state_new(move path: str) -> EngineState {
         types: move types,
         indexes: Vec.new(),
         extensions: Vec.new(),
+        databases: ["postgres", "bloodgres"],
+        advisory: Vec.new(),
         snapshots: Vec.new(),
         wal_bytes_written: 0u64,
         wal_commits: 0u64,
         now_pg_us: 820000000000000i64, // ~2026-12-25 in PG epoch us
     }
+}
+
+pub fn ext_key(db: str, name: str) -> str {
+    "${db}/${name}"
+}
+
+pub fn has_extension(st: EngineState, db: str, name: str) -> bool {
+    st.extensions.contains(ext_key(db, name))
+}
+
+pub fn has_database(st: EngineState, name: str) -> bool {
+    for d in st.databases {
+        if d == name { return true }
+    }
+    false
+}
+
+/// Register a database on first connection so every client gets an isolated namespace.
+pub fn register_database(mut st: EngineState, name: str) {
+    if !has_database(st, name) { st.databases.push(name.clone()) }
 }
 
 fn bootstrap_pg_types() -> Vec<PgTypeEntry> {
@@ -324,7 +391,13 @@ pub fn engine_take_snapshot(st: EngineState, self_xid: u64) -> Snapshot {
         act.push(st.active_xids[i])
         i = i + 1u64
     }
-    Snapshot { self_xid, xmax: st.next_xid, active_xids: move act }
+    Snapshot { self_xid, xmax: st.next_xid, active_xids: move act, db_name: "postgres" }
+}
+
+pub fn engine_take_snapshot_in(st: EngineState, self_xid: u64, db_name: str) -> Snapshot {
+    let snap = engine_take_snapshot(st, self_xid)
+    snap.db_name = db_name.clone()
+    move snap
 }
 
 pub fn engine_begin_xid(mut st: EngineState) -> u64 {
@@ -458,24 +531,48 @@ pub fn engine_commit_txn(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xi
     st.committed_xids.push(xid)
     remove_active_xid(mut st, xid)
     release_xid_locks(mut st, xid)
+    release_xact_advisory(mut st, xid)
+}
+
+fn release_xact_advisory(mut st: EngineState, xid: u64) {
+    let i: u64 = 0u64
+    while i < st.advisory.len() {
+        if st.advisory[i].xid == xid {
+            let _ = try st.advisory.remove(i)
+        } else {
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn release_session_advisory(mut st: EngineState, session_id: u32) {
+    let i: u64 = 0u64
+    while i < st.advisory.len() {
+        if st.advisory[i].xid == 0u64 && st.advisory[i].session_id == session_id {
+            let _ = try st.advisory.remove(i)
+        } else {
+            i = i + 1u64
+        }
+    }
 }
 
 /// Roll back a transaction: undo uncommitted row versions & transactional DDL cleanly.
 pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
     let xid = txn.xid
-    // Restore transactional DDL snapshot if any DDL ran inside this txn
-    if move txn.ddl_backup is .Some(tbls) {
-        st.tables = move tbls
-        st.catalog_epoch = st.catalog_epoch + 1u64
-    }
-    if move txn.ddl_types_backup is .Some(tys) {
-        st.types = move tys
-    }
-    if move txn.ddl_indexes_backup is .Some(ixs) {
-        st.indexes = move ixs
-    }
-    if move txn.ddl_ext_backup is .Some(exts) {
-        st.extensions = move exts
+    // Restore transactional DDL snapshot if any DDL ran inside this txn.
+    // Scoped to the transaction's own database so other databases are never rewound.
+    let db = txn.snapshot.db_name.clone()
+    let had_ddl = txn.ddl_backup is .Some(_)
+    if had_ddl {
+        if move txn.ddl_backup is .Some(tbls) {
+            if move txn.ddl_types_backup is .Some(tys) {
+                if move txn.ddl_indexes_backup is .Some(ixs) {
+                    if move txn.ddl_ext_backup is .Some(exts) {
+                        restore_db_catalog(mut st, db, xid, move tbls, move tys, move ixs, move exts)
+                    }
+                }
+            }
+        }
     }
     // Undo uncommitted row mutations from this XID across surviving tables
     let ti: u64 = 0u64
@@ -508,44 +605,166 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
     }
     remove_active_xid(mut st, xid)
     release_xid_locks(mut st, xid)
+    release_xact_advisory(mut st, xid)
+}
+
+/// Rewind database `db`'s catalog to the backed-up copy for transaction `xid`. Other
+/// databases, other transactions' rows and the relations they created are kept.
+/// Their ALTER TABLE / CREATE INDEX on a backed-up table of this database is NOT kept:
+/// catalog entries are not versioned per transaction.
+pub fn restore_db_catalog(
+    mut st: EngineState,
+    db: str,
+    xid: u64,
+    move tables: Vec<TableDef>,
+    move types: Vec<PgTypeEntry>,
+    move indexes: Vec<IndexDef>,
+    move exts: Vec<str>,
+) {
+    let owned_oids: Vec<u32> = []
+    let backup_table_oids: Vec<u32> = []
+    for t in tables {
+        owned_oids.push(t.oid)
+        backup_table_oids.push(t.oid)
+    }
+
+    let restored: Vec<TableDef> = []
+    for t in st.tables { if t.db_name != db { restored.push(table_clone(t)) } }
+    let bi: u64 = 0u64
+    while bi < tables.len() {
+        let t = table_clone(tables[bi])
+        for cur in st.tables {
+            if cur.db_name != db || cur.oid != t.oid || cur.created_xid != t.created_xid { continue }
+            // Sequences never move backwards past values already handed out.
+            if cur.next_seq > t.next_seq { t.next_seq = cur.next_seq }
+            if cur.dropped_xid != xid && cur.dropped_xid != 0u64 { t.dropped_xid = cur.dropped_xid }
+            // Rows can only be merged while the column layout is unchanged.
+            if same_column_layout(cur.cols, t.cols) { t.rows = merge_rows(cur.rows, t.rows, xid) }
+        }
+        restored.push(move t)
+        bi = bi + 1u64
+    }
+    // Relations created by other transactions since the backup stay.
+    let foreign_oids: Vec<u32> = []
+    for cur in st.tables {
+        if cur.db_name == db && cur.created_xid != xid && !backup_table_oids.contains(cur.oid) {
+            foreign_oids.push(cur.oid)
+            restored.push(table_clone(cur))
+        } else if cur.db_name == db {
+            owned_oids.push(cur.oid)
+        }
+    }
+    st.tables = move restored
+
+    let kept_ix: Vec<IndexDef> = []
+    for ix in st.indexes {
+        if !owned_oids.contains(ix.table_oid) || foreign_oids.contains(ix.table_oid) { kept_ix.push(index_def_clone(ix)) }
+    }
+    for ix in indexes { kept_ix.push(index_def_clone(ix)) }
+    st.indexes = move kept_ix
+
+    // Types: drop only entries this XID created; keep rows other databases committed meanwhile.
+    let backup_oids: Vec<u32> = []
+    for ty in types { backup_oids.push(ty.oid) }
+    let kept_types: Vec<PgTypeEntry> = []
+    for ty in types { kept_types.push(pg_type_clone(ty)) }
+    for ty in st.types {
+        if !backup_oids.contains(ty.oid) && ty.created_xid != xid { kept_types.push(pg_type_clone(ty)) }
+    }
+    st.types = move kept_types
+
+    let prefix = ext_key(db, "")
+    let kept_ext: Vec<str> = []
+    for e in st.extensions { if !e.starts_with(prefix) { kept_ext.push(e.clone()) } }
+    for e in exts { kept_ext.push(e.clone()) }
+    st.extensions = move kept_ext
+    st.catalog_epoch = st.catalog_epoch + 1u64
+}
+
+fn same_column_layout(a: Vec<ColumnDef>, b: Vec<ColumnDef>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].oid != b[i].oid || a[i].name != b[i].name { return false }
+    }
+    true
+}
+
+fn sorted_ids_contain(ids: Vec<i64>, id: i64) -> bool {
+    let lo: u64 = 0u64
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if ids[mid] == id { return true }
+        if ids[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+/// Row ids `xid` wrote take their backed-up versions; all others keep their current ones.
+/// Both inputs are clustered by row id, and so is the result.
+fn merge_rows(current: Vec<RowRecord>, backup: Vec<RowRecord>, xid: u64) -> Vec<RowRecord> {
+    let touched: Vec<i64> = []
+    for r in current { if r.xmin == xid || r.xmax == xid { touched.push(r.row_id) } }
+    let out: Vec<RowRecord> = Vec.with_capacity(current.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < current.len() || j < backup.len() {
+        if i < current.len() && sorted_ids_contain(touched, current[i].row_id) {
+            i = i + 1u64
+        } else if j < backup.len() && !sorted_ids_contain(touched, backup[j].row_id) {
+            j = j + 1u64
+        } else if i < current.len() && (j >= backup.len() || current[i].row_id <= backup[j].row_id) {
+            out.push(row_clone(current[i]))
+            i = i + 1u64
+        } else if j < backup.len() {
+            out.push(row_clone(backup[j]))
+            j = j + 1u64
+        }
+    }
+    move out
+}
+
+/// Deep copies of the catalog objects owned by database `db`.
+pub fn db_tables_copy(st: EngineState, db: str) -> Vec<TableDef> {
+    let out: Vec<TableDef> = []
+    for t in st.tables { if t.db_name == db { out.push(table_clone(t)) } }
+    move out
+}
+
+pub fn db_indexes_copy(st: EngineState, db: str) -> Vec<IndexDef> {
+    let oids: Vec<u32> = []
+    for t in st.tables { if t.db_name == db { oids.push(t.oid) } }
+    let out: Vec<IndexDef> = []
+    for ix in st.indexes { if oids.contains(ix.table_oid) { out.push(index_def_clone(ix)) } }
+    move out
+}
+
+pub fn types_copy(st: EngineState) -> Vec<PgTypeEntry> {
+    let out: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
+    for ty in st.types { out.push(pg_type_clone(ty)) }
+    move out
+}
+
+pub fn db_extensions_copy(st: EngineState, db: str) -> Vec<str> {
+    let prefix = ext_key(db, "")
+    let out: Vec<str> = []
+    for e in st.extensions { if e.starts_with(prefix) { out.push(e.clone()) } }
+    move out
 }
 
 pub fn ensure_ddl_backup(st: EngineState, mut txn: TxnState) {
+    let db = txn.snapshot.db_name.clone()
     if txn.ddl_backup is .None {
-        let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
-        let i: u64 = 0u64
-        while i < st.tables.len() {
-            ts.push(table_clone(st.tables[i]))
-            i = i + 1u64
-        }
-        txn.ddl_backup = .Some(move ts)
+        txn.ddl_backup = .Some(db_tables_copy(st, db))
     }
     if txn.ddl_types_backup is .None {
-        let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
-        let i: u64 = 0u64
-        while i < st.types.len() {
-            tys.push(pg_type_clone(st.types[i]))
-            i = i + 1u64
-        }
-        txn.ddl_types_backup = .Some(move tys)
+        txn.ddl_types_backup = .Some(types_copy(st))
     }
     if txn.ddl_indexes_backup is .None {
-        let ixs: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
-        let i: u64 = 0u64
-        while i < st.indexes.len() {
-            ixs.push(index_def_clone(st.indexes[i]))
-            i = i + 1u64
-        }
-        txn.ddl_indexes_backup = .Some(move ixs)
+        txn.ddl_indexes_backup = .Some(db_indexes_copy(st, db))
     }
     if txn.ddl_ext_backup is .None {
-        let ex: Vec<str> = Vec.with_capacity(st.extensions.len())
-        let i: u64 = 0u64
-        while i < st.extensions.len() {
-            ex.push(st.extensions[i].clone())
-            i = i + 1u64
-        }
-        txn.ddl_ext_backup = .Some(move ex)
+        txn.ddl_ext_backup = .Some(db_extensions_copy(st, db))
     }
 }
 
@@ -583,6 +802,7 @@ pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 {
         types: move tys,
         indexes: move ixs,
         extensions: move ex,
+        databases: clone_str_vec(st.databases),
     })
     id
 }
@@ -626,6 +846,8 @@ pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<Engin
         types: move tys,
         indexes: move ixs,
         extensions: move ex,
+        databases: clone_str_vec(snap.databases),
+        advisory: Vec.new(),
         snapshots: Vec.new(),
         wal_bytes_written: 0u64,
         wal_commits: 0u64,
@@ -648,7 +870,7 @@ pub fn find_table_idx(st: EngineState, snap: Snapshot, raw_name: str) -> i64 {
     let i: u64 = 0u64
     while i < st.tables.len() {
         let t = st.tables[i]
-        if ascii_lower(t.name) == target {
+        if t.db_name == snap.db_name && ascii_lower(t.name) == target {
             if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) {
                 return i.to_i64()
             }

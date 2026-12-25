@@ -1,0 +1,915 @@
+namespace bloodgres
+
+// Real MVCC virtual catalog: `pg_catalog.*` and `information_schema.*` relations are
+// materialized from `EngineState` + `Snapshot` + database name, then queried by the
+// ordinary SQL executor (joins, subqueries, set operations and all).
+
+pub const NS_PG_CATALOG: i64 = 11i64
+pub const NS_PUBLIC: i64 = 2200i64
+pub const NS_INFORMATION_SCHEMA: i64 = 13000i64
+
+pub const CLASS_PG_TYPE: i64 = 1247i64
+pub const CLASS_PG_PROC: i64 = 1255i64
+pub const CLASS_PG_CLASS: i64 = 1259i64
+pub const CLASS_PG_EXTENSION: i64 = 3079i64
+
+/// OID of the `vector` extension object itself.
+pub const OID_EXT_VECTOR: i64 = 16384i64
+const OID_FIRST_VECTOR_PROC: i64 = 16390i64
+
+pub fn relation_visible(st: EngineState, snap: Snapshot, t: TableDef) -> bool {
+    xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid))
+}
+
+/// Indices into `st.tables` of the relations `db_name` can see under `snap`.
+fn visible_relations(st: EngineState, snap: Snapshot, db_name: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].db_name == db_name && relation_visible(st, snap, st.tables[i]) { out.push(i) }
+    }
+    move out
+}
+
+fn catalog_column(move name: str, oid: u32) -> ColumnDef {
+    ColumnDef { name: move name, oid, typmod: -1i32, not_null: false, is_pk: false, auto_inc: false, default_val: Val.Null }
+}
+
+/// Build column definitions from "name:kind" specs.
+/// Kinds: o=oid n=name c="char" b=bool 2=int2 4=int4 f=float8 t=text.
+fn catalog_columns(spec: str) -> Vec<ColumnDef> {
+    let out: Vec<ColumnDef> = Vec.new()
+    let parts = spec.split(" ")
+    for part in parts {
+        let n = part.len()
+        if n < 3u64 { continue }
+        let kind = part.byte(n - 1u64)
+        let oid = if kind == 111u8 { OID_OID }
+            else if kind == 110u8 { OID_NAME }
+            else if kind == 99u8 { OID_CHAR }
+            else if kind == 98u8 { OID_BOOL }
+            else if kind == 50u8 { OID_INT2 }
+            else if kind == 52u8 { OID_INT4 }
+            else if kind == 102u8 { OID_FLOAT8 }
+            else { OID_TEXT }
+        out.push(catalog_column(part[0u64..n - 2u64].clone(), oid))
+    }
+    move out
+}
+
+fn vint(n: i64) -> Val { Val.Int(n) }
+fn vstr(move s: str) -> Val { Val.Text(move s) }
+fn vbool(b: bool) -> Val { Val.Bool(b) }
+
+struct VectorProc {
+    name: str
+    args: str
+    ret: u32
+}
+
+fn vector_procs() -> Vec<VectorProc> {
+    let out: Vec<VectorProc> = Vec.new()
+    out.push(VectorProc { name: "cosine_distance", args: "vector, vector", ret: OID_FLOAT8 })
+    out.push(VectorProc { name: "l2_distance", args: "vector, vector", ret: OID_FLOAT8 })
+    out.push(VectorProc { name: "inner_product", args: "vector, vector", ret: OID_FLOAT8 })
+    out.push(VectorProc { name: "vector_dims", args: "vector", ret: OID_INT4 })
+    out.push(VectorProc { name: "vector_norm", args: "vector", ret: OID_FLOAT8 })
+    move out
+}
+
+/// Extensions installed in `db_name` as `(oid, name)`.
+fn db_extensions(st: EngineState, db_name: str) -> Vec<NamedOid> {
+    let prefix = ext_key(db_name, "")
+    let out: Vec<NamedOid> = Vec.new()
+    let n: i64 = 0i64
+    for e in st.extensions {
+        if !e.starts_with(prefix) { continue }
+        let name = e[prefix.len()..].clone()
+        let oid = if name == "vector" { OID_EXT_VECTOR } else { 16500i64 + n }
+        out.push(NamedOid { name: move name, oid: oid.to_u32() })
+        n = n + 1i64
+    }
+    move out
+}
+
+fn is_primary_index(ix: IndexDef) -> bool {
+    ix.unique && ix.name.ends_with("_pkey")
+}
+
+fn is_unique_constraint(ix: IndexDef) -> bool {
+    ix.unique && ix.name.ends_with("_key")
+}
+
+fn attnum_list(t: TableDef, ix: IndexDef, sep: str) -> str {
+    let out = ""
+    for col in ix.col_names {
+        let ci = find_col_idx(t.cols, col)
+        if out.len() > 0u64 { out.push(sep) }
+        out.push_i64(ci + 1i64)
+    }
+    move out
+}
+
+fn default_expression_text(t: TableDef, ci: u64) -> Option<str> {
+    let col = t.cols[ci]
+    if col.auto_inc {
+        let tname = t.name.clone()
+        let cname = col.name.clone()
+        return .Some("nextval('${tname}_${cname}_seq'::regclass)")
+    }
+    match col.default_val {
+        Val.Null => .None,
+        Val.Text(s) => {
+            let body = s.replace("'", "''")
+            let ty = pg_type_display_name(col.oid)
+            .Some("'${body}'::${ty}")
+        },
+        Val.Bool(b) => .Some(if b { "true" } else { "false" }),
+        _ => .Some(val_to_str(col.default_val)),
+    }
+}
+
+fn udt_name_of(st: EngineState, oid: u32) -> str {
+    for ty in st.types {
+        if ty.oid == oid { return ty.typname.clone() }
+    }
+    if oid == OID_VECTOR { return "vector" }
+    "text"
+}
+
+/// Materialize a catalog relation, or `.None` if `raw_name` is not one.
+/// `pg_*` names resolve unqualified or under `pg_catalog.`; `information_schema.*`
+/// only when qualified.
+pub fn materialize_virtual_table(
+    st: EngineState,
+    snap: Snapshot,
+    db_name: str,
+    raw_name: str,
+) -> Option<(Vec<ColumnDef>, Vec<Vec<Val>>)> {
+    let lo = ascii_lower(raw_name)
+    if lo.starts_with("information_schema.") {
+        return information_schema_table(st, snap, db_name, lo[19u64..].clone())
+    }
+    let name = if lo.starts_with("pg_catalog.") { lo[11u64..].clone() } else { lo }
+    if !name.starts_with("pg_") { return .None }
+    let rows: Vec<Vec<Val>> = Vec.new()
+
+    if name == "pg_namespace" {
+        rows.push([vint(NS_PG_CATALOG), vstr("pg_catalog")])
+        rows.push([vint(NS_PUBLIC), vstr("public")])
+        rows.push([vint(NS_INFORMATION_SCHEMA), vstr("information_schema")])
+        return .Some((catalog_columns("oid:o nspname:n"), move rows))
+    }
+    if name == "pg_class" {
+        let rels = visible_relations(st, snap, db_name)
+        for ti in rels {
+            let oid = st.tables[ti].oid
+            let has_index = false
+            for ix in st.indexes {
+                if ix.table_oid == oid {
+                    has_index = true
+                    let ncols = ix.col_names.len().to_i64()
+                    rows.push([vint(ix.oid.to_i64()), vstr(ix.name.clone()), vint(NS_PUBLIC), vint(0i64), Val.Float(0.0f64), vstr("i"), vint(ncols), vbool(false), vstr("p"), vbool(false)])
+                }
+            }
+            let live: u64 = 0u64
+            for r in st.tables[ti].rows { if r.xmax == 0u64 { live = live + 1u64 } }
+            let kind = if st.tables[ti].relkind == REL_VIEW { "v" } else if st.tables[ti].relkind == REL_SEQUENCE { "S" } else { "r" }
+            rows.push([vint(oid.to_i64()), vstr(st.tables[ti].name.clone()), vint(NS_PUBLIC), vint(0i64), Val.Float(live.to_f64()), vstr(move kind), vint(st.tables[ti].cols.len().to_i64()), vbool(has_index), vstr("p"), vbool(false)])
+        }
+        return .Some((catalog_columns("oid:o relname:n relnamespace:o reltype:o reltuples:f relkind:c relnatts:2 relhasindex:b relpersistence:c relispartition:b"), move rows))
+    }
+    if name == "pg_attribute" {
+        let rels = visible_relations(st, snap, db_name)
+        for ti in rels {
+            let oid = st.tables[ti].oid.to_i64()
+            for ci in 0u64..st.tables[ti].cols.len() {
+                let col = st.tables[ti].cols[ci]
+                let has_default = col.auto_inc || !val_is_null(col.default_val)
+                rows.push([vint(oid), vstr(col.name.clone()), vint(col.oid.to_i64()), vint(oid_typlen(col.oid).to_i64()), vint(ci.to_i64() + 1i64), vint(col.typmod.to_i64()), vbool(col.not_null), vbool(has_default), vstr(""), vstr(""), vbool(false)])
+            }
+        }
+        return .Some((catalog_columns("attrelid:o attname:n atttypid:o attlen:2 attnum:2 atttypmod:4 attnotnull:b atthasdef:b attidentity:c attgenerated:c attisdropped:b"), move rows))
+    }
+    if name == "pg_type" {
+        let vector_installed = has_extension(st, db_name, "vector")
+        if vector_installed {
+            rows.push([vint(OID_VECTOR.to_i64()), vstr("vector"), vint(NS_PUBLIC), vint(-1i64), vstr("b"), vint(0i64), vint(0i64), vint(0i64), vint(0i64), vbool(false), vstr("vector_in"), vstr("vector_out")])
+        }
+        for ty in st.types {
+            if ty.oid == OID_VECTOR || !xid_visible(st, snap, ty.created_xid) { continue }
+            let ns = if ty.nspname == "public" { NS_PUBLIC } else { NS_PG_CATALOG }
+            let is_array = ty.typelem != 0u32 && ty.typname.starts_with("_")
+            let typinput = if is_array { "array_in" } else { "${ty.typname}in" }
+            let typoutput = if is_array { "array_out" } else { "${ty.typname}out" }
+            rows.push([vint(ty.oid.to_i64()), vstr(ty.typname.clone()), vint(ns), vint(oid_typlen(ty.oid).to_i64()), vstr(ty.typtype.clone()), vint(ty.typelem.to_i64()), vint(ty.typbasetype.to_i64()), vint(ty.typrelid.to_i64()), vint(0i64), vbool(false), vstr(move typinput), vstr(move typoutput)])
+        }
+        return .Some((catalog_columns("oid:o typname:n typnamespace:o typlen:2 typtype:c typelem:o typbasetype:o typrelid:o typarray:o typnotnull:b typinput:t typoutput:t"), move rows))
+    }
+    if name == "pg_views" {
+        let rels = visible_relations(st, snap, db_name)
+        for ti in rels {
+            if st.tables[ti].relkind != REL_VIEW { continue }
+            rows.push([vstr("public"), vstr(st.tables[ti].name.clone()), vstr("bloodgres"), vstr(view_definition(st.tables[ti].view_toks))])
+        }
+        return .Some((catalog_columns("schemaname:n viewname:n viewowner:n definition:t"), move rows))
+    }
+    if name == "pg_range" {
+        return .Some((catalog_columns("rngtypid:o rngsubtype:o"), move rows))
+    }
+    if name == "pg_enum" {
+        return .Some((catalog_columns("oid:o enumtypid:o enumsortorder:f enumlabel:n"), move rows))
+    }
+    if name == "pg_proc" {
+        if has_extension(st, db_name, "vector") {
+            let procs = vector_procs()
+            for i in 0u64..procs.len() {
+                rows.push([vint(OID_FIRST_VECTOR_PROC + i.to_i64()), vstr(procs[i].name.clone()), vint(NS_PUBLIC), vstr("f"), vint(procs[i].ret.to_i64())])
+            }
+        }
+        return .Some((catalog_columns("oid:o proname:n pronamespace:o prokind:c prorettype:o"), move rows))
+    }
+    if name == "pg_depend" {
+        // Extension membership: `drop_all` must leave these objects alone.
+        if has_extension(st, db_name, "vector") {
+            rows.push([vint(CLASS_PG_TYPE), vint(OID_VECTOR.to_i64()), vint(0i64), vint(CLASS_PG_EXTENSION), vint(OID_EXT_VECTOR), vint(0i64), vstr("e")])
+            let procs = vector_procs()
+            for i in 0u64..procs.len() {
+                rows.push([vint(CLASS_PG_PROC), vint(OID_FIRST_VECTOR_PROC + i.to_i64()), vint(0i64), vint(CLASS_PG_EXTENSION), vint(OID_EXT_VECTOR), vint(0i64), vstr("e")])
+            }
+        }
+        return .Some((catalog_columns("classid:o objid:o objsubid:4 refclassid:o refobjid:o refobjsubid:4 deptype:c"), move rows))
+    }
+    if name == "pg_extension" {
+        let exts = db_extensions(st, db_name)
+        for e in exts {
+            rows.push([vint(e.oid.to_i64()), vstr(e.name.clone()), vint(NS_PUBLIC), vstr("1.0")])
+        }
+        return .Some((catalog_columns("oid:o extname:n extnamespace:o extversion:t"), move rows))
+    }
+    if name == "pg_database" {
+        for i in 0u64..st.databases.len() {
+            rows.push([vint(30000i64 + i.to_i64()), vstr(st.databases[i].clone()), vint(10i64), vint(6i64), vbool(false), vbool(true)])
+        }
+        return .Some((catalog_columns("oid:o datname:n datdba:o encoding:4 datistemplate:b datallowconn:b"), move rows))
+    }
+    if name == "pg_index" {
+        let rels = visible_relations(st, snap, db_name)
+        for ti in rels {
+            let oid = st.tables[ti].oid
+            for ix in st.indexes {
+                if ix.table_oid != oid { continue }
+                rows.push([vint(ix.oid.to_i64()), vint(oid.to_i64()), vint(ix.col_names.len().to_i64()), vbool(ix.unique), vbool(is_primary_index(ix)), vstr(attnum_list(st.tables[ti], ix, " "))])
+            }
+        }
+        return .Some((catalog_columns("indexrelid:o indrelid:o indnatts:2 indisunique:b indisprimary:b indkey:t"), move rows))
+    }
+    if name == "pg_constraint" {
+        let rels = visible_relations(st, snap, db_name)
+        for ti in rels {
+            let oid = st.tables[ti].oid
+            for ix in st.indexes {
+                if ix.table_oid != oid || !(is_primary_index(ix) || is_unique_constraint(ix)) { continue }
+                let kind = if is_primary_index(ix) { "p" } else { "u" }
+                let key = attnum_list(st.tables[ti], ix, ",")
+                rows.push([vint(1000000i64 + ix.oid.to_i64()), vstr(ix.name.clone()), vint(NS_PUBLIC), vstr(move kind), vint(oid.to_i64()), vint(ix.oid.to_i64()), vint(0i64), vstr("{${key}}")])
+            }
+            for ci in 0u64..st.tables[ti].checks.len() {
+                let tname = st.tables[ti].name.clone()
+                rows.push([vint(2000000i64 + oid.to_i64() * 100i64 + ci.to_i64()), vstr("${tname}_check${ci}"), vint(NS_PUBLIC), vstr("c"), vint(oid.to_i64()), vint(0i64), vint(0i64), Val.Null])
+            }
+        }
+        return .Some((catalog_columns("oid:o conname:n connamespace:o contype:c conrelid:o conindid:o confrelid:o conkey:t"), move rows))
+    }
+    if name == "pg_attrdef" {
+        let rels = visible_relations(st, snap, db_name)
+        for ti in rels {
+            let oid = st.tables[ti].oid.to_i64()
+            for ci in 0u64..st.tables[ti].cols.len() {
+                if default_expression_text(st.tables[ti], ci) is .Some(text) {
+                    rows.push([vint(3000000i64 + oid * 100i64 + ci.to_i64()), vint(oid), vint(ci.to_i64() + 1i64), vstr(text.clone())])
+                }
+            }
+        }
+        return .Some((catalog_columns("oid:o adrelid:o adnum:2 adbin:t"), move rows))
+    }
+    .None
+}
+
+/// SQL text of a view body, rebuilt from its stored tokens.
+fn view_definition(toks: Vec<Token>) -> str {
+    let out = ""
+    let glue = true
+    for t in toks {
+        if t.kind == TOK_EOF || (t.kind == TOK_SYM && t.text == ";") { break }
+        let tight = t.kind == TOK_SYM && (t.text == "." || t.text == "," || t.text == ")" || t.text == "::")
+        if !glue && !tight { out.push(" ") }
+        glue = t.kind == TOK_SYM && (t.text == "." || t.text == "(" || t.text == "::")
+        if t.kind == TOK_STRING {
+            let body = t.text.replace("'", "''")
+            out.push("'${body}'")
+        } else if t.kind == TOK_IDENT && t.num == 1i64 {
+            out.push(quote_identifier(t.text))
+        } else {
+            out.push(t.text)
+        }
+    }
+    move out
+}
+
+fn information_schema_table(st: EngineState, snap: Snapshot, db_name: str, name: str) -> Option<(Vec<ColumnDef>, Vec<Vec<Val>>)> {
+    let rows: Vec<Vec<Val>> = Vec.new()
+    let rels = visible_relations(st, snap, db_name)
+    if name == "tables" {
+        for ti in rels {
+            if st.tables[ti].relkind == REL_SEQUENCE { continue }
+            let kind = if st.tables[ti].relkind == REL_VIEW { "VIEW" } else { "BASE TABLE" }
+            rows.push([vstr(db_name.clone()), vstr("public"), vstr(st.tables[ti].name.clone()), vstr(move kind)])
+        }
+        return .Some((catalog_columns("table_catalog:n table_schema:n table_name:n table_type:t"), move rows))
+    }
+    if name == "columns" {
+        for ti in rels {
+            for ci in 0u64..st.tables[ti].cols.len() {
+                let col = st.tables[ti].cols[ci]
+                let default_val = match default_expression_text(st.tables[ti], ci) {
+                    .Some(s) => Val.Text(s.clone()),
+                    .None => Val.Null,
+                }
+                let data_type = if col.oid == OID_VECTOR { "USER-DEFINED" } else { pg_type_display_name(col.oid) }
+                let max_len = if col.oid == OID_VARCHAR && col.typmod > 0i32 { Val.Int(col.typmod.to_i64()) } else { Val.Null }
+                let nullable = if col.not_null { "NO" } else { "YES" }
+                rows.push([vstr(db_name.clone()), vstr("public"), vstr(st.tables[ti].name.clone()), vstr(col.name.clone()), vint(ci.to_i64() + 1i64), move default_val, vstr(move nullable), vstr(move data_type), move max_len, vstr(udt_name_of(st, col.oid))])
+            }
+        }
+        return .Some((catalog_columns("table_catalog:n table_schema:n table_name:n column_name:n ordinal_position:4 column_default:t is_nullable:t data_type:t character_maximum_length:4 udt_name:n"), move rows))
+    }
+    if name == "views" {
+        for ti in rels {
+            if st.tables[ti].relkind != REL_VIEW { continue }
+            rows.push([vstr(db_name.clone()), vstr("public"), vstr(st.tables[ti].name.clone()), vstr(view_definition(st.tables[ti].view_toks))])
+        }
+        return .Some((catalog_columns("table_catalog:n table_schema:n table_name:n view_definition:t"), move rows))
+    }
+    if name == "schemata" {
+        rows.push([vstr(db_name.clone()), vstr("public")])
+        rows.push([vstr(db_name.clone()), vstr("pg_catalog")])
+        rows.push([vstr(db_name.clone()), vstr("information_schema")])
+        return .Some((catalog_columns("catalog_name:n schema_name:n"), move rows))
+    }
+    .None
+}
+
+fn push_reg(mut out: Vec<NamedOid>, move name: str, oid: u32) {
+    out.push(NamedOid { name: move name, oid })
+}
+
+/// Name -> OID map backing `::regclass` and `to_regclass()`.
+pub fn catalog_regclass_list(st: EngineState, snap: Snapshot) -> Vec<NamedOid> {
+    let out: Vec<NamedOid> = Vec.new()
+    push_reg(mut out, "pg_class", 1259u32)
+    push_reg(mut out, "pg_proc", 1255u32)
+    push_reg(mut out, "pg_type", 1247u32)
+    push_reg(mut out, "pg_namespace", 2615u32)
+    push_reg(mut out, "pg_attribute", 1249u32)
+    push_reg(mut out, "pg_database", 1262u32)
+    push_reg(mut out, "pg_extension", 3079u32)
+    push_reg(mut out, "pg_depend", 2608u32)
+    push_reg(mut out, "pg_constraint", 2606u32)
+    push_reg(mut out, "pg_index", 2610u32)
+    push_reg(mut out, "pg_attrdef", 2604u32)
+    push_reg(mut out, "pg_enum", 3501u32)
+    push_reg(mut out, "pg_range", 3541u32)
+    let rels = visible_relations(st, snap, snap.db_name)
+    for ti in rels {
+        push_reg(mut out, ascii_lower(st.tables[ti].name), st.tables[ti].oid)
+        for ix in st.indexes {
+            if ix.table_oid == st.tables[ti].oid { push_reg(mut out, ascii_lower(ix.name), ix.oid) }
+        }
+    }
+    move out
+}
+
+/// pg_proc OID -> identity argument list, for `pg_get_function_identity_arguments`.
+pub fn catalog_proc_args(st: EngineState, snap: Snapshot) -> Vec<NamedOid> {
+    let out: Vec<NamedOid> = Vec.new()
+    if has_extension(st, snap.db_name, "vector") {
+        let procs = vector_procs()
+        for i in 0u64..procs.len() {
+            out.push(NamedOid { name: procs[i].args.clone(), oid: (OID_FIRST_VECTOR_PROC + i.to_i64()).to_u32() })
+        }
+    }
+    move out
+}
+
+// --- Phase 1B acceptance tests ---
+
+/// Laravel Rust 0.5.0 `crates/database/src/db/migrations/database.rs`, verbatim.
+const LARAVEL_POSTGRES_OBJECTS: str = "SELECT statement || ' CASCADE' AS statement FROM ( SELECT CASE c.relkind WHEN 'm' THEN 1 WHEN 'v' THEN 2 WHEN 'r' THEN 3 WHEN 'p' THEN 3 ELSE 4 END AS rank, CASE c.relkind WHEN 'm' THEN 'DROP MATERIALIZED VIEW IF EXISTS ' WHEN 'v' THEN 'DROP VIEW IF EXISTS ' WHEN 'f' THEN 'DROP FOREIGN TABLE IF EXISTS ' ELSE 'DROP TABLE IF EXISTS ' END || quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS statement FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('m', 'v', 'r', 'p', 'f') AND n.nspname = ANY (current_schemas(false)) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') UNION ALL SELECT 5, 'DROP ROUTINE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(p.proname) || '(' || pg_get_function_identity_arguments(p.oid) || ')' FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind IN ('f', 'p', 'a', 'w') AND n.nspname = ANY (current_schemas(false)) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e') UNION ALL SELECT CASE t.typtype WHEN 'd' THEN 6 ELSE 7 END, CASE t.typtype WHEN 'd' THEN 'DROP DOMAIN IF EXISTS ' ELSE 'DROP TYPE IF EXISTS ' END || quote_ident(n.nspname) || '.' || quote_ident(t.typname) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname = ANY (current_schemas(false)) AND (t.typtype IN ('e', 'd', 'r') OR (t.typtype = 'c' AND (SELECT c.relkind FROM pg_class c WHERE c.oid = t.typrelid) = 'c')) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e') UNION ALL SELECT 8, 'DROP SEQUENCE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'S' AND n.nspname = ANY (current_schemas(false)) AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND (d.deptype = 'e' OR (d.deptype IN ('a', 'i') AND d.refclassid = 'pg_class'::regclass))) ) objects ORDER BY rank, statement"
+
+fn t_run(mut st: EngineState, mut tx: Option<TxnState>, db: str, sql: str) -> ExecOutput fails { PgError } {
+    execute_sql_in_db(mut st, mut tx, sql, Vec.new(), db)?
+}
+
+/// SQLSTATE of a statement, or "ok".
+fn t_state(mut st: EngineState, mut tx: Option<TxnState>, db: str, sql: str) -> str {
+    let res: Result<str, PgError> = try {
+        let _ = execute_sql_in_db(mut st, mut tx, sql, Vec.new(), db)?
+        Result.Ok("ok")
+    } catch {
+        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+    }
+    match move res {
+        .Ok(s) => move s,
+        .Err(PgError { state, .. }) => sqlstate_code(state).clone(),
+    }
+}
+
+fn t_dump(rows: Vec<Vec<Val>>) -> str {
+    let out = ""
+    for i in 0u64..rows.len() {
+        if i > 0u64 { out.push(";") }
+        for c in 0u64..rows[i].len() {
+            if c > 0u64 { out.push("|") }
+            if val_is_null(rows[i][c]) { out.push("NULL") }
+            else { out.push(val_to_str(rows[i][c])) }
+        }
+    }
+    move out
+}
+
+/// Whether `sql` returns exactly `want` (rows joined by `;`, cells by `|`).
+fn t_returns(mut st: EngineState, mut tx: Option<TxnState>, db: str, sql: str, want: str) -> bool fails { PgError } {
+    let out = t_run(mut st, mut tx, db, sql)?
+    t_dump(out.rows) == want
+}
+
+struct WireReply {
+    rows: Vec<str>
+    errors: Vec<str>
+    tags: Vec<str>
+    param_oids: Vec<u32>
+    col_oids: Vec<u32>
+}
+
+fn w_cstr(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+fn w_frame(mut out: std.bytes.Bytes, tag: u8, body: std.bytes.Bytes) {
+    out.push_byte(tag)
+    out.push_u32_be((body.len() + 4u64).to_u32())
+    out.push_bytes(body.view_of())
+}
+
+fn w_startup(db: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(196608u32)
+    w_cstr(mut body, "user")
+    w_cstr(mut body, "laravel")
+    w_cstr(mut body, "database")
+    w_cstr(mut body, db)
+    body.push_byte(0u8)
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((body.len() + 4u64).to_u32())
+    out.push_bytes(body.view_of())
+    move out
+}
+
+fn w_query(sql: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    w_cstr(mut body, sql)
+    let out = std.bytes.Bytes.new()
+    w_frame(mut out, 81u8, body)
+    move out
+}
+
+/// Parse / Describe / Bind / Execute / Sync with at most one binary 4-byte parameter.
+fn w_extended(sql: str, oid_param: Option<u32>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let parse = std.bytes.Bytes.new()
+    w_cstr(mut parse, "s1")
+    w_cstr(mut parse, sql)
+    parse.push_u16_be(0u16)
+    w_frame(mut out, 80u8, parse)
+    let describe = std.bytes.Bytes.new()
+    describe.push_byte(83u8)
+    w_cstr(mut describe, "s1")
+    w_frame(mut out, 68u8, describe)
+    let bind = std.bytes.Bytes.new()
+    w_cstr(mut bind, "")
+    w_cstr(mut bind, "s1")
+    bind.push_u16_be(1u16)
+    bind.push_u16_be(1u16)
+    match oid_param {
+        .Some(v) => {
+            bind.push_u16_be(1u16)
+            bind.push_u32_be(4u32)
+            bind.push_u32_be(v)
+        },
+        .None => bind.push_u16_be(0u16),
+    }
+    bind.push_u16_be(0u16)
+    w_frame(mut out, 66u8, bind)
+    let execute = std.bytes.Bytes.new()
+    w_cstr(mut execute, "")
+    execute.push_u32_be(0u32)
+    w_frame(mut out, 69u8, execute)
+    let empty = std.bytes.Bytes.new()
+    w_frame(mut out, 83u8, empty)
+    move out
+}
+
+fn w_exchange(mut sess: Session, mut st: EngineState, input: std.bytes.Bytes) -> WireReply {
+    let _ = session_step(mut sess, mut st, input.view_of())
+    let reply = WireReply { rows: Vec.new(), errors: Vec.new(), tags: Vec.new(), param_oids: Vec.new(), col_oids: Vec.new() }
+    let data: Vec<u8> = Vec.new()
+    let view = sess.tx_buf.view_of()
+    for i in 0u64..view.len() { data.push(view[i]) }
+    sess.tx_buf.clear()
+    let off: u64 = 0u64
+    let bytes = data.view_of()
+    while off + 5u64 <= bytes.len() {
+        let tag = bytes[off]
+        let len = read_u32_be(bytes, off + 1u64).to_u64()
+        let at = off + 5u64
+        if tag == 68u8 {
+            let n = read_u16_be(bytes, at).to_u64()
+            let pos = at + 2u64
+            let row = ""
+            for c in 0u64..n {
+                if c > 0u64 { row.push("|") }
+                let clen = read_i32_be(bytes, pos)
+                pos = pos + 4u64
+                if clen < 0i32 {
+                    row.push("NULL")
+                } else {
+                    let ulen = clen.to_u64()
+                    let cell = try { std.text.from_utf8_slice(bytes[pos..pos + ulen])? } catch { std.Malformed { .. } => "<binary>" }
+                    row.push(cell)
+                    pos = pos + ulen
+                }
+            }
+            reply.rows.push(move row)
+        } else if tag == 69u8 {
+            let pos = at
+            while bytes[pos] != 0u8 {
+                let field = bytes[pos]
+                let (value, next) = read_cstr(bytes, pos + 1u64)
+                if field == 67u8 { reply.errors.push(move value) }
+                pos = next
+            }
+        } else if tag == 67u8 {
+            let (value, _) = read_cstr(bytes, at)
+            reply.tags.push(move value)
+        } else if tag == 116u8 {
+            let n = read_u16_be(bytes, at).to_u64()
+            for i in 0u64..n { reply.param_oids.push(read_u32_be(bytes, at + 2u64 + i * 4u64)) }
+        } else if tag == 84u8 {
+            let n = read_u16_be(bytes, at).to_u64()
+            let pos = at + 2u64
+            for _ in 0u64..n {
+                let (_, next) = read_cstr(bytes, pos)
+                reply.col_oids.push(read_u32_be(bytes, next + 6u64))
+                pos = next + 18u64
+            }
+        }
+        off = off + 1u64 + len
+    }
+    move reply
+}
+
+fn w_connect(mut sess: Session, mut st: EngineState, db: str) {
+    let _ = w_exchange(mut sess, mut st, w_startup(db))
+}
+
+/// Simple query that must succeed.
+fn w_ok(mut sess: Session, mut st: EngineState, sql: str) -> WireReply {
+    let reply = w_exchange(mut sess, mut st, w_query(sql))
+    let errors = std.text.join(reply.errors, ",")
+    assert errors == ""
+    move reply
+}
+
+test "Laravel POSTGRES_OBJECTS and drop_all over the wire protocol" {
+    let st = engine_state_new(":memory:")
+    let sess = session_new(1u32)
+    w_connect(mut sess, mut st, "laravel_test_1")
+    let other = session_new(2u32)
+    w_connect(mut other, mut st, "laravel_test_2")
+    let _ = w_ok(mut other, mut st, "create table users (id bigserial primary key)")
+
+    let _ = w_ok(mut sess, mut st, "CREATE EXTENSION IF NOT EXISTS vector")
+    let _ = w_ok(mut sess, mut st, "create table \"users\" (\"id\" bigserial not null primary key, \"email\" varchar(255) not null)")
+    let _ = w_ok(mut sess, mut st, "alter table \"users\" add constraint \"users_email_unique\" unique (\"email\")")
+    let _ = w_ok(mut sess, mut st, "create table \"posts\" (\"id\" bigserial primary key, \"user_id\" bigint not null references users (id) on delete set null, \"embedding\" vector(3))")
+    let _ = w_ok(mut sess, mut st, "create view emails as select email from users")
+    let _ = w_ok(mut sess, mut st, "create sequence ids")
+
+    let found = w_exchange(mut sess, mut st, w_extended(LARAVEL_POSTGRES_OBJECTS, .None))
+    let errors = std.text.join(found.errors, ",")
+    assert errors == ""
+    let listed = std.text.join(found.rows, "; ")
+    let want = "DROP VIEW IF EXISTS \"public\".\"emails\" CASCADE; DROP TABLE IF EXISTS \"public\".\"posts\" CASCADE; DROP TABLE IF EXISTS \"public\".\"users\" CASCADE; DROP SEQUENCE IF EXISTS \"public\".\"ids\" CASCADE"
+    assert listed == want
+
+    // The pg_depend filter itself must hide extension members.
+    let all = w_ok(mut sess, mut st, "select typname from pg_type where typname = 'vector'")
+    assert all.rows.len() == 1u64
+    let owned = w_ok(mut sess, mut st, "select t.typname from pg_type t where t.typname = 'vector' and not exists (select 1 from pg_depend d where d.classid = 'pg_type'::regclass and d.objid = t.oid and d.deptype = 'e')")
+    assert owned.rows.len() == 0u64
+    let procs = w_ok(mut sess, mut st, "select count(*) from pg_proc")
+    assert std.text.join(procs.rows, ",") == "5"
+
+    let dropped = w_ok(mut sess, mut st, listed)
+    assert dropped.tags.len() == 4u64
+    let after = w_exchange(mut sess, mut st, w_query(LARAVEL_POSTGRES_OBJECTS))
+    assert after.errors.len() == 0u64 && after.rows.len() == 0u64
+    let left = w_ok(mut sess, mut st, "select count(*) from pg_class")
+    assert std.text.join(left.rows, ",") == "0"
+    let exts = w_ok(mut sess, mut st, "select extname from pg_extension")
+    assert std.text.join(exts.rows, ",") == "vector"
+    // The same table name in the other database was never touched.
+    let kept = w_ok(mut other, mut st, "select count(*) from users")
+    assert std.text.join(kept.rows, ",") == "0"
+}
+
+test "tokio-postgres TYPEINFO resolves through the real catalog" {
+    let st = engine_state_new(":memory:")
+    let sess = session_new(1u32)
+    w_connect(mut sess, mut st, "app")
+    let _ = w_ok(mut sess, mut st, "CREATE EXTENSION vector")
+    let typeinfo = "SELECT t.typname, t.typtype, t.typelem, r.rngsubtype, t.typbasetype, n.nspname, t.typrelid FROM pg_catalog.pg_type t LEFT OUTER JOIN pg_catalog.pg_range r ON r.rngtypid = t.oid INNER JOIN pg_catalog.pg_namespace n ON t.typnamespace = n.oid WHERE t.oid = $1"
+    let reply = w_exchange(mut sess, mut st, w_extended(typeinfo, .Some(OID_VECTOR)))
+    assert reply.errors.len() == 0u64
+    assert reply.param_oids.len() == 1u64 && reply.param_oids[0u64] == OID_OID
+    let oids: Vec<u32> = [OID_NAME, OID_CHAR, OID_OID, OID_OID, OID_OID, OID_NAME, OID_OID]
+    assert reply.col_oids.len() == 7u64
+    for i in 0u64..7u64 { assert reply.col_oids[i] == oids[i] }
+    assert reply.rows.len() == 1u64
+    assert reply.rows[0u64].starts_with("vector|b|")
+}
+
+test "extended protocol skips to Sync after an error and reports 25P02" {
+    let st = engine_state_new(":memory:")
+    let sess = session_new(1u32)
+    w_connect(mut sess, mut st, "app")
+    let _ = w_ok(mut sess, mut st, "BEGIN")
+    let bad = w_exchange(mut sess, mut st, w_extended("select * from missing", .None))
+    assert std.text.join(bad.errors, ",") == "42P01"
+    let blocked = w_exchange(mut sess, mut st, w_extended("select 1", .None))
+    assert std.text.join(blocked.errors, ",") == "25P02"
+    let _ = w_ok(mut sess, mut st, "ROLLBACK")
+    let fine = w_ok(mut sess, mut st, "select 1")
+    assert std.text.join(fine.rows, ",") == "1"
+}
+
+test "joins, grouping, CTEs, set operations and subqueries" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let db = "postgres"
+    let _ = t_run(mut st, mut tx, db, "create table authors (id bigserial primary key, name text not null)")?
+    let _ = t_run(mut st, mut tx, db, "create table books (id bigserial primary key, author_id bigint, title text not null, price integer not null)")?
+    let _ = t_run(mut st, mut tx, db, "insert into authors (name) values ('ann'), ('bob'), ('cat')")?
+    let _ = t_run(mut st, mut tx, db, "insert into books (author_id, title, price) values (1, 'Alpha', 10), (1, 'Beta', 20), (2, 'Gamma', 5), (99, 'Orphan', 1)")?
+
+    assert t_returns(mut st, mut tx, db, "select a.name, b.title from authors a inner join books b on b.author_id = a.id order by a.name, b.title", "ann|Alpha;ann|Beta;bob|Gamma")?
+    assert t_returns(mut st, mut tx, db, "select a.name, b.title from authors a left join books b on b.author_id = a.id order by 1, 2", "ann|Alpha;ann|Beta;bob|Gamma;cat|NULL")?
+    assert t_returns(mut st, mut tx, db, "select a.name, b.title from authors a right join books b on b.author_id = a.id order by b.id", "ann|Alpha;ann|Beta;bob|Gamma;NULL|Orphan")?
+    assert t_returns(mut st, mut tx, db, "select a.name, b.title from authors a full outer join books b on b.author_id = a.id order by 1, 2", "ann|Alpha;ann|Beta;bob|Gamma;cat|NULL;NULL|Orphan")?
+    assert t_returns(mut st, mut tx, db, "select count(*) from authors cross join books", "12")?
+    assert t_returns(mut st, mut tx, db, "select count(*) from authors a, books b where a.id = b.author_id", "3")?
+    assert t_returns(mut st, mut tx, db, "select a.name, count(b.id), sum(b.price), min(b.title), max(b.price) from authors a left join books b on b.author_id = a.id group by a.name having count(b.id) > 0 order by a.name", "ann|2|30|Alpha|20;bob|1|5|Gamma|5")?
+    assert t_returns(mut st, mut tx, db, "select count(distinct author_id), string_agg(title, ',' order by title), bool_and(price > 0) from books", "3|Alpha,Beta,Gamma,Orphan|t")?
+    assert t_returns(mut st, mut tx, db, "with recursive n(i) as (select 1 union all select i + 1 from n where i < 5) select sum(i), count(*) from n", "15|5")?
+    assert t_returns(mut st, mut tx, db, "with cheap as (select title from books where price < 10) select title from cheap order by title", "Gamma;Orphan")?
+    assert t_returns(mut st, mut tx, db, "select 1 union all select 1", "1;1")?
+    assert t_returns(mut st, mut tx, db, "select 1 union select 1", "1")?
+    assert t_returns(mut st, mut tx, db, "select name from authors except select 'ann' order by 1", "bob;cat")?
+    assert t_returns(mut st, mut tx, db, "select * from (select title from books where price > 5 union all select name from authors) as t order by title desc limit 2 offset 1", "bob;ann")?
+    assert t_returns(mut st, mut tx, db, "select title, case when price >= 10 then 'high' else 'low' end from books where id <= 3 order by id", "Alpha|high;Beta|high;Gamma|low")?
+    assert t_returns(mut st, mut tx, db, "select title from books where title like '_a%' order by 1", "Gamma")?
+    assert t_returns(mut st, mut tx, db, "select title from books where title ilike 'a%' or title not like '%a%' order by 1", "Alpha")?
+    assert t_returns(mut st, mut tx, db, "select title from books where price between 5 and 10 and author_id in (1, 2) order by 1", "Alpha;Gamma")?
+    assert t_returns(mut st, mut tx, db, "select name from authors a where exists (select 1 from books b where b.author_id = a.id) order by 1", "ann;bob")?
+    assert t_returns(mut st, mut tx, db, "select name from authors a where not exists (select 1 from books b where b.author_id = a.id)", "cat")?
+    assert t_returns(mut st, mut tx, db, "select name, (select count(*) from books b where b.author_id = a.id) from authors a order by id", "ann|2;bob|1;cat|0")?
+    assert t_returns(mut st, mut tx, db, "select distinct on (author_id) author_id, title from books order by author_id, price desc", "1|Beta;2|Gamma;99|Orphan")?
+    assert t_returns(mut st, mut tx, db, "select b.* from books b where b.id = any(array[3]) and b.price is not distinct from 5", "3|2|Gamma|5")?
+
+    assert t_state(mut st, mut tx, db, "select missing from books") == "42703"
+    assert t_state(mut st, mut tx, db, "select id from authors, books") == "42702"
+    assert t_state(mut st, mut tx, db, "select price / 0 from books") == "22012"
+    assert t_state(mut st, mut tx, db, "select title, count(*) from books") == "42803"
+}
+
+test "upsert, constraints and RETURNING" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let db = "postgres"
+    let _ = t_run(mut st, mut tx, db, "create table kv (id bigserial primary key, k varchar(20) not null unique, hits integer not null default 0 check (hits >= 0), note text)")?
+    assert t_returns(mut st, mut tx, db, "insert into kv (k, hits) values ('a', 1), ('b', 2) returning id, k", "1|a;2|b")?
+    assert t_state(mut st, mut tx, db, "insert into kv (k) values ('a')") == "23505"
+    assert t_state(mut st, mut tx, db, "insert into kv (id, k) values (1, 'zz')") == "23505"
+    assert t_state(mut st, mut tx, db, "insert into kv (k, hits) values ('z', -1)") == "23514"
+    assert t_state(mut st, mut tx, db, "update kv set k = 'b' where k = 'a'") == "23505"
+    assert t_returns(mut st, mut tx, db, "insert into kv (k, hits, note) values ('a', 10, 'new'), ('c', 3, null) on conflict (k) do update set hits = kv.hits + excluded.hits, note = excluded.note returning k, hits, note", "a|11|new;c|3|NULL")?
+    let skipped = t_run(mut st, mut tx, db, "insert into kv (k) values ('a') on conflict do nothing")?
+    assert skipped.tag == "INSERT 0 0"
+    let filtered = t_run(mut st, mut tx, db, "insert into kv (k) values ('b') on conflict (k) do update set hits = 100 where kv.hits > 50")?
+    assert filtered.tag == "INSERT 0 0"
+    assert t_state(mut st, mut tx, db, "insert into kv (k) values ('d'), ('d') on conflict (k) do update set hits = 1") == "21000"
+    assert t_state(mut st, mut tx, db, "insert into kv (k) values ('a') on conflict (note) do nothing") == "42P10"
+    assert t_returns(mut st, mut tx, db, "select k, hits from kv order by k", "a|11;b|2;c|3")?
+
+    // Changing the primary key moves the row to its new clustering position.
+    let _ = t_run(mut st, mut tx, db, "update kv set id = 50 where k = 'a'")?
+    assert t_returns(mut st, mut tx, db, "select k from kv where id = 50", "a")?
+    assert t_returns(mut st, mut tx, db, "select count(*) from kv where id = 1", "0")?
+    assert t_returns(mut st, mut tx, db, "delete from kv where id = 50 returning k", "a")?
+
+    let _ = t_run(mut st, mut tx, db, "truncate table kv restart identity")?
+    assert t_returns(mut st, mut tx, db, "insert into kv (k) values ('again') returning id, hits", "1|0")?
+}
+
+test "errors abort the transaction until rollback to savepoint" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let db = "postgres"
+    let _ = t_run(mut st, mut tx, db, "create table items (id bigserial primary key, name text unique)")?
+    let _ = t_run(mut st, mut tx, db, "BEGIN")?
+    let _ = t_run(mut st, mut tx, db, "insert into items (name) values ('keep')")?
+    let _ = t_run(mut st, mut tx, db, "savepoint laravel_savepoint_1")?
+    let _ = t_run(mut st, mut tx, db, "insert into items (name) values ('drop')")?
+
+    // Another session commits between the savepoint and the rollback.
+    let peer: Option<TxnState> = .None
+    let _ = t_run(mut st, mut peer, db, "insert into items (name) values ('peer')")?
+
+    assert t_state(mut st, mut tx, db, "insert into items (name) values ('keep')") == "23505"
+    assert t_state(mut st, mut tx, db, "select 1") == "25P02"
+    assert tx is .Some(_)
+    let _ = t_run(mut st, mut tx, db, "rollback to savepoint laravel_savepoint_1")?
+    assert t_returns(mut st, mut tx, db, "select name from items order by id", "keep;peer")?
+    let _ = t_run(mut st, mut tx, db, "COMMIT")?
+    assert tx is .None
+    assert t_returns(mut st, mut tx, db, "select name from items order by id", "keep;peer")?
+}
+
+test "databases are isolated and rollback never rewinds another writer" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let _ = t_run(mut st, mut tx, "postgres", "CREATE DATABASE \"tenant_a\"")?
+    let _ = t_run(mut st, mut tx, "postgres", "CREATE DATABASE tenant_b")?
+    assert t_state(mut st, mut tx, "postgres", "CREATE DATABASE tenant_b") == "42P04"
+    let _ = t_run(mut st, mut tx, "tenant_a", "create table t (id bigserial primary key, v text)")?
+    let _ = t_run(mut st, mut tx, "tenant_b", "create table t (id bigserial primary key, v text)")?
+    let _ = t_run(mut st, mut tx, "tenant_a", "insert into t (v) values ('a')")?
+    let _ = t_run(mut st, mut tx, "tenant_b", "insert into t (v) values ('b')")?
+    assert t_returns(mut st, mut tx, "tenant_a", "select current_database(), v from t", "tenant_a|a")?
+    assert t_returns(mut st, mut tx, "tenant_b", "select current_database(), v from t", "tenant_b|b")?
+
+    // Transactional DDL in one session; other writers commit meanwhile.
+    let a: Option<TxnState> = .None
+    let _ = t_run(mut st, mut a, "tenant_a", "BEGIN")?
+    let _ = t_run(mut st, mut a, "tenant_a", "create table scratch (id bigserial primary key)")?
+    let _ = t_run(mut st, mut tx, "tenant_a", "insert into t (v) values ('same-db')")?
+    let _ = t_run(mut st, mut tx, "tenant_b", "insert into t (v) values ('other-db')")?
+    let _ = t_run(mut st, mut a, "tenant_a", "ROLLBACK")?
+    assert t_returns(mut st, mut tx, "tenant_a", "select v from t order by id", "a;same-db")?
+    assert t_returns(mut st, mut tx, "tenant_b", "select v from t order by id", "b;other-db")?
+    assert t_state(mut st, mut tx, "tenant_a", "select * from scratch") == "42P01"
+
+    assert t_state(mut st, mut tx, "tenant_a", "DROP DATABASE tenant_a") == "55006"
+    let _ = t_run(mut st, mut tx, "postgres", "DROP DATABASE tenant_b")?
+    let _ = t_run(mut st, mut tx, "postgres", "DROP DATABASE IF EXISTS tenant_b")?
+    assert t_state(mut st, mut tx, "tenant_b", "select 1") == "3D000"
+}
+
+test "advisory locks block other sessions until released" {
+    let st = engine_state_new(":memory:")
+    let one = session_new(1u32)
+    w_connect(mut one, mut st, "app")
+    let two = session_new(2u32)
+    w_connect(mut two, mut st, "app")
+    let _ = w_ok(mut one, mut st, "select pg_advisory_lock(42)")
+    let denied = w_ok(mut two, mut st, "select pg_try_advisory_lock(42)")
+    assert std.text.join(denied.rows, ",") == "f"
+    let _ = w_ok(mut one, mut st, "select pg_advisory_unlock(42)")
+    let granted = w_ok(mut two, mut st, "select pg_try_advisory_lock(42)")
+    assert std.text.join(granted.rows, ",") == "t"
+}
+
+/// Every byte prefix of each statement must return (a result or a PgError), never trap.
+test "no statement prefix or hostile value traps the engine" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let db = "postgres"
+    let _ = t_run(mut st, mut tx, db, "create table t (id bigserial primary key, a text, n integer, at timestamp)")?
+    let _ = t_run(mut st, mut tx, db, "insert into t (a, n) values ('x', 1)")?
+    let samples: Vec<str> = [
+        "select distinct on (a) a, count(*) from t x left join t y using (id) where n between 1 and 2 group by a having count(*) > 0 order by 1 desc nulls last limit 1 offset 0 for update skip locked",
+        "with recursive r(i) as (select 1 union all select i + 1 from r where i < 3) select case i when 1 then 'a' else cast(i as text) end, i::int8, array[i], trim(both 'x' from 'x'), substring('abc' from 1 for 2), exists (select 1) from r",
+        "insert into t as z (id, a) values (9, default), (10, 'b') on conflict (id) do update set a = excluded.a where z.n > 0 returning z.*",
+        "update t set n = n + 1, a = default where id in (select id from t for update skip locked) returning id",
+        "delete from t where a like 'x%' escape '!' returning *",
+        "create table u (id int constraint u_pk primary key references t (id) on delete set null, b varchar(5) not null default 'q'::character varying unique check (b <> ''), c int generated by default as identity (start with 1), foreign key (id) references t (id), unique (b, c))",
+        "alter table t add column q int not null default 1, alter column q type bigint using q::bigint, rename column q to w, drop column if exists w cascade",
+        "create unique index concurrently if not exists i on t using btree (a desc nulls last) where n > 0",
+        "create or replace view v (p, q) as select a, n from t",
+        "drop table if exists public.t, t cascade",
+        "truncate table only t restart identity cascade",
+        "select pg_try_advisory_lock(1, 2) as locked",
+        "create database if not exists zz",
+        "rollback to savepoint s",
+        "select $1 = any($2), $3::timestamptz, 'abc' ~~ $4",
+    ]
+    for sql in samples {
+        let n = sql.len()
+        for end in 1u64..n + 1u64 {
+            let prefix = sql[0u64..end].clone()
+            let snap = engine_take_snapshot_in(st, 0u64, db)
+            let _ = try analyze_statement(st, snap, prefix, Vec.new())
+            let scratch: Option<TxnState> = .None
+            let _ = t_state(mut st, mut scratch, db, "BEGIN")
+            let _ = t_state(mut st, mut scratch, db, prefix)
+            let _ = t_state(mut st, mut scratch, db, "ROLLBACK")
+        }
+    }
+    assert t_state(mut st, mut tx, db, "insert into t (id) values (9223372036854775806)") == "ok"
+    assert t_state(mut st, mut tx, db, "insert into t default values") == "22003"
+    assert t_state(mut st, mut tx, db, "insert into t default values") == "22003"
+    assert t_state(mut st, mut tx, db, "select 9223372036854775807 + 1") == "22003"
+    assert t_state(mut st, mut tx, db, "select abs(-9223372036854775807 - 1)") == "22003"
+    assert t_state(mut st, mut tx, db, "create table big (v varchar(99999999999))") == "22023"
+    let deep = "select 1"
+    for _ in 0u64..3000u64 { deep.push(" union select 1") }
+    assert t_state(mut st, mut tx, db, deep) == "54000"
+    let parens = "select "
+    for _ in 0u64..3000u64 { parens.push("(") }
+    assert t_state(mut st, mut tx, db, parens) == "54000"
+}
+
+test "truncated frontend messages are protocol errors" {
+    let st = engine_state_new(":memory:")
+    let sess = session_new(1u32)
+    w_connect(mut sess, mut st, "app")
+    let parse = std.bytes.Bytes.new()
+    w_cstr(mut parse, "s")
+    w_cstr(mut parse, "select $1")
+    parse.push_u16_be(0u16)
+    let ok = std.bytes.Bytes.new()
+    w_frame(mut ok, 80u8, parse)
+    let _ = w_exchange(mut sess, mut st, ok)
+    // A Bind that claims one 100-byte parameter but carries none, and bodiless Describe / Close.
+    let bind = std.bytes.Bytes.new()
+    w_cstr(mut bind, "")
+    w_cstr(mut bind, "s")
+    bind.push_u16_be(0u16)
+    bind.push_u16_be(1u16)
+    bind.push_u32_be(100u32)
+    let empty = std.bytes.Bytes.new()
+    let frames: Vec<u8> = [66u8, 68u8, 67u8]
+    for tag in frames {
+        let out = std.bytes.Bytes.new()
+        if tag == 66u8 { w_frame(mut out, tag, bind) } else { w_frame(mut out, tag, empty) }
+        w_frame(mut out, 83u8, empty)
+        let reply = w_exchange(mut sess, mut st, out)
+        assert std.text.join(reply.errors, ",") == "42601"
+    }
+}
+
+test "timestamp literals compare by time and advisory aliases name the column" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let db = "postgres"
+    assert parse_timestamp_text("2000-01-01 00:00:00")? == 0i64
+    assert parse_timestamp_text("2000-01-02T00:00:01.5+00:00")? == 86401500000i64
+    assert parse_timestamp_text("1999-12-31")? == -86400000000i64
+    let _ = t_run(mut st, mut tx, db, "create table e (id bigserial primary key, at timestamp not null)")?
+    let _ = t_run(mut st, mut tx, db, "insert into e (at) values ('2025-06-01 12:00:00'), ('2026-06-01 12:00:00')")?
+    assert t_returns(mut st, mut tx, db, "select id from e where at > '2026-01-01'", "2")?
+    assert t_returns(mut st, mut tx, db, "select id from e where at < '2026-01-01'::timestamp", "1")?
+    assert t_state(mut st, mut tx, db, "insert into e (at) values ('yesterday-ish')") == "22P02"
+    let out = t_run(mut st, mut tx, db, "select pg_try_advisory_lock(7) as locked")?
+    assert out.cols[0u64].name == "locked"
+    let _ = t_run(mut st, mut tx, db, "create view late as select id, 'it''s' as tag from e where id > 1")?
+    assert t_returns(mut st, mut tx, db, "select viewname, definition from pg_views", "late|select id, 'it''s' as tag from e where id > 1")?
+}
+
+test "arithmetic never rounds fractions first; ANY compares in the left type" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let db = "postgres"
+    let _ = t_run(mut st, mut tx, db, "create table n (id bigserial primary key, price numeric(10,2), f float8, d date)")?
+    let _ = t_run(mut st, mut tx, db, "insert into n (price, f, d) values (10.55, 1.5, '2026-01-02')")?
+    assert t_returns(mut st, mut tx, db, "select id from n where price * 2 > 21 and price * 2 < 22", "1")?
+    assert t_returns(mut st, mut tx, db, "select id from n where abs(-price) * 1 > 10.5 and -price + 0 < -10.5", "1")?
+    assert t_returns(mut st, mut tx, db, "select id from n where price / 2 > 5.2 and price % 3 > 1.5", "1")?
+    let _ = t_run(mut st, mut tx, db, "update n set price = price + 1")?
+    assert t_returns(mut st, mut tx, db, "select id from n where price + 0 > 11.54 and price + 0 < 11.56", "1")?
+    assert t_returns(mut st, mut tx, db, "select id from n where f = any('{1.5}') and d = any('{2026-01-02}')", "1")?
+    assert t_returns(mut st, mut tx, db, "select format_type(atttypid, atttypmod) from pg_attribute where attname = 'price'", "numeric(10,2)")?
+    assert t_returns(mut st, mut tx, db, "select id from n where 1e300 % 3 >= 0 and 1.5E+2 = 150 and 25e-1 = 2.5 and -(1e300) < 0", "1")?
+    assert t_returns(mut st, mut tx, db, "select floor('NaN'::float8)", "NaN")?
+}
