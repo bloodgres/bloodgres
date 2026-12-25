@@ -83,7 +83,7 @@ needs `lld`.
 |---|---|---|---|
 | `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified |
 | `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | CI (release) |
-| `x86_64-unknown-linux-musl` | `.a` | static | Experimental: the archive builds; linking and running are untested |
+| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; the release job may still fail without blocking the release |
 | `aarch64-unknown-linux-musl` | `.a` | static | Experimental, never built |
 | `aarch64-apple-darwin` | `.a` | static | CI |
 | `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental, never built |
