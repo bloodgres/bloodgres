@@ -5,6 +5,8 @@
 
 pub mod ffi;
 pub mod server;
+pub mod shared;
 
 pub use ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot};
 pub use server::Server;
+pub use shared::{SharedHandle, shared};
