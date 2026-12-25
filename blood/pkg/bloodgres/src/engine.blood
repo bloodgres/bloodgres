@@ -35,14 +35,8 @@ fn drop_session_box(move sb: SessionBox) {
     std.sync.Shared.release_mutex(move engine)
 }
 
-/// Open or create the database at `path`, or one in memory for "" and ":memory:". Returns 0 if the
-/// path is not UTF-8 or its files cannot be read or are damaged.
-pub fn engine_open_handle(path: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random } {
-    let path_str = try { std.text.from_utf8_slice(path)? } catch { std.Malformed { .. } => return 0u64 }
-    // Without a secret the log's salts could be guessed, but that takes an adversary; go on.
-    let secret = std.sys.Random.bytes(8u64) catch { _ => [] }
-    let seed: u64 = if secret.len() == 8u64 { std.bytes.load_u64_le(secret.view_of(), 0u64) } else { 0u64 }
-    let st = engine_state_open_seeded(move path_str, seed) catch { PgError { .. } => return 0u64 }
+/// The handle of a new engine with state `st`, or 0 if there is no room for one.
+fn engine_publish(move st: EngineState) -> u64 {
     let box_val = EngineBox {
         state: std.sync.Shared.new_mutex(move st),
         next_session_id: std.sync.Shared.new_atomic(1u64),
@@ -55,6 +49,17 @@ pub fn engine_open_handle(path: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random 
             0u64
         },
     }
+}
+
+/// Open or create the database at `path`, or one in memory for "" and ":memory:". Returns 0 if the
+/// path is not UTF-8 or its files cannot be read or are damaged.
+pub fn engine_open_handle(path: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random } {
+    let path_str = try { std.text.from_utf8_slice(path)? } catch { std.Malformed { .. } => return 0u64 }
+    // Without a secret the log's salts could be guessed, but that takes an adversary; go on.
+    let secret = std.sys.Random.bytes(8u64) catch { _ => [] }
+    let seed: u64 = if secret.len() == 8u64 { std.bytes.load_u64_le(secret.view_of(), 0u64) } else { 0u64 }
+    let st = engine_state_open_seeded(move path_str, seed) catch { PgError { .. } => return 0u64 }
+    engine_publish(move st)
 }
 
 /// Close an engine, leaving everything in db.bg. If that cannot be done, because a session is busy
@@ -93,22 +98,28 @@ pub fn engine_branch_handle(raw: u64, snap_id: u64) -> u64 {
         }
     }
     match move branched_opt {
-        .Some(.Some(st)) => {
-            let box_val = EngineBox {
-                state: std.sync.Shared.new_mutex(move st),
-                next_session_id: std.sync.Shared.new_atomic(1u64),
-            }
-            let res = std.hot.try_box_new_shared(move box_val)
-            match move res {
-                .Ok(h) => h,
-                .Err(leftover) => {
-                    drop_engine_box(move leftover)
-                    0u64
-                },
-            }
-        },
+        .Some(.Some(st)) => engine_publish(move st),
         _ => 0u64,
     }
+}
+
+/// Copy an image of everything committed (see engine_image) into `out` and set `needed` to its length.
+/// Returns 1=OK, 3=BUF_SMALL (nothing is copied; `needed` is the room the image takes), -2=NOT_FOUND.
+pub fn engine_dump_image(raw: u64, mut out: [u8], mut needed: u64) -> i32 {
+    let made = std.hot.try_with_box<EngineBox, std.bytes.Bytes>(raw) { eb =>
+        std.sync.Shared.with_mutex(eb.state) { mut st => engine_image(st) }
+    }
+    let .Some(image) = move made else { return -2i32 }
+    needed = image.len()
+    if image.len() > out.len() { return 3i32 }
+    let _ = std.slice.copy_bytes(mut out, image.view_of())
+    1i32
+}
+
+/// A new engine in memory with the contents of `img`, or 0 if the image is damaged.
+pub fn engine_load_image(img: [u8]) -> u64 {
+    let st = engine_state_from_image(img) catch { PgError { .. } => return 0u64 }
+    engine_publish(move st)
 }
 
 pub fn engine_read_wal_bytes(raw: u64) -> u64 {
@@ -160,12 +171,22 @@ const PG_EPOCH_UNIX_US: i64 = 946684800000000i64
 /// Feed incoming PG v3.0 wire bytes into `session_raw`, copying ready backend frames into `out`.
 /// Returns: 1=OK, 2=NEED_MORE, 3=BUF_SMALL (sets `needed`), 4=WOULD_BLOCK, 5=TERMINATED, -2=NOT_FOUND.
 pub fn session_feed_handle(session_raw: u64, input: [u8], mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
+    session_turn(session_raw, input, false, mut out, mut needed)
+}
+
+/// After 4=WOULD_BLOCK, fail the statement that waits for a lock instead of trying it again, and
+/// copy the response into `out`. For callers that cannot wait. Returns what session_feed_handle does.
+pub fn session_cancel_handle(session_raw: u64, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
+    session_turn(session_raw, [], true, mut out, mut needed)
+}
+
+fn session_turn(session_raw: u64, input: [u8], cancel: bool, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.wall().ns / 1000i64 - PG_EPOCH_UNIX_US
     let res = std.hot.try_with_box_mut<SessionBox, (i32, u64)>(session_raw) { mut sb =>
-        let status = if sb.session.tx_buf.len() == 0u64 || input.len() > 0u64 || sb.session.rx_buf.len() > 0u64 {
+        let status = if cancel || sb.session.tx_buf.len() == 0u64 || input.len() > 0u64 || sb.session.rx_buf.len() > 0u64 {
             std.sync.Shared.with_mutex(sb.engine) { mut st =>
                 st.now_pg_us = now
-                session_step(mut sb.session, mut st, input)
+                if cancel { session_cancel_wait(mut sb.session, mut st) } else { session_step(mut sb.session, mut st, input) }
             }
         } else {
             FEED_OK
