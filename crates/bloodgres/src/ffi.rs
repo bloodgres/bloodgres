@@ -3,6 +3,8 @@
 
 use std::cell::Cell;
 use std::ffi::CStr;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -31,6 +33,27 @@ pub enum FeedStatus {
     NeedMore,
     WouldBlock,
     Terminated,
+}
+
+/// Create the database directory if it is missing (mode `0700` on Unix) and canonicalize it.
+/// An existing directory keeps its permissions.
+pub(crate) fn prepare_db_dir(path: &Path) -> io::Result<PathBuf> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        let mut builder = builder;
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder
+    };
+    match builder.create(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+        Err(e) => return Err(e),
+    }
+    path.canonicalize()
 }
 
 /// Automatically registers every OS thread entering Blood with `bloodgres_thread_enter()`
@@ -128,6 +151,20 @@ impl Engine {
     /// Open an in-memory Bloodgres engine (sub-millisecond startup, zero `initdb`).
     pub fn in_memory() -> Result<Self> {
         Self::open(":memory:")
+    }
+
+    /// Open a Bloodgres engine on the database directory `path`, creating it (mode `0700` on
+    /// Unix) if it does not exist. The path must be valid UTF-8.
+    ///
+    /// This takes no cross-process lock; use [`shared`](crate::shared()) when more than one
+    /// process may open the same directory.
+    pub fn open_dir(path: impl AsRef<Path>) -> Result<Self> {
+        let dir = prepare_db_dir(path.as_ref())?;
+        // Blood falls back to `:memory:` on a path that is not UTF-8, so reject it here.
+        let dir = dir.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "database path is not valid UTF-8")
+        })?;
+        Self::open(dir)
     }
 
     /// Open a Bloodgres engine at `path` (or `":memory:"`).
