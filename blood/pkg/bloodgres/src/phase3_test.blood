@@ -1,0 +1,217 @@
+namespace bloodgres
+
+// Phase 3A: visibility without a list of commits, rollback that costs what the transaction wrote,
+// light savepoints, and the prepared-statement fast paths.
+
+/// Places where `xid` is still named. Rollback must leave none: an XID nobody remembers has committed.
+fn p3_residue(st: EngineState, xid: u64) -> u64 {
+    let n: u64 = 0u64
+    for t in st.tables {
+        if t.created_xid == xid || t.dropped_xid == xid || t.altered_xid == xid { n += 1u64 }
+        for r in t.rows {
+            if r.xmin == xid || r.xmax == xid { n += 1u64 }
+            for u in r.undo { if u.xmin == xid || u.xmax == xid { n += 1u64 } }
+        }
+    }
+    for i in st.indexes { if i.created_xid == xid || i.dropped_xid == xid { n += 1u64 } }
+    for t in st.types { if t.created_xid == xid || t.dropped_xid == xid { n += 1u64 } }
+    for e in st.extensions { if e.created_xid == xid || e.dropped_xid == xid { n += 1u64 } }
+    n
+}
+
+fn p3_xid(tx: Option<TxnState>) -> u64 { if tx is .Some(t) { t.xid } else { 0u64 } }
+
+const P3_ROWS: str = "select id, a from t order by id"
+
+fn p3_table() -> EngineState needs { std.sys.Fs } fails { PgError } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table t (id bigserial primary key, a text unique, n int4)", "insert into t (a, n) values ('a', 1), ('b', 2), ('c', 3)"])?
+    move st
+}
+
+test "rollback leaves no trace of its transaction" { provide { std.sys.MemFs } {
+    let cases: Vec<Vec<str>> = [
+        ["insert into t (a) values ('x'), ('y')", "!insert into t (a) values ('z'), ('a')"],
+        ["update t set a = 'q' where id = 1", "update t set a = 'r' where id = 1", "!update t set n = 1 / (n - 3)"],
+        ["update t set id = id + 10", "delete from t where id = 11"],
+        ["delete from t where id = 2", "insert into t (id, a) values (2, 'again')"],
+        ["insert into t (id, a) values (1, 'k') on conflict (id) do update set a = 'merged'"],
+        ["truncate t", "insert into t (a) values ('fresh')"],
+        ["insert into t (a) values ('x')", "savepoint s", "update t set a = 'y' where a = 'x'", "delete from t where id = 1", "rollback to savepoint s", "delete from t where id = 3"],
+        ["delete from t where id = 1", "savepoint s", "insert into t (id, a) values (1, 'one')", "rollback to savepoint s", "insert into t (id, a) values (1, 'uno')"],
+        ["alter table t add column b int4 default 7", "update t set b = 8", "savepoint s", "alter table t drop column n", "insert into t (a) values ('w')", "rollback to savepoint s", "delete from t"],
+        ["update t set a = 'early' where id = 1", "alter table t rename column a to z", "update t set z = 'late' where id = 1"],
+        ["create type mood as enum ('x')", "create table u (m mood)", "insert into u values ('x')", "create index u_i on u (m)", "drop table t"],
+        ["drop index if exists t_a_key", "create extension if not exists vector", "delete from t where id = 1"],
+        ["savepoint s", "truncate t", "rollback to savepoint s", "update t set n = 9"],
+    ]
+    for sqls in cases {
+        let st = p3_table()?
+        let tx: Option<TxnState> = .None
+        // Another transaction stays open, so that the rollback is remembered and not merely pruned.
+        let other: Option<TxnState> = .None
+        p1_ok(mut st, mut other, ["begin", "select 1"])?
+        p1_ok(mut st, mut tx, ["begin"])?
+        let xid = p3_xid(tx)
+        for sql in sqls {
+            if sql.starts_with("!") { assert t_state(mut st, mut tx, P1_DB, sql[1u64..sql.len()]) != "ok" }
+            else { p1_ok(mut st, mut tx, [sql.clone()])? }
+        }
+        p1_ok(mut st, mut tx, ["rollback"])?
+        if p3_residue(st, xid) != 0u64 { dbg(std.text.join(sqls, "; ")) }
+        assert p3_residue(st, xid) == 0u64
+        assert !is_xid_committed(st, xid) && st.aborted_xids.len() == 1u64
+        p1_eq(mut st, mut tx, "select id, a, n from t order by id", "1|a|1;2|b|2;3|c|3")?
+        assert t_state(mut st, mut tx, P1_DB, "insert into t (a) values ('b')") == "23505"
+        p1_ok(mut st, mut other, ["commit"])?
+        assert st.aborted_xids.len() == 0u64
+    }
+} }
+
+test "a savepoint restores rows written before it, whatever came after" { provide { std.sys.MemFs } {
+    let st = p3_table()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["begin", "update t set a = 'a2' where id = 1", "delete from t where id = 2", "insert into t (id, a) values (2, 'b2')", "savepoint s"])?
+    let want = "1|a2;2|b2;3|c"
+    let steps: Vec<str> = [
+        "update t set a = a || '!'",
+        "delete from t",
+        "truncate t",
+        "alter table t add column extra int4 default 1",
+        "alter table t drop column n",
+        "drop table t",
+    ]
+    for sql in steps {
+        p1_ok(mut st, mut tx, [sql.clone(), "rollback to savepoint s"])?
+        p1_eq(mut st, mut tx, P3_ROWS, want)?
+    }
+    // All of them, one upon the other.
+    p1_ok(mut st, mut tx, ["update t set a = a || '!'", "alter table t add column extra int4", "delete from t where id = 3", "alter table t drop column n", "insert into t (a) values ('new')", "rollback to savepoint s"])?
+    p1_eq(mut st, mut tx, P3_ROWS, want)?
+    p1_ok(mut st, mut tx, ["commit"])?
+    p1_eq(mut st, mut tx, "select id, a, n from t order by id", "1|a2|1;2|b2|NULL;3|c|3")?
+} }
+
+test "savepoints copy only the transaction's own rows, and nest 128 deep" { provide { std.sys.MemFs } {
+    let st = p3_table()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table u (id bigserial primary key)", "insert into u values (1), (2)", "begin", "savepoint a", "update t set n = 5 where id = 2", "savepoint b"])?
+    let copied: Vec<u64> = []
+    if tx is .Some(t) { for sp in t.savepoints { for c in sp.tables_snap { copied.push(c.rows.len()) } } }
+    assert copied == [0u64, 0u64, 1u64, 0u64]
+    let epoch = st.catalog_epoch
+    p1_ok(mut st, mut tx, ["rollback to savepoint a"])?
+    assert st.catalog_epoch == epoch
+    p1_eq(mut st, mut tx, "select n from t where id = 2", "2")?
+    for i in 1u64..128u64 { p1_ok(mut st, mut tx, ["savepoint s${i}"])? }
+    assert t_state(mut st, mut tx, P1_DB, "savepoint one_more") == "54000"
+    assert t_state(mut st, mut tx, P1_DB, "select 1") == "25P02"
+    p1_ok(mut st, mut tx, ["rollback to savepoint s127", "release savepoint s127", "savepoint again", "commit"])?
+} }
+
+test "an aborted DROP or ALTER does not come back from another transaction's copy" { provide { std.sys.MemFs } {
+    let st = p3_table()?
+    let a: Option<TxnState> = .None
+    let b: Option<TxnState> = .None
+    p1_ok(mut st, mut a, ["create type kind as enum ('x')", "create index t_n on t (n)", "create table w (id int4)"])?
+    p1_ok(mut st, mut b, ["begin", "drop table w", "drop index t_n", "drop type kind", "insert into t (a) values ('b1')"])?
+    let gone = p3_xid(b)
+    // This copy of the catalog has all of that, and a's own changes to come after it.
+    p1_ok(mut st, mut a, ["begin", "create table v (id int4)", "savepoint s"])?
+    p1_ok(mut st, mut b, ["rollback"])?
+    assert !is_xid_committed(st, gone)
+    p1_ok(mut st, mut a, ["drop table w", "rollback to savepoint s"])?
+    p1_eq(mut st, mut a, "select count(*) from w", "0")?
+    p1_ok(mut st, mut a, ["drop table w", "drop type kind", "rollback"])?
+    assert p3_residue(st, gone) == 0u64
+    p1_eq(mut st, mut b, "select count(*) from w", "0")?
+    p1_ok(mut st, mut b, ["create table x (k kind)", "drop index t_n", "drop table w"])?
+    assert st.aborted_xids.len() == 0u64
+} }
+
+test "a view replaced and committed by another transaction survives a rollback" { provide { std.sys.MemFs } {
+    let st = p3_table()?
+    let a: Option<TxnState> = .None
+    let b: Option<TxnState> = .None
+    p1_ok(mut st, mut b, ["create view v as select 1 as one"])?
+    p1_ok(mut st, mut a, ["begin", "create table mine (id int4)"])?
+    p1_ok(mut st, mut b, ["create or replace view v as select 2 as one"])?
+    p1_ok(mut st, mut a, ["rollback"])?
+    p1_eq(mut st, mut b, "select one from v", "2")?
+    p1_ok(mut st, mut a, ["begin", "create or replace view v as select 3 as one", "savepoint s", "create or replace view v as select 4 as one"])?
+    p1_eq(mut st, mut a, "select one from v", "4")?
+    p1_ok(mut st, mut a, ["rollback to savepoint s"])?
+    p1_eq(mut st, mut a, "select one from v", "3")?
+    p1_ok(mut st, mut a, ["rollback"])?
+    p1_eq(mut st, mut a, "select one from v", "2")?
+} }
+
+test "snapshots of every age see commits and rollbacks rightly" { provide { std.sys.MemFs } {
+    let st = p3_table()?
+    let old: Option<TxnState> = .None
+    let w: Option<TxnState> = .None
+    let r: Option<TxnState> = .None
+    p1_ok(mut st, mut old, ["begin isolation level repeatable read", "select 1"])?
+    p1_ok(mut st, mut w, ["begin", "update t set a = 'w' where id = 1", "insert into t (a) values ('w4')"])?
+    p1_eq(mut st, mut r, P3_ROWS, "1|a;2|b;3|c")?
+    p1_eq(mut st, mut w, P3_ROWS, "1|w;2|b;3|c;4|w4")?
+    p1_ok(mut st, mut w, ["commit"])?
+    p1_eq(mut st, mut r, P3_ROWS, "1|w;2|b;3|c;4|w4")?
+    p1_eq(mut st, mut old, P3_ROWS, "1|a;2|b;3|c")?
+    for i in 0u64..20u64 { p1_ok(mut st, mut w, ["begin", "update t set a = 'no${i}' where id = 2", "delete from t where id = 3", "rollback"])? }
+    assert st.aborted_xids.len() == 20u64
+    p1_eq(mut st, mut old, P3_ROWS, "1|a;2|b;3|c")?
+    p1_eq(mut st, mut r, P3_ROWS, "1|w;2|b;3|c;4|w4")?
+    p1_ok(mut st, mut old, ["commit"])?
+    assert st.aborted_xids.len() == 0u64 && !is_xid_committed(st, st.next_xid)
+} }
+
+test "a branch never shows what was open when its snapshot was taken" { provide { std.sys.MemFs } {
+    let st = p3_table()?
+    let open: Option<TxnState> = .None
+    let lost: Option<TxnState> = .None
+    p1_ok(mut st, mut open, ["begin", "update t set a = 'open' where id = 1", "insert into t (a) values ('new')", "create table later (id int4)"])?
+    p1_ok(mut st, mut lost, ["begin", "delete from t where id = 2"])?
+    let snap = engine_create_db_snapshot(mut st)
+    p1_ok(mut st, mut open, ["commit"])?
+    p1_ok(mut st, mut lost, ["rollback"])?
+    let tx: Option<TxnState> = .None
+    let .Some(br) = engine_state_from_snapshot(st, snap) else { fail pg_err(SqlState.InternalError, "no branch") }
+    p1_eq(mut br, mut tx, P3_ROWS, "1|a;2|b;3|c")?
+    assert t_state(mut br, mut tx, P1_DB, "select * from later") == "42P01"
+    p1_ok(mut br, mut tx, ["insert into t (a) values ('branch')", "begin", "delete from t where id = 3", "rollback"])?
+    p1_eq(mut br, mut tx, "select a from t order by id", "a;b;c;branch")?
+    // And so it is with a branch of the branch.
+    let again = engine_create_db_snapshot(mut br)
+    let .Some(sub) = engine_state_from_snapshot(br, again) else { fail pg_err(SqlState.InternalError, "no branch") }
+    p1_eq(mut sub, mut tx, "select a from t order by id", "a;b;c;branch")?
+    p1_eq(mut st, mut tx, P3_ROWS, "1|open;2|b;3|c;4|new")?
+} }
+
+test "100 failed read-only statements ignore 20,000 rows: < 5 ms" { provide { std.sys.MemFs, std.sys.Clock.Live } {
+    let st = p3_table()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table big (id bigserial primary key, a text)"])?
+    let sql = "insert into big (a) values ('x')"
+    for _ in 1u64..1000u64 { sql.push(", ('x')") }
+    for _ in 0u64..20u64 { p1_ok(mut st, mut tx, [sql.clone()])? }
+    // The best of five, as other tests run at the same time.
+    let best: u64 = std.u64.MAX
+    for _ in 0u64..5u64 {
+        let from = std.sys.Clock.now()
+        for _ in 0u64..50u64 {
+            assert t_state(mut st, mut tx, P1_DB, "select 1 / 0") == "22012"
+            assert t_state(mut st, mut tx, P1_DB, "select nope") == "42703"
+        }
+        let took = std.sys.Clock.now() - from
+        if took < best { best = took }
+    }
+    dbg("100 failed statements beside 20,000 rows: ${best / 1000u64} us")
+    assert best < 5000000u64
+    // Nor does an explicit transaction that only read know any table.
+    p1_ok(mut st, mut tx, ["begin", "select count(*) from big", "savepoint s", "rollback to savepoint s"])?
+    if tx is .Some(t) { assert t.touched_tables.len() == 0u64 }
+    p1_ok(mut st, mut tx, ["rollback"])?
+    p1_eq(mut st, mut tx, "select count(*) from big", "20000")?
+} }
