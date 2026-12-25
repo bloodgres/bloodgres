@@ -508,7 +508,7 @@ pub fn execute_sql(
     move active_txn: Option<TxnState>,
     sql: str,
     params: Vec<Val>,
-) -> (Option<TxnState>, ExecOutput) fails { PgError } {
+) -> (Option<TxnState>, ExecOutput) needs { std.sys.Fs } fails { PgError } {
     let slot = move active_txn
     let res: Result<ExecOutput, PgError> = try {
         Result.Ok(execute_sql_in_db(mut st, mut slot, sql, params, "postgres")?)
@@ -536,7 +536,7 @@ pub fn execute_sql_in_db(
     sql: str,
     params: Vec<Val>,
     db_name: str,
-) -> ExecOutput fails { PgError } {
+) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
     execute_sql_for_session(mut st, mut txn, sql, params, db_name, 0u32)?
 }
 
@@ -667,7 +667,7 @@ pub fn execute_sql_for_session(
     params: Vec<Val>,
     db_name: str,
     session_id: u32,
-) -> ExecOutput fails { PgError } {
+) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
     let trimmed = sql.trim()
     if trimmed.len() == 0u64 { return exec_tag_only("") }
     let toks = lex_sql(trimmed)?
@@ -720,7 +720,7 @@ pub fn execute_sql_for_session(
                     engine_rollback_txn(mut st, move tx)
                     return exec_tag_only("ROLLBACK")
                 }
-                engine_commit_txn(mut st, tx.pending_wal, tx.xid)
+                commit_or_roll_back(mut st, move tx)?
             },
             .None => {},
         }
@@ -777,6 +777,7 @@ pub fn execute_sql_for_session(
     }
 
     if first == "set" || first == "reset" { return exec_set(mut st, mut txn, move toks, session_id)? }
+    if first == "checkpoint" { return exec_checkpoint(mut st, txn, toks, session_id)? }
     if first == "discard" { return exec_tag_only("DISCARD ALL") }
     if first == "deallocate" { return exec_tag_only("DEALLOCATE") }
 
@@ -807,6 +808,8 @@ pub fn execute_sql_for_session(
             undo_sequence_moves(mut st)
             tx.pending_wal.truncate(wal_mark)
             if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) { fail deadlock_error() }
+        } else {
+            wal_sequences(st, mut tx)
         }
         Result.Ok(move out)
     } catch {
@@ -819,7 +822,7 @@ pub fn execute_sql_for_session(
         .Ok(out) => {
             if implicit {
                 if out.would_block { engine_rollback_txn(mut st, move tx) }
-                else { engine_commit_txn(mut st, tx.pending_wal, tx.xid) }
+                else { commit_or_roll_back(mut st, move tx)? }
             } else {
                 txn = .Some(move tx)
             }
@@ -836,6 +839,32 @@ pub fn execute_sql_for_session(
             fail PgError { state, message: move message }
         },
     }
+}
+
+/// End a transaction. One whose log record cannot be written is rolled back, and the error says so.
+fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.Fs } fails { PgError } {
+    engine_commit_txn(mut st, tx.pending_wal, tx.xid) catch {
+        PgError { state, message } => {
+            let reason = message.clone()
+            engine_rollback_txn(mut st, move tx)
+            fail pg_err(state, move reason)
+        },
+    }
+}
+
+/// `CHECKPOINT`. It waits for other transactions that are changing the catalog.
+fn exec_checkpoint(mut st: EngineState, txn: Option<TxnState>, toks: Vec<Token>, session_id: u32) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
+    let p = Parser { toks: toks_clone(toks), pos: 1u64 }
+    expect_statement_end(p)?
+    let holder = if is_durable(st) { checkpoint_blocker(st) } else { 0u64 }
+    if holder != 0u64 {
+        let xid = if txn is .Some(tx) { tx.xid } else { 0u64 }
+        if st.ddl_xids.contains(xid) { fail pg_err(SqlState.ActiveSqlTransaction, "CHECKPOINT cannot run in a transaction that has changed the catalog") }
+        if !begin_wait(mut st, xid, session_id, holder) { fail deadlock_error() }
+        return exec_would_block(holder)
+    }
+    engine_checkpoint(mut st)?
+    exec_tag_only("CHECKPOINT")
 }
 
 // --- Savepoints ---
@@ -1610,12 +1639,6 @@ fn advance_sequence(mut st: EngineState, ti: u64, row: Vec<Val>) fails { PgError
     }
 }
 
-fn row_wal_bytes(row: Vec<Val>) -> u64 {
-    let n: u64 = 0u64
-    for v in row { n = n + estimate_val_bytes(v) }
-    n
-}
-
 /// Append a new row version. The integer primary key (or a hidden sequence) is its row id.
 fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>) -> i64 fails { PgError } {
     let pk = st.tables[ti].pk_col
@@ -1624,9 +1647,12 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
         row_id = val_as_i64(row[pk.to_u64()])
     } else {
         row_id = next_sequence_value(mut st, ti)?
+        // Row ids stay unique when the sequence was set back, or the rows had a primary key before.
+        let n = st.tables[ti].rows.len()
+        if n > 0u64 && st.tables[ti].rows[n - 1u64].row_id >= row_id { row_id = checked_i64_add(st.tables[ti].rows[n - 1u64].row_id, 1i64)? }
     }
-    let bytes = row_wal_bytes(row)
     index_insert_row(mut st, ti, row_id, row)?
+    wal_insert(mut tx, st.tables[ti].oid, row_id, row)?
     insert_clustered_row(mut st.tables[ti].rows, RowRecord {
         row_id,
         xmin: tx.xid,
@@ -1635,24 +1661,25 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
         undo: Vec.new(),
     })
     st.tables[ti].page_max_xid = tx.xid
-    tx.pending_wal.push(PendingWalOp { op_tag: 1u8, table_oid: st.tables[ti].oid, row_id, changed_mask: 0u64, payload_bytes: bytes })
     row_id
 }
 
 /// Overwrite record `ri` with `new_cols`, keeping the prior version on the undo chain.
-/// A primary key change moves the row: delete the old version and insert the new one.
-fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed_mask: u64, delta_bytes: u64) fails { PgError } {
+/// `changed` lists the assigned columns. A primary key change moves the row: delete the old version
+/// and insert the new one.
+fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed: Vec<u64>) fails { PgError } {
     let pk = st.tables[ti].pk_col
     let rid = st.tables[ti].rows[ri].row_id
     let table_oid = st.tables[ti].oid
     if pk >= 0i32 && val_as_i64(new_cols[pk.to_u64()]) != rid {
         st.tables[ti].rows[ri].xmax = tx.xid
         index_delete_row(mut st, ti)
-        tx.pending_wal.push(PendingWalOp { op_tag: 3u8, table_oid, row_id: rid, changed_mask: 0u64, payload_bytes: 0u64 })
+        wal_delete(mut tx, table_oid, rid)
         let _ = store_row(mut st, mut tx, ti, move new_cols)?
         return
     }
     index_insert_row(mut st, ti, rid, new_cols)?
+    wal_update(mut tx, table_oid, rid, changed, new_cols)
     // Push the prior version only if another XID wrote it.
     if st.tables[ti].rows[ri].xmin != tx.xid {
         let old_xmin = st.tables[ti].rows[ri].xmin
@@ -1663,7 +1690,6 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
     st.tables[ti].rows[ri].xmax = 0u64
     st.tables[ti].rows[ri].cols = move new_cols
     st.tables[ti].page_max_xid = tx.xid
-    tx.pending_wal.push(PendingWalOp { op_tag: 2u8, table_oid, row_id: rid, changed_mask, payload_bytes: delta_bytes })
 }
 
 /// Has another transaction committed a newer version or a delete this snapshot cannot see?
@@ -1843,8 +1869,7 @@ fn apply_insert(
 
             let updated = clone_val_vec(joined)
             updated.truncate(width)
-            let mask: u64 = 0u64
-            let delta: u64 = 0u64
+            let changed: Vec<u64> = Vec.new()
             let ai: u64 = 0u64
             while ai < plan.conflict[0u64].assigns.len() {
                 let cidx = plan.conflict[0u64].assigns[ai].col_idx
@@ -1853,8 +1878,7 @@ fn apply_insert(
                 } else {
                     coerce_to_column(st, eval_prog(plan.conflict[0u64].assigns[ai].prog, joined, st, env, mut cx)?, st.tables[ti].cols[cidx])?
                 }
-                delta = delta + estimate_val_bytes(value)
-                if cidx < 64u64 { mask = mask | (1u64 << cidx) }
+                changed.push(cidx)
                 updated[cidx] = move value
                 ai = ai + 1u64
             }
@@ -1869,7 +1893,7 @@ fn apply_insert(
             touched.push(if pk >= 0i32 { val_as_i64(updated[pk.to_u64()]) } else { rid })
             let prior = row_clone(st.tables[ti].rows[ri])
             let count = st.tables[ti].rows.len()
-            rewrite_row(mut st, mut tx, ti, ri, move updated, mask, delta)?
+            rewrite_row(mut st, mut tx, ti, ri, move updated, changed)?
             // A changed primary key has deleted the row and inserted another.
             let new_id = touched[touched.len() - 1u64]
             let inserted = if st.tables[ti].rows.len() > count { own_row_at(st.tables[ti].rows, new_id, tx.xid) } else { count }
@@ -1956,8 +1980,8 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
     // Compute all new versions against the pre-statement rows.
     let old_ids: Vec<i64> = Vec.new()
     let new_rows: Vec<Vec<Val>> = Vec.new()
-    let masks: Vec<u64> = Vec.new()
-    let deltas: Vec<u64> = Vec.new()
+    let changed: Vec<u64> = Vec.new()
+    for a in plan.assigns { changed.push(a.col_idx) }
     for m in matched {
         let ri = m.to_u64()
         let cur = match row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) {
@@ -1965,8 +1989,6 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
             .None => continue,
         }
         let next = clone_val_vec(cur)
-        let mask: u64 = 0u64
-        let delta: u64 = 0u64
         let ai: u64 = 0u64
         while ai < plan.assigns.len() {
             let cidx = plan.assigns[ai].col_idx
@@ -1975,8 +1997,6 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
             } else {
                 coerce_to_column(st, eval_prog(plan.assigns[ai].prog, cur, st, pl.env, mut cx)?, st.tables[ti].cols[cidx])?
             }
-            delta = delta + estimate_val_bytes(value)
-            if cidx < 64u64 { mask = mask | (1u64 << cidx) }
             next[cidx] = move value
             ai = ai + 1u64
         }
@@ -1984,8 +2004,6 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
         enforce_checks(plan.checks, next, st, pl.env, mut cx)?
         old_ids.push(m)
         new_rows.push(move next)
-        masks.push(mask)
-        deltas.push(delta)
     }
 
     // Uniqueness, only for constraints whose columns are being assigned.
@@ -2022,7 +2040,7 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
     }
     if !shift_possible {
         for i in 0u64..new_rows.len() {
-            rewrite_row(mut st, mut tx, ti, old_ids[i].to_u64(), clone_val_vec(new_rows[i]), masks[i], deltas[i])?
+            rewrite_row(mut st, mut tx, ti, old_ids[i].to_u64(), clone_val_vec(new_rows[i]), changed)?
             updated = updated + 1u64
         }
     } else {
@@ -2032,7 +2050,7 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
             let ri = old_ids[i].to_u64()
             st.tables[ti].rows[ri].xmax = tx.xid
             index_delete_row(mut st, ti)
-            tx.pending_wal.push(PendingWalOp { op_tag: 3u8, table_oid, row_id: st.tables[ti].rows[ri].row_id, changed_mask: 0u64, payload_bytes: 0u64 })
+            wal_delete(mut tx, table_oid, st.tables[ti].rows[ri].row_id)
         }
         for row in new_rows {
             let _ = store_row(mut st, mut tx, ti, clone_val_vec(row))?
@@ -2075,7 +2093,7 @@ fn exec_delete(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, par
         st.tables[ti].rows[ri].xmax = tx.xid
         index_delete_row(mut st, ti)
         st.tables[ti].page_max_xid = tx.xid
-        tx.pending_wal.push(PendingWalOp { op_tag: 3u8, table_oid, row_id: st.tables[ti].rows[ri].row_id, changed_mask: 0u64, payload_bytes: 0u64 })
+        wal_delete(mut tx, table_oid, st.tables[ti].rows[ri].row_id)
         deleted = deleted + 1u64
     }
 

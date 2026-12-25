@@ -1,0 +1,727 @@
+namespace bloodgres
+
+// Durability and power-cut tests of persist.blood. Dropping an EngineState without a checkpoint is a
+// crash: only what db.bg and wal.bg hold survives. `std.sys.MemFs` keeps every write, so the tests
+// that must notice a missing sync run on `std.sys.SimFs`, whose crashes lose or tear unsynced data.
+// Helpers (p1_ok, p1_eq, p1_steps, t_run, t_state, w_*) are in phase1_test.blood and catalog.blood.
+
+const PT_PATH: str = "/data/bg"
+const PT_DB: str = "/data/bg/db.bg"
+const PT_TMP: str = "/data/bg/db.bg.tmp"
+const PT_WAL: str = "/data/bg/wal.bg"
+
+priv fn pt_open() -> EngineState needs { std.sys.Fs } fails { PgError } { engine_state_open(PT_PATH.clone())? }
+
+/// SQLSTATE of opening the database, or "ok".
+priv fn pt_open_state() -> str needs { std.sys.Fs } {
+    try { let _ = pt_open()?; "ok" } catch { PgError { state, .. } => sqlstate_code(state).clone() }
+}
+
+/// Everything committed, as bytes: equal for two engines exactly when they hold the same data.
+priv fn pt_image(mut st: EngineState) -> Vec<u8> {
+    // Counters may run ahead of what was committed.
+    let kept = (st.next_oid, st.catalog_epoch)
+    st.next_oid = 0u32
+    st.catalog_epoch = 0u64
+    let out = std.bytes.Bytes.new()
+    put_catalog(st, mut out, 0u64, true)
+    st.next_oid = kept.0
+    st.catalog_epoch = kept.1
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Recover a second engine from the files and check that it equals the running one.
+priv fn pt_check_recovery(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
+    let back = pt_open()?
+    assert pt_image(mut back) == pt_image(mut st)
+    assert back.next_xid > st.wal_last_xid && back.next_oid <= st.next_oid
+    for t in back.tables { for r in t.rows { assert r.xmin == 1u64 && r.xmax == 0u64 && r.undo.len() == 0u64 } }
+    assert back.committed_xids == [1u64] && back.active_xids.len() == 0u64
+}
+
+priv fn pt_prefix(data: Vec<u8>, n: u64) -> Vec<u8> { data.slice(0u64, n) }
+
+priv fn pt_flipped(data: Vec<u8>, at: u64) -> Vec<u8> {
+    let out = clone_u8_vec(data)
+    out[at] = out[at] ^ 16u8
+    move out
+}
+
+// --- Codec ---
+
+test "CRC32C matches the published check value and std" {
+    assert crc32c(std.bytes.of_str("123456789").view_of()) == 0xE3069283u32
+    let data: Vec<u8> = []
+    assert crc32c(data.view_of()) == 0u32
+    for i in 0u64..700u64 {
+        data.push((i * 37u64 + i / 7u64).to_u8())
+        assert crc32c(data.view_of()) == std.hash.crc32c(data.view_of())
+    }
+}
+
+test "every value survives encoding, and no damaged encoding traps" {
+    let vals: Vec<Val> = [
+        Val.Null, Val.Bool(true), Val.Bool(false), Val.Int(0i64), Val.Int(-1i64), Val.Int(std.i64.MAX), Val.Int(std.i64.MIN),
+        Val.Float(-0.0f64), Val.Float(1.5e300f64), Val.Text(""), Val.Text("héllo"), Val.Bytes([0u8, 255u8]),
+        Val.Uuid(Vec.filled(16u64, 7u8)), Val.Timestamp(std.i64.MIN), Val.Date(-2147483648i32), Val.Date(9i32), Val.Jsonb("{\"a\": 1}"),
+        Val.Vector([1.5f32, -2.0f32]), Val.Numeric("-12.3400"), Val.Array(OID_TEXT, [Val.Text("a"), Val.Null]), Val.Enum(3u32, "x"),
+    ]
+    let out = std.bytes.Bytes.new()
+    for v in vals { encode_val(mut out, v) }
+    let r = std.bytes.Reader.new(out.view_of())
+    let again = std.bytes.Bytes.new()
+    for _ in 0u64..vals.len() { encode_val(mut again, decode_val(mut r)?) }
+    assert r.is_empty() && again.view_of() == out.view_of()
+
+    let data = std.bytes.Bytes.into_vec(move out)
+    for i in 0u64..data.len() {
+        for b in 0u64..8u64 {
+            let bad = clone_u8_vec(data)
+            bad[i] = bad[i] ^ (1u8 << b.to_u8())
+            let br = std.bytes.Reader.new(bad.view_of())
+            while (try decode_val(mut br)).is_ok() {}
+        }
+    }
+}
+
+// --- 1. Every data type ---
+
+test "every data type and object survives a crash and a clean close" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "create extension vector",
+            "create type mood as enum ('sad', 'ok', 'happy')",
+            "create sequence tickets start 100",
+            "create table all_types (id bigserial primary key, a int2, b int4, c int8, n numeric(12, 4), t text not null, v varchar(8) default 'dflt', f bool, r float8, y bytea, u uuid, d date, ts timestamptz, j jsonb, e vector(4), tags text[], nums int8[], m mood, ticket int8 default nextval('tickets'), check (b > 0))",
+            "create index all_t on all_types (t, b)",
+            "create unique index all_c on all_types (c)",
+            "create index all_e on all_types using hnsw (e vector_cosine_ops)",
+            "insert into all_types (a, b, c, n, t, f, r, y, u, d, ts, j, e, tags, nums, m) values (-5, 7, 9000000000, 12.5, 'wine', true, 0.1, '\\xdeadbeef', '123e4567-e89b-12d3-a456-426614174000', '1999-12-31', '2026-12-25 10:20:30.123456+00', '{\"k\": [1, null, \"x\"]}', '[1,0,0,0]', '{a,NULL,\"b c\"}', '{1,-2,3}', 'happy')",
+            "insert into all_types (b, t, e) values (1, 'pasta', '[0,1,0,0]'), (2, 'O''Neil é', '[0,0,1,0]')",
+            "update all_types set n = 1.00005, m = 'sad' where t = 'pasta'",
+            "create view moody as select id, t from all_types where m is not null",
+            "create database app",
+        ])?
+        let app: Option<TxnState> = .None
+        let _ = t_run(mut st, mut app, "app", "create table only_here (k text primary key, v int8)")?
+        let _ = t_run(mut st, mut app, "app", "insert into only_here values ('x', 1), ('y', 2)")?
+        let sql = "select id, a, b, c, n, t, v, f, r, y, u, d, ts, j, e, tags, nums, m, ticket from all_types order by id"
+        let want = t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows)
+        assert want.contains("|dflt|") && want.contains("deadbeef") && want.contains("1.0001") && want.contains("happy")
+
+        // First the log alone, then db.bg alone, then both.
+        for round in 0u64..3u64 {
+            pt_check_recovery(mut st)?
+            if round == 1u64 { engine_checkpoint(mut st)?; assert std.sys.Fs.read(PT_WAL)?.len() == 12u64; pt_check_recovery(mut st)? }
+            st = pt_open()?
+            p1_eq(mut st, mut tx, sql, want)?
+            p1_eq(mut st, mut tx, "select t from moody order by id", "wine;pasta")?
+            assert t_dump(t_run(mut st, mut app, "app", "select v from only_here order by k")?.rows) == "1;2"
+            assert t_state(mut st, mut tx, P1_DB, "select * from only_here") == "42P01"
+            // Indexes are there and in use, constraints and types are enforced.
+            for ix in st.indexes { if !ix.name.ends_with("types_pkey") { assert ix.sec_index.built } }
+            assert index_find(st, st.indexes[0u64].table_oid, "e", "hnsw") >= 0i64
+            p1_eq(mut st, mut tx, "select t from all_types order by e <=> '[0,0.9,0.1,0]' limit 2", "pasta;O'Neil é")?
+            assert t_state(mut st, mut tx, P1_DB, "insert into all_types (b, c, t) values (1, 9000000000, 'dup')") == "23505"
+            assert t_state(mut st, mut tx, P1_DB, "insert into all_types (b, t) values (0, 'check')") == "23514"
+            assert t_state(mut st, mut tx, P1_DB, "insert into all_types (b, t, m) values (1, 'x', 'angry')") == "22P02"
+            assert t_state(mut st, mut tx, P1_DB, "insert into all_types (b, t, e) values (1, 'x', '[1,2]')") == "22P02"
+            // The refused rows moved the sequences on; without a commit that is not promised to last.
+            st = pt_open()?
+        }
+        // Sequences go on where the last commit left them, or further.
+        p1_ok(mut st, mut tx, ["insert into all_types (b, t) values (5, 'later')"])?
+        p1_eq(mut st, mut tx, "select id > 3, ticket > 102 from all_types where t = 'later'", "t|t")?
+        pt_check_recovery(mut st)?
+    }
+}
+
+test "in memory nothing touches the file system, but WAL is counted in real bytes" {
+    provide { std.sys.MemFs } {
+        for path in [":memory:", ""] {
+            let st = engine_state_open(path.clone())?
+            let tx: Option<TxnState> = .None
+            p1_ok(mut st, mut tx, ["create table t (id int8 primary key, a text)", "CHECKPOINT"])?
+            let before = st.wal_bytes_written
+            p1_ok(mut st, mut tx, ["insert into t values (1, 'ab')"])?
+            // Header 16, insert 1 + 4 + 8 + 2, values 2 + 4, sequence 1 + 4 + 1 + 8, checksum 4.
+            assert st.wal_bytes_written - before == 55u64
+        }
+        assert std.sys.Fs.list("/")?.len() == 0u64
+    }
+}
+
+// --- 2. Torn tail ---
+
+/// Seven commits, then an eighth. Returns the log's length after each.
+priv fn pt_eight_commits(mut st: EngineState) -> Vec<u64> needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let ends: Vec<u64> = []
+    for sql in [
+        "create table t (id bigserial primary key, a text, b int8, c int8)",
+        "insert into t (a, b, c) values ('one', 1, 1), ('two', 2, 2), ('three', 3, 3)",
+        "update t set a = 'uno', b = 10 where id = 1",
+        "delete from t where id = 2",
+        "create index t_b on t (b)",
+        "insert into t (a, b, c) values ('four', 4, 4)",
+        "update t set b = b + 1, c = c + 1",
+        "update t set a = 'eight', b = 88 where id = 3",
+    ] {
+        p1_ok(mut st, mut tx, [sql.clone()])?
+        ends.push(st.wal_file_bytes)
+    }
+    move ends
+}
+
+const PT_SEVEN: str = "1|uno|11|2;3|three|4|4;4|four|5|5"
+
+test "a torn last frame is cut off at every byte, and work goes on" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let ends = pt_eight_commits(mut st)?
+        let whole = std.sys.Fs.read(PT_WAL)?
+        assert whole.len() == ends[7u64]
+        let good = ends[6u64]
+
+        // Every truncation inside commit 8, every byte of it flipped, garbage and zeros behind 7.
+        let cases: Vec<Vec<u8>> = []
+        for n in good..whole.len() { cases.push(pt_prefix(whole, n)) }
+        for n in good..whole.len() { cases.push(pt_flipped(whole, n)) }
+        for fill in [0u8, 1u8, 255u8] {
+            let junk = pt_prefix(whole, good)
+            for _ in 0u64..100u64 { junk.push(fill) }
+            cases.push(move junk)
+        }
+        assert cases.len() > 80u64
+        for data in cases {
+            std.sys.Fs.write(PT_WAL, data)?
+            let back = pt_open()?
+            let tx: Option<TxnState> = .None
+            p1_eq(mut back, mut tx, "select id, a, b, c from t order by id", PT_SEVEN)?
+            p1_eq(mut back, mut tx, "select id from t where b = 11", "1")?
+            assert back.wal_file_bytes == good && std.sys.Fs.read(PT_WAL)? == pt_prefix(whole, good)
+            p1_ok(mut back, mut tx, ["insert into t (a, b, c) values ('nine', 9, 9)"])?
+            pt_check_recovery(mut back)?
+            let again = pt_open()?
+            p1_eq(mut again, mut tx, "select id, a from t where b = 9", "5|nine")?
+        }
+
+        // Garbage behind an intact commit 8 costs nothing.
+        let extra = clone_u8_vec(whole)
+        for b in 0u64..50u64 { extra.push(b.to_u8()) }
+        std.sys.Fs.write(PT_WAL, extra)?
+        let back = pt_open()?
+        let tx: Option<TxnState> = .None
+        p1_eq(mut back, mut tx, "select a, b from t where id = 3", "eight|88")?
+        assert std.sys.Fs.read(PT_WAL)? == whole
+    }
+}
+
+test "damage before the last commit is an error and changes no file" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let ends = pt_eight_commits(mut st)?
+        let whole = std.sys.Fs.read(PT_WAL)?
+        for at in ends[2u64]..ends[3u64] {
+            let bad = pt_flipped(whole, at)
+            std.sys.Fs.write(PT_WAL, bad)?
+            assert pt_open_state() == "XX001"
+            assert std.sys.Fs.read(PT_WAL)? == bad
+        }
+        for at in 0u64..8u64 {
+            std.sys.Fs.write(PT_WAL, pt_flipped(whole, at))?
+            assert pt_open_state() == "XX001"
+        }
+        std.sys.Fs.write(PT_WAL, pt_flipped(whole, 8u64))?
+        assert pt_open_state() == "0A000"
+
+        // Power lost while the log was created: no commit can have followed.
+        for n in 0u64..12u64 {
+            std.sys.Fs.write(PT_WAL, pt_prefix(whole, n))?
+            let back = pt_open()?
+            assert back.tables.len() == 0u64 && std.sys.Fs.read(PT_WAL)? == pt_prefix(whole, 12u64)
+        }
+    }
+}
+
+// --- 3. Uncommitted work and savepoints ---
+
+test "nothing uncommitted or rolled back reaches the log" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let a: Option<TxnState> = .None
+        let b: Option<TxnState> = .None
+        p1_ok(mut st, mut a, ["create table t (id bigserial primary key, a text)", "insert into t (a) values ('base'), ('kept')"])?
+        let before = std.sys.Fs.read(PT_WAL)?
+        p1_ok(mut st, mut a, ["BEGIN", "insert into t (a) values ('secret_a')", "update t set a = 'secret_b' where id = 1", "create table secret_c (x int8)"])?
+        assert std.sys.Fs.read(PT_WAL)? == before
+        // Another session's commit takes nothing of the open transaction along.
+        p1_ok(mut st, mut b, ["update t set a = 'other' where id = 2"])?
+        assert !std.bytes.rfind(std.sys.Fs.read(PT_WAL)?.view_of(), std.bytes.of_str("secret").view_of()).is_some()
+        let back = pt_open()?
+        p1_eq(mut back, mut b, "select id, a from t order by id", "1|base;2|other")?
+        assert back.tables.len() == 1u64
+        p1_ok(mut st, mut a, ["ROLLBACK"])?
+        assert !std.bytes.rfind(std.sys.Fs.read(PT_WAL)?.view_of(), std.bytes.of_str("secret").view_of()).is_some()
+
+        p1_ok(mut st, mut a, [
+            "BEGIN", "insert into t (a) values ('first')",
+            "SAVEPOINT s1", "insert into t (a) values ('secret_d')", "update t set a = 'secret_e'", "alter table t add column secret_f text",
+            "ROLLBACK TO SAVEPOINT s1", "insert into t (a) values ('second')",
+            "SAVEPOINT s2", "update t set a = 'inner' where a = 'first'", "RELEASE SAVEPOINT s2",
+            "SAVEPOINT s3", "delete from t",
+        ])?
+        // A failed statement is rolled back with its savepoint too.
+        assert t_state(mut st, mut a, P1_DB, "insert into t (id, a) values (50, 'secret_g'), (50, 'secret_h')") == "23505"
+        p1_ok(mut st, mut a, ["ROLLBACK TO SAVEPOINT s3", "COMMIT"])?
+        assert !std.bytes.rfind(std.sys.Fs.read(PT_WAL)?.view_of(), std.bytes.of_str("secret").view_of()).is_some()
+        let again = pt_open()?
+        p1_eq(mut again, mut b, "select a from t order by a", "base;inner;other;second")?
+        pt_check_recovery(mut st)?
+
+        // Reading, locking and rolling back write nothing.
+        let size = st.wal_file_bytes
+        p1_ok(mut st, mut a, ["select * from t", "BEGIN", "select * from t for update", "COMMIT", "BEGIN", "delete from t", "ROLLBACK", "BEGIN", "COMMIT"])?
+        assert st.wal_file_bytes == size
+    }
+}
+
+// --- 4. Checkpoints ---
+
+test "a checkpoint, later commits and an orphaned temporary file" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        let _ = pt_eight_commits(mut st)?
+        assert t_run(mut st, mut tx, P1_DB, "CHECKPOINT")?.tag == "CHECKPOINT"
+        assert st.wal_file_bytes == 12u64 && std.sys.Fs.read(PT_WAL)?.len() == 12u64 && !std.sys.Fs.exists(PT_TMP)?
+        for i in 0u64..5u64 { p1_ok(mut st, mut tx, ["insert into t (a, b) values ('after', ${100u64 + i})"])? }
+        std.sys.Fs.write(PT_TMP, [66u8, 71u8, 0u8])?
+        pt_check_recovery(mut st)?
+        assert !std.sys.Fs.exists(PT_TMP)?
+        let back = pt_open()?
+        p1_eq(mut back, mut tx, "select count(*), max(id), max(b) from t", "8|9|104")?
+        // The recovered engine can do it all again.
+        p1_ok(mut back, mut tx, ["CHECKPOINT", "delete from t where b > 101", "CHECKPOINT", "CHECKPOINT"])?
+        pt_check_recovery(mut back)?
+        assert t_state(mut back, mut tx, P1_DB, "CHECKPOINT now") == "42601"
+    }
+}
+
+test "power lost between the new db.bg and the emptied log applies nothing twice" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        let _ = pt_eight_commits(mut st)?
+        // The log must not start with the table itself, or replaying all of it would do no harm.
+        p1_ok(mut st, mut tx, ["CHECKPOINT", "insert into t (a, b) values ('five', 50)", "delete from t where id = 4"])?
+        let old_log = std.sys.Fs.read(PT_WAL)?
+        // This transaction is older than the checkpoint, but commits after it.
+        let slow: Option<TxnState> = .None
+        p1_ok(mut st, mut slow, ["BEGIN", "update t set c = c + 1000 where id = 1"])?
+        p1_ok(mut st, mut tx, ["update t set b = b + 1 where id = 3", "CHECKPOINT"])?
+        let log = clone_u8_vec(old_log)
+        // The frame of the last update, as the log had it before the checkpoint.
+        let half = engine_state_new(":memory:")
+        let half_tx: Option<TxnState> = .None
+        let _ = pt_eight_commits(mut half)?
+        p1_ok(mut half, mut half_tx, ["insert into t (a, b) values ('five', 50)", "delete from t where id = 4"])?
+        half.next_xid = st.wal_last_xid
+        p1_ok(mut half, mut half_tx, ["BEGIN", "update t set b = b + 1 where id = 3"])?
+        let .Some(open) = move half_tx else { return }
+        let frame = encode_frame(half, open.pending_wal, open.xid)?
+        for x in frame.view_of() { log.push(x) }
+        std.sys.Fs.write(PT_WAL, log)?
+
+        st = pt_open()?
+        p1_eq(mut st, mut tx, "select id, b, c from t order by id", "1|11|2;3|89|4;5|50|NULL")?
+        assert st.wal_file_bytes == log.len()
+        p1_ok(mut st, mut tx, ["update t set b = b + 1 where id = 3"])?
+        pt_check_recovery(mut st)?
+        p1_eq(mut st, mut tx, "select b from t where id = 3", "90")?
+    }
+}
+
+test "a checkpoint with other transactions open holds only what is committed" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let a: Option<TxnState> = .None
+        let b: Option<TxnState> = .None
+        p1_ok(mut st, mut b, ["create table t (id bigserial primary key, a text)", "insert into t (a) values ('one'), ('two'), ('three')"])?
+        p1_ok(mut st, mut a, ["BEGIN", "update t set a = 'mine' where id = 1", "update t set a = 'mine too' where id = 1", "delete from t where id = 2", "insert into t (a) values ('new')"])?
+        p1_ok(mut st, mut b, ["CHECKPOINT"])?
+        let back = pt_open()?
+        p1_eq(mut back, mut b, "select id, a from t order by id", "1|one;2|two;3|three")?
+        p1_ok(mut st, mut b, ["update t set a = 'theirs' where id = 3"])?
+        p1_ok(mut st, mut a, ["COMMIT"])?
+        pt_check_recovery(mut st)?
+        p1_eq(mut st, mut b, "select id, a from t order by id", "1|mine too;3|theirs;4|new")?
+
+        // Only the altering session knows the committed table: the checkpoint waits for it.
+        p1_ok(mut st, mut a, ["BEGIN", "alter table t add column extra int8 default 7"])?
+        let log = st.wal_file_bytes
+        let out = t_run(mut st, mut b, P1_DB, "CHECKPOINT")?
+        assert out.would_block && st.wal_file_bytes == log
+        assert t_state(mut st, mut a, P1_DB, "CHECKPOINT") == "25001"
+        st.checkpoint_at = 0u64
+        p1_ok(mut st, mut b, ["create table elsewhere (x int8)"])?
+        assert st.wal_file_bytes > log
+        p1_ok(mut st, mut a, ["ROLLBACK"])?
+        // The next commit catches up.
+        p1_ok(mut st, mut b, ["insert into elsewhere values (1)"])?
+        assert st.wal_file_bytes == 12u64
+        pt_check_recovery(mut st)?
+    }
+}
+
+test "the log is checkpointed by itself when it reaches 4 MiB" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["create table t (id bigserial primary key, a text)"])?
+        let big = Val.Text(p1_repeat("x", 1000000u64))
+        let seen: u64 = 0u64
+        for i in 0u64..5u64 {
+            let before = st.wal_file_bytes
+            let _ = execute_sql_in_db(mut st, mut tx, "insert into t (a) values ($1)", [val_clone(big)], P1_DB)?
+            assert st.wal_file_bytes < CHECKPOINT_WAL_BYTES
+            if st.wal_file_bytes < before { seen = seen + 1u64; assert i == 4u64 }
+        }
+        assert seen == 1u64 && std.sys.Fs.read(PT_DB)?.len() > 5000000u64
+        pt_check_recovery(mut st)?
+    }
+}
+
+// --- 5. Damaged db.bg ---
+
+test "a damaged db.bg is an error, never an empty database" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let st = pt_open()?
+        let _ = pt_eight_commits(mut st)?
+        engine_checkpoint(mut st)?
+        let image = std.sys.Fs.read(PT_DB)?
+        let log = std.sys.Fs.read(PT_WAL)?
+        for at in 0u64..image.len() {
+            std.sys.Fs.write(PT_DB, pt_flipped(image, at))?
+            assert pt_open_state() != "ok"
+            assert engine_open_handle(std.bytes.of_str(PT_PATH).view_of()) == 0u64
+        }
+        for n in 0u64..image.len() {
+            std.sys.Fs.write(PT_DB, pt_prefix(image, n))?
+            assert pt_open_state() == "XX001"
+        }
+        assert std.sys.Fs.read(PT_WAL)? == log
+        std.sys.Fs.write(PT_DB, image)?
+        pt_check_recovery(mut st)?
+        // Losing db.bg while the log goes on from it is noticed as well.
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["update t set a = 'x' where id = 1"])?
+        std.sys.Fs.remove(PT_DB)?
+        assert pt_open_state() == "XX001"
+        assert engine_open_handle(Vec.filled(4u64, 255u8).view_of()) == 0u64
+    }
+}
+
+// --- 6. Write amplification ---
+
+test "indexed two-column updates cost less than 65 bytes each in wal.bg" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["create table docs (id bigserial primary key, title text, status text, score int8, body text)", "create index docs_status on docs (status)", "BEGIN"])?
+        for i in 0u64..1000u64 { p1_ok(mut st, mut tx, ["insert into docs (title, status, score, body) values ('doc ${i}', 'pending', ${i}, 'a body that no update should write again')"])? }
+        p1_ok(mut st, mut tx, ["COMMIT"])?
+        let start = std.sys.Fs.read(PT_WAL)?.len()
+        for i in 1u64..=1000u64 { p1_ok(mut st, mut tx, ["update docs set status = 'done', score = ${i * 3u64} where id = ${i}"])? }
+        let alone = std.sys.Fs.read(PT_WAL)?.len() - start
+        p1_ok(mut st, mut tx, ["BEGIN"])?
+        for i in 1u64..=1000u64 { p1_ok(mut st, mut tx, ["update docs set status = 'archived', score = ${i * 5u64} where id = ${i}"])? }
+        p1_ok(mut st, mut tx, ["COMMIT"])?
+        let together = std.sys.Fs.read(PT_WAL)?.len() - start - alone
+        dbg("wal.bg bytes per 1000 updates: ${alone} one per transaction, ${together} in one transaction")
+        assert alone < 65000u64 && together < 65000u64
+        pt_check_recovery(mut st)?
+    }
+}
+
+// --- DDL ---
+
+test "DDL is replayed with the rows it rewrote, whatever it is mixed with" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        for sql in [
+            "BEGIN", "create table t (id bigserial primary key, a text)", "insert into t (a) values ('1'), ('2'), ('3')",
+            "alter table t add column n bigserial", "insert into t (a) values ('4')", "alter table t alter column a type int8", "COMMIT",
+            "BEGIN", "update t set a = 20 where id = 2", "alter table t rename column a to amount", "update t set amount = 30 where id = 3", "COMMIT",
+            "alter table t rename to money", "alter table money alter column amount set default 5", "insert into money default values",
+            "create unique index money_amount on money (amount)", "alter index money_amount rename to money_u",
+            "BEGIN", "delete from money where id = 1", "alter table money drop column n", "insert into money (amount) values (77)", "COMMIT",
+            "create type color as enum ('red')", "alter type color add value 'blue'", "alter table money add column c color default 'blue'",
+            "create view v as select amount from money", "create or replace view v as select amount, c from money",
+            "BEGIN", "truncate money restart identity", "insert into money (amount) values (1), (2)", "COMMIT",
+            "create table plain (x text)", "insert into plain values ('a'), ('b')", "update plain set x = 'c' where x = 'a'", "delete from plain where x = 'b'",
+            "alter table plain add constraint plain_pkey primary key (x)", "alter table plain drop constraint plain_pkey",
+            "create sequence s start 5", "create table w (k int8 default nextval('s'))", "insert into w default values", "alter sequence s restart with 50", "insert into w default values",
+            "create table gone (x int8)", "insert into gone values (1)", "BEGIN", "insert into gone values (2)", "drop table gone", "COMMIT",
+            "create extension vector", "BEGIN", "create table never (x int8)", "ROLLBACK", "drop index money_u", "drop view v",
+            "alter table money alter column c drop default", "drop type color cascade", "create database other", "drop database other",
+            "alter table money drop constraint t_pkey", "insert into money (id, amount) values (1, 9)", "update money set amount = 10 where amount = 9", "delete from money where amount = 10",
+        ] {
+            let _ = t_run(mut st, mut tx, P1_DB, sql) catch { PgError { state, message } => { dbg("${sql}: ${message}"); fail pg_err(state, message.clone()) } }
+            if tx is .None { pt_check_recovery(mut st)? }
+        }
+        p1_eq(mut st, mut tx, "select id, amount from money order by amount", "1|1;2|2")?
+        p1_eq(mut st, mut tx, "select k from w order by k", "5;50")?
+        engine_checkpoint(mut st)?
+        pt_check_recovery(mut st)?
+    }
+}
+
+test "a dropped database takes its tables along in the log too" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        let other: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["create database other"])?
+        let _ = t_run(mut st, mut other, "other", "create table t (x int8 primary key)")?
+        let _ = t_run(mut st, mut other, "other", "BEGIN")?
+        let _ = t_run(mut st, mut other, "other", "insert into t values (1)")?
+        p1_ok(mut st, mut tx, ["create table kept (x int8)", "drop database other"])?
+        // A straggler's commit has nothing left to say.
+        let _ = t_run(mut st, mut other, "other", "COMMIT")?
+        pt_check_recovery(mut st)?
+        let back = pt_open()?
+        assert back.tables.len() == 1u64 && !has_database(back, "other")
+    }
+}
+
+test "tables wider than the change mask" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        for width in [63u64, 64u64, 65u64, 90u64] {
+            let cols = ""
+            for i in 1u64..width { cols.push(", c${i} int8 default ${i}") }
+            p1_ok(mut st, mut tx, ["create table w${width} (id int8 primary key${cols})", "insert into w${width} (id) values (1), (2)", "update w${width} set c${width - 1u64} = -1, c1 = -2 where id = 2"])?
+            pt_check_recovery(mut st)?
+        }
+        p1_eq(mut st, mut tx, "select c1, c2, c89 from w90 order by id", "1|2|89;-2|2|-1")?
+    }
+}
+
+// --- Random histories ---
+
+/// A small linear congruential generator, so that every run is the same.
+@overflow(wrap)
+priv fn pt_random(mut seed: u64, below: u64) -> u64 {
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    (seed >> 33u64) % below
+}
+
+test "random histories of two sessions recover to the live state" {
+    for start in 1u64..=12u64 {
+        provide { std.sys.MemFs } {
+            let seed = start
+            let st = pt_open()?
+            let one: Option<TxnState> = .None
+            let two: Option<TxnState> = .None
+            p1_ok(mut st, mut one, ["create table t0 (id bigserial primary key, a int8, b text)", "create table t1 (a int8, b text)", "create unique index t1_a on t1 (a)"])?
+            let extra: u64 = 0u64
+            for _ in 0u64..150u64 {
+                let t = pt_random(mut seed, 2u64)
+                let k = pt_random(mut seed, 12u64)
+                let sql = match pt_random(mut seed, 17u64) {
+                    0u64 | 1u64 | 2u64 => "insert into t${t} (a, b) values (${k}, 'i${k}'), (${k + 20u64}, null)",
+                    3u64 => "insert into t1 (a, b) values (${k}, 'u') on conflict (a) do update set b = 'upserted', a = excluded.a + 40",
+                    4u64 | 5u64 | 6u64 => "update t${t} set b = 'v${k}', a = a + 100 where a = ${k}",
+                    7u64 => "update t0 set id = id + 1000 where a = ${k}",
+                    8u64 | 9u64 => "delete from t${t} where a = ${k}",
+                    10u64 => "BEGIN",
+                    11u64 => "COMMIT",
+                    12u64 => "ROLLBACK",
+                    13u64 => "SAVEPOINT s",
+                    14u64 => "ROLLBACK TO SAVEPOINT s",
+                    15u64 => if k < 3u64 { "truncate t${t}" } else { "CHECKPOINT" },
+                    _ => { extra = extra + 1u64; "alter table t${t} add column x${extra} int8 default ${k}" },
+                }
+                let _ = if pt_random(mut seed, 2u64) == 0u64 { t_state(mut st, mut one, P1_DB, sql) } else { t_state(mut st, mut two, P1_DB, sql) }
+                // Rolled-back work may have moved a sequence on; that is not promised to last.
+                let back = pt_open()?
+                for i in 0u64..back.tables.len() {
+                    let at = live_table(st, back.tables[i].oid, 0u64).to_u64()
+                    assert back.tables[i].next_seq <= st.tables[at].next_seq
+                    back.tables[i].next_seq = st.tables[at].next_seq
+                }
+                if checkpoint_blocker(st) == 0u64 { assert pt_image(mut back) == pt_image(mut st) }
+            }
+        }
+    }
+}
+
+// --- Power cuts on a disk that loses what was not synced ---
+
+/// Commits numbered 1 to 9 with checkpoints between them. Returns how many were acknowledged.
+priv fn pt_workload() -> u64 needs { std.sys.Fs } {
+    let acked: u64 = 0u64
+    let st = pt_open() catch { PgError { .. } => return 0u64 }
+    let tx: Option<TxnState> = .None
+    if t_state(mut st, mut tx, P1_DB, "create table t (id int8 primary key, a int8, b int8)") != "ok" { return 0u64 }
+    for i in 1u64..=9u64 {
+        // Two rows and an update of all earlier ones: a torn commit cannot go unnoticed.
+        let ok = t_state(mut st, mut tx, P1_DB, "BEGIN") == "ok"
+            && t_state(mut st, mut tx, P1_DB, "insert into t values (${i}, 0, 0), (${i + 100u64}, 0, 0)") == "ok"
+            && t_state(mut st, mut tx, P1_DB, "update t set a = ${i}, b = b + 1") == "ok"
+            && t_state(mut st, mut tx, P1_DB, "COMMIT") == "ok"
+        if !ok { return acked }
+        acked = i
+        if i % 3u64 == 0u64 { let _ = t_state(mut st, mut tx, P1_DB, "CHECKPOINT") }
+        // Every other round goes on from a reopened database.
+        if i == 5u64 { st = pt_open() catch { PgError { .. } => return acked } }
+    }
+    acked
+}
+
+/// Which commit is the database at? Fails the test if it is not exactly one of them.
+priv fn pt_commit_reached() -> u64 needs { std.sys.Fs } fails { PgError } {
+    let st = pt_open()?
+    if st.tables.len() == 0u64 { return 0u64 }
+    let tx: Option<TxnState> = .None
+    let n = val_as_i64(t_run(mut st, mut tx, P1_DB, "select count(*) from t")?.rows[0u64][0u64]).to_u64() / 2u64
+    if n > 0u64 { p1_eq(mut st, mut tx, "select count(*), min(a), max(a), max(b), min(b), sum(b) from t", "${2u64 * n}|${n}|${n}|${n}|1|${n * (n + 1u64)}")? }
+    // It must also be able to go on.
+    p1_ok(mut st, mut tx, ["insert into t values (999, 0, 0)", "CHECKPOINT", "delete from t where id = 999"])?
+    pt_check_recovery(mut st)?
+    n
+}
+
+test "power cut at every disk operation keeps every acknowledged commit whole" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        assert pt_workload() == 9u64
+        let edges = match std.sim.Disk.run(std.sim.SimOp.CutState)? { std.sim.SimOut.Cut { edges, .. } => edges, _ => 0u64 }
+        assert edges > 40u64
+        let checks: u64 = 0u64
+        for at in 1u64..=edges {
+            for before in [true, false] {
+                for seed in 0u64..6u64 {
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before })?
+                    let acked = pt_workload()
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                    let reached = pt_commit_reached()?
+                    if reached < acked || reached > acked + 1u64 { dbg("cut ${at} before=${before} seed=${seed}: acknowledged ${acked}, recovered ${reached}") }
+                    assert reached >= acked && reached <= acked + 1u64
+                    checks = checks + 1u64
+                }
+            }
+        }
+        let _ = dbg("power cuts: ${edges} disk operations, ${checks} crashes")
+    }
+}
+
+test "a commit that cannot be written fails, is rolled back, and leaves no trace" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["create table t (id int8 primary key, a text)", "insert into t values (1, 'one')"])?
+        let size = st.wal_file_bytes
+        let failed: u64 = 0u64
+        for space in 0u64..60u64 {
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space })
+            let got = t_state(mut st, mut tx, P1_DB, "insert into t values (2, 'does not fit')")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: std.u64.MAX })
+            if got == "ok" { p1_ok(mut st, mut tx, ["delete from t where id = 2"])?; size = st.wal_file_bytes; continue }
+            assert got == "58030"
+            failed = failed + 1u64
+            p1_eq(mut st, mut tx, "select id, a from t", "1|one")?
+            assert st.wal_file_bytes == size && st.active_xids.len() == 0u64 && st.locks.len() == 0u64
+            pt_check_recovery(mut st)?
+        }
+        assert failed > 0u64
+
+        // The same with a write or a sync failing, or a write stopping half-way. Faults count the
+        // disk's operations from its creation, so commit until one is reached. The steps are odd and
+        // a commit is one write and one sync, so both get their turn. Half-way writes are counted
+        // apart, writes only, and come last.
+        for i in 5u64..=16u64 {
+            let at = i * 101u64
+            let eio_at = if i <= 12u64 { at } else { 0u64 }
+            let short_write_at = if i <= 12u64 { 0u64 } else { at }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at, short_write_at, space: std.u64.MAX })
+            let got = "ok"
+            let n: u64 = 1u64
+            while got == "ok" && n < 2000u64 {
+                n = n + 1u64
+                size = st.wal_file_bytes
+                got = t_state(mut st, mut tx, P1_DB, "update t set a = 'n${n}' where id = 1")
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: std.u64.MAX })
+            assert got == "58030"
+            p1_eq(mut st, mut tx, "select a = 'n${n}' from t", "f")?
+            assert std.sys.Fs.read(PT_WAL)?.len() == size && st.wal_file_bytes == size
+            pt_check_recovery(mut st)?
+            p1_ok(mut st, mut tx, ["insert into t values (3, 'next')", "delete from t where id = 3"])?
+            pt_check_recovery(mut st)?
+        }
+        // The same key can be written once there is room, and the log has no gap.
+        p1_ok(mut st, mut tx, ["insert into t values (2, 'fits')"])?
+        pt_check_recovery(mut st)?
+    }
+}
+
+test "a log that another process changed is not written to" {
+    provide { std.sys.MemFs } {
+        let st = pt_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["create table t (id int8 primary key)"])?
+        let other = pt_open()?
+        p1_ok(mut other, mut tx, ["insert into t values (1)"])?
+        assert t_state(mut st, mut tx, P1_DB, "insert into t values (2)") == "58030"
+        pt_check_recovery(mut other)?
+    }
+}
+
+// --- Through the handles ---
+
+priv fn pt_feed(session: u64, input: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let n: u64 = 0u64
+    let status = session_feed_handle(session, input.view_of(), mut out.items.slice_mut(0u64, 65536u64), mut n)
+    if status != FEED_OK { return "status ${status}" }
+    std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(pt_prefix(out, n)))
+}
+
+test "a database opened, closed and reopened through its handles" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let engine = engine_open_handle(std.bytes.of_str(PT_PATH).view_of())
+        assert engine != 0u64
+        let session = session_open_handle(engine)
+        let _ = pt_feed(session, w_startup("app"))
+        assert pt_feed(session, w_query("create table t (id bigserial primary key, a text); insert into t (a) values ('kept')")).contains("INSERT 0 1")
+        assert !std.sys.Fs.exists(PT_DB)?
+        assert engine_checkpoint_handle(engine) is .Some(true)
+        assert std.sys.Fs.exists(PT_DB)? && std.sys.Fs.read(PT_WAL)?.len() == 12u64
+        assert pt_feed(session, w_query("insert into t (a) values ('logged')")).contains("INSERT 0 1")
+        assert pt_feed(session, w_query("CHECKPOINT")).contains("CHECKPOINT")
+        assert pt_feed(session, w_extended("CHECKPOINT", .None)).contains("CHECKPOINT")
+        assert pt_feed(session, w_query("insert into t (a) values ('closed')")).contains("INSERT 0 1")
+        // An open transaction is lost when its session goes.
+        assert pt_feed(session, w_query("BEGIN; insert into t (a) values ('open')")).contains("INSERT 0 1")
+        assert session_close_handle(session) && engine_close_handle(engine) && !engine_close_handle(engine)
+        assert std.sys.Fs.read(PT_WAL)?.len() == 12u64
+        assert engine_checkpoint_handle(engine) is .None
+
+        let again = engine_open_handle(std.bytes.of_str(PT_PATH).view_of())
+        let reader = session_open_handle(again)
+        let _ = pt_feed(reader, w_startup("app"))
+        let rows = pt_feed(reader, w_query("select a from t order by id"))
+        assert rows.contains("kept") && rows.contains("logged") && rows.contains("closed") && !rows.contains("open")
+        // A batch whose commit fails says so.
+        std.sys.Fs.remove(PT_WAL)?
+        let refused = pt_feed(reader, w_query("insert into t (a) values ('x'); insert into t (a) values ('y')"))
+        assert refused.contains("58030") && !pt_feed(reader, w_query("select a from t where a = 'x'")).contains("SELECT 1")
+        assert session_close_handle(reader) && engine_close_handle(again)
+    }
+}

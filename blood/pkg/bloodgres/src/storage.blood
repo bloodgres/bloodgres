@@ -159,6 +159,7 @@ pub struct TableDef {
     pub prior_name: str = ""    // name and columns before the open ALTER, which is all that other
     pub prior_cols: Vec<ColumnDef> = []     // transactions may see of it (see table_seen_name)
     pub seq_start: i64 = 1i64   // where RESTART begins again
+    pub rewrite_xid: u64 = 0u64 // last transaction to change all rows at once, by ALTER or TRUNCATE
 }
 
 /// The name under which `snap` knows a table: an uncommitted RENAME shows only to its transaction.
@@ -213,6 +214,7 @@ pub fn table_clone(t: TableDef) -> TableDef {
         prior_name: t.prior_name.clone(),
         prior_cols: col_defs_clone(t.prior_cols),
         seq_start: t.seq_start,
+        rewrite_xid: t.rewrite_xid,
     }
 }
 
@@ -351,16 +353,13 @@ pub fn snapshot_clone(s: Snapshot) -> Snapshot {
     Snapshot { self_xid: s.self_xid, xmax: s.xmax, active_xids: move xs, db_name: s.db_name.clone() }
 }
 
-/// Compact redo-only committed WAL record (no 8 KiB FPI bloat, no uncommitted writes).
+/// A redo operation of a running transaction, written to the log only if that commits
+/// (see persist.blood). `body` holds the encoded bytes that follow the tag and the table OID.
 pub struct PendingWalOp {
-    pub op_tag: u8      // 1=INS, 2=UPD, 3=DEL, 4=DDL (WAL_DDL)
+    pub op_tag: u8      // OP_INSERT ... OP_CATALOG_SYNC
     pub table_oid: u32
-    pub row_id: i64
-    pub changed_mask: u64
-    pub payload_bytes: u64
+    pub body: std.bytes.Bytes
 }
-
-pub const WAL_DDL: u8 = 4u8
 
 /// Transaction undo delta for fast atomic ROLLBACK and SAVEPOINT rollback.
 pub struct TxnState {
@@ -421,6 +420,11 @@ pub struct EngineState {
     pub running_xid: u64 = 0u64                 // transaction of the statement being executed
     pub seq_marks: Vec<(u32, i64)> = []         // sequences the running statement moved, as they were
     pub session_iso: Vec<(u32, IsolationLevel)> = []    // SET default_transaction_isolation
+    pub ddl_xids: Vec<u64> = []                 // open transactions that have changed the catalog
+    pub wal_file_bytes: u64 = 0u64              // length of wal.bg
+    pub wal_last_xid: u64 = 0u64                // transaction of the last frame written
+    pub wal_tail_dirty: bool = false            // wal.bg may end in a frame whose write failed
+    pub checkpoint_at: u64 = CHECKPOINT_WAL_BYTES   // wal_file_bytes that makes a commit checkpoint
 }
 
 pub fn engine_state_new(move path: str) -> EngineState {
@@ -706,6 +710,7 @@ fn remove_active_xid(mut st: EngineState, xid: u64) {
         i = i + 1u64
     }
     st.active_xids = move kept
+    st.ddl_xids.retain { x => x != xid }
     forget_waits(mut st, xid)
     index_vacuum(mut st)
 }
@@ -725,24 +730,12 @@ fn prune_dropped(mut st: EngineState, xid: u64) {
     st.extensions = move exts
 }
 
-/// Commit a transaction: flush compact redo-only WAL delta, mark XID committed, release locks.
-pub fn engine_commit_txn(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xid: u64) {
-    // Serialize compact redo-only WAL frame (header 16B + per-op 21B + changed bytes only!)
-    if pending_wal.len() > 0u64 {
-        let frame_bytes: u64 = 16u64 // magic(4) + xid(8) + crc32(4)
-        let i: u64 = 0u64
-        while i < pending_wal.len() {
-            // op_tag(1) + table_oid(4) + row_id(8) + changed_mask(8) + payload
-            frame_bytes = frame_bytes + 21u64 + pending_wal[i].payload_bytes
-            i = i + 1u64
-        }
-        st.wal_bytes_written = st.wal_bytes_written + frame_bytes
-        st.wal_commits = st.wal_commits + 1u64
-    }
+/// Commit a transaction: make its redo frame durable, mark the XID committed, release its locks.
+/// If the frame cannot be written nothing has happened yet, and the caller must roll back.
+pub fn engine_commit_txn(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xid: u64) needs { std.sys.Fs } fails { PgError } {
+    log_commit(mut st, pending_wal, xid)?
     st.committed_xids.push(xid)
-    let had_ddl = false
-    for op in pending_wal { if op.op_tag == WAL_DDL { had_ddl = true } }
-    if had_ddl {
+    if has_catalog_change(pending_wal) {
         prune_dropped(mut st, xid)
         // Statements other sessions prepared against the old catalog are stale from now on.
         st.catalog_epoch = st.catalog_epoch + 1u64
@@ -750,6 +743,7 @@ pub fn engine_commit_txn(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xi
     remove_active_xid(mut st, xid)
     release_xid_locks(mut st, xid)
     release_xact_advisory(mut st, xid)
+    checkpoint_if_due(mut st)
 }
 
 fn release_xact_advisory(mut st: EngineState, xid: u64) {
@@ -1042,7 +1036,9 @@ pub fn db_extensions_copy(st: EngineState, db: str) -> Vec<ExtensionEntry> {
     move out
 }
 
-pub fn ensure_ddl_backup(st: EngineState, mut txn: TxnState) {
+/// Call before a transaction first changes the catalog.
+pub fn ensure_ddl_backup(mut st: EngineState, mut txn: TxnState) {
+    if !st.ddl_xids.contains(txn.xid) { st.ddl_xids.push(txn.xid) }
     let db = txn.snapshot.db_name.clone()
     if txn.ddl_backup is .None {
         txn.ddl_backup = .Some(db_tables_copy(st, db))
@@ -1222,27 +1218,4 @@ pub fn insert_clustered_row(mut rows: Vec<RowRecord>, move rec: RowRecord) {
         i = i + 1u64
     }
     rows = move out
-}
-
-pub fn estimate_val_bytes(v: Val) -> u64 {
-    match v {
-        Val.Null => 1u64,
-        Val.Bool(_) => 1u64,
-        Val.Int(_) => 8u64,
-        Val.Float(_) => 8u64,
-        Val.Timestamp(_) => 8u64,
-        Val.Date(_) => 4u64,
-        Val.Text(s) => 2u64 + s.len(),
-        Val.Jsonb(s) => 2u64 + s.len(),
-        Val.Bytes(bs) => 2u64 + bs.len(),
-        Val.Uuid(_) => 16u64,
-        Val.Vector(vs) => 4u64 + vs.len() * 4u64,
-        Val.Numeric(s) => 8u64 + s.len() / 2u64, // two bytes per four digits
-        Val.Array(_, items) => {
-            let total: u64 = 20u64
-            for it in items { total = total + 4u64 + estimate_val_bytes(it) }
-            total
-        },
-        Val.Enum(_, _) => 4u64,
-    }
 }
