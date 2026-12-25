@@ -1,4 +1,8 @@
 //! Raw FFI declarations matching `blood/target/include/bloodgres.h`.
+//!
+//! The native library is not part of this crate. The build script finds it through
+//! `BLOODGRES_LIB_DIR`, a prebuilt platform package, a repository checkout or the `from-source`
+//! feature, in that order, and links nothing when `DOCS_RS` is set. See `docs/PACKAGING.md`.
 
 #![allow(non_camel_case_types)]
 
