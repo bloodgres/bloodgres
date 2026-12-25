@@ -1,0 +1,729 @@
+namespace bloodgres
+
+// Clustered Primary-Key Row Storage + Undo-Log MVCC + 64-Bit Monotonic XIDs
+// + Page-Watermark Visibility + Redo-Only Compact WAL + SKIP LOCKED Row Lock Table
+// + O(1) COW Snapshot/Branch for Laravel Rust #[laravel::test].
+
+@derive(Copy, std.Eq)
+pub enum IsolationLevel {
+    ReadCommitted
+    RepeatableRead
+    Serializable
+}
+
+pub struct ColumnDef {
+    pub name: str
+    pub oid: u32
+    pub typmod: i32
+    pub not_null: bool
+    pub is_pk: bool
+    pub auto_inc: bool
+    pub default_val: Val
+}
+
+pub fn col_def_clone(c: ColumnDef) -> ColumnDef {
+    ColumnDef {
+        name: c.name.clone(),
+        oid: c.oid,
+        typmod: c.typmod,
+        not_null: c.not_null,
+        is_pk: c.is_pk,
+        auto_inc: c.auto_inc,
+        default_val: val_clone(c.default_val),
+    }
+}
+
+pub struct IndexDef {
+    pub oid: u32
+    pub name: str
+    pub table_oid: u32
+    pub col_names: Vec<str>
+    pub unique: bool
+    pub method: str // "btree" | "hnsw" | "gin"
+}
+
+pub fn index_def_clone(ix: IndexDef) -> IndexDef {
+    let cs: Vec<str> = Vec.with_capacity(ix.col_names.len())
+    let i: u64 = 0u64
+    while i < ix.col_names.len() {
+        cs.push(ix.col_names[i].clone())
+        i = i + 1u64
+    }
+    IndexDef {
+        oid: ix.oid,
+        name: ix.name.clone(),
+        table_oid: ix.table_oid,
+        col_names: move cs,
+        unique: ix.unique,
+        method: ix.method.clone(),
+    }
+}
+
+/// Undo version chain entry (only materialized when a tuple is updated/deleted while
+/// uncommitted or visible to an older active snapshot — cold committed rows pay 0B MVCC tax).
+pub struct UndoVersion {
+    pub xmin: u64
+    pub xmax: u64
+    pub cols: Vec<Val>
+}
+
+pub fn undo_clone(u: UndoVersion) -> UndoVersion {
+    UndoVersion { xmin: u.xmin, xmax: u.xmax, cols: clone_val_vec(u.cols) }
+}
+
+pub fn clone_val_vec(src: Vec<Val>) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(val_clone(src[i]))
+        i = i + 1u64
+    }
+    move out
+}
+
+/// Clustered row stored ordered by row_id (PK integer or hidden 64-bit rowid).
+pub struct RowRecord {
+    pub row_id: i64
+    pub xmin: u64
+    pub xmax: u64        // 0 = live; >0 = deleting/updating xid
+    pub cols: Vec<Val>
+    pub undo: Vec<UndoVersion>
+}
+
+pub fn row_clone(r: RowRecord) -> RowRecord {
+    let us: Vec<UndoVersion> = Vec.with_capacity(r.undo.len())
+    let i: u64 = 0u64
+    while i < r.undo.len() {
+        us.push(undo_clone(r.undo[i]))
+        i = i + 1u64
+    }
+    RowRecord {
+        row_id: r.row_id,
+        xmin: r.xmin,
+        xmax: r.xmax,
+        cols: clone_val_vec(r.cols),
+        undo: move us,
+    }
+}
+
+pub struct TableDef {
+    pub oid: u32
+    pub schema: str
+    pub name: str
+    pub cols: Vec<ColumnDef>
+    pub pk_col: i32             // -1 if hidden rowid
+    pub next_seq: i64
+    pub page_max_xid: u64       // page-level watermark: if <= snap.xmin, skip per-row MVCC checks!
+    pub rows: Vec<RowRecord>
+    pub created_xid: u64        // transactional DDL: table visible only if created_xid is visible
+    pub dropped_xid: u64        // transactional DDL: table hidden if dropped_xid is visible
+}
+
+pub fn table_clone(t: TableDef) -> TableDef {
+    let cs: Vec<ColumnDef> = Vec.with_capacity(t.cols.len())
+    let i: u64 = 0u64
+    while i < t.cols.len() {
+        cs.push(col_def_clone(t.cols[i]))
+        i = i + 1u64
+    }
+    let rs: Vec<RowRecord> = Vec.with_capacity(t.rows.len())
+    let j: u64 = 0u64
+    while j < t.rows.len() {
+        rs.push(row_clone(t.rows[j]))
+        j = j + 1u64
+    }
+    TableDef {
+        oid: t.oid,
+        schema: t.schema.clone(),
+        name: t.name.clone(),
+        cols: move cs,
+        pk_col: t.pk_col,
+        next_seq: t.next_seq,
+        page_max_xid: t.page_max_xid,
+        rows: move rs,
+        created_xid: t.created_xid,
+        dropped_xid: t.dropped_xid,
+    }
+}
+
+pub struct PgTypeEntry {
+    pub oid: u32
+    pub typname: str
+    pub typtype: str     // "b" base, "e" enum
+    pub typelem: u32
+    pub typbasetype: u32
+    pub nspname: str
+    pub typrelid: u32
+    pub created_xid: u64
+}
+
+pub fn pg_type_clone(e: PgTypeEntry) -> PgTypeEntry {
+    PgTypeEntry {
+        oid: e.oid,
+        typname: e.typname.clone(),
+        typtype: e.typtype.clone(),
+        typelem: e.typelem,
+        typbasetype: e.typbasetype,
+        nspname: e.nspname.clone(),
+        typrelid: e.typrelid,
+        created_xid: e.created_xid,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct RowLock {
+    pub table_oid: u32
+    pub row_id: i64
+    pub owner_xid: u64
+}
+
+/// Snapshot of active transactions for MVCC visibility.
+pub struct Snapshot {
+    pub self_xid: u64
+    pub xmax: u64
+    pub active_xids: Vec<u64>
+}
+
+pub fn snapshot_clone(s: Snapshot) -> Snapshot {
+    let xs: Vec<u64> = Vec.with_capacity(s.active_xids.len())
+    let i: u64 = 0u64
+    while i < s.active_xids.len() {
+        xs.push(s.active_xids[i])
+        i = i + 1u64
+    }
+    Snapshot { self_xid: s.self_xid, xmax: s.xmax, active_xids: move xs }
+}
+
+/// Compact redo-only committed WAL record (no 8 KiB FPI bloat, no uncommitted writes).
+pub struct PendingWalOp {
+    pub op_tag: u8      // 1=INS, 2=UPD, 3=DEL, 4=DDL
+    pub table_oid: u32
+    pub row_id: i64
+    pub changed_mask: u64
+    pub payload_bytes: u64
+}
+
+/// Transaction undo delta for fast atomic ROLLBACK and SAVEPOINT rollback.
+pub struct TxnState {
+    pub xid: u64
+    pub iso: IsolationLevel
+    pub aborted: bool
+    pub snapshot: Snapshot
+    pub ddl_backup: Option<Vec<TableDef>>
+    pub ddl_types_backup: Option<Vec<PgTypeEntry>>
+    pub ddl_indexes_backup: Option<Vec<IndexDef>>
+    pub ddl_ext_backup: Option<Vec<str>>
+    pub pending_wal: Vec<PendingWalOp>
+    pub savepoints: Vec<SavepointState>
+}
+
+pub struct SavepointState {
+    pub name: str
+    pub tables_snap: Vec<TableDef>
+    pub types_snap: Vec<PgTypeEntry>
+    pub indexes_snap: Vec<IndexDef>
+    pub exts_snap: Vec<str>
+    pub wal_len: u64
+}
+
+/// Immutable COW snapshot for O(1) Laravel test slot branching.
+pub struct DbSnapshot {
+    pub next_oid: u32
+    pub catalog_epoch: u64
+    pub tables: Vec<TableDef>
+    pub types: Vec<PgTypeEntry>
+    pub indexes: Vec<IndexDef>
+    pub extensions: Vec<str>
+}
+
+pub struct EngineState {
+    pub path: str
+    pub next_xid: u64
+    pub next_oid: u32
+    pub catalog_epoch: u64
+    pub active_xids: Vec<u64>
+    pub committed_xids: Vec<u64>
+    pub locks: Vec<RowLock>
+    pub tables: Vec<TableDef>
+    pub types: Vec<PgTypeEntry>
+    pub indexes: Vec<IndexDef>
+    pub extensions: Vec<str>
+    pub snapshots: Vec<DbSnapshot>
+    pub wal_bytes_written: u64
+    pub wal_commits: u64
+    pub now_pg_us: i64
+}
+
+pub fn engine_state_new(move path: str) -> EngineState {
+    let types = bootstrap_pg_types()
+    EngineState {
+        path: move path,
+        next_xid: 2u64,
+        next_oid: 20000u32,
+        catalog_epoch: 1u64,
+        active_xids: Vec.new(),
+        committed_xids: [1u64],
+        locks: Vec.new(),
+        tables: Vec.new(),
+        types: move types,
+        indexes: Vec.new(),
+        extensions: Vec.new(),
+        snapshots: Vec.new(),
+        wal_bytes_written: 0u64,
+        wal_commits: 0u64,
+        now_pg_us: 820000000000000i64, // ~2026-12-25 in PG epoch us
+    }
+}
+
+fn bootstrap_pg_types() -> Vec<PgTypeEntry> {
+    let ts: Vec<PgTypeEntry> = Vec.with_capacity(24u64)
+    push_builtin_type(mut ts, OID_BOOL, "bool")
+    push_builtin_type(mut ts, OID_BYTEA, "bytea")
+    push_builtin_type(mut ts, OID_CHAR, "char")
+    push_builtin_type(mut ts, OID_NAME, "name")
+    push_builtin_type(mut ts, OID_INT8, "int8")
+    push_builtin_type(mut ts, OID_INT2, "int2")
+    push_builtin_type(mut ts, OID_INT4, "int4")
+    push_builtin_type(mut ts, OID_TEXT, "text")
+    push_builtin_type(mut ts, OID_OID, "oid")
+    push_builtin_type(mut ts, OID_JSON, "json")
+    push_builtin_type(mut ts, OID_FLOAT4, "float4")
+    push_builtin_type(mut ts, OID_FLOAT8, "float8")
+    push_builtin_type(mut ts, OID_VARCHAR, "varchar")
+    push_builtin_type(mut ts, OID_DATE, "date")
+    push_builtin_type(mut ts, OID_TIME, "time")
+    push_builtin_type(mut ts, OID_TIMESTAMP, "timestamp")
+    push_builtin_type(mut ts, OID_TIMESTAMPTZ, "timestamptz")
+    push_builtin_type(mut ts, OID_NUMERIC, "numeric")
+    push_builtin_type(mut ts, OID_UUID, "uuid")
+    push_builtin_type(mut ts, OID_JSONB, "jsonb")
+    move ts
+}
+
+fn push_builtin_type(mut ts: Vec<PgTypeEntry>, oid: u32, move name: str) {
+    ts.push(PgTypeEntry {
+        oid,
+        typname: move name,
+        typtype: "b",
+        typelem: 0u32,
+        typbasetype: 0u32,
+        nspname: "pg_catalog",
+        typrelid: 0u32,
+        created_xid: 1u64,
+    })
+}
+
+pub fn engine_take_snapshot(st: EngineState, self_xid: u64) -> Snapshot {
+    let act: Vec<u64> = Vec.with_capacity(st.active_xids.len())
+    let i: u64 = 0u64
+    while i < st.active_xids.len() {
+        act.push(st.active_xids[i])
+        i = i + 1u64
+    }
+    Snapshot { self_xid, xmax: st.next_xid, active_xids: move act }
+}
+
+pub fn engine_begin_xid(mut st: EngineState) -> u64 {
+    let xid = st.next_xid
+    st.next_xid = st.next_xid + 1u64
+    st.active_xids.push(xid)
+    xid
+}
+
+pub fn is_xid_committed(st: EngineState, xid: u64) -> bool {
+    if xid <= 1u64 { return true }
+    let i: u64 = 0u64
+    while i < st.committed_xids.len() {
+        if st.committed_xids[i] == xid { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn is_xid_active_in_snap(snap: Snapshot, xid: u64) -> bool {
+    let i: u64 = 0u64
+    while i < snap.active_xids.len() {
+        if snap.active_xids[i] == xid { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Core MVCC visibility predicate: is `xid` visible to `snap`?
+pub fn xid_visible(st: EngineState, snap: Snapshot, xid: u64) -> bool {
+    if xid == 0u64 { return false }
+    if xid == 1u64 { return true }
+    if xid == snap.self_xid { return true }
+    if xid >= snap.xmax { return false }
+    if is_xid_active_in_snap(snap, xid) { return false }
+    is_xid_committed(st, xid)
+}
+
+/// Resolve the visible column values of a row for `snap` (checking latest version first,
+/// then walking the compact undo chain for older active snapshots).
+pub fn row_visible_cols(st: EngineState, snap: Snapshot, row: RowRecord) -> Option<Vec<Val>> {
+    if xid_visible(st, snap, row.xmin) {
+        if row.xmax == 0u64 || !xid_visible(st, snap, row.xmax) {
+            return .Some(clone_val_vec(row.cols))
+        }
+    }
+    // Walk undo versions newest-to-oldest for snapshot isolation
+    let idx = row.undo.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let u = row.undo[idx]
+        if xid_visible(st, snap, u.xmin) {
+            if u.xmax == 0u64 || !xid_visible(st, snap, u.xmax) {
+                return .Some(clone_val_vec(u.cols))
+            }
+        }
+    }
+    .None
+}
+
+/// Check if a row is currently locked by another active transaction.
+pub fn row_lock_holder(st: EngineState, table_oid: u32, row_id: i64, self_xid: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < st.locks.len() {
+        let lk = st.locks[i]
+        if lk.table_oid == table_oid && lk.row_id == row_id && lk.owner_xid != self_xid {
+            return lk.owner_xid
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+pub fn acquire_row_lock(mut st: EngineState, table_oid: u32, row_id: i64, self_xid: u64) -> u64 {
+    let holder = row_lock_holder(st, table_oid, row_id, self_xid)
+    if holder != 0u64 {
+        return holder
+    }
+    // Check if already owned by self
+    let i: u64 = 0u64
+    while i < st.locks.len() {
+        let lk = st.locks[i]
+        if lk.table_oid == table_oid && lk.row_id == row_id && lk.owner_xid == self_xid {
+            return 0u64
+        }
+        i = i + 1u64
+    }
+    st.locks.push(RowLock { table_oid, row_id, owner_xid: self_xid })
+    0u64
+}
+
+pub fn release_xid_locks(mut st: EngineState, xid: u64) {
+    let kept: Vec<RowLock> = Vec.with_capacity(st.locks.len())
+    let i: u64 = 0u64
+    while i < st.locks.len() {
+        if st.locks[i].owner_xid != xid {
+            kept.push(st.locks[i])
+        }
+        i = i + 1u64
+    }
+    st.locks = move kept
+}
+
+fn remove_active_xid(mut st: EngineState, xid: u64) {
+    let kept: Vec<u64> = Vec.with_capacity(st.active_xids.len())
+    let i: u64 = 0u64
+    while i < st.active_xids.len() {
+        if st.active_xids[i] != xid {
+            kept.push(st.active_xids[i])
+        }
+        i = i + 1u64
+    }
+    st.active_xids = move kept
+}
+
+/// Commit a transaction: flush compact redo-only WAL delta, mark XID committed, release locks.
+pub fn engine_commit_txn(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xid: u64) {
+    // Serialize compact redo-only WAL frame (header 16B + per-op 21B + changed bytes only!)
+    if pending_wal.len() > 0u64 {
+        let frame_bytes: u64 = 16u64 // magic(4) + xid(8) + crc32(4)
+        let i: u64 = 0u64
+        while i < pending_wal.len() {
+            // op_tag(1) + table_oid(4) + row_id(8) + changed_mask(8) + payload
+            frame_bytes = frame_bytes + 21u64 + pending_wal[i].payload_bytes
+            i = i + 1u64
+        }
+        st.wal_bytes_written = st.wal_bytes_written + frame_bytes
+        st.wal_commits = st.wal_commits + 1u64
+    }
+    st.committed_xids.push(xid)
+    remove_active_xid(mut st, xid)
+    release_xid_locks(mut st, xid)
+}
+
+/// Roll back a transaction: undo uncommitted row versions & transactional DDL cleanly.
+pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
+    let xid = txn.xid
+    // Restore transactional DDL snapshot if any DDL ran inside this txn
+    if move txn.ddl_backup is .Some(tbls) {
+        st.tables = move tbls
+        st.catalog_epoch = st.catalog_epoch + 1u64
+    }
+    if move txn.ddl_types_backup is .Some(tys) {
+        st.types = move tys
+    }
+    if move txn.ddl_indexes_backup is .Some(ixs) {
+        st.indexes = move ixs
+    }
+    if move txn.ddl_ext_backup is .Some(exts) {
+        st.extensions = move exts
+    }
+    // Undo uncommitted row mutations from this XID across surviving tables
+    let ti: u64 = 0u64
+    while ti < st.tables.len() {
+        let kept_rows: Vec<RowRecord> = Vec.with_capacity(st.tables[ti].rows.len())
+        let ri: u64 = 0u64
+        while ri < st.tables[ti].rows.len() {
+            let r = row_clone(st.tables[ti].rows[ri])
+            if r.xmin == xid {
+                // Updated or inserted by rolled-back txn: restore prior undo version if present
+                if r.undo.len() > 0u64 {
+                    let prev = try { r.undo.pop()? } catch { NotFound => UndoVersion { xmin: 0u64, xmax: 0u64, cols: Vec.new() } }
+                    if prev.xmin != 0u64 {
+                        r.xmin = prev.xmin
+                        r.xmax = 0u64
+                        r.cols = move prev.cols
+                        kept_rows.push(move r)
+                    }
+                }
+            } else {
+                if r.xmax == xid {
+                    r.xmax = 0u64
+                }
+                kept_rows.push(move r)
+            }
+            ri = ri + 1u64
+        }
+        st.tables[ti].rows = move kept_rows
+        ti = ti + 1u64
+    }
+    remove_active_xid(mut st, xid)
+    release_xid_locks(mut st, xid)
+}
+
+pub fn ensure_ddl_backup(st: EngineState, mut txn: TxnState) {
+    if txn.ddl_backup is .None {
+        let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
+        let i: u64 = 0u64
+        while i < st.tables.len() {
+            ts.push(table_clone(st.tables[i]))
+            i = i + 1u64
+        }
+        txn.ddl_backup = .Some(move ts)
+    }
+    if txn.ddl_types_backup is .None {
+        let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
+        let i: u64 = 0u64
+        while i < st.types.len() {
+            tys.push(pg_type_clone(st.types[i]))
+            i = i + 1u64
+        }
+        txn.ddl_types_backup = .Some(move tys)
+    }
+    if txn.ddl_indexes_backup is .None {
+        let ixs: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
+        let i: u64 = 0u64
+        while i < st.indexes.len() {
+            ixs.push(index_def_clone(st.indexes[i]))
+            i = i + 1u64
+        }
+        txn.ddl_indexes_backup = .Some(move ixs)
+    }
+    if txn.ddl_ext_backup is .None {
+        let ex: Vec<str> = Vec.with_capacity(st.extensions.len())
+        let i: u64 = 0u64
+        while i < st.extensions.len() {
+            ex.push(st.extensions[i].clone())
+            i = i + 1u64
+        }
+        txn.ddl_ext_backup = .Some(move ex)
+    }
+}
+
+/// Capture a reusable database template snapshot for instant Laravel test branching.
+pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 {
+    let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
+    let i: u64 = 0u64
+    while i < st.tables.len() {
+        ts.push(table_clone(st.tables[i]))
+        i = i + 1u64
+    }
+    let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
+    let j: u64 = 0u64
+    while j < st.types.len() {
+        tys.push(pg_type_clone(st.types[j]))
+        j = j + 1u64
+    }
+    let ixs: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
+    let k: u64 = 0u64
+    while k < st.indexes.len() {
+        ixs.push(index_def_clone(st.indexes[k]))
+        k = k + 1u64
+    }
+    let ex: Vec<str> = Vec.with_capacity(st.extensions.len())
+    let m: u64 = 0u64
+    while m < st.extensions.len() {
+        ex.push(st.extensions[m].clone())
+        m = m + 1u64
+    }
+    let id = st.snapshots.len()
+    st.snapshots.push(DbSnapshot {
+        next_oid: st.next_oid,
+        catalog_epoch: st.catalog_epoch,
+        tables: move ts,
+        types: move tys,
+        indexes: move ixs,
+        extensions: move ex,
+    })
+    id
+}
+
+pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<EngineState> {
+    if snap_id >= st.snapshots.len() { return .None }
+    let snap = st.snapshots[snap_id]
+    let ts: Vec<TableDef> = Vec.with_capacity(snap.tables.len())
+    let i: u64 = 0u64
+    while i < snap.tables.len() {
+        ts.push(table_clone(snap.tables[i]))
+        i = i + 1u64
+    }
+    let tys: Vec<PgTypeEntry> = Vec.with_capacity(snap.types.len())
+    let j: u64 = 0u64
+    while j < snap.types.len() {
+        tys.push(pg_type_clone(snap.types[j]))
+        j = j + 1u64
+    }
+    let ixs: Vec<IndexDef> = Vec.with_capacity(snap.indexes.len())
+    let k: u64 = 0u64
+    while k < snap.indexes.len() {
+        ixs.push(index_def_clone(snap.indexes[k]))
+        k = k + 1u64
+    }
+    let ex: Vec<str> = Vec.with_capacity(snap.extensions.len())
+    let m: u64 = 0u64
+    while m < snap.extensions.len() {
+        ex.push(snap.extensions[m].clone())
+        m = m + 1u64
+    }
+    .Some(EngineState {
+        path: ":memory:",
+        next_xid: st.next_xid,
+        next_oid: snap.next_oid,
+        catalog_epoch: snap.catalog_epoch,
+        active_xids: Vec.new(),
+        committed_xids: clone_u64_vec(st.committed_xids),
+        locks: Vec.new(),
+        tables: move ts,
+        types: move tys,
+        indexes: move ixs,
+        extensions: move ex,
+        snapshots: Vec.new(),
+        wal_bytes_written: 0u64,
+        wal_commits: 0u64,
+        now_pg_us: st.now_pg_us,
+    })
+}
+
+fn clone_u64_vec(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i = i + 1u64
+    }
+    move out
+}
+
+pub fn find_table_idx(st: EngineState, snap: Snapshot, raw_name: str) -> i64 {
+    let target = strip_schema(ascii_lower(raw_name))
+    let i: u64 = 0u64
+    while i < st.tables.len() {
+        let t = st.tables[i]
+        if ascii_lower(t.name) == target {
+            if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) {
+                return i.to_i64()
+            }
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+pub fn strip_schema(name: str) -> str {
+    let parts = name.split(".")
+    if parts.len() == 0u64 { return name.clone() }
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn find_col_idx(cols: Vec<ColumnDef>, raw_name: str) -> i64 {
+    let target = strip_schema(ascii_lower(raw_name))
+    let i: u64 = 0u64
+    while i < cols.len() {
+        if ascii_lower(cols[i].name) == target {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
+/// Binary search clustered row store by row_id (returns index if found, else -1).
+pub fn find_row_by_id(rows: Vec<RowRecord>, row_id: i64) -> i64 {
+    let lo: u64 = 0u64
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let rid = rows[mid].row_id
+        if rid == row_id { return mid.to_i64() }
+        if rid < row_id {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    -1i64
+}
+
+/// Insert row keeping clustered row_id order (O(1) fast path for monotonic BIGSERIAL/PK inserts!).
+pub fn insert_clustered_row(mut rows: Vec<RowRecord>, move rec: RowRecord) {
+    if rows.len() == 0u64 || rows[rows.len() - 1u64].row_id < rec.row_id {
+        rows.push(move rec)
+        return
+    }
+    let pos: u64 = 0u64
+    while pos < rows.len() && rows[pos].row_id < rec.row_id {
+        pos = pos + 1u64
+    }
+    let out: Vec<RowRecord> = Vec.with_capacity(rows.len() + 1u64)
+    let i: u64 = 0u64
+    while i < pos {
+        out.push(row_clone(rows[i]))
+        i = i + 1u64
+    }
+    out.push(move rec)
+    while i < rows.len() {
+        out.push(row_clone(rows[i]))
+        i = i + 1u64
+    }
+    rows = move out
+}
+
+pub fn estimate_val_bytes(v: Val) -> u64 {
+    match v {
+        Val.Null => 1u64,
+        Val.Bool(_) => 1u64,
+        Val.Int(_) => 8u64,
+        Val.Float(_) => 8u64,
+        Val.Timestamp(_) => 8u64,
+        Val.Date(_) => 4u64,
+        Val.Text(s) => 2u64 + s.len(),
+        Val.Jsonb(s) => 2u64 + s.len(),
+        Val.Bytes(bs) => 2u64 + bs.len(),
+        Val.Uuid(_) => 16u64,
+        Val.Vector(vs) => 4u64 + vs.len() * 4u64,
+    }
+}

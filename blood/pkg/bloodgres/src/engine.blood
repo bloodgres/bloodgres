@@ -1,0 +1,231 @@
+namespace bloodgres
+
+// Thread-safe SharedEngine handle + per-session FFI adapter + native Blood unit tests.
+
+pub linear struct EngineBox {
+    pub state: std.sync.Shared<std.sync.Mutex<EngineState>>
+    pub next_session_id: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub linear struct SessionBox {
+    pub engine: std.sync.Shared<std.sync.Mutex<EngineState>>
+    pub session: Session
+}
+
+fn drop_engine_box(move eb: EngineBox) {
+    let EngineBox { state, next_session_id } = move eb
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Shared.release_atomic(move next_session_id)
+}
+
+fn drop_session_box(move sb: SessionBox) {
+    let SessionBox { engine, session } = move sb
+    let Session { active_txn, .. } = move session
+    match move active_txn {
+        .Some(tx) => {
+            std.sync.Shared.with_mutex(engine) { mut st =>
+                engine_rollback_txn(mut st, move tx)
+            }
+        },
+        .None => {},
+    }
+    std.sync.Shared.release_mutex(move engine)
+}
+
+pub fn engine_open_handle(path: [u8]) -> u64 {
+    let path_str = try { std.text.from_utf8_slice(path)? } catch { std.Malformed { .. } => ":memory:" }
+    let st = engine_state_new(move path_str)
+    let box_val = EngineBox {
+        state: std.sync.Shared.new_mutex(move st),
+        next_session_id: std.sync.Shared.new_atomic(1u64),
+    }
+    let res = std.hot.try_box_new_shared(move box_val)
+    match move res {
+        .Ok(raw) => raw,
+        .Err(leftover) => {
+            drop_engine_box(move leftover)
+            0u64
+        },
+    }
+}
+
+pub fn engine_close_handle(raw: u64) -> bool {
+    let opt = std.hot.try_box_into_inner<EngineBox>(raw)
+    match move opt {
+        .Some(eb) => {
+            drop_engine_box(move eb)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn engine_snapshot_handle(raw: u64) -> Option<u64> {
+    std.hot.try_with_box<EngineBox, u64>(raw) { eb =>
+        std.sync.Shared.with_mutex(eb.state) { mut st =>
+            engine_create_db_snapshot(mut st)
+        }
+    }
+}
+
+pub fn engine_branch_handle(raw: u64, snap_id: u64) -> u64 {
+    let branched_opt = std.hot.try_with_box<EngineBox, Option<EngineState>>(raw) { eb =>
+        std.sync.Shared.with_mutex(eb.state) { mut st =>
+            engine_state_from_snapshot(st, snap_id)
+        }
+    }
+    match move branched_opt {
+        .Some(.Some(st)) => {
+            let box_val = EngineBox {
+                state: std.sync.Shared.new_mutex(move st),
+                next_session_id: std.sync.Shared.new_atomic(1u64),
+            }
+            let res = std.hot.try_box_new_shared(move box_val)
+            match move res {
+                .Ok(h) => h,
+                .Err(leftover) => {
+                    drop_engine_box(move leftover)
+                    0u64
+                },
+            }
+        },
+        _ => 0u64,
+    }
+}
+
+pub fn engine_read_wal_bytes(raw: u64) -> u64 {
+    let opt = std.hot.try_with_box<EngineBox, u64>(raw) { eb =>
+        std.sync.Shared.with_mutex(eb.state) { mut st => st.wal_bytes_written }
+    }
+    opt ?? 0u64
+}
+
+pub fn session_open_handle(engine_raw: u64) -> u64 {
+    let created = std.hot.try_with_box<EngineBox, SessionBox>(engine_raw) { eb =>
+        let sid = std.sync.Shared.with(eb.next_session_id) { a =>
+            a.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        }
+        SessionBox {
+            engine: std.sync.Shared.share(eb.state),
+            session: session_new(sid.to_u32()),
+        }
+    }
+    match move created {
+        .Some(sb) => {
+            let res = std.hot.try_box_new_shared(move sb)
+            match move res {
+                .Ok(h) => h,
+                .Err(leftover) => {
+                    drop_session_box(move leftover)
+                    0u64
+                },
+            }
+        },
+        .None => 0u64,
+    }
+}
+
+pub fn session_close_handle(session_raw: u64) -> bool {
+    let opt = std.hot.try_box_into_inner<SessionBox>(session_raw)
+    match move opt {
+        .Some(sb) => {
+            drop_session_box(move sb)
+            true
+        },
+        .None => false,
+    }
+}
+
+/// Feed incoming PG v3.0 wire bytes into `session_raw`, copying ready backend frames into `out`.
+/// Returns: 1=OK, 2=NEED_MORE, 3=BUF_SMALL (sets `needed`), 4=WOULD_BLOCK, 5=TERMINATED, -2=NOT_FOUND.
+pub fn session_feed_handle(session_raw: u64, input: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    let res = std.hot.try_with_box_mut<SessionBox, (i32, u64)>(session_raw) { mut sb =>
+        let status = if sb.session.tx_buf.len() == 0u64 || input.len() > 0u64 || sb.session.rx_buf.len() > 0u64 {
+            std.sync.Shared.with_mutex(sb.engine) { mut st =>
+                session_step(mut sb.session, mut st, input)
+            }
+        } else {
+            FEED_OK
+        }
+        // Keep partial pipelined bytes (e.g. ParseComplete/BindComplete) buffered in tx_buf
+        // while waiting on a row lock so they flush atomically once Execute finishes!
+        if status == FEED_WOULD_BLOCK {
+            return (FEED_WOULD_BLOCK, 0u64)
+        }
+        let avail = sb.session.tx_buf.len()
+        if avail == 0u64 {
+            return (status, 0u64)
+        }
+        if avail > out.len() {
+            return (3i32, avail) // ABI_BUF_SMALL
+        }
+        let src = sb.session.tx_buf.view_of()
+        let i: u64 = 0u64
+        while i < avail {
+            out[i] = src[i]
+            i = i + 1u64
+        }
+        sb.session.tx_buf.clear()
+        (status, avail)
+    }
+    match res {
+        .Some((code, n)) => {
+            needed = n
+            code
+        },
+        .None => -2i32,
+    }
+}
+
+// --- Native Blood Unit Tests (including Transactional DDL, Vector Cosine & SKIP LOCKED!) ---
+
+test "transactional DDL rollback leaves zero trace" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let (tx1, _) = execute_sql(mut st, move tx, "BEGIN", Vec.new())?
+    let (tx2, _) = execute_sql(mut st, move tx1, "CREATE TABLE temp_users (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)", Vec.new())?
+    let (tx3, _) = execute_sql(mut st, move tx2, "ALTER TABLE temp_users ADD COLUMN email TEXT", Vec.new())?
+    let (tx4, _) = execute_sql(mut st, move tx3, "INSERT INTO temp_users (name, email) VALUES ('Alice', 'a@b.c')", Vec.new())?
+    let (tx5, sel) = execute_sql(mut st, move tx4, "SELECT count(*) FROM temp_users", Vec.new())?
+    assert val_as_i64(sel.rows[0u64][0u64]) == 1i64
+    let (tx6, _) = execute_sql(mut st, move tx5, "ROLLBACK", Vec.new())?
+    assert tx6 is .None
+    assert st.tables.len() == 0u64
+}
+
+test "pgvector extension and cosine distance ordering" {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let (tx1, _) = execute_sql(mut st, move tx, "CREATE EXTENSION IF NOT EXISTS vector", Vec.new())?
+    let (tx2, _) = execute_sql(mut st, move tx1, "CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL, embedding vector(4) NOT NULL)", Vec.new())?
+    let (tx3, _) = execute_sql(mut st, move tx2, "CREATE INDEX docs_emb_idx ON docs USING hnsw (embedding vector_cosine_ops)", Vec.new())?
+    let (tx4, _) = execute_sql(mut st, move tx3, "INSERT INTO docs (title, embedding) VALUES ('wine', '[1,0,0,0]'), ('pasta', '[0,1,0,0]')", Vec.new())?
+    let (tx5, res) = execute_sql(mut st, move tx4, "SELECT title, (embedding <=> '[0.9,0.1,0,0]') AS dist FROM docs ORDER BY (embedding <=> '[0.9,0.1,0,0]') ASC LIMIT 1", Vec.new())?
+    assert res.rows.len() == 1u64
+    assert val_to_str(res.rows[0u64][0u64]) == "wine"
+    assert tx5 is .None
+}
+
+test "SKIP LOCKED multi-session queue dequeue and compact WAL" {
+    let st = engine_state_new(":memory:")
+    let t0: Option<TxnState> = .None
+    let (t1, _) = execute_sql(mut st, move t0, "CREATE TABLE jobs (id BIGSERIAL PRIMARY KEY, status TEXT NOT NULL)", Vec.new())?
+    let (t2, _) = execute_sql(mut st, move t1, "INSERT INTO jobs (status) VALUES ('pending'), ('pending')", Vec.new())?
+    assert t2 is .None
+
+    // Session A locks job 1 inside an open transaction
+    let sa: Option<TxnState> = .None
+    let (sa1, _) = execute_sql(mut st, move sa, "BEGIN", Vec.new())?
+    let (sa2, out_a) = execute_sql(mut st, move sa1, "UPDATE jobs SET status = 'running' WHERE id = (SELECT id FROM jobs WHERE status = 'pending' ORDER BY id ASC FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id", Vec.new())?
+    assert val_as_i64(out_a.rows[0u64][0u64]) == 1i64
+
+    // Session B concurrently dequeues job 2 without blocking!
+    let sb: Option<TxnState> = .None
+    let (sb1, _) = execute_sql(mut st, move sb, "BEGIN", Vec.new())?
+    let (sb2, out_b) = execute_sql(mut st, move sb1, "UPDATE jobs SET status = 'running' WHERE id = (SELECT id FROM jobs WHERE status = 'pending' ORDER BY id ASC FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id", Vec.new())?
+    assert val_as_i64(out_b.rows[0u64][0u64]) == 2i64
+
+    let (_, _) = execute_sql(mut st, move sa2, "COMMIT", Vec.new())?
+    let (_, _) = execute_sql(mut st, move sb2, "COMMIT", Vec.new())?
+    assert st.wal_bytes_written > 0u64
+}

@@ -1,0 +1,45 @@
+//! Raw FFI declarations matching `blood/target/include/bloodgres.h`.
+
+#![allow(non_camel_case_types)]
+
+use std::ffi::c_char;
+
+/// Zero is ALWAYS reserved for Blood runtime traps on native `staticlib`/`cdylib` entries.
+pub const BLOODGRES_TRAP: i32 = 0;
+pub const BLOODGRES_OK: i32 = 1;
+pub const BLOODGRES_NEED_MORE: i32 = 2;
+pub const BLOODGRES_BUF_SMALL: i32 = 3;
+pub const BLOODGRES_WOULD_BLOCK: i32 = 4;
+pub const BLOODGRES_TERMINATED: i32 = 5;
+pub const BLOODGRES_ERR_INVALID: i32 = -1;
+pub const BLOODGRES_ERR_NOT_FOUND: i32 = -2;
+
+unsafe extern "C" {
+    pub fn bloodgres_abi_version() -> u32;
+
+    pub fn bloodgres_engine_open(path_ptr: *const u8, path_len: usize, out_engine: *mut u64) -> i32;
+    pub fn bloodgres_engine_close(engine: u64) -> i32;
+    pub fn bloodgres_engine_snapshot(engine: u64, out_snap: *mut u64) -> i32;
+    pub fn bloodgres_engine_branch(engine: u64, snap_id: u64, out_engine: *mut u64) -> i32;
+    pub fn bloodgres_engine_wal_bytes(engine: u64) -> u64;
+
+    pub fn bloodgres_session_open(engine: u64, out_session: *mut u64) -> i32;
+    pub fn bloodgres_session_feed(
+        session: u64,
+        input_ptr: *const u8,
+        input_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+        needed: *mut u64,
+    ) -> i32;
+    pub fn bloodgres_session_close(session: u64) -> i32;
+
+    pub fn bloodgres_test_trap(trigger: i32) -> i32;
+
+    // Prefixed Blood embedding runtime hooks (`--rt-prefix bloodgres`)
+    pub fn bloodgres_thread_enter() -> i32;
+    pub fn bloodgres_thread_leave();
+    pub fn bloodgres_last_trap_code() -> i32;
+    pub fn bloodgres_last_trap_msg() -> *const c_char;
+    pub fn bloodgres_cdylib_last_trap() -> i32;
+}
