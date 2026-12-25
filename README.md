@@ -10,18 +10,26 @@ Bloodgres targets zero-fork drop-in compatibility with **Laravel for Rust (`0.5.
 
 ## Why Bloodgres?
 
-Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap architecture imposes massive overhead on embedded, local-first, edge, and CI test workloads:
+Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap architecture imposes massive overhead on embedded, local-first, edge, and CI test workloads.
 
-| Metric | PostgreSQL 16.16 + `pgvector` *(measured)* | Bloodgres Phase 0 *(measured)* | Improvement |
-|---|---:|---:|---:|
-| **Cold Boot** | 30,499 ms (`initdb` + start) / 116 ms (warm) | **0.20 ms** (205 µs) | **580× – 150,000×** |
-| **50 Concurrent Sessions RSS** | 786.39 MB (57 OS processes) | **12.84 MB** (single process) | **61.2× less RAM** |
-| **1,000 Indexed `UPDATE`s WAL** | 797.4 KB (797.4 B/update) | **27.0 KB** (27.0 B/update) | **29.5× less WAL** |
-| **2K-Row Test DB Branch** | ~200–2,000 ms (`CREATE DB` + migrate) | **0.95 ms** (COW snapshot branch) | **200×+ faster** |
-| **PK Point Lookup RTT (UDS)** | ~250 µs | **53 µs p50 / 90 µs p99** | **~5× faster** |
-| **Engine Artifact Size** | 10.55 MB `postgres` binary (~45 MB install) | **554 KB** `.so` / **132 KB** gz WASM | **19× smaller** |
+### Live Head-to-Head Duel vs. PostgreSQL 16.16 + `pgvector 0.6.0` (`cargo run --release --example bench_vs_pg16`)
 
-*Measured on Linux x86_64 (Blood `0.0.23`, Rust `1.100.1`, PostgreSQL `16.16`, `tokio-postgres 0.7.19`). Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres` + `ai`, 43/43 SQL queries passing in 17.20 ms including `ensure_vector_extension()`, `laravel::ai::tables!()`, HNSW index DDL, multi-turn AI conversations, tool calling, ownership checks, pruning, `similar_to`, `cosine_distance`, and `tools::similarity_search`).*
+*Measured on Linux x86_64 (16 CPUs, ext4, Blood `0.0.23`, Rust `1.100.1`, PostgreSQL `16.16` with `shared_buffers=128MB`, `fsync=on`, `synchronous_commit=on`, `tokio-postgres` over Unix sockets):*
+
+| Metric | Bloodgres `:memory:` | Bloodgres durable | PG 16.16 + `pgvector` | vs. PG 16 |
+|---|---:|---:|---:|---:|
+| **Cold Boot (new DB → `SELECT 1`)** | **0.93 ms** | **34.36 ms** | 10,670.50 ms (`initdb`+start) | **310× – 11,456× faster** |
+| **Warm Restart (`SELECT 1`)** | — | **60.53 ms** | 334.64 ms | **5.5× faster** |
+| **Test DB Branch (2,000 rows)** | **0.90 ms** | **0.43 ms** (in-mem branch) | 498.80 ms (`CREATE DB TEMPLATE`) | **555× – 1,164× faster** |
+| **50 Concurrent Sessions Memory** | **9.31 MB** RSS / **6.07 MB** PSS | **9.15 MB** RSS / **5.94 MB** PSS | 755.86 MB RSS / 79.96 MB PSS (56 procs) | **82.6× less RSS / 13.5× less PSS** |
+| **PK Lookup Latency (UDS, prepared)** | **24.9 µs** p50 / **44.5 µs** p99 | **48.2 µs** p50 / **77.7 µs** p99 | 68.5 µs p50 / 105.2 µs p99 | **1.4× – 2.75× faster** |
+| **WAL / Indexed 2-Col `UPDATE`** | **27.0 B** (narrow) / **263 B** (200B bio) | **66.0 B** (narrow) / **263 B** (200B bio) | 797 B (narrow) / 684 B (post-ckpt 200B) | **2.6× – 29.5× less WAL** |
+| **HNSW Top-10 (`2,000×64`, beam 128)** | **0.236 ms** p50 (`1.000` recall@10) | **0.248 ms** p50 (`1.000` recall@10) | 0.473 ms p50 (`0.998` recall@10) | **1.9× – 2.0× faster** (+ higher recall) |
+| **HNSW Insert (`2,000×64`)** | **367 ms** | **372 ms** | 1,566 ms | **4.2× faster** |
+| **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,963 jobs/s** | 187 jobs/s *(per-commit `fsync`)* | 1,259 jobs/s *(group commit)* | **2.35× faster** (`:memory:`) |
+| **Staticlib (`libbloodgres.a`)** | **4.45 MB** (`822 KB` `.text`) | **4.45 MB** (`822 KB` `.text`) | 10.55 MB `postgres` (~45 MB install) | **10× smaller install** |
+
+*Trade-off note: Durable single-commit latency (`4.92 ms` vs. PG's `3.24 ms`) and concurrent durable queue throughput (`187` vs. `1,259 jobs/s`) currently reflect per-commit synchronous `fsync` without group commit. Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`): 43/43 AI SDK queries + 6/6 Phase 1 parity tests (`migrations!()`, `drop_all`, `refresh_database()`, `Decimal` binary base-10000, `JSONB` operators & `jsonb_set`, JOIN/GROUP BY/HAVING/`upsert`, `laravel::search` FTS + `ts_rank`, and 2,000×16 HNSW recall@10 = `1.000`).*
 
 ---
 
@@ -62,12 +70,14 @@ cargo test --release -- --nocapture --test-threads=1
 ### Usage in Laravel for Rust (`0.5.0+`)
 
 ```rust
+// In-memory (sub-millisecond startup & COW test branching for #[laravel::test])
 use bloodgres::Server;
-use laravel::config::database::ConnectionConfig;
-
 let server = Server::in_memory()?;
-let url = server.url("app"); // Unix socket on Linux/macOS, loopback TCP on Windows
-// Pass `url` into Laravel's `ConnectionConfig::new(url)` with `features = ["database-postgres", "ai"]`!
+let url = server.url("app"); // 0700 Unix socket on Linux/macOS, auth-protected loopback TCP on Windows
+
+// Persistent + multi-process shared directory (web server + queue worker + Artisan CLI)
+let handle = bloodgres::shared("storage/bloodgres")?;
+let url = handle.url("app");
 ```
 
 ---
@@ -83,7 +93,7 @@ bloodgres/
 │       └── bloodgres_cabi/          # @export("bloodgres_*") C/WASM ABI
 ├── crates/
 │   ├── bloodgres-sys/               # Raw C-ABI bindings + staticlib linker
-│   └── bloodgres/                   # Safe Rust API, UDS/TCP PG v3.0 server, tests
+│   └── bloodgres/                   # Safe Rust API, UDS/TCP PG v3.0 server, flock owner, duel bench
 ├── corpus/
 │   └── laravel_050_ai_corpus.sql    # Frozen SQL corpus captured from Laravel Rust 0.5.0 + AI SDK
 ├── AGENT.md                         # Engineering handbook & Blood 0.0.23 laws for agents/contributors
@@ -95,9 +105,9 @@ bloodgres/
 ## Roadmap
 
 - [x] **Phase 0:** Blood `0.0.23` staticlib (`--rt-prefix bloodgres`), trap containment, PG v3.0 binary wire + OID-0 inference, `pgvector` `<=>`, transactional DDL rollback, `SKIP LOCKED`, `READ COMMITTED` lock-wait recheck, COW snapshots, and unmodified Laravel Rust 0.5.0 + AI SDK (43/43 queries) verification.
-- [ ] **Phase 1:** Full joins, CTEs (`WITH` / `WITH RECURSIVE`), aggregates/window functions, `ON CONFLICT DO UPDATE`, Laravel `refresh_database()` / `drop_all` (`POSTGRES_OBJECTS`), binary `NUMERIC` & arrays, JSONB operators, full-text search, secondary B-tree indexes, and in-engine HNSW vector index.
-- [ ] **Phase 2:** Durable 2-file storage (`db.bg` + `wal.bg`) over `std.sys.Fs`, crash-safe redo WAL replay & checkpointing, multi-process `flock` socket owner (`bloodgres::shared`), and `SimDisk` deterministic power-cut verification.
-- [ ] **Phase 3:** 10× optimization & code-density hardening pass (`.blood_blame` stripping, table-driven dispatch, benchmark duel vs. PostgreSQL 16 + `pgvector`).
+- [x] **Phase 1:** Full joins, CTEs (`WITH` / `WITH RECURSIVE`), aggregates/`GROUP BY`/`HAVING`, `ON CONFLICT DO UPDATE`, real MVCC `pg_catalog` & Laravel `refresh_database()` / `drop_all` (`POSTGRES_OBJECTS`), exact base-10000 binary `NUMERIC` & 1-D arrays, `JSONB` operators & `jsonb_set`, full-text search (`to_tsvector`/`ts_rank`), secondary B-tree indexes, in-engine HNSW vector index, and `40P01` deadlock detection.
+- [x] **Phase 2:** Durable 2-file storage (`db.bg` + `wal.bg`) over `std.sys.Fs`, CRC32C v2 salted redo WAL replay & atomic checkpointing, 708 simulated power-cut crash tests, authenticated loopback TCP, and multi-process `flock` directory ownership (`bloodgres::shared`).
+- [x] **Phase 3:** O(1) MVCC visibility watermark, O(touched-tables) rollback/savepoints, prepared-statement PK fast path (`24.9 µs` UDS p50 / `0.52 µs` in-engine), zero-alloc HNSW layer search, −97 KB `.text` code-density trim, and reproducible live head-to-head duel (`examples/bench_vs_pg16.rs`) vs. PostgreSQL 16.16 + `pgvector 0.6.0`.
 - [ ] **Phase 4:** Zero-Blood Cargo distribution (prebuilt platform crates), CI matrix, and `@bloodgres/bloodgres` WASM package for npm & JSR.
 
 ## License

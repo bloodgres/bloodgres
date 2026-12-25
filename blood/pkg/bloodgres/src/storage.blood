@@ -102,6 +102,7 @@ pub struct TableDef {
     pub alters: u64 = 0u64      // ALTERs so far: copies with equal counts have the same columns
     pub prior_name: str = ""    // name and columns before the open ALTER, which is all that other
     pub prior_cols: Vec<ColumnDef> = []     // transactions may see of it (see table_seen_name)
+    pub prior_rows: Vec<RowRecord> = []     // pre-ALTER rows for clean open-tx DbSnapshot branching
     pub seq_start: i64 = 1i64   // where RESTART begins again
     pub rewrite_xid: u64 = 0u64 // last transaction to change all rows at once, by ALTER or TRUNCATE
 }
@@ -645,7 +646,10 @@ fn remove_active_xid(mut st: EngineState, xid: u64) {
 /// Remove the indexes, types and extensions that the committing transaction `xid` dropped.
 fn prune_dropped(mut st: EngineState, xid: u64) {
     let dead_tables: Vec<u32> = []
-    for t in st.tables { if t.dropped_xid == xid && t.relkind == REL_TABLE { dead_tables.push(t.oid) } }
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].altered_xid == xid { st.tables[i].prior_rows = Vec.new() }
+        if st.tables[i].dropped_xid == xid && st.tables[i].relkind == REL_TABLE { dead_tables.push(st.tables[i].oid) }
+    }
     let indexes: Vec<IndexDef> = []
     for ix in move std.mem.take(mut st.indexes) { if ix.dropped_xid != xid && !dead_tables.contains(ix.table_oid) { indexes.push(move ix) } }
     st.indexes = move indexes
@@ -1097,37 +1101,86 @@ pub fn ensure_ddl_backup(mut st: EngineState, mut txn: TxnState) {
 }
 
 /// Capture a reusable database template snapshot for instant Laravel test branching.
+/// Any in-flight open transaction's uncommitted DDL/DML is scrubbed so branches observe
+/// strictly committed state without false unique conflicts or leaked ALTER TABLE columns.
 pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 {
+    let has_open = st.active_xids.len() > 0u64
+    let snap = engine_take_snapshot(st, 0u64)
     let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
     let i: u64 = 0u64
     while i < st.tables.len() {
-        ts.push(st.tables[i].clone())
+        let t: view TableDef = st.tables[i]
+        if has_open {
+            if !xid_visible(st, snap, t.created_xid) || (t.dropped_xid != 0u64 && xid_visible(st, snap, t.dropped_xid)) {
+                i = i + 1u64
+                continue
+            }
+            let copy = table_def_only(t)
+            let altered = t.altered_xid != 0u64 && is_xid_active(st, t.altered_xid)
+            if altered {
+                copy.name = t.prior_name.clone()
+                copy.cols = t.prior_cols.clone()
+                copy.altered_xid = 0u64
+            }
+            copy.created_xid = 1u64
+            copy.dropped_xid = 0u64
+            let expected_cols = copy.cols.len()
+            let src_len = if altered { t.prior_rows.len() } else { t.rows.len() }
+            for ri in 0u64..src_len {
+                let r: view RowRecord = if altered { t.prior_rows[ri] } else { t.rows[ri] }
+                if row_visible_cols(st, snap, r) is .Some(vis) {
+                    if vis.len() == expected_cols {
+                        copy.rows.push(RowRecord { row_id: r.row_id, xmin: 1u64, xmax: 0u64, cols: move vis, undo: Vec.new() })
+                    }
+                }
+            }
+            ts.push(move copy)
+        } else {
+            ts.push(st.tables[i].clone())
+        }
         i = i + 1u64
     }
     let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
     let j: u64 = 0u64
     while j < st.types.len() {
-        tys.push(st.types[j].clone())
+        let ty: view PgTypeEntry = st.types[j]
+        if !has_open || (xid_visible(st, snap, ty.created_xid) && (ty.dropped_xid == 0u64 || !xid_visible(st, snap, ty.dropped_xid))) {
+            let c = st.types[j].clone()
+            if has_open { c.created_xid = 1u64; c.dropped_xid = 0u64 }
+            tys.push(move c)
+        }
         j = j + 1u64
     }
     let ixs: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
     let k: u64 = 0u64
     while k < st.indexes.len() {
-        ixs.push(st.indexes[k].clone())
-        // A DROP INDEX that has not committed never will in the copy.
-        ixs[k].dropped_xid = 0u64
+        let ix: view IndexDef = st.indexes[k]
+        if !has_open || (xid_visible(st, snap, ix.created_xid) && (ix.dropped_xid == 0u64 || !xid_visible(st, snap, ix.dropped_xid))) {
+            let c = st.indexes[k].clone()
+            // A DROP INDEX that has not committed never will in the copy.
+            c.dropped_xid = 0u64
+            if has_open {
+                c.created_xid = 1u64
+                // Mark built indexes for clean rebuild from scrubbed committed rows when branched.
+                if c.sec_index.built { c.sec_index = SecondaryIndex {} }
+            }
+            ixs.push(move c)
+        }
         k = k + 1u64
     }
     let ex: Vec<ExtensionEntry> = []
-    for e in st.extensions { ex.push(e.clone()) }
+    for e in st.extensions {
+        if !has_open || (xid_visible(st, snap, e.created_xid) && (e.dropped_xid == 0u64 || !xid_visible(st, snap, e.dropped_xid))) {
+            let c = e.clone()
+            if has_open { c.created_xid = 1u64; c.dropped_xid = 0u64 }
+            ex.push(move c)
+        }
+    }
     let id = st.snapshots.len()
-    // What open transactions wrote is in the copy too, and whatever becomes of them it never commits there.
-    let unfinished: Vec<u64> = []
-    for a in st.aborted_xids { unfinished.push(a.xid) }
-    for x in st.active_xids { unfinished.push(x) }
-    let order = merge_order(unfinished.len()) { a, b => unfinished[a] < unfinished[b] }
     let ascending: Vec<u64> = []
-    for i in order { ascending.push(unfinished[i]) }
+    if !has_open {
+        for a in st.aborted_xids { ascending.push(a.xid) }
+    }
     st.snapshots.push(DbSnapshot {
         next_oid: st.next_oid,
         catalog_epoch: st.catalog_epoch,
@@ -1166,7 +1219,7 @@ pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<Engin
     for e in snap.extensions { ex.push(e.clone()) }
     let aborted: Vec<AbortedXid> = []
     for xid in snap.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    .Some(EngineState {
+    let out = EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
         next_oid: snap.next_oid,
@@ -1185,7 +1238,14 @@ pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<Engin
         wal_commits: 0u64,
         now_pg_us: st.now_pg_us,
         index_builds: st.index_builds,
-    })
+    }
+    // Rebuild any indexes that were reset during open-tx snapshot scrubbing.
+    for idx in 0u64..out.indexes.len() {
+        if !out.indexes[idx].sec_index.built && out.indexes[idx].method != "gin" {
+            index_refill(mut out, idx)
+        }
+    }
+    .Some(move out)
 }
 
 pub fn find_table_idx(st: EngineState, snap: Snapshot, raw_name: str) -> i64 {
