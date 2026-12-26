@@ -22,11 +22,12 @@ pub struct ColumnDef {
     pub default_now: bool = false       // the time of the inserting transaction
     pub default_seq: u32 = 0u32         // nextval() of this sequence relation; 0 = none
     pub default_toks: Vec<Token> = []   // any other expression, evaluated for each row; empty = none
+    pub generated_toks: Vec<Token> = [] // GENERATED ALWAYS AS (...) STORED
 }
 
 /// Does the column get a value other than NULL when a statement supplies none?
 pub fn has_default(c: ColumnDef) -> bool {
-    c.auto_inc || c.default_now || c.default_seq != 0u32 || c.default_toks.len() > 0u64 || !val_is_null(c.default_val)
+    c.auto_inc || c.default_now || c.default_seq != 0u32 || c.default_toks.len() + c.generated_toks.len() > 0u64 || !val_is_null(c.default_val)
 }
 
 pub struct IndexDef {
@@ -106,6 +107,7 @@ pub struct TableDef {
     pub rows: Vec<RowRecord>
     pub created_xid: u64        // transactional DDL: table visible only if created_xid is visible
     pub dropped_xid: u64        // transactional DDL: table hidden if dropped_xid is visible
+    pub dropped_horizon: u64 = 0u64 // next_xid when dropped_xid committed; prunable once oldest active >= this
     pub db_name: str            // owning database (multi-DB isolation)
     pub relkind: u8             // REL_TABLE | REL_VIEW | REL_SEQUENCE
     pub view_toks: Vec<Token>   // view body (REL_VIEW only)
@@ -325,6 +327,8 @@ pub struct TxnState {
     pub local_gucs: Vec<TxnGuc> = []    // settings it changed, see session_state.blood
     pub pending_checks: Vec<PendingCheck> = []      // constraints still to verify
     pub constraint_modes: Vec<ConstraintMode> = []  // SET CONSTRAINTS
+    pub deferred_triggers: Vec<DeferredTrigger> = []    // queued by constraint triggers, and which of
+    pub fired_triggers: Vec<u64> = []                   // them have run (both only grow, for savepoints)
 }
 
 /// A transaction that has done everything but log what it did.
@@ -349,6 +353,8 @@ pub struct DatabaseUndo {
     pub types: Vec<(u64, PgTypeEntry)> = []
     pub indexes: Vec<(u64, IndexDef)> = []
     pub extensions: Vec<(u64, ExtensionEntry)> = []
+    pub functions: Vec<FunctionDef> = []
+    pub triggers: Vec<TriggerDef> = []
 }
 
 pub struct SavepointState {
@@ -362,6 +368,8 @@ pub struct SavepointState {
     pub guc_len: u64 = 0u64         // TxnState.local_gucs.len() then
     pub checks_len: u64 = 0u64      // TxnState.pending_checks.len() then
     pub modes_len: u64 = 0u64       // TxnState.constraint_modes.len() then
+    pub deferred_len: u64 = 0u64    // TxnState.deferred_triggers.len() then
+    pub fired_len: u64 = 0u64       // TxnState.fired_triggers.len() then
 }
 
 /// Immutable COW snapshot for O(1) Laravel test slot branching.
@@ -372,6 +380,8 @@ pub struct DbSnapshot {
     pub types: Vec<PgTypeEntry>
     pub indexes: Vec<IndexDef>
     pub extensions: Vec<ExtensionEntry>
+    pub functions: Vec<FunctionDef>
+    pub triggers: Vec<TriggerDef>
     pub databases: Vec<str>
     pub unfinished: Vec<u64>        // ascending: transactions with traces here that had not committed
 }
@@ -405,6 +415,7 @@ pub struct EngineState {
     pub wait_edges: Vec<(u64, u64)> = []        // waiter -> holder, for deadlock detection (begin_wait)
     pub running_xid: u64 = 0u64                 // transaction of the statement being executed
     pub seq_marks: Vec<(u32, i64)> = []         // sequences the running statement moved, as they were
+    pub seq_restarts: Vec<u32> = []             // those it moved back (setval)
     pub session_iso: Vec<(u32, IsolationLevel)> = []    // SET default_transaction_isolation
     pub ddl_xids: Vec<u64> = []                 // open transactions that have changed the catalog
     pub wal_file_bytes: u64 = 0u64              // length of the frames in wal.bg, with its header
@@ -429,6 +440,16 @@ pub struct EngineState {
     pub running_iso: IsolationLevel = .ReadCommitted
     pub running_gucs: Vec<TxnGuc> = []          // setting changes of the running statement's transaction
     pub session_gucs: Vec<(str, str)> = []      // settings of the running statement's session
+    pub functions: Vec<FunctionDef> = []        // see plpgsql.blood for all of these
+    pub triggers: Vec<TriggerDef> = []
+    pub bound_vars: Vec<VarBind> = []           // what the parameters of the running statement stand for
+    pub bound_oids: Vec<u32> = []               // and their types, if a function runs it
+    pub call_depth: u64 = 0u64                  // functions being run that may change the engine
+    pub nest: u64 = 0u64                        // how deep the queries and calls around a planned statement are
+    pub pl_steps: u64 = 0u64                    // statements the running one has run in functions
+    pub guarded: bool = false                   // it has a savepoint of its own (guard_statement)
+    pub guard_allowed: bool = false             // or may have one: it runs in a transaction block
+    pub tables_in_use: Vec<u32> = []            // tables of the statements that wait for a trigger
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -755,16 +776,37 @@ fn remove_active_xid(mut st: EngineState, xid: u64) {
     if st.committing.len() > 0u64 { st.committing.retain { x => x != xid } }
     st.xid_sessions.retain { x => x.0 != xid }
     prune_aborted(mut st)
+    prune_dead_tables(mut st)
     forget_waits(mut st, xid)
     index_vacuum(mut st)
 }
 
-/// Remove the indexes, types and extensions that the committing transaction `xid` dropped.
+/// Remove tables, views and sequences whose DROP committed before every open transaction started.
+fn prune_dead_tables(mut st: EngineState) {
+    let any = false
+    for t in st.tables { if t.dropped_horizon != 0u64 { any = true; break } }
+    if !any { return }
+    let oldest = std.u64.MAX
+    for x in st.active_xids { if x < oldest { oldest = x } }
+    for x in st.committing { if x < oldest { oldest = x } }
+    let kept: Vec<TableDef> = Vec.with_capacity(st.tables.len())
+    for t in move std.mem.take(mut st.tables) {
+        if t.dropped_horizon == 0u64 || t.dropped_horizon > oldest { kept.push(move t) }
+    }
+    st.tables = move kept
+}
+
+/// Remove the indexes, types and extensions that the committing transaction `xid` dropped,
+/// and stamp committed dropped relations so `prune_dead_tables` reclaims them once no open snapshot can see them.
 fn prune_dropped(mut st: EngineState, xid: u64) {
     let dead_tables: Vec<u32> = []
+    let horizon = st.next_xid
     for i in 0u64..st.tables.len() {
         if st.tables[i].altered_xid == xid { st.tables[i].prior_rows = Vec.new(); st.tables[i].prior_indexes = Vec.new() }
-        if st.tables[i].dropped_xid == xid && st.tables[i].relkind == REL_TABLE { dead_tables.push(st.tables[i].oid) }
+        if st.tables[i].dropped_xid == xid {
+            st.tables[i].dropped_horizon = horizon
+            if st.tables[i].relkind == REL_TABLE { dead_tables.push(st.tables[i].oid) }
+        }
     }
     let indexes: Vec<IndexDef> = []
     for ix in move std.mem.take(mut st.indexes) { if ix.dropped_xid != xid && !dead_tables.contains(ix.table_oid) { indexes.push(move ix) } }
@@ -775,6 +817,7 @@ fn prune_dropped(mut st: EngineState, xid: u64) {
     let exts: Vec<ExtensionEntry> = []
     for e in move std.mem.take(mut st.extensions) { if e.dropped_xid != xid { exts.push(move e) } }
     st.extensions = move exts
+    prune_routines(mut st, xid, dead_tables)
 }
 
 /// Commit a transaction: make its redo frame durable, mark the XID committed, release its locks.
@@ -831,6 +874,7 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
     for t in mut st.tables { if touched_tables.contains(t.oid) { undo_rows_of(mut t.rows, xid) } }
+    if had_ddl { undo_routines(mut st, xid, 0u64) }
     remove_active_xid(mut st, xid)
     if had_ddl || touched_tables.len() > 0u64 { note_aborted(mut st, xid) }
     release_xid_locks(mut st, xid)
@@ -847,6 +891,8 @@ pub fn add_database(mut st: EngineState, mut txn: TxnState, name: str) {
 /// Drop database `name` and everything in it for transaction `txn`, which must be nothing else.
 pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
     let undo = DatabaseUndo { databases: st.databases.clone() }
+    let functions: Vec<FunctionDef> = []
+    let triggers: Vec<TriggerDef> = []
     let dead: Vec<u32> = []
     let tables: Vec<TableDef> = []
     let at: u64 = 0u64
@@ -876,6 +922,10 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
         at = at + 1u64
     }
     st.extensions = move exts
+    for f in move std.mem.take(mut st.functions) { if f.db_name == name { undo.functions.push(move f) } else { functions.push(move f) } }
+    st.functions = move functions
+    for t in move std.mem.take(mut st.triggers) { if dead.contains(t.table_oid) { undo.triggers.push(move t) } else { triggers.push(move t) } }
+    st.triggers = move triggers
     st.databases.retain { d => d != name }
     st.catalog_epoch = st.catalog_epoch + 1u64
     txn.database_undo = .Some(move undo)
@@ -884,12 +934,14 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
 /// Put everything back in its old place, first to last, so that each place is right when its turn
 /// comes. The indexes were kept with their contents.
 fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
-    let DatabaseUndo { databases, tables, types, indexes, extensions } = move undo
+    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers } = move undo
     st.databases = move databases
     for e in move tables { let (at, t) = move e; st.tables.insert(at, move t) catch { NotFound => {} } }
     for e in move types { let (at, ty) = move e; st.types.insert(at, move ty) catch { NotFound => {} } }
     for e in move indexes { let (at, ix) = move e; st.indexes.insert(at, move ix) catch { NotFound => {} } }
     for e in move extensions { let (at, x) = move e; st.extensions.insert(at, move x) catch { NotFound => {} } }
+    for f in move functions { st.functions.push(move f) }
+    for t in move triggers { st.triggers.push(move t) }
     st.catalog_epoch = st.catalog_epoch + 1u64
 }
 
@@ -1281,6 +1333,8 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot {
         types: move tys,
         indexes: move ixs,
         extensions: move ex,
+        functions: committed_functions(st),
+        triggers: committed_triggers(st),
         databases: st.databases.clone(),
         unfinished: move ascending,
     }
@@ -1344,7 +1398,7 @@ pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<Engin
 pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     let aborted: Vec<AbortedXid> = []
     for xid in copy.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, databases, .. } = move copy
+    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, .. } = move copy
     EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
@@ -1364,6 +1418,8 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
         wal_commits: 0u64,
         now_pg_us: st.now_pg_us,
         index_builds: st.index_builds,
+        functions: move functions,
+        triggers: move triggers,
     }
 }
 

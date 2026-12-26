@@ -13,6 +13,7 @@ pub struct ScopeCol {
     pub oid: u32
     pub qualified_only: bool // e.g. `excluded.*` in ON CONFLICT
     pub also: i64 = -1i64    // USING of a RIGHT/FULL join: the column that stands in when this is NULL
+    pub hidden: bool = false // xmin: no part of `*` or `rel.*`
 }
 
 pub struct Scope {
@@ -67,11 +68,14 @@ pub struct Planner {
     pub hoisted: Vec<CtePlan> = []  // locking derived tables, which the statement runs first
     pub written: Vec<u32> = []      // tables that data-modifying parts of WITH change
     pub from_floor: u64 = 0u64      // columns USING does not see: the target of UPDATE ... FROM
+    pub vars: Vec<VarBind> = []     // parameters that have names: variables of a function
 }
 
 pub fn planner_new(st: EngineState, snap: Snapshot, params: Vec<Val>, describe: bool) -> Planner {
     let oids: Vec<u32> = Vec.new()
-    for _ in 0u64..params.len() { oids.push(0u32) }
+    // A statement of a function: its parameters are variables, whose types are known.
+    let bound = params.len() > 0u64 && st.bound_oids.len() == params.len()
+    for i in 0u64..params.len() { oids.push(if bound { st.bound_oids[i] } else { 0u32 }) }
     Planner {
         env: QueryEnv {
             snap: snap.clone(),
@@ -86,10 +90,11 @@ pub fn planner_new(st: EngineState, snap: Snapshot, params: Vec<Val>, describe: 
         agg_allowed: false,
         cte_count: 0u64,
         describe,
-        nesting: 0u64,
+        nesting: st.nest,
         view_depth: 0u64,
         deps: Vec.new(),
         wait_xid: 0u64,
+        vars: if bound { copy_binds(st.bound_vars) } else { [] },
     }
 }
 
@@ -661,10 +666,14 @@ fn finish_arith(mut pl: Planner, mut prog: ExprProg, op: u8, start: u64, mid: u6
     let r_untyped = operand_untyped(prog, mid, end, rhs_oid)
     let l_want = temporal_operand_oid(op, rhs_oid)
     let r_want = temporal_operand_oid(op, lhs_oid)
-    infer_param(mut pl, mut prog, mid, end, r_want)
-    infer_param(mut pl, mut prog, start, mid, l_want)
-    coerce_literal(mut prog, mid, end, r_want)?
-    coerce_literal(mut prog, start, mid, l_want)?
+    if r_untyped {
+        infer_param(mut pl, mut prog, mid, end, r_want)
+        coerce_literal(mut prog, mid, end, r_want)?
+    }
+    if l_untyped {
+        infer_param(mut pl, mut prog, start, mid, l_want)
+        coerce_literal(mut prog, start, mid, l_want)?
+    }
     let temporal = temporal_result_oid(op, if l_untyped { l_want } else { lhs_oid }, if r_untyped { r_want } else { rhs_oid })
     if temporal != 0u32 {
         emit_op(mut prog, op, 0u8, 0u32)
@@ -813,7 +822,7 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         }
     }
     // Optional `pg_catalog.` qualification of a function call.
-    if text_is(lo, "pg_catalog") && p_sym_at(p, p.pos + 1u64, ".") && p_sym_at(p, p.pos + 3u64, "(") {
+    if (text_is(lo, "pg_catalog") || text_is(lo, "public")) && p_sym_at(p, p.pos + 1u64, ".") && p_sym_at(p, p.pos + 3u64, "(") {
         p.pos = p.pos + 2u64
         compile_ident(mut p, mut pl, st, mut prog)?
         return
@@ -842,7 +851,14 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         qual = name.clone()
         name = move part
     }
-    let cref = resolve_column(pl, ascii_lower(qual), ascii_lower(name))?
+    let found = try resolve_column(pl, ascii_lower(qual), ascii_lower(name))
+    let cref = match move found {
+        .Ok(c) => c,
+        .Err(PgError { state, message }) => {
+            if state != SqlState.AmbiguousColumn && compile_variable(mut pl, mut prog, ascii_lower(qual), ascii_lower(name))? { return }
+            fail PgError { state, message: move message }
+        },
+    }
     emit_column(mut prog, cref.depth, cref.idx, if qual.len() == 0u64 { cref.also } else { -1i64 })?
     prog.result_oid = cref.oid
 }
@@ -1035,7 +1051,13 @@ fn compile_postfix_casts(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
                 raw = ascii_lower(p.toks[at + 2u64].text)
             }
             let (oid, is_array, typmod) = parse_cast_type(mut p, pl, st)?
+            let numeric = is_int_oid(prog.result_oid) || prog.result_oid == OID_OID
             apply_cast(mut pl, st, mut prog, start, raw, oid, is_array, typmod)?
+            // A regclass is its OID, but shown or made text it is a name.
+            if text_is(raw, "regclass") && !is_array && (p_is_sym(p, "::") || p_is_sym(p, "||") || (numeric && start == 0u64 && (p_is_sym(p, ",") || p_is_kw(p, "as") || p_is_kw(p, "from")))) {
+                emit_op(mut prog, OP_CALL_FN, 1u8, FN_REGCLASS_NAME)
+                prog.result_oid = OID_TEXT
+            }
         } else if p_eat_sym(mut p, "[") {
             // value[index]: an array element counted from 1, or a jsonb member.
             let base = prog.result_oid
@@ -1111,7 +1133,8 @@ fn compile_array(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
 fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, name: str) fails { PgError } {
     let fn_id = resolve_builtin_fn(name)
     if fn_id == 0u32 {
-        fail pg_err_of(SqlState.FeatureNotSupported, "unsupported function '%'", name)
+        compile_user_call(mut p, mut pl, st, mut prog, name)?
+        return
     }
     if (fn_id == FN_TO_JSONB || fn_id == FN_ROW_TO_JSON) && compile_whole_row(mut p, pl, mut prog, fn_id == FN_ROW_TO_JSON) {
         prog.result_oid = if fn_id == FN_ROW_TO_JSON { OID_JSON } else { OID_JSONB }
