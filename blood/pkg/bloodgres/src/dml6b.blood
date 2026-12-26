@@ -1,0 +1,311 @@
+namespace bloodgres
+
+// Phase 6B: statements that change rows in more than one part, `WITH` before and inside INSERT,
+// UPDATE and DELETE. The parts run in the order written and share one set of row changes: the
+// referential and deferred checks come when all have run, and a part that must wait undoes them all.
+
+pub const DML_INSERT: u8 = 1u8
+pub const DML_UPDATE: u8 = 2u8
+pub const DML_DELETE: u8 = 3u8
+
+/// A planned INSERT, UPDATE or DELETE: the one plan that `kind` names.
+pub struct DmlPlan {
+    pub kind: u8
+    pub insert: Vec<InsertPlan>
+    pub update: Vec<UpdatePlan>
+    pub delete: Vec<DeletePlan>
+}
+
+/// What the parts of a running statement have done.
+pub struct DmlRun {
+    pub done: Vec<RowUndo>          // to take back row changes if a later step must wait
+    pub changes: Vec<RowChange>     // for the referential actions
+    pub journal: bool               // there are several parts, so every change is noted in `done`
+    pub rows: Vec<Vec<Val>>         // RETURNING rows of the last part
+    pub count: u64                  // rows it changed
+    pub checks_mark: u64
+}
+
+fn dml_run_new(checks_mark: u64) -> DmlRun {
+    DmlRun { done: Vec.new(), changes: Vec.new(), journal: false, rows: Vec.new(), count: 0u64, checks_mark }
+}
+
+fn p_at_dml(p: Parser) -> bool {
+    p_is_kw(p, "insert") || p_is_kw(p, "update") || p_is_kw(p, "delete")
+}
+
+/// The keyword of the statement itself: after its WITH list, if it has one.
+fn main_head(toks: Vec<Token>) -> str {
+    let head = statement_head(toks)
+    if !text_is(head, "with") { return move head }
+    let depth: u64 = 0u64
+    for i in 1u64..toks.len() {
+        if toks[i].kind == TOK_SYM && text_is(toks[i].text, "(") { depth = depth + 1u64 }
+        else if toks[i].kind == TOK_SYM && text_is(toks[i].text, ")") && depth > 0u64 { depth = depth - 1u64 }
+        else if depth == 0u64 && toks[i].kind == TOK_IDENT && toks[i].num == 0i64 {
+            let w = toks[i].text.clone()
+            if text_is(w, "insert") || text_is(w, "update") || text_is(w, "delete") || text_is(w, "select") || text_is(w, "values") { return move w }
+        }
+    }
+    move head
+}
+
+fn is_dml_head(head: str) -> bool {
+    text_is(head, "insert") || text_is(head, "update") || text_is(head, "delete")
+}
+
+fn plan_dml(mut p: Parser, mut pl: Planner, st: EngineState) -> DmlPlan fails { PgError } {
+    let out = DmlPlan { kind: DML_INSERT, insert: Vec.new(), update: Vec.new(), delete: Vec.new() }
+    if p_is_kw(p, "insert") {
+        out.insert.push(plan_insert(mut p, mut pl, st)?)
+    } else if p_is_kw(p, "update") {
+        out.kind = DML_UPDATE
+        out.update.push(plan_update(mut p, mut pl, st)?)
+    } else if p_is_kw(p, "delete") {
+        out.kind = DML_DELETE
+        out.delete.push(plan_delete(mut p, mut pl, st)?)
+    } else {
+        fail pg_err(SqlState.SyntaxError, "expected INSERT, UPDATE or DELETE")
+    }
+    move out
+}
+
+fn dml_table(plan: DmlPlan) -> u64 {
+    if plan.kind == DML_INSERT { plan.insert[0u64].ti } else if plan.kind == DML_UPDATE { plan.update[0u64].ti } else { plan.delete[0u64].ti }
+}
+
+fn dml_ret_cols(plan: DmlPlan) -> Vec<ColDesc> {
+    if plan.kind == DML_INSERT { plan.insert[0u64].ret_cols.clone() } else if plan.kind == DML_UPDATE { plan.update[0u64].ret_cols.clone() } else { plan.delete[0u64].ret_cols.clone() }
+}
+
+fn dml_returns(plan: DmlPlan) -> bool {
+    dml_ret_cols(plan).len() > 0u64
+}
+
+/// PostgreSQL runs every part of a statement against the rows as they were before it. Here a
+/// part sees the changes of the parts before it, so one that reads or rewrites a table an
+/// earlier part changed is refused.
+fn refuse_reread(pl: Planner, deps_mark: u64, changed_before: u64) fails { PgError } {
+    for i in deps_mark..pl.deps.len() {
+        for w in 0u64..changed_before {
+            if pl.deps[i] == pl.written[w] { fail pg_err(SqlState.FeatureNotSupported, "a table changed by an earlier part of WITH cannot be read or changed again") }
+        }
+    }
+}
+
+fn refuse_rewrite(pl: Planner, st: EngineState, plan: DmlPlan, changed_before: u64) fails { PgError } {
+    let merges = plan.kind == DML_INSERT && plan.insert[0u64].conflict.len() > 0u64 && plan.insert[0u64].conflict[0u64].do_update
+    if plan.kind == DML_INSERT && !merges { return }
+    let oid = st.tables[dml_table(plan)].oid
+    for w in 0u64..changed_before {
+        if pl.written[w] == oid { fail pg_err(SqlState.FeatureNotSupported, "a table changed by an earlier part of WITH cannot be read or changed again") }
+    }
+}
+
+/// The CTEs after WITH. They stay bound in `pl.ctes`.
+pub fn parse_with_list(mut p: Parser, mut pl: Planner, st: EngineState) -> Vec<CtePlan> fails { PgError } {
+    let ctes: Vec<CtePlan> = Vec.new()
+    if !p_eat_kw(mut p, "with") { return move ctes }
+    let recursive = p_eat_kw(mut p, "recursive")
+    while true {
+        let mark = pl.deps.len()
+        let changed = pl.written.len()
+        let cte = parse_cte(mut p, mut pl, st, recursive)?
+        refuse_reread(pl, mark, changed)?
+        if cte.dml.len() > 0u64 {
+            refuse_rewrite(pl, st, cte.dml[0u64], changed)?
+            pl.written.push(st.tables[dml_table(cte.dml[0u64])].oid)
+        }
+        ctes.push(move cte)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    move ctes
+}
+
+/// `name AS (INSERT | UPDATE | DELETE ...)`, after the '('.
+fn parse_dml_cte(mut p: Parser, mut pl: Planner, st: EngineState, name: str, aliases: Vec<str>) -> CtePlan fails { PgError } {
+    if pl.scopes.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "WITH clause containing a data-modifying statement must be at the top level") }
+    let slot = pl.cte_count
+    pl.cte_count = pl.cte_count + 1u64
+    let plan = plan_dml(mut p, mut pl, st)?
+    pl.scopes.truncate(0u64)
+    if dml_returns(plan) { bind_cte(mut pl, name, slot, dml_ret_cols(plan), aliases)? }
+    let out = CtePlan { slot, base: Vec.new(), recursive: Vec.new(), union_all: false }
+    out.dml.push(move plan)
+    move out
+}
+
+/// Run one part; its RETURNING rows are in `run.rows`. Returns 0, or whom to wait for.
+pub fn run_dml_part(mut st: EngineState, mut tx: TxnState, plan: DmlPlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 fails { PgError } {
+    run.rows = Vec.new()
+    run.count = 0u64
+    if plan.kind == DML_INSERT { return run_insert(mut st, mut tx, plan.insert[0u64], env, mut cx, mut run)? }
+    if plan.kind == DML_UPDATE { return run_update(mut st, mut tx, plan.update[0u64], env, mut cx, mut run)? }
+    run_delete(mut st, mut tx, plan.delete[0u64], env, mut cx, mut run)?
+}
+
+/// The checks that come when every part has run.
+fn finish_dml(mut st: EngineState, mut tx: TxnState, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 fails { PgError } {
+    let holder = 0u64
+    if run.changes.len() > 0u64 { holder = apply_referential(mut st, mut tx, mut run.changes, env, mut cx, mut run.done)? }
+    if holder == 0u64 { holder = run_pending_checks(mut st, mut tx, run.checks_mark, false, true)? }
+    holder
+}
+
+/// INSERT, UPDATE or DELETE, with or without WITH.
+fn exec_dml(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params: Vec<Val>) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: [], pos: 0u64 }
+    let waiting = resolve_locking_subqueries(mut st, mut tx, mut toks, mut p.toks, params)?
+    if waiting != 0u64 { return exec_would_block(waiting) }
+    let pl = planner_new(st, tx.snapshot, params, false)
+    let ctes = parse_with_list(mut p, mut pl, st)?
+    let mark = pl.deps.len()
+    let changed = pl.written.len()
+    let plan = plan_dml(mut p, mut pl, st)?
+    refuse_reread(pl, mark, changed)?
+    refuse_rewrite(pl, st, plan, changed)?
+    expect_statement_end(p)?
+    if toks.len() == 0u64 { std.mem.swap(mut toks, mut p.toks) }
+
+    let cx = exec_cx_new()
+    let run = dml_run_new(tx.pending_checks.len())
+    run.journal = changed > 0u64
+    let hoisted = std.mem.take(mut pl.hoisted)
+    let holder = run_statement_ctes(mut st, mut tx, hoisted, ctes, pl.env, mut cx, mut run)?
+    if holder == 0u64 { holder = run_dml_part(mut st, mut tx, plan, pl.env, mut cx, mut run)? }
+    if holder == 0u64 { holder = finish_dml(mut st, mut tx, pl.env, mut cx, mut run)? }
+    if holder != 0u64 {
+        undo_rows(mut st, std.mem.take(mut run.done))
+        return exec_would_block(holder)
+    }
+    flush_gucs(mut st, mut cx)
+    let tag = if plan.kind == DML_INSERT { "INSERT 0 ${run.count}" } else if plan.kind == DML_UPDATE { "UPDATE ${run.count}" } else { "DELETE ${run.count}" }
+    ExecOutput {
+        tag: move tag,
+        cols: dml_ret_cols(plan),
+        rows: std.mem.take(mut run.rows),
+        has_rows: dml_returns(plan),
+        would_block: false,
+    }
+}
+
+// --- UPDATE ... FROM / DELETE ... USING ---
+
+fn loads_below(prog: ExprProg, width: u64) -> bool {
+    for ins in prog.code { if ins.op == OP_LOAD_COL && ins.arg.to_u64() < width { return true } }
+    false
+}
+
+/// The FROM items of an UPDATE or USING items of a DELETE, whose columns follow the target's in
+/// the planner's scope. They are joined among themselves only, so none may use the target's.
+fn parse_dml_from(mut p: Parser, mut pl: Planner, st: EngineState, width: u64, mut from: Vec<FromItem>) fails { PgError } {
+    pl.from_floor = width
+    parse_from_clause(mut p, mut pl, st, mut from)?
+    pl.from_floor = 0u64
+    for item in from {
+        let bad = item.lateral || loads_below(item.on, width)
+        for call in item.call {
+            for a in call.args { if loads_below(a, width) { bad = true } }
+        }
+        if bad { fail pg_err(SqlState.FeatureNotSupported, "FROM items of UPDATE and DELETE cannot refer to the target table") }
+    }
+}
+
+/// The token where the FROM of an UPDATE is, or 0.
+fn find_update_from(p: Parser) -> u64 {
+    let depth: u64 = 0u64
+    let i = p.pos
+    while i < p.toks.len() && p.toks[i].kind != TOK_EOF {
+        if p_sym_at(p, i, "(") {
+            depth = depth + 1u64
+        } else if p_sym_at(p, i, ")") {
+            if depth == 0u64 { break }
+            depth = depth - 1u64
+        } else if depth == 0u64 {
+            if p_kw_at(p, i, "where") || p_kw_at(p, i, "returning") { break }
+            if p_kw_at(p, i, "from") && !p_kw_at(p, i - 1u64, "distinct") { return i }
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+/// `prog` with the columns of one FROM row as constants, for choosing an index of the target.
+fn pin_source(prog: ExprProg, source: Vec<Val>, width: u64) -> ExprProg {
+    let out = ExprProg { code: prog.code.clone(), consts: prog.consts.clone(), result_oid: prog.result_oid, subs: prog.subs.clone() }
+    for i in 0u64..out.code.len() {
+        let ins = out.code[i]
+        if ins.op != OP_LOAD_COL || ins.arg.to_u64() < width || ins.arg.to_u64() >= source.len() { continue }
+        let at = out.consts.len()
+        out.consts.push(source[ins.arg.to_u64()].clone())
+        out.code[i] = Instr { op: OP_PUSH_CONST, aux: 0u8, arg: at.to_u32() }
+    }
+    move out
+}
+
+/// The rows of `ti` that a statement changes, each locked in `mode`: their positions in order,
+/// and for each the columns of the first FROM row that matched it. All are locked before any is
+/// changed, so a would-block retry never re-applies half a statement. Returns 0, or whom to wait
+/// for.
+fn match_rows(
+    mut st: EngineState,
+    mut tx: TxnState,
+    ti: u64,
+    where_prog: ExprProg,
+    from: Vec<FromItem>,
+    mode: u8,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut matched: Vec<u64>,
+    mut extras: Vec<Vec<Val>>,
+) -> u64 fails { PgError } {
+    let width = st.tables[ti].cols.len()
+    let sources: Vec<Vec<Val>> = Vec.new()
+    if from.len() > 0u64 {
+        let seed: Vec<Vec<Val>> = Vec.new()
+        seed.push(null_row(width))
+        sources = join_from(from, 0u64, move seed, width, st, env, mut cx)?
+    }
+    let found: Vec<u64> = Vec.new()     // by position: 1 + the FROM row that matched
+    for _ in 0u64..st.tables[ti].rows.len() { found.push(0u64) }
+    let rounds = if from.len() > 0u64 { sources.len() } else { 1u64 }
+    for k in 0u64..rounds {
+        let picked = if from.len() > 0u64 {
+            let probe = pin_source(where_prog, sources[k], width)
+            candidate_rows(st, env, mut cx, ti, probe)
+        } else {
+            candidate_rows(st, env, mut cx, ti, where_prog)
+        }
+        let count = if picked is .Some(ps) { ps.len() } else { st.tables[ti].rows.len() }
+        for n in 0u64..count {
+            let ri = if picked is .Some(ps) { ps[n] } else { n }
+            charge_steps(mut cx, 1u64)?
+            if found[ri] != 0u64 { continue }
+            if row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) is .Some(cur) {
+                if from.len() > 0u64 { for i in width..sources[k].len() { cur.push(sources[k][i].clone()) } }
+                if eval_pred(where_prog, cur, st, env, mut cx)? { found[ri] = k + 1u64 }
+            }
+        }
+    }
+    let table_oid = st.tables[ti].oid
+    for ri in 0u64..found.len() {
+        if found[ri] == 0u64 { continue }
+        let rid = st.tables[ti].rows[ri].row_id
+        let holder = acquire_row_lock_as(mut st, table_oid, rid, tx.xid, mode)
+        if holder != 0u64 { return holder }
+        if concurrently_changed(st, tx.snapshot, st.tables[ti].rows[ri], tx.xid) {
+            if tx.iso != IsolationLevel.ReadCommitted {
+                fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update")
+            }
+            continue
+        }
+        let extra: Vec<Val> = Vec.new()
+        if from.len() > 0u64 {
+            let source: view Vec<Val> = sources[found[ri] - 1u64]
+            for i in width..source.len() { extra.push(source[i].clone()) }
+        }
+        matched.push(ri)
+        extras.push(move extra)
+    }
+    0u64
+}

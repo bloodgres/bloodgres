@@ -84,6 +84,7 @@ pub struct CtePlan {
     pub base: Vec<QueryPlan>
     pub recursive: Vec<QueryPlan>
     pub union_all: bool
+    pub dml: Vec<DmlPlan> = []      // an INSERT, UPDATE or DELETE instead of a query
 }
 
 pub struct QueryPlan {
@@ -114,14 +115,8 @@ fn output_column(move name: str, oid: u32) -> ColumnDef {
 
 pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan fails { PgError } {
     let saved_ctes = pl.ctes.len()
-    let ctes: Vec<CtePlan> = Vec.new()
-    if p_eat_kw(mut p, "with") {
-        let recursive = p_eat_kw(mut p, "recursive")
-        while true {
-            ctes.push(parse_cte(mut p, mut pl, st, recursive)?)
-            if !p_eat_sym(mut p, ",") { break }
-        }
-    }
+    let ctes = parse_with_list(mut p, mut pl, st)?
+    let deps_mark = pl.deps.len()
 
     let order: Vec<SortKey> = Vec.new()
     let body = parse_set_expr(mut p, mut pl, st, mut order)?
@@ -175,6 +170,7 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
         }
     }
     pl.ctes.truncate(saved_ctes)
+    refuse_reread(pl, deps_mark, pl.written.len())?
 
     QueryPlan {
         ctes: move ctes,
@@ -203,8 +199,11 @@ fn parse_cte(mut p: Parser, mut pl: Planner, st: EngineState, recursive: bool) -
     let _ = p_eat_kw(mut p, "not")
     let _ = p_eat_kw(mut p, "materialized")
     if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.SyntaxError, "expected '(' in WITH") }
-    if p_is_kw(p, "insert") || p_is_kw(p, "update") || p_is_kw(p, "delete") {
-        fail pg_err(SqlState.FeatureNotSupported, "data-modifying statements in WITH are not supported")
+    if p_at_dml(p) {
+        let plan = parse_dml_cte(mut p, mut pl, st, name, aliases)?
+        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing WITH query") }
+        pl.nesting = pl.nesting - 1u64
+        return move plan
     }
     let slot = pl.cte_count
     pl.cte_count = pl.cte_count + 1u64
@@ -468,6 +467,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     let outer_aggs = std.mem.take(mut pl.aggs)
     let outer_post = std.mem.take(mut pl.post)
     let outer_post_allowed = std.mem.replace(mut pl.post_allowed, false)
+    let outer_floor = std.mem.replace(mut pl.from_floor, 0u64)
     pl.agg_allowed = false
     pl.scopes.push(scope_new())
 
@@ -558,6 +558,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     pl.aggs = move outer_aggs
     pl.agg_allowed = outer_allowed
     let post = std.mem.take(mut pl.post)
+    pl.from_floor = outer_floor
     pl.post = move outer_post
     pl.post_allowed = outer_post_allowed
 
@@ -901,7 +902,7 @@ fn parse_using(mut p: Parser, mut pl: Planner, item: FromItem) -> ExprProg fails
     while true {
         let name = ascii_lower(p_expect_ident(mut p)?)
         let left: i64 = -1i64
-        for i in 0u64..item.offset {
+        for i in pl.from_floor..item.offset {
             if pl.scopes[level].cols[i].name != name || pl.scopes[level].cols[i].qualified_only { continue }
             if left >= 0i64 { fail pg_err_of(SqlState.AmbiguousColumn, "common column name '%' appears more than once in left table", name) }
             left = i.to_i64()
@@ -1186,6 +1187,7 @@ fn set_cte_rows(mut cx: ExecCx, slot: u64, move rows: Vec<Vec<Val>>) {
 }
 
 fn run_cte(c: CtePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    if c.dml.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "WITH clause containing a data-modifying statement must be at the top level") }
     let base = run_query(c.base[0u64], st, env, mut cx, 0u64)?
     if c.recursive.len() == 0u64 {
         set_cte_rows(mut cx, c.slot, move base)
@@ -1697,6 +1699,28 @@ fn join_rows(
     move out
 }
 
+/// Join the FROM items from `start` on to `rows`, which are `width` columns wide.
+fn join_from(from: Vec<FromItem>, start: u64, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
+    let w = width
+    for i in start..from.len() {
+        if from[i].src == SRC_FUNC || from[i].lateral {
+            let joined: Vec<Vec<Val>> = Vec.new()
+            for l in rows {
+                let right = dependent_rows(from[i], l, st, env, mut cx)?
+                let part = join_rows([l.clone()], w, right, from[i], st, env, mut cx)?
+                for r in move part { joined.push(move r) }
+                if joined.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
+            }
+            rows = move joined
+        } else {
+            let right = scan_source(from[i], st, env, mut cx)?
+            rows = join_rows(rows, w, right, from[i], st, env, mut cx)?
+        }
+        w = w + from[i].width
+    }
+    move rows
+}
+
 fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
     if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
         let ids: Vec<i64> = Vec.new()
@@ -1709,25 +1733,8 @@ fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, ma
     if core.from.len() == 0u64 {
         rows.push(Vec.new())
     } else {
-        rows = scan_source(core.from[0u64], st, env, mut cx)?
-        let width = core.from[0u64].width
-        for i in 1u64..core.from.len() {
-            if core.from[i].src == SRC_FUNC || core.from[i].lateral {
-                let joined: Vec<Vec<Val>> = Vec.new()
-                for l in rows {
-                    let right = dependent_rows(core.from[i], l, st, env, mut cx)?
-                    let part = join_rows([l.clone()], width, right, core.from[i], st, env, mut cx)?
-                    for r in move part { joined.push(move r) }
-                    if joined.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
-                }
-                rows = move joined
-                width = width + core.from[i].width
-                continue
-            }
-            let right = scan_source(core.from[i], st, env, mut cx)?
-            rows = join_rows(rows, width, right, core.from[i], st, env, mut cx)?
-            width = width + core.from[i].width
-        }
+        let first = scan_source(core.from[0u64], st, env, mut cx)?
+        rows = join_from(core.from, 1u64, move first, core.from[0u64].width, st, env, mut cx)?
     }
     if core.where_prog.code.len() > 0u64 {
         let kept: Vec<Vec<Val>> = Vec.new()
@@ -1938,15 +1945,20 @@ pub fn exec_select(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, 
     std.mem.swap(mut toks, mut p.toks)
     let cx = exec_cx_new()
     let hoisted = std.mem.take(mut pl.hoisted)
-    if plan.for_update || hoisted.len() > 0u64 || locks_in_ctes(plan.ctes) {
-        let holder = run_statement_ctes(mut st, tx, hoisted, plan.ctes, pl.env, mut cx)?
-        if holder != 0u64 { return exec_would_block(holder) }
+    if plan.for_update || hoisted.len() > 0u64 || needs_driver(plan.ctes) {
+        let run = dml_run_new(tx.pending_checks.len())
+        run.journal = true
+        let holder = run_statement_ctes(mut st, mut tx, hoisted, plan.ctes, pl.env, mut cx, mut run)?
         let rows: Vec<Vec<Val>> = Vec.new()
-        if plan.for_update {
+        if holder == 0u64 && plan.for_update {
             holder = lock_query(mut st, tx, plan, pl.env, mut cx, false, mut rows)?
-            if holder != 0u64 { return exec_would_block(holder) }
-        } else {
+        } else if holder == 0u64 {
             rows = run_query_body(plan, st, pl.env, mut cx, 0u64)?
+        }
+        if holder == 0u64 { holder = finish_dml(mut st, mut tx, pl.env, mut cx, mut run)? }
+        if holder != 0u64 {
+            undo_rows(mut st, std.mem.take(mut run.done))
+            return exec_would_block(holder)
         }
         flush_gucs(mut st, mut cx)
         return select_output(plan.cols.clone(), move rows)
