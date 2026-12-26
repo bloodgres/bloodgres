@@ -39,7 +39,13 @@ pub fn validate_generated(st: EngineState, snap: Snapshot, table: str, cols: Vec
 /// A generated column whose expression uses column `ci`.
 pub fn generated_from(cols: Vec<ColumnDef>, ci: u64) -> Option<u64> {
     for g in 0u64..cols.len() {
-        for t in cols[g].generated_toks { if t.kind == TOK_IDENT && resolve_col(cols, t.text) == ci.to_i64() { return .Some(g) } }
+        let gtoks: view Vec<Token> = cols[g].generated_toks
+        for k in 0u64..gtoks.len() {
+            if gtoks[k].kind != TOK_IDENT { continue }
+            if k + 1u64 < gtoks.len() && is_sym_token(gtoks[k + 1u64], "(") { continue }
+            if k > 0u64 && is_sym_token(gtoks[k - 1u64], "::") { continue }
+            if resolve_col(cols, gtoks[k].text) == ci.to_i64() { return .Some(g) }
+        }
     }
     .None
 }
@@ -111,11 +117,14 @@ pub fn push_xmin(mut s: Scope, toks: Vec<Token>, rel: str) -> bool {
     named
 }
 
-/// The transaction that wrote the version of `row` that `snap` sees.
+/// The transaction (or savepoint subtransaction) that wrote the version of `row` that `snap` sees.
 pub fn seen_xmin(st: EngineState, snap: Snapshot, row: RowRecord) -> i64 {
     let version = visible_version(st, snap, row)
-    if version == 0u64 || version > row.undo.len() { return row.xmin.to_i64() }
-    row.undo[version - 1u64].xmin.to_i64()
+    if version == 0u64 || version > row.undo.len() {
+        return (if row.display_xmin != 0u64 { row.display_xmin } else { row.xmin }).to_i64()
+    }
+    let u: view UndoVersion = row.undo[version - 1u64]
+    (if u.display_xmin != 0u64 { u.display_xmin } else { u.xmin }).to_i64()
 }
 
 /// A row as RETURNING sees it.
@@ -258,6 +267,7 @@ pub struct FunctionDef {
     pub prog: PlProg
     pub created_xid: u64
     pub dropped_xid: u64 = 0u64
+    pub dropped_horizon: u64 = 0u64
     pub created_seq: u64 = 0u64         // EngineState.lock_seq then, for ROLLBACK TO
     pub dropped_seq: u64 = 0u64
 }
@@ -359,10 +369,12 @@ const SLOT_TG_ARGV: u64 = 13u64
 const SLOT_TG_RELID: u64 = 14u64
 
 /// Is an object made by `created` and dropped by `dropped` there for the statement `snap` is of?
-/// What the running transaction has made counts for everything evaluated on its behalf.
+/// Respects MVCC snapshot isolation (`xid_visible`), while letting the running transaction see what
+/// it made itself even through helper snapshots (`sidx_plan`).
 pub fn routine_seen(st: EngineState, snap: Snapshot, created: u64, dropped: u64) -> bool {
-    let open = created != st.running_xid && created != snap.self_xid && st.active_xids.contains(created)
-    !open && (dropped == 0u64 || (dropped != st.running_xid && dropped != snap.self_xid && st.active_xids.contains(dropped)))
+    let created_ok = (st.running_xid != 0u64 && created == st.running_xid) || xid_visible(st, snap, created)
+    let dropped_ok = dropped == 0u64 || ((st.running_xid == 0u64 || dropped != st.running_xid) && !xid_visible(st, snap, dropped))
+    created_ok && dropped_ok
 }
 
 fn function_seen(st: EngineState, snap: Snapshot, i: u64) -> bool {
@@ -415,33 +427,109 @@ pub fn undo_routines(mut st: EngineState, xid: u64, mark: u64) {
     if changed { st.catalog_epoch = st.catalog_epoch + 1u64 }
 }
 
-/// Forget what the committed transaction `xid` dropped.
-pub fn prune_routines(mut st: EngineState, xid: u64, dead_tables: Vec<u32>) {
-    st.functions.retain { f => f.dropped_xid != xid }
-    st.triggers.retain { t => t.dropped_xid != xid && !dead_tables.contains(t.table_oid) }
+/// Stamp functions and triggers dropped by the committing transaction `xid` (or belonging to
+/// dropped tables) with `horizon` so `prune_dead_routines` reclaims them once no open snapshot can see them.
+pub fn prune_routines(mut st: EngineState, xid: u64, dead_tables: Vec<u32>, horizon: u64) {
+    for i in 0u64..st.functions.len() {
+        if st.functions[i].dropped_horizon == 0u64 && st.functions[i].dropped_xid == xid {
+            st.functions[i].dropped_horizon = horizon
+        }
+    }
+    for i in 0u64..st.triggers.len() {
+        if st.triggers[i].dropped_horizon == 0u64 && (st.triggers[i].dropped_xid == xid || dead_tables.contains(st.triggers[i].table_oid)) {
+            if st.triggers[i].dropped_xid == 0u64 { st.triggers[i].dropped_xid = xid }
+            st.triggers[i].dropped_horizon = horizon
+        }
+    }
+}
+
+/// Remove functions and triggers whose DROP committed before every open transaction started.
+pub fn prune_dead_routines(mut st: EngineState, oldest: u64) {
+    st.functions.retain { f => f.dropped_horizon == 0u64 || f.dropped_horizon > oldest }
+    st.triggers.retain { t => t.dropped_horizon == 0u64 || t.dropped_horizon > oldest }
+}
+
+/// Collect indexes (outside `doomed_tables`) that call any function in `fns`, checking locks and tables_in_use.
+fn collect_function_indexes(st: EngineState, tx: TxnState, fns: Vec<u64>, doomed_tables: Vec<u32>) -> (Vec<u64>, u64) fails { PgError } {
+    let indexes: Vec<u64> = []
+    for i in fns {
+        if functions_named(st, tx.snapshot, st.functions[i].name).len() > 1u64 { continue }
+        for k in 0u64..st.indexes.len() {
+            if indexes.contains(k) || !index_visible(st, tx.snapshot, st.indexes[k]) || !index_calls(st.indexes[k], st.functions[i].name) { continue }
+            if doomed_tables.contains(st.indexes[k].table_oid) { continue }
+            let .Some(ti) = visible_table_at(st, tx.snapshot, st.indexes[k].table_oid) else { continue }
+            if st.tables[ti].db_name != st.functions[i].db_name { continue }
+            let holder = foreign_writer(st, ti, tx.xid)
+            if holder != 0u64 { return ([], holder) }
+            refuse_table_in_use(st, tx, st.tables[ti].oid, "DROP INDEX")?
+            indexes.push(k)
+        }
+    }
+    (move indexes, 0u64)
 }
 
 /// Check (and collect under CASCADE) functions whose composite row parameter refers to a table in
-/// `doomed`. Returns `(doomed_function_indices, wait_xid)`.
-pub fn check_drop_table_functions(st: EngineState, snap: Snapshot, doomed: Vec<u32>, cascade: bool, xid: u64) -> (Vec<u64>, u64) fails { PgError } {
+/// `doomed`. Returns `(doomed_function_indices, doomed_index_indices, wait_xid)`.
+pub fn check_drop_table_functions(st: EngineState, tx: TxnState, doomed: Vec<u32>, cascade: bool) -> (Vec<u64>, Vec<u64>, u64) fails { PgError } {
     let fns: Vec<u64> = []
     for i in 0u64..st.functions.len() {
-        if !function_seen(st, snap, i) { continue }
+        if !function_seen(st, tx.snapshot, i) { continue }
         let uses = false
         for a in 0u64..st.functions[i].arg_oids.len() {
             if st.functions[i].arg_rows[a] && doomed.contains(st.functions[i].arg_oids[a]) { uses = true }
         }
         if !uses { continue }
         if !cascade { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop table because function \"%\" depends on it", st.functions[i].name) }
-        let holder = function_held_by_other(st, st.functions[i].db_name, st.functions[i].name, xid)
-        if holder != 0u64 { return ([], holder) }
+        let holder = function_held_by_other(st, st.functions[i].db_name, st.functions[i].name, tx.xid)
+        if holder != 0u64 { return ([], [], holder) }
+        let user = function_user_outside(st, tx.snapshot, i, true, doomed)
+        if user.len() > 0u64 { fail pg_err(SqlState.DependentObjectsStillExist, "cannot drop function ${st.functions[i].name} because ${user} depends on it") }
         fns.push(i)
     }
-    (move fns, 0u64)
+    let (indexes, wait) = collect_function_indexes(st, tx, fns, doomed)?
+    if wait != 0u64 { return ([], [], wait) }
+    (move fns, move indexes, 0u64)
 }
 
-/// Mark functions and triggers dependent on `doomed_tables` as dropped by `tx`.
-pub fn drop_table_routines(mut st: EngineState, tx: TxnState, doomed_tables: Vec<u32>, doomed_fns: Vec<u64>) {
+/// Check (and collect under CASCADE) functions whose arguments, return type, or RETURNS TABLE
+/// columns refer to a type in `doomed`. Returns `(doomed_function_indices, doomed_index_indices, wait_xid)`.
+pub fn check_drop_type_functions(st: EngineState, tx: TxnState, doomed: Vec<u32>, cascade: bool) -> (Vec<u64>, Vec<u64>, u64) fails { PgError } {
+    let fns: Vec<u64> = []
+    for i in 0u64..st.functions.len() {
+        if !function_seen(st, tx.snapshot, i) { continue }
+        let f: view FunctionDef = st.functions[i]
+        let uses = doomed.contains(f.ret_oid)
+        for a in 0u64..f.arg_oids.len() {
+            if !f.arg_rows[a] && doomed.contains(f.arg_oids[a]) { uses = true }
+        }
+        for c in f.ret_cols {
+            if doomed.contains(c.oid) { uses = true }
+        }
+        if !uses { continue }
+        if !cascade { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop type because function \"%\" depends on it", f.name) }
+        let holder = function_held_by_other(st, f.db_name, f.name, tx.xid)
+        if holder != 0u64 { return ([], [], holder) }
+        for t in st.triggers {
+            if t.function_oid == f.oid && routine_seen(st, tx.snapshot, t.created_xid, t.dropped_xid) {
+                let th = triggers_held_by_other(st, t.table_oid, tx.xid)
+                if th != 0u64 { return ([], [], th) }
+            }
+        }
+        let user = function_user_outside(st, tx.snapshot, i, true, [])
+        if user.len() > 0u64 { fail pg_err(SqlState.DependentObjectsStillExist, "cannot drop function ${f.name} because ${user} depends on it") }
+        fns.push(i)
+    }
+    let (indexes, wait) = collect_function_indexes(st, tx, fns, [])?
+    if wait != 0u64 { return ([], [], wait) }
+    (move fns, move indexes, 0u64)
+}
+
+/// Mark functions, triggers and dependent indexes on `doomed_tables` / `doomed_fns` as dropped by `tx`.
+pub fn drop_table_routines(mut st: EngineState, mut tx: TxnState, doomed_tables: Vec<u32>, doomed_fns: Vec<u64>, doomed_indexes: Vec<u64>) {
+    for k in doomed_indexes {
+        if visible_table_at(st, tx.snapshot, st.indexes[k].table_oid) is .Some(ti) { begin_alter(mut st, mut tx, ti) }
+        st.indexes[k].dropped_xid = tx.xid
+    }
     let seq = next_seq_mark(mut st)
     let fn_oids: Vec<u32> = []
     for i in doomed_fns {
@@ -774,20 +862,27 @@ pub fn drop_functions(mut st: EngineState, mut tx: TxnState, mut p: Parser, tag:
     let indexes: Vec<u64> = []
     if cascade {
         for i in doomed {
+            for t in st.triggers {
+                if t.function_oid == st.functions[i].oid && routine_seen(st, tx.snapshot, t.created_xid, t.dropped_xid) {
+                    let th = triggers_held_by_other(st, t.table_oid, tx.xid)
+                    if th != 0u64 { return exec_would_block(th) }
+                }
+            }
             if functions_named(st, tx.snapshot, st.functions[i].name).len() > 1u64 { continue }
             for k in 0u64..st.indexes.len() {
                 if !index_visible(st, tx.snapshot, st.indexes[k]) || !index_calls(st.indexes[k], st.functions[i].name) { continue }
-                let .Some(ti) = live_table_at(st, st.indexes[k].table_oid) else { continue }
+                let .Some(ti) = visible_table_at(st, tx.snapshot, st.indexes[k].table_oid) else { continue }
                 if st.tables[ti].db_name != st.functions[i].db_name { continue }
                 let holder = foreign_writer(st, ti, tx.xid)
                 if holder != 0u64 { return exec_would_block(holder) }
+                refuse_table_in_use(st, tx, st.tables[ti].oid, "DROP INDEX")?
                 indexes.push(k)
             }
         }
     }
     ensure_ddl_backup(mut st, mut tx)
     for k in indexes {
-        if live_table_at(st, st.indexes[k].table_oid) is .Some(ti) { begin_alter(mut st, mut tx, ti) }
+        if visible_table_at(st, tx.snapshot, st.indexes[k].table_oid) is .Some(ti) { begin_alter(mut st, mut tx, ti) }
         st.indexes[k].dropped_xid = tx.xid
     }
     for i in doomed {
@@ -808,15 +903,19 @@ fn index_calls(ix: IndexDef, name: str) -> bool {
 
 /// What still uses the function at `i`, or "". CASCADE takes triggers and indexes along.
 fn function_user(st: EngineState, snap: Snapshot, i: u64, cascade: bool) -> str {
+    function_user_outside(st, snap, i, cascade, [])
+}
+
+fn function_user_outside(st: EngineState, snap: Snapshot, i: u64, cascade: bool, doomed: Vec<u32>) -> str {
     let f: view FunctionDef = st.functions[i]
     for t in st.triggers {
-        if cascade || t.function_oid != f.oid || !routine_seen(st, snap, t.created_xid, t.dropped_xid) { continue }
+        if cascade || t.function_oid != f.oid || doomed.contains(t.table_oid) || !routine_seen(st, snap, t.created_xid, t.dropped_xid) { continue }
         for r in st.tables { if r.oid == t.table_oid && relation_visible(st, snap, r) { return "trigger ${t.name}" } }
     }
     // Of functions that share a name it cannot be told which one an expression means.
     if functions_named(st, snap, f.name).len() > 1u64 { return "" }
     for t in st.tables {
-        if t.db_name != snap.db_name || !relation_visible(st, snap, t) { continue }
+        if t.db_name != snap.db_name || doomed.contains(t.oid) || !relation_visible(st, snap, t) { continue }
         for c in t.cols { if calls_function(c.generated_toks, f.name) || calls_function(c.default_toks, f.name) { return "column ${c.name} of table ${t.name}" } }
         for c in t.checks { if calls_function(c, f.name) { return "a constraint of table ${t.name}" } }
         for ix in st.indexes {
@@ -1004,6 +1103,7 @@ fn calls_writer(st: EngineState, snap: Snapshot, names: Vec<str>) -> bool {
 pub fn hoist_calls(st: EngineState, snap: Snapshot, mut plan: QueryPlan) -> Vec<u64> {
     let out: Vec<u64> = []
     if st.functions.len() == 0u64 || plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 { return move out }
+    if plan.order.len() > 0u64 || plan.body.core[0u64].distinct != DISTINCT_NONE { return move out }
     for k in 0u64..plan.cols.len() {
         if k >= plan.body.core[0u64].targets.len() { break }
         let prog: view ExprProg = plan.body.core[0u64].targets[k]
@@ -1111,6 +1211,9 @@ pub fn call_user_srf(oid: u32, given: Vec<Val>, st: EngineState, env: QueryEnv, 
     let f: view FunctionDef = st.functions[i]
     if !f.ret_set { return [[function_result(st, f, fr)?]] }
     let ncols = f.ret_cols.len()
+    if fr.has_result_cols && fr.result_cols_len != ncols {
+        fail pg_err(SqlState.DatatypeMismatch, "return type mismatch in function \"${f.name}\"")
+    }
     if fr.result_rows.len() > 1000000u64 { fail pg_err(SqlState.ProgramLimitExceeded, "set-returning function exceeded 1000000 rows") }
     charge_steps(mut cx, fr.result_rows.len())?
     let out: Vec<Vec<Val>> = Vec.with_capacity(fr.result_rows.len())
@@ -1239,14 +1342,16 @@ fn pl_near(c: PlCompiler) -> PgError {
 /// Note which variables the statement `toks` may mean, and what it calls. Positional parameters
 /// become variables called `$n`.
 fn pl_scan(c: PlCompiler, mut op: PlOp) fails { PgError } {
-    // TG_ARGV counts from 0, unlike other arrays.
-    let at: u64 = 0u64
-    while at + 1u64 < op.toks.len() {
-        if op.toks[at].kind == TOK_IDENT && op.toks[at].text == "tg_argv" && is_sym_token(op.toks[at + 1u64], "[") {
-            op.toks.insert(at + 2u64, Token { kind: TOK_SYM, text: "+", num: 0i64 }) catch { NotFound => {} }
-            op.toks.insert(at + 2u64, Token { kind: TOK_INT, text: "1", num: 1i64 }) catch { NotFound => {} }
+    // TG_ARGV counts from 0, unlike other arrays, in trigger functions only.
+    if c.ret_oid == OID_TRIGGER && pl_find(c, "tg_argv") == .Some(SLOT_TG_ARGV) {
+        let at: u64 = 0u64
+        while at + 1u64 < op.toks.len() {
+            if op.toks[at].kind == TOK_IDENT && op.toks[at].text == "tg_argv" && is_sym_token(op.toks[at + 1u64], "[") {
+                op.toks.insert(at + 2u64, Token { kind: TOK_SYM, text: "+", num: 0i64 }) catch { NotFound => {} }
+                op.toks.insert(at + 2u64, Token { kind: TOK_INT, text: "1", num: 1i64 }) catch { NotFound => {} }
+            }
+            at = at + 1u64
         }
-        at = at + 1u64
     }
     let n = op.toks.len()
     for i in 0u64..n {
@@ -2054,6 +2159,8 @@ pub struct PlFrame {
     result: Val
     result_rec: Option<PlRecord>            // of a trigger function that returned a record
     result_rows: Vec<Vec<Val>> = []         // of a set-returning SQL function
+    result_cols_len: u64 = 0u64             // column count of the final query (even if 0 rows)
+    has_result_cols: bool = false
 }
 
 /// Another name for a parameter of a statement that a function runs.
@@ -2085,8 +2192,8 @@ fn empty_record(cols: Vec<ColumnDef>) -> PlRecord {
     move r
 }
 
-fn live_table_at(st: EngineState, oid: u32) -> Option<u64> {
-    for i in 0u64..st.tables.len() { if st.tables[i].oid == oid && st.tables[i].dropped_xid == 0u64 { return .Some(i) } }
+fn visible_table_at(st: EngineState, snap: Snapshot, oid: u32) -> Option<u64> {
+    for i in 0u64..st.tables.len() { if st.tables[i].oid == oid && relation_visible(st, snap, st.tables[i]) { return .Some(i) } }
     .None
 }
 
@@ -2097,7 +2204,7 @@ fn pl_frame(st: EngineState, snap: Snapshot, prog: PlProg) -> PlFrame fails { Pg
     for v in prog.vars {
         let slot = PlSlot { val: Val.Null, rec: PlRecord {}, assigned: false, oid: v.col.oid, typmod: v.col.typmod }
         if v.kind == VAR_ROW {
-            let at = if v.of.len() > 0u64 { find_table_idx(st, snap, v.of) } else if live_table_at(st, v.col.oid) is .Some(i) { i.to_i64() } else { -1i64 }
+            let at = if v.of.len() > 0u64 { find_table_idx(st, snap, v.of) } else if visible_table_at(st, snap, v.col.oid) is .Some(i) { i.to_i64() } else { -1i64 }
             if at < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", v.of) }
             slot.rec = empty_record(st.tables[at.to_u64()].cols)
             slot.assigned = true
@@ -2157,13 +2264,35 @@ fn pl_fixed_slots(ret_oid: u32) -> u64 { if ret_oid == OID_TRIGGER { SLOT_TG_REL
 /// Set the fields of a record from a document made by record_json.
 fn fill_record(st: EngineState, mut r: PlRecord, doc: str) fails { PgError } {
     for i in 0u64..r.names.len() {
-        let v = jsonb_field(doc, r.names[i], true)
         let elem = array_elem_oid(r.oids[i])
-        if elem != 0u32 && v is Val.Text(list) {
-            let items: Vec<Val> = []
-            let n = val_as_i64(jsonb_array_length(list))
-            for k in 0i64..n { items.push(coerce_to_column(st, jsonb_extract_index(list, k, true), output_column("", elem))?) }
-            v = Val.Array(elem, move items)
+        let v = if r.oids[i] == OID_JSONB {
+            let raw = jsonb_field(doc, r.names[i], false)
+            if raw is Val.Jsonb(s) && text_is(s, "null") { Val.Null } else { move raw }
+        } else if elem != 0u32 {
+            let raw = jsonb_field(doc, r.names[i], false)
+            if raw is Val.Jsonb(list) {
+                if text_is(list, "null") {
+                    Val.Null
+                } else if jsonb_array_length(list) is Val.Int(n) {
+                    let items: Vec<Val> = []
+                    for k in 0i64..n {
+                        let it = if elem == OID_JSONB {
+                            let j = jsonb_extract_index(list, k, false)
+                            if j is Val.Jsonb(s) && text_is(s, "null") { Val.Null } else { move j }
+                        } else {
+                            jsonb_extract_index(list, k, true)
+                        }
+                        items.push(coerce_to_column(st, it, output_column("", elem))?)
+                    }
+                    Val.Array(elem, move items)
+                } else {
+                    jsonb_field(doc, r.names[i], true)
+                }
+            } else {
+                Val.Null
+            }
+        } else {
+            jsonb_field(doc, r.names[i], true)
         }
         r.vals[i] = coerce_to_column(st, v, output_column("", r.oids[i]))?
     }
@@ -2450,6 +2579,12 @@ fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<
     } else if op.kind == PL_QUERY_LOOP {
         fr.cursors[op.a] = PlCursor { rows: move rows, cols: cols.clone(), at: 0u64, next: 0i64, last: 0i64, step: 1i64, any: false }
     } else if op.kind == PL_RANGE_LOOP {
+        if rows.len() != 1u64 {
+            fail pg_err(if rows.len() == 0u64 { SqlState.SyntaxError } else { SqlState.CardinalityViolation }, "FOR loop bounds expression must return one row")
+        }
+        if rows[0u64].len() != 3u64 {
+            fail pg_err(SqlState.SyntaxError, "FOR loop bounds expression must return three values")
+        }
         let bounds: Vec<i64> = []
         for v in rows[0u64] {
             if val_is_null(v) { fail pg_err(custom_state("22004"), "bounds and step of FOR loop cannot be null") }
@@ -2458,10 +2593,16 @@ fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<
         if bounds[2u64] <= 0i64 { fail pg_err(SqlState.InvalidArgument, "BY value of FOR loop must be greater than zero") }
         fr.cursors[op.a] = PlCursor { rows: [], cols: [], at: 0u64, next: bounds[0u64], last: bounds[1u64], step: if op.b == 1u64 { 0i64 - bounds[2u64] } else { bounds[2u64] }, any: false }
     } else if op.kind == PL_RAISE {
+        let want = op.a + op.names.len()
+        if rows.len() != 1u64 || rows[0u64].len() != want || cols.len() != want {
+            fail pg_err(if rows.len() > 1u64 { SqlState.CardinalityViolation } else { SqlState.SyntaxError }, "RAISE expression must return one row")
+        }
         pl_raise_now(st, op, rows[0u64], cols)?
     } else {
         if op.kind == PL_RETURN && prog.ret_set {
             fr.result_rows = move rows
+            fr.result_cols_len = cols.len()
+            fr.has_result_cols = true
             return PL_DONE
         }
         if rows.len() > 1u64 && prog.vars.len() > 0u64 && op.kind != PL_RETURN { fail pg_err(SqlState.CardinalityViolation, "query returned more than one row") }
@@ -2639,6 +2780,7 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
                 // Settings and locks of the failed step count for nothing, except when it will run again.
                 if state is SqlState.WouldBlock(_) { flush_gucs(mut st, mut cx); fail PgError { state, message: move message } }
                 cx = exec_cx_new()
+                at = function_version(st, at, oid, seq)?
                 let to: Option<u64> = .None
                 while to is .None && fr.tries.len() > 0u64 {
                     let t = fr.tries.pop() catch { NotFound => break }
@@ -2647,6 +2789,7 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
                         let depth = st.functions[at].prog.ops[t.op].a
                         drop_savepoints_from(mut tx, t.locks + 1u64)
                         rollback_to_savepoint(mut st, mut tx, PL_SAVEPOINT)?
+                        at = function_version(st, at, oid, seq)?
                         st.running_gucs.truncate(t.gucs)
                         pl_enter_handler(mut fr, h, depth, state, message.clone())
                     }
@@ -2686,6 +2829,9 @@ fn pl_write(mut st: EngineState, mut tx: TxnState, at: u64, mut fr: PlFrame, mut
         let cols: Vec<ColDesc> = []
         let given = pl_eval(st, st.functions[at].prog, fr, st.functions[at].prog.ops[pc], mut cx, mut cols)?
         flush_gucs(mut st, mut cx)
+        if given.len() != 1u64 || given[0u64].len() < 1u64 || cols.len() < given[0u64].len() {
+            fail pg_err(if given.len() > 1u64 { SqlState.CardinalityViolation } else { SqlState.SyntaxError }, "EXECUTE expression must return one row")
+        }
         if val_is_null(given[0u64][0u64]) { fail pg_err(custom_state("22004"), "query string argument of EXECUTE is null") }
         let vals: Vec<Val> = []
         let oids: Vec<u32> = []
@@ -2829,10 +2975,11 @@ pub fn committed_functions(st: EngineState) -> Vec<FunctionDef> {
     let snap = engine_take_snapshot(st, 0u64)
     let out: Vec<FunctionDef> = []
     for f in st.functions {
-        if f.oid == 0u32 || !routine_seen(st, snap, f.created_xid, f.dropped_xid) { continue }
+        if f.oid == 0u32 || !xid_visible(st, snap, f.created_xid) || (f.dropped_xid != 0u64 && xid_visible(st, snap, f.dropped_xid)) { continue }
         let c = f.clone()
         c.created_xid = 1u64
         c.dropped_xid = 0u64
+        c.dropped_horizon = 0u64
         out.push(move c)
     }
     move out
@@ -2842,10 +2989,11 @@ pub fn committed_triggers(st: EngineState) -> Vec<TriggerDef> {
     let snap = engine_take_snapshot(st, 0u64)
     let out: Vec<TriggerDef> = []
     for t in st.triggers {
-        if !routine_seen(st, snap, t.created_xid, t.dropped_xid) { continue }
+        if !xid_visible(st, snap, t.created_xid) || (t.dropped_xid != 0u64 && xid_visible(st, snap, t.dropped_xid)) { continue }
         let c = t.clone()
         c.created_xid = 1u64
         c.dropped_xid = 0u64
+        c.dropped_horizon = 0u64
         out.push(move c)
     }
     move out
@@ -2894,6 +3042,7 @@ pub struct TriggerDef {
     pub enabled: bool = true
     pub created_xid: u64
     pub dropped_xid: u64 = 0u64
+    pub dropped_horizon: u64 = 0u64
     pub created_seq: u64 = 0u64
     pub dropped_seq: u64 = 0u64
 }
@@ -2905,6 +3054,7 @@ pub struct DeferredTrigger {
     pub old: Option<Vec<Val>>
     pub new: Option<Vec<Val>>
     pub old_xmin: i64
+    pub new_xmin: i64 = 0i64
 }
 
 fn trigger_seen(st: EngineState, snap: Snapshot, i: u64) -> bool { routine_seen(st, snap, st.triggers[i].created_xid, st.triggers[i].dropped_xid) }
@@ -3156,6 +3306,21 @@ pub fn rename_column_in_triggers(mut st: EngineState, tx: TxnState, ti: u64, fro
     }
 }
 
+/// Record table OIDs currently referenced by an active statement so triggers cannot drop/alter
+/// them mid-execution. Returns the previous stack mark for `pop_tables_in_use`.
+pub fn push_tables_in_use(mut st: EngineState, oids: Vec<u32>) -> u64 {
+    let mark = st.tables_in_use.len()
+    for oid in oids {
+        if oid != 0u32 && !st.tables_in_use.contains(oid) { st.tables_in_use.push(oid) }
+    }
+    mark
+}
+
+/// Restore `st.tables_in_use` to the `mark` returned by `push_tables_in_use`.
+pub fn pop_tables_in_use(mut st: EngineState, mark: u64) {
+    if mark < st.tables_in_use.len() { st.tables_in_use.truncate(mark) }
+}
+
 /// A table may not change under a statement that waits for its trigger, or under events still queued.
 pub fn refuse_table_in_use(st: EngineState, tx: TxnState, table_oid: u32, what: str) fails { PgError } {
     let used = st.tables_in_use.contains(table_oid)
@@ -3172,8 +3337,8 @@ pub fn refuse_table_in_use(st: EngineState, tx: TxnState, table_oid: u32, what: 
 pub fn trigger_rows(st: EngineState, snap: Snapshot, db_name: str, mut rows: Vec<Vec<Val>>) {
     for i in 0u64..st.triggers.len() {
         let t: view TriggerDef = st.triggers[i]
-        let .Some(ti) = live_table_at(st, t.table_oid) else { continue }
-        if !trigger_seen(st, snap, i) || st.tables[ti].db_name != db_name || !relation_visible(st, snap, st.tables[ti]) { continue }
+        let .Some(ti) = visible_table_at(st, snap, t.table_oid) else { continue }
+        if !trigger_seen(st, snap, i) || st.tables[ti].db_name != db_name { continue }
         let kind: i64 = (if t.per_row { 1i64 } else { 0i64 }) + (if t.before { 2i64 } else { 0i64 }) + (if (t.events & ON_INSERT) != 0u8 { 4i64 } else { 0i64 }) + (if (t.events & ON_DELETE) != 0u8 { 8i64 } else { 0i64 })
             + (if (t.events & ON_UPDATE) != 0u8 { 16i64 } else { 0i64 }) + (if (t.events & ON_TRUNCATE) != 0u8 { 32i64 } else { 0i64 })
         rows.push([Val.Int(t.oid.to_i64()), Val.Int(t.table_oid.to_i64()), Val.Text(t.name.clone()), Val.Int(t.function_oid.to_i64()), Val.Int(kind), Val.Text(if t.enabled { "O" } else { "D" }), Val.Bool(false),
@@ -3223,15 +3388,17 @@ pub fn trigger_set(st: EngineState, snap: Snapshot, ti: u64, event: u8, assigned
 pub fn may_fire(st: EngineState, ti: u64, xid: u64, s: TriggerSet) -> bool { has_triggers(s) || (st.triggers.len() > 0u64 && fk_involved(st, ti, xid)) }
 
 /// The variables of trigger `i` for `call`.
-fn trigger_frame(st: EngineState, snap: Snapshot, i: u64, f: u64, call: DeferredTrigger) -> PlFrame fails { PgError } {
+fn trigger_frame(st: EngineState, tx: TxnState, i: u64, f: u64, call: DeferredTrigger) -> PlFrame fails { PgError } {
     let t: view TriggerDef = st.triggers[i]
-    let .Some(ti) = live_table_at(st, t.table_oid) else { fail pg_err(SqlState.UndefinedTable, "the table of trigger \"${t.name}\" does not exist") }
-    let fr = pl_frame(st, snap, st.functions[f].prog)?
+    let .Some(ti) = visible_table_at(st, tx.snapshot, t.table_oid) else { fail pg_err(SqlState.UndefinedTable, "the table of trigger \"${t.name}\" does not exist") }
+    let fr = pl_frame(st, tx.snapshot, st.functions[f].prog)?
     let blank = empty_record(st.tables[ti].cols)
     fr.slots[SLOT_OLD].rec = blank.clone()
     fr.slots[SLOT_NEW].rec = move blank
     if t.per_row {
-        if call.new is .Some(row) { fr.slots[SLOT_NEW].rec.vals = row.clone(); fr.slots[SLOT_NEW].rec.xmin = st.running_xid.to_i64(); fr.slots[SLOT_NEW].assigned = true }
+        let dx = tx_display_xmin(tx)
+        let new_xmin = if call.new_xmin != 0i64 { call.new_xmin } else if dx != 0u64 { dx.to_i64() } else { st.running_xid.to_i64() }
+        if call.new is .Some(row) { fr.slots[SLOT_NEW].rec.vals = row.clone(); fr.slots[SLOT_NEW].rec.xmin = new_xmin; fr.slots[SLOT_NEW].assigned = true }
         if call.old is .Some(row) { fr.slots[SLOT_OLD].rec.vals = row.clone(); fr.slots[SLOT_OLD].rec.xmin = call.old_xmin; fr.slots[SLOT_OLD].assigned = true }
     }
     fr.slots[SLOT_TG_OP].val = Val.Text(if call.event == ON_INSERT { "INSERT" } else if call.event == ON_UPDATE { "UPDATE" } else if call.event == ON_DELETE { "DELETE" } else { "TRUNCATE" })
@@ -3260,7 +3427,7 @@ fn trigger_wanted(mut st: EngineState, i: u64, f: u64, fr: PlFrame) -> bool fail
     let cols: Vec<ColDesc> = []
     let rows = pl_eval(st, st.functions[f].prog, fr, st.triggers[i].when, mut cx, mut cols)?
     flush_gucs(mut st, mut cx)
-    rows.len() > 0u64 && val_is_true(rows[0u64][0u64])
+    rows.len() > 0u64 && rows[0u64].len() > 0u64 && val_is_true(rows[0u64][0u64])
 }
 
 /// Run a trigger. Returns the row to go on with, .None if there is none. Without `ask` its condition is
@@ -3270,7 +3437,7 @@ fn call_trigger(mut st: EngineState, mut tx: TxnState, call: DeferredTrigger, as
     // One that is gone by now, dropped by another trigger say, does nothing.
     let .Some(i) = trigger_with_oid(st, tx.snapshot, call.oid) else { return move same }
     let f = trigger_function(st, tx.snapshot, i)?
-    let fr = trigger_frame(st, tx.snapshot, i, f, call)?
+    let fr = trigger_frame(st, tx, i, f, call)?
     if ask && !trigger_wanted(mut st, i, f, fr)? { return move same }
     let used = st.tables_in_use.len()
     st.tables_in_use.push(st.triggers[i].table_oid)
@@ -3325,14 +3492,14 @@ pub fn fire_after_rows(mut st: EngineState, mut tx: TxnState, changes: Vec<RowCh
         let event = if c.old is .None { ON_INSERT } else if c.new is .None { ON_DELETE } else { ON_UPDATE }
         if c.depth > 0u64 && !cascaded.contains((c.ti, event)) { cascaded.push((c.ti, event)) }
         for oid in trigger_set(st, tx.snapshot, c.ti, event, c.cols).after_row {
-            let call = DeferredTrigger { oid, event, old: copy_row(c.old), new: copy_row(c.new), old_xmin: c.old_xmin }
+            let call = DeferredTrigger { oid, event, old: copy_row(c.old), new: copy_row(c.new), old_xmin: c.old_xmin, new_xmin: tx_display_xmin(tx).to_i64() }
             let .Some(i) = trigger_with_oid(st, tx.snapshot, oid) else { continue }
             if !is_deferred(tx, st.triggers[i].name, st.triggers[i].deferrable, st.triggers[i].initially_deferred) {
                 let _ = call_trigger(mut st, mut tx, call, true)?
                 continue
             }
             let f = trigger_function(st, tx.snapshot, i)?
-            let fr = trigger_frame(st, tx.snapshot, i, f, call)?
+            let fr = trigger_frame(st, tx, i, f, call)?
             if trigger_wanted(mut st, i, f, fr)? { tx.deferred_triggers.push(move call) }
         }
     }
@@ -3454,7 +3621,7 @@ fn fire_deferred(mut st: EngineState, mut tx: TxnState, all: bool) -> bool fails
         tx.fired_triggers.push(at)
         any = true
         let d: view DeferredTrigger = tx.deferred_triggers[at]
-        let call = DeferredTrigger { oid: d.oid, event: d.event, old: copy_row(d.old), new: copy_row(d.new), old_xmin: d.old_xmin }
+        let call = DeferredTrigger { oid: d.oid, event: d.event, old: copy_row(d.old), new: copy_row(d.new), old_xmin: d.old_xmin, new_xmin: d.new_xmin }
         let _ = call_trigger(mut st, mut tx, call, false)?
     }
     any

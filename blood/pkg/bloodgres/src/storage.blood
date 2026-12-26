@@ -43,6 +43,7 @@ pub struct IndexDef {
     pub created_xid: u64 = 0u64
     pub expr_cols: Vec<str> = []            // columns used by key expressions and the WHERE clause
     pub dropped_xid: u64 = 0u64             // transactional DROP INDEX; removed when that commits
+    pub dropped_horizon: u64 = 0u64         // next_xid when dropped_xid committed; prunable once oldest active >= this
     pub expr_toks: Vec<Vec<Token>> = []     // one per key item if any is an expression, empty for columns
     pub where_toks: Vec<Token> = []         // partial index predicate
     pub nulls_not_distinct: bool = false
@@ -70,6 +71,7 @@ pub fn index_def_only(ix: IndexDef) -> IndexDef {
         created_xid: ix.created_xid,
         expr_cols: ix.expr_cols.clone(),
         dropped_xid: ix.dropped_xid,
+        dropped_horizon: ix.dropped_horizon,
         expr_toks: ix.expr_toks.clone(),
         where_toks: ix.where_toks.clone(),
         nulls_not_distinct: ix.nulls_not_distinct,
@@ -85,6 +87,7 @@ pub struct UndoVersion {
     pub xmin: u64
     pub xmax: u64
     pub cols: Vec<Val>
+    pub display_xmin: u64 = 0u64
 }
 
 /// Clustered row stored ordered by row_id (PK integer or hidden 64-bit rowid).
@@ -94,6 +97,7 @@ pub struct RowRecord {
     pub xmax: u64        // 0 = live; >0 = deleting/updating xid
     pub cols: Vec<Val>
     pub undo: Vec<UndoVersion>
+    pub display_xmin: u64 = 0u64
 }
 
 pub struct TableDef {
@@ -187,6 +191,7 @@ pub fn table_def_only(t: TableDef) -> TableDef {
         rows: [],
         created_xid: t.created_xid,
         dropped_xid: t.dropped_xid,
+        dropped_horizon: t.dropped_horizon,
         db_name: t.db_name.clone(),
         relkind: t.relkind,
         view_toks: t.view_toks.clone(),
@@ -221,6 +226,7 @@ pub struct PgTypeEntry {
     pub typrelid: u32
     pub created_xid: u64
     pub dropped_xid: u64 = 0u64     // transactional DROP TYPE, as for tables
+    pub dropped_horizon: u64 = 0u64 // next_xid when dropped_xid committed; prunable once oldest active >= this
     pub db_name: str = ""           // owning database; "" for built-ins, which every one shares
     pub labels: Vec<str> = []       // enum labels in sort order
 }
@@ -252,6 +258,7 @@ pub struct ExtensionEntry {
     pub db_name: str
     pub created_xid: u64
     pub dropped_xid: u64
+    pub dropped_horizon: u64 = 0u64
 }
 
 pub fn extension_visible(st: EngineState, snap: Snapshot, e: ExtensionEntry) -> bool {
@@ -274,6 +281,14 @@ pub fn enum_coerce(st: EngineState, v: Val, oid: u32) -> Val fails { PgError } {
     let label = val_to_str(v)
     for ty in st.types {
         if ty.oid != oid || !type_current(st, ty) { continue }
+        for i in 0u64..ty.labels.len() {
+            if ty.labels[i] == label { return Val.Enum(i.to_u32(), move label) }
+        }
+        fail pg_err(SqlState.InvalidTextRep, "invalid input value for enum ${ty.typname}: \"${label}\"")
+    }
+    // An older REPEATABLE READ snapshot may still coerce values of a committed-dropped enum.
+    for ty in st.types {
+        if ty.oid != oid || ty.dropped_horizon == 0u64 { continue }
         for i in 0u64..ty.labels.len() {
             if ty.labels[i] == label { return Val.Enum(i.to_u32(), move label) }
         }
@@ -329,6 +344,12 @@ pub struct TxnState {
     pub constraint_modes: Vec<ConstraintMode> = []  // SET CONSTRAINTS
     pub deferred_triggers: Vec<DeferredTrigger> = []    // queued by constraint triggers, and which of
     pub fired_triggers: Vec<u64> = []                   // them have run (both only grow, for savepoints)
+    pub sub_xid: u64 = 0u64                             // current savepoint subtransaction XID for display xmin (0 = top-level)
+}
+
+/// The XID displayed as `xmin` for rows written by `tx` (its active savepoint subtransaction XID if any).
+pub fn tx_display_xmin(tx: TxnState) -> u64 {
+    if tx.sub_xid != 0u64 { tx.sub_xid } else { tx.xid }
 }
 
 /// A transaction that has done everything but log what it did.
@@ -370,6 +391,7 @@ pub struct SavepointState {
     pub modes_len: u64 = 0u64       // TxnState.constraint_modes.len() then
     pub deferred_len: u64 = 0u64    // TxnState.deferred_triggers.len() then
     pub fired_len: u64 = 0u64       // TxnState.fired_triggers.len() then
+    pub sub_xid: u64 = 0u64         // TxnState.sub_xid before this savepoint
 }
 
 /// Immutable COW snapshot for O(1) Laravel test slot branching.
@@ -781,10 +803,16 @@ fn remove_active_xid(mut st: EngineState, xid: u64) {
     index_vacuum(mut st)
 }
 
-/// Remove tables, views and sequences whose DROP committed before every open transaction started.
+/// Remove tables, views, sequences, indexes, types, extensions, functions and triggers
+/// whose DROP committed before every open transaction started.
 fn prune_dead_tables(mut st: EngineState) {
     let any = false
     for t in st.tables { if t.dropped_horizon != 0u64 { any = true; break } }
+    if !any { for ix in st.indexes { if ix.dropped_horizon != 0u64 { any = true; break } } }
+    if !any { for ty in st.types { if ty.dropped_horizon != 0u64 { any = true; break } } }
+    if !any { for e in st.extensions { if e.dropped_horizon != 0u64 { any = true; break } } }
+    if !any { for f in st.functions { if f.dropped_horizon != 0u64 { any = true; break } } }
+    if !any { for tr in st.triggers { if tr.dropped_horizon != 0u64 { any = true; break } } }
     if !any { return }
     let oldest = std.u64.MAX
     for x in st.active_xids { if x < oldest { oldest = x } }
@@ -794,30 +822,53 @@ fn prune_dead_tables(mut st: EngineState) {
         if t.dropped_horizon == 0u64 || t.dropped_horizon > oldest { kept.push(move t) }
     }
     st.tables = move kept
+    let kept_ix: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
+    for ix in move std.mem.take(mut st.indexes) {
+        if ix.dropped_horizon == 0u64 || ix.dropped_horizon > oldest { kept_ix.push(move ix) }
+    }
+    st.indexes = move kept_ix
+    let kept_ty: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
+    for ty in move std.mem.take(mut st.types) {
+        if ty.dropped_horizon == 0u64 || ty.dropped_horizon > oldest { kept_ty.push(move ty) }
+    }
+    st.types = move kept_ty
+    let kept_ex: Vec<ExtensionEntry> = Vec.with_capacity(st.extensions.len())
+    for e in move std.mem.take(mut st.extensions) {
+        if e.dropped_horizon == 0u64 || e.dropped_horizon > oldest { kept_ex.push(move e) }
+    }
+    st.extensions = move kept_ex
+    prune_dead_routines(mut st, oldest)
 }
 
-/// Remove the indexes, types and extensions that the committing transaction `xid` dropped,
-/// and stamp committed dropped relations so `prune_dead_tables` reclaims them once no open snapshot can see them.
+/// Stamp relations, indexes, types, extensions, functions and triggers dropped by committing
+/// transaction `xid` so `prune_dead_tables` reclaims them once no open snapshot can see them.
 fn prune_dropped(mut st: EngineState, xid: u64) {
     let dead_tables: Vec<u32> = []
     let horizon = st.next_xid
     for i in 0u64..st.tables.len() {
         if st.tables[i].altered_xid == xid { st.tables[i].prior_rows = Vec.new(); st.tables[i].prior_indexes = Vec.new() }
-        if st.tables[i].dropped_xid == xid {
+        if st.tables[i].dropped_horizon == 0u64 && st.tables[i].dropped_xid == xid {
             st.tables[i].dropped_horizon = horizon
             if st.tables[i].relkind == REL_TABLE { dead_tables.push(st.tables[i].oid) }
         }
     }
-    let indexes: Vec<IndexDef> = []
-    for ix in move std.mem.take(mut st.indexes) { if ix.dropped_xid != xid && !dead_tables.contains(ix.table_oid) { indexes.push(move ix) } }
-    st.indexes = move indexes
-    let types: Vec<PgTypeEntry> = []
-    for ty in move std.mem.take(mut st.types) { if ty.dropped_xid != xid { types.push(move ty) } }
-    st.types = move types
-    let exts: Vec<ExtensionEntry> = []
-    for e in move std.mem.take(mut st.extensions) { if e.dropped_xid != xid { exts.push(move e) } }
-    st.extensions = move exts
-    prune_routines(mut st, xid, dead_tables)
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].dropped_horizon == 0u64 && (st.indexes[i].dropped_xid == xid || dead_tables.contains(st.indexes[i].table_oid)) {
+            if st.indexes[i].dropped_xid == 0u64 { st.indexes[i].dropped_xid = xid }
+            st.indexes[i].dropped_horizon = horizon
+        }
+    }
+    for i in 0u64..st.types.len() {
+        if st.types[i].dropped_horizon == 0u64 && st.types[i].dropped_xid == xid {
+            st.types[i].dropped_horizon = horizon
+        }
+    }
+    for i in 0u64..st.extensions.len() {
+        if st.extensions[i].dropped_horizon == 0u64 && st.extensions[i].dropped_xid == xid {
+            st.extensions[i].dropped_horizon = horizon
+        }
+    }
+    prune_routines(mut st, xid, dead_tables, horizon)
 }
 
 /// Commit a transaction: make its redo frame durable, mark the XID committed, release its locks.
@@ -1026,7 +1077,10 @@ fn restore_indexes(mut st: EngineState, xid: u64, held: Vec<u32>, back: Vec<Inde
         if ix.created_xid == xid && at < 0i64 { continue }
         if at >= 0i64 && (ix.created_xid == xid || held.contains(ix.table_oid)) {
             let prior = index_def_only(back[at.to_u64()])
-            prior.dropped_xid = dropped_before(ix.dropped_xid, prior.dropped_xid, xid)
+            let cur_dropped = ix.dropped_xid
+            let cur_horizon = ix.dropped_horizon
+            prior.dropped_xid = dropped_before(cur_dropped, prior.dropped_xid, xid)
+            prior.dropped_horizon = if prior.dropped_xid == cur_dropped { cur_horizon } else { 0u64 }
             if prior.build_id == ix.build_id { prior.sec_index = std.mem.replace(mut ix.sec_index, move SecondaryIndex {}) }
             if !prior.sec_index.built { refill.push(kept.len()) }
             kept.push(move prior)
@@ -1085,6 +1139,7 @@ fn row_without_xid(move r: RowRecord, xid: u64) -> Option<RowRecord> {
         // Only the first of several updates kept a prior version.
         let prev = r.undo.pop() catch { NotFound => return .None }
         r.xmin = prev.xmin
+        r.display_xmin = prev.display_xmin
         r.xmax = 0u64
         r.cols = move prev.cols
     } else if r.xmax == xid {
@@ -1149,7 +1204,9 @@ fn table_without_xid(move cur: TableDef, back: TableDef, xid: u64, wrote: bool) 
     // Back to a savepoint behind the first ALTER the table is still altered, and only `cur` has its
     // rows from before that.
     let prior_rows = if back.altered_xid == xid { std.mem.take(mut cur.prior_rows) } else { Vec.new() }
-    let dropped_xid = dropped_before(cur.dropped_xid, back.dropped_xid, xid)
+    let cur_dropped_xid = cur.dropped_xid
+    let cur_dropped_horizon = cur.dropped_horizon
+    let dropped_xid = dropped_before(cur_dropped_xid, back.dropped_xid, xid)
     let next_seq = cur.next_seq
     let same = cur.alters == back.alters
     let foreign = altered_since(cur, back, xid)
@@ -1158,6 +1215,7 @@ fn table_without_xid(move cur: TableDef, back: TableDef, xid: u64, wrote: bool) 
     else if same { if wrote { merge_rows(mut rows, back.rows, xid) }; out.rows = move rows }
     else { for r in back.rows { out.rows.push(r.clone()) } }
     out.dropped_xid = dropped_xid
+    out.dropped_horizon = if dropped_xid == cur_dropped_xid { cur_dropped_horizon } else { 0u64 }
     if back.altered_xid == xid { out.prior_rows = move prior_rows }
     // Sequences never move backwards past values already handed out. `cur` may still have the lower
     // value of a RESTART that is being undone.
@@ -1292,33 +1350,34 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot {
     let snap = engine_take_snapshot(st, 0u64)
     let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
     for t in st.tables {
-        if !has_open { ts.push(t.clone()) }
+        if !has_open { if t.dropped_horizon == 0u64 { ts.push(t.clone()) } }
         else if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) { ts.push(committed_table(st, snap, t)) }
     }
     let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
     for ty in st.types {
-        if !has_open || (xid_visible(st, snap, ty.created_xid) && (ty.dropped_xid == 0u64 || !xid_visible(st, snap, ty.dropped_xid))) {
+        if (!has_open && ty.dropped_horizon == 0u64) || (has_open && xid_visible(st, snap, ty.created_xid) && (ty.dropped_xid == 0u64 || !xid_visible(st, snap, ty.dropped_xid))) {
             let c = ty.clone()
-            if has_open { c.created_xid = 1u64; c.dropped_xid = 0u64 }
+            if has_open { c.created_xid = 1u64; c.dropped_xid = 0u64; c.dropped_horizon = 0u64 }
             tys.push(move c)
         }
     }
     let ixs: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
     for ix in st.indexes {
-        if !has_open || (xid_visible(st, snap, ix.created_xid) && (ix.dropped_xid == 0u64 || !xid_visible(st, snap, ix.dropped_xid))) {
+        if (!has_open && ix.dropped_horizon == 0u64) || (has_open && xid_visible(st, snap, ix.created_xid) && (ix.dropped_xid == 0u64 || !xid_visible(st, snap, ix.dropped_xid))) {
             // With transactions open the contents are left out, to be filled from the scrubbed rows.
             let c = if has_open { committed_index_def(st, ix) } else { ix.clone() }
             // A DROP INDEX that has not committed never will in the copy.
             c.dropped_xid = 0u64
+            c.dropped_horizon = 0u64
             if has_open { c.created_xid = 1u64 }
             ixs.push(move c)
         }
     }
     let ex: Vec<ExtensionEntry> = []
     for e in st.extensions {
-        if !has_open || (xid_visible(st, snap, e.created_xid) && (e.dropped_xid == 0u64 || !xid_visible(st, snap, e.dropped_xid))) {
+        if (!has_open && e.dropped_horizon == 0u64) || (has_open && xid_visible(st, snap, e.created_xid) && (e.dropped_xid == 0u64 || !xid_visible(st, snap, e.dropped_xid))) {
             let c = e.clone()
-            if has_open { c.created_xid = 1u64; c.dropped_xid = 0u64 }
+            if has_open { c.created_xid = 1u64; c.dropped_xid = 0u64; c.dropped_horizon = 0u64 }
             ex.push(move c)
         }
     }
@@ -1360,6 +1419,7 @@ fn committed_table(st: EngineState, snap: Snapshot, t: TableDef) -> TableDef {
     copy.rewrite_xid = 0u64
     copy.created_xid = 1u64
     copy.dropped_xid = 0u64
+    copy.dropped_horizon = 0u64
     let expected_cols = copy.cols.len()
     let src_len = if altered { t.prior_rows.len() } else { t.rows.len() }
     for ri in 0u64..src_len {
