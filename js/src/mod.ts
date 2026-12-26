@@ -32,6 +32,23 @@ import {
 } from "./wire.ts";
 
 export { BloodgresError, type FieldInfo };
+export {
+  openOpfs,
+  OpfsBloodgres,
+  OpfsPersistence,
+  type OpfsCloseOptions,
+  type OpfsDirectoryLike,
+  type OpfsFileHandleLike,
+  type OpfsFileLike,
+  type OpfsMode,
+  type OpfsOptions,
+  type OpfsPersistenceOptions,
+  type OpfsReadWriteOptions,
+  type OpfsResolvedMode,
+  type OpfsSyncAccessHandleLike,
+  type OpfsWasmOption,
+  type OpfsWritableStreamLike,
+} from "./opfs.ts";
 
 /** Options of {@link Bloodgres.create}. */
 export interface BloodgresOptions {

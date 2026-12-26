@@ -1,13 +1,14 @@
 /**
- * Make dist/ from src/: `mod.mjs` and `wire.mjs` for Node and bundlers, and their type declarations.
- * They are committed, so that nothing has to be built to use or test the package.
+ * Make dist/ from src/: `mod.mjs`, `wire.mjs`, and `opfs.mjs` for Node and bundlers, and their
+ * type declarations. They are committed, so that nothing has to be built to use or test the
+ * package.
  *
  * With `--check`, change nothing and fail if they are out of date.
  */
 import ts from "npm:typescript@5.9.2";
 
 const root = new URL("..", import.meta.url);
-const modules = ["mod", "wire"];
+const modules = ["mod", "wire", "opfs"];
 const options: ts.CompilerOptions = {
   target: ts.ScriptTarget.ES2022,
   module: ts.ModuleKind.ESNext,

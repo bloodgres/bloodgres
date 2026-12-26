@@ -1,0 +1,195 @@
+/**
+ * Browser Origin Private File System (OPFS) persistence adapter for Bloodgres.
+ *
+ * Supports both the Dedicated Worker synchronous path (`FileSystemSyncAccessHandle`) and the
+ * main-thread async path (`FileSystemFileHandle.createWritable()`), using narrow structural types
+ * so TypeScript compiles cleanly on Node, Deno and browser targets without DOM lib globals.
+ *
+ * ```ts
+ * import { openOpfs } from "@bloodgres/bloodgres";
+ *
+ * const opfs = await openOpfs("app.bloodgres");
+ * opfs.exec("CREATE TABLE IF NOT EXISTS notes (id BIGSERIAL PRIMARY KEY, body TEXT)");
+ * opfs.query("INSERT INTO notes (body) VALUES ($1)", ["hello"]);
+ * await opfs.save();
+ * await opfs.close();
+ * ```
+ *
+ * @module
+ */
+import { Bloodgres, type BloodgresOptions, type BloodgresSession, type QueryResult } from "./mod.js";
+/** Narrow structural subset of a browser `File` / `Blob`. */
+export interface OpfsFileLike {
+    readonly size?: number;
+    arrayBuffer(): Promise<ArrayBuffer>;
+}
+/** Narrow structural subset of `FileSystemWritableFileStream`. */
+export interface OpfsWritableStreamLike {
+    write(data: Uint8Array<ArrayBuffer>): Promise<void>;
+    close(): Promise<void>;
+    abort?(reason?: unknown): Promise<void>;
+}
+/** Options accepted by `FileSystemSyncAccessHandle.read` and `write`. */
+export interface OpfsReadWriteOptions {
+    at?: number;
+}
+/** Narrow structural subset of Worker `FileSystemSyncAccessHandle`. */
+export interface OpfsSyncAccessHandleLike {
+    getSize(): number | Promise<number>;
+    read(buffer: Uint8Array, options?: OpfsReadWriteOptions): number | Promise<number>;
+    write(buffer: Uint8Array, options?: OpfsReadWriteOptions): number | Promise<number>;
+    truncate(newSize: number): void | Promise<void>;
+    flush(): void | Promise<void>;
+    close(): void | Promise<void>;
+}
+/** Narrow structural subset of `FileSystemFileHandle`. */
+export interface OpfsFileHandleLike {
+    readonly name?: string;
+    getFile?(): Promise<OpfsFileLike>;
+    createWritable?(options?: {
+        keepExistingData?: boolean;
+    }): Promise<OpfsWritableStreamLike>;
+    createSyncAccessHandle?(): Promise<OpfsSyncAccessHandleLike>;
+    /** Atomic in-directory rename (supported in Chromium OPFS). */
+    move?(newName: string): Promise<void>;
+}
+/** Narrow structural subset of `FileSystemDirectoryHandle`. */
+export interface OpfsDirectoryLike {
+    getFileHandle(name: string, options?: {
+        create?: boolean;
+    }): Promise<OpfsFileHandleLike>;
+    removeEntry?(name: string, options?: {
+        recursive?: boolean;
+    }): Promise<void>;
+}
+/** Requested OPFS write strategy. */
+export type OpfsMode = "auto" | "sync" | "writable";
+/** Concrete OPFS write strategy selected for a file handle. */
+export type OpfsResolvedMode = "sync" | "writable";
+/** Shorthand for passing WebAssembly module loading options to {@link openOpfs}. */
+export type OpfsWasmOption = Pick<BloodgresOptions, "wasmUrl" | "wasmBytes" | "wasmModule"> | URL | string | Uint8Array | WebAssembly.Module;
+/** Options for {@link OpfsPersistence.open}. */
+export interface OpfsPersistenceOptions {
+    /** Target OPFS directory. Defaults to `await navigator.storage.getDirectory()`. */
+    directory?: OpfsDirectoryLike;
+    /**
+     * Which OPFS write backend to use:
+     * - `"auto"` (default): uses `createSyncAccessHandle` when available, otherwise `createWritable`.
+     * - `"sync"`: requires `FileSystemSyncAccessHandle`.
+     * - `"writable"`: requires `FileSystemWritableFileStream`.
+     */
+    mode?: OpfsMode;
+}
+/** Options for {@link openOpfs} and {@link OpfsBloodgres.open}. */
+export interface OpfsOptions extends Omit<BloodgresOptions, "image">, OpfsPersistenceOptions {
+    /** Shorthand for WebAssembly loading options (merged with `wasmUrl`, `wasmBytes`, `wasmModule`). */
+    wasm?: OpfsWasmOption;
+    /**
+     * If `true`, a corrupt database image (`BloodgresError` with SQLSTATE `XX001`) is replaced with
+     * a fresh empty database instead of rejecting. Defaults to `false`.
+     */
+    resetOnCorrupt?: boolean;
+}
+/** Options for {@link OpfsBloodgres.close}. */
+export interface OpfsCloseOptions {
+    /** Save a final snapshot image before closing the database. Defaults to `false`. */
+    save?: boolean;
+}
+/**
+ * Low-level OPFS persistence adapter for a single snapshot file.
+ *
+ * Serializes concurrent reads and writes so overlapping calls never interleave or corrupt the
+ * stored file, and uses atomic swap (`<name>.tmp` + `move()` when available on Worker sync
+ * handles, or spec-atomic `createWritable()` on the main thread).
+ */
+export declare class OpfsPersistence {
+    #private;
+    /** File name within the OPFS directory. */
+    readonly filename: string;
+    /** Active OPFS I/O backend (`"sync"` or `"writable"`). */
+    readonly mode: OpfsResolvedMode;
+    /** @internal Use {@link OpfsPersistence.open}. */
+    constructor(directory: OpfsDirectoryLike, handle: OpfsFileHandleLike, filename: string, mode: OpfsResolvedMode);
+    /** Open (or create) an OPFS file and detect its supported I/O mode. */
+    static open(filename: string, options?: OpfsPersistenceOptions): Promise<OpfsPersistence>;
+    /** Read the entire file as a `Uint8Array` (empty if 0 bytes). */
+    read(): Promise<Uint8Array>;
+    /**
+     * Persist `bytes` atomically and return the number of bytes written.
+     * Concurrent calls are serialized in FIFO order.
+     */
+    write(bytes: Uint8Array): Promise<number>;
+    /** Remove the underlying file from the OPFS directory if `removeEntry` is supported. */
+    remove(): Promise<void>;
+}
+/**
+ * A {@link Bloodgres} database paired with an {@link OpfsPersistence} file handle.
+ *
+ * Query methods delegate directly to {@link db}; call {@link save} to snapshot and persist all
+ * committed changes, and {@link close} when finished.
+ */
+export declare class OpfsBloodgres {
+    #private;
+    /** The underlying in-memory Bloodgres database instance. */
+    readonly db: Bloodgres;
+    /** The OPFS persistence adapter backing this database. */
+    readonly persistence: OpfsPersistence;
+    /** File name in OPFS. */
+    readonly filename: string;
+    /** Selected OPFS I/O backend (`"sync"` or `"writable"`). */
+    readonly mode: OpfsResolvedMode;
+    /** `true` if loaded from an existing non-empty OPFS image. */
+    readonly restored: boolean;
+    /** `true` if a corrupt image was replaced because `resetOnCorrupt: true` was set. */
+    readonly resetCorrupt: boolean;
+    /** @internal Use {@link openOpfs} or {@link OpfsBloodgres.open}. */
+    constructor(db: Bloodgres, persistence: OpfsPersistence, restored: boolean, resetCorrupt: boolean);
+    /**
+     * Open a Bloodgres database backed by an OPFS file.
+     *
+     * - If the file exists and is non-empty, loads it with {@link Bloodgres.fromImage}.
+     * - If the file is missing or empty, creates a fresh database with {@link Bloodgres.create}.
+     * - If the file is corrupt (SQLSTATE `XX001`), rejects with {@link BloodgresError} without
+     *   modifying the file unless `options.resetOnCorrupt` is `true`.
+     */
+    static open(filename: string, options?: OpfsOptions): Promise<OpfsBloodgres>;
+    /** Whether {@link close} has completed. */
+    get closed(): boolean;
+    /** The default database name. */
+    get database(): string;
+    /** See {@link Bloodgres.execProtocolRaw}. */
+    execProtocolRaw(input: Uint8Array): Uint8Array;
+    /** See {@link Bloodgres.exec}. */
+    exec(sql: string): void;
+    /** See {@link Bloodgres.query}. */
+    query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): QueryResult<T>;
+    /** See {@link Bloodgres.transaction}. */
+    transaction<T>(fn: (tx: BloodgresSession) => T | Promise<T>): Promise<T>;
+    /** See {@link Bloodgres.openSession}. */
+    openSession(database?: string): BloodgresSession;
+    /** See {@link Bloodgres.snapshot}. */
+    snapshot(): number;
+    /** See {@link Bloodgres.branch}. */
+    branch(snapshot: number): Bloodgres;
+    /** See {@link Bloodgres.dumpImage}. */
+    dumpImage(): Uint8Array;
+    /** See {@link Bloodgres.walBytesWritten}. */
+    walBytesWritten(): bigint;
+    /**
+     * Dump all committed state via {@link Bloodgres.dumpImage} and persist it to OPFS.
+     *
+     * Concurrent calls are serialized so two saves never interleave or overwrite newer data with
+     * older bytes. Returns the number of bytes written.
+     */
+    save(): Promise<number>;
+    /**
+     * Wait for any in-flight saves (optionally performing a final {@link save} when
+     * `options.save` is `true`) and close the underlying {@link Bloodgres} database.
+     */
+    close(options?: OpfsCloseOptions): Promise<void>;
+}
+/**
+ * Open a {@link Bloodgres} database backed by a file in the browser's Origin Private File System
+ * (OPFS).
+ */
+export declare function openOpfs(filename: string, options?: OpfsOptions): Promise<OpfsBloodgres>;

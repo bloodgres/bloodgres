@@ -19,6 +19,7 @@
  */
 import { BloodgresError, type FieldInfo } from "./wire.js";
 export { BloodgresError, type FieldInfo };
+export { openOpfs, OpfsBloodgres, OpfsPersistence, type OpfsCloseOptions, type OpfsDirectoryLike, type OpfsFileHandleLike, type OpfsFileLike, type OpfsMode, type OpfsOptions, type OpfsPersistenceOptions, type OpfsReadWriteOptions, type OpfsResolvedMode, type OpfsSyncAccessHandleLike, type OpfsWasmOption, type OpfsWritableStreamLike, } from "./opfs.js";
 /** Options of {@link Bloodgres.create}. */
 export interface BloodgresOptions {
     /** Where to load the WebAssembly module from. By default it is the one in this package. */

@@ -154,3 +154,30 @@ An experimental target that fails is left out of the release.
 No workflow publishes to crates.io. Publish in dependency order: the platform crates, then
 `bloodgres-sys` (with `BLOODGRES_LIB_DIR` set, because `cargo publish` compiles the package), then
 `bloodgres`.
+
+### JS/TS package release preflight (`@bloodgres/bloodgres`)
+
+Before publishing `@bloodgres/bloodgres` to npm or JSR:
+
+1. Build the freestanding WebAssembly module and confirm the gzipped size stays within the
+   `MAX_WASM_GZ_BYTES` budget (`<= 700 KiB`) and has zero host imports:
+   ```sh
+   scripts/build-wasm.sh
+   ```
+2. Regenerate and verify committed `js/dist/*.mjs` and `js/dist/*.d.ts` artifacts:
+   ```sh
+   cd js
+   deno run --node-modules-dir=none --allow-read --allow-write --allow-env scripts/build.ts
+   deno run --node-modules-dir=none --allow-read --allow-env scripts/build.ts --check
+   ```
+3. Run the full Node, Deno, and TypeScript verification suite (including OPFS persistence tests):
+   ```sh
+   node --test test/bloodgres.test.mjs
+   deno test --node-modules-dir=none --allow-read test/bloodgres.deno.test.ts
+   deno check src/mod.ts src/opfs.ts src/wire.ts
+   ```
+4. Dry-run package manifests before publishing:
+   ```sh
+   deno publish --dry-run
+   npm pack --dry-run
+   ```

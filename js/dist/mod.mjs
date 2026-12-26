@@ -19,6 +19,7 @@
  */
 import { BloodgresError, encodeParam, MessageWriter, readCommandTag, readError, readFields, readMessages, readParameterTypes, readRow, } from "./wire.mjs";
 export { BloodgresError };
+export { openOpfs, OpfsBloodgres, OpfsPersistence, } from "./opfs.mjs";
 const ABI_VERSION = 1;
 const OK = 1;
 const NEED_MORE = 2;
