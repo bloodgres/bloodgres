@@ -24,19 +24,30 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"testing"
 	"time"
 )
 
 const (
-	defaultStartupTimeout = 15 * time.Second
-	shutdownGracePeriod   = 5 * time.Second
-	maxLogBytes           = 16 * 1024
-	protocolVersion30     = 196608
-	sslRequestCode        = 80877103
-	cancelRequestCode     = 80877102
-	maxFrameBytes         = 256 * 1024 * 1024
+	defaultStartupTimeout   = 15 * time.Second
+	defaultHandshakeTimeout = 10 * time.Second
+	shutdownGracePeriod     = 5 * time.Second
+	maxLogBytes             = 16 * 1024
+	protocolVersion30       = 196608
+	sslRequestCode          = 80877103
+	cancelRequestCode       = 80877102
+	maxFrameBytes           = 256 * 1024 * 1024
+	maxOutboundBytes        = 64 * 1024 * 1024
 )
+
+// TB is the minimal subset of testing.TB accepted by NewTestServer.
+// Defining this locally avoids importing "testing" in production code, which would
+// otherwise register global -test.* flags on every binary that imports bloodgres.
+type TB interface {
+	Helper()
+	Fatalf(format string, args ...any)
+	Errorf(format string, args ...any)
+	Cleanup(func())
+}
 
 // Options configures a Bloodgres server started via Start.
 type Options struct {
@@ -83,6 +94,9 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("bloodgres: startup cancelled: %w", err)
+	}
 
 	binPath, err := resolveBinary(opts.BinaryPath)
 	if err != nil {
@@ -124,6 +138,10 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	}
 	args = append(args, "--ready-file", readyFile)
 
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("bloodgres: startup cancelled: %w", err)
+	}
+
 	cmd := exec.Command(binPath, args...)
 	logs := newLimitedBuffer(maxLogBytes)
 	cmd.Stdout = logs
@@ -160,7 +178,7 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	}
 
 	fallbackPort, err := strconv.Atoi(ready["PORT"])
-	if err != nil || fallbackPort <= 0 {
+	if err != nil || fallbackPort < 1 || fallbackPort > 65535 {
 		_ = killAndWait(cmd, doneCh)
 		return nil, fmt.Errorf("bloodgres: invalid PORT %q in ready-file", ready["PORT"])
 	}
@@ -196,8 +214,8 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 }
 
 // NewTestServer starts an ephemeral Bloodgres server tied to t's lifecycle via t.Cleanup.
-// Pass an optional Options value to customize Database, DataDir, or BinaryPath.
-func NewTestServer(t testing.TB, opts ...Options) *Server {
+// Pass *testing.T, *testing.B, or testing.TB, with an optional Options struct.
+func NewTestServer(t TB, opts ...Options) *Server {
 	t.Helper()
 	var cfg Options
 	if len(opts) > 0 {
@@ -229,15 +247,18 @@ func (s *Server) DatabaseURL() string { return s.databaseURL }
 // database/sql, and GORM across Linux, macOS, and Windows.
 func (s *Server) PgxDSN() string { return s.tcpURL }
 
-// UDSDSN returns a libpq/pgx keyword-value DSN targeting the local 0700 Unix domain socket
-// when available, falling back to TCPURL on platforms without UDS.
+// UDSDSN returns a safely quoted libpq/pgx keyword-value DSN targeting the local 0700 Unix
+// domain socket when available, falling back to TCPURL on platforms without UDS.
 func (s *Server) UDSDSN() string {
 	if s.socketDir == "" || runtime.GOOS == "windows" {
 		return s.tcpURL
 	}
 	return fmt.Sprintf(
 		"host=%s port=%d user=%s dbname=%s sslmode=disable",
-		s.socketDir, s.port, s.username, s.database,
+		quoteLibpqValue(s.socketDir),
+		s.port,
+		quoteLibpqValue(s.username),
+		quoteLibpqValue(s.database),
 	)
 }
 
@@ -360,6 +381,7 @@ type Conn struct {
 	port             int
 	backendPID       int32
 	backendSecretKey int32
+	hasBackendKey    bool
 	txStatus         byte
 	serverParams     map[string]string
 	closed           bool
@@ -371,12 +393,23 @@ func (s *Server) Connect(ctx context.Context) (*Conn, error) {
 	return DialPG(ctx, s.host, s.port, s.username, s.password, s.database)
 }
 
-// DialPG opens and authenticates a PostgreSQL v3.0 TCP connection directly.
+// DialPG opens and authenticates a PostgreSQL v3.0 TCP connection directly,
+// honoring ctx cancellation and deadline throughout both dialing and handshake.
 func DialPG(ctx context.Context, host string, port int, username, password, database string) (*Conn, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	dialer := net.Dialer{Timeout: 10 * time.Second}
+	if err := validateWireString(username, "username"); err != nil {
+		return nil, err
+	}
+	if err := validateWireString(password, "password"); err != nil {
+		return nil, err
+	}
+	if err := validateWireString(database, "database"); err != nil {
+		return nil, err
+	}
+
+	dialer := net.Dialer{Timeout: defaultHandshakeTimeout}
 	rawConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return nil, fmt.Errorf("bloodgres: dial %s:%d: %w", host, port, err)
@@ -384,6 +417,16 @@ func DialPG(ctx context.Context, host string, port int, username, password, data
 	if tcp, ok := rawConn.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
+
+	// Enforce ctx deadline and cancellation across the entire handshake.
+	deadline := time.Now().Add(defaultHandshakeTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = rawConn.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = rawConn.SetDeadline(time.Now())
+	})
 
 	c := &Conn{
 		conn:         rawConn,
@@ -393,10 +436,16 @@ func DialPG(ctx context.Context, host string, port int, username, password, data
 		txStatus:     'I',
 		serverParams: make(map[string]string),
 	}
-	if err := c.handshake(username, password, database); err != nil {
+	handshakeErr := c.handshake(username, password, database)
+	stopCancel()
+	if handshakeErr != nil {
 		_ = rawConn.Close()
-		return nil, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("bloodgres: handshake cancelled: %w", ctxErr)
+		}
+		return nil, handshakeErr
 	}
+	_ = rawConn.SetDeadline(time.Time{})
 	return c, nil
 }
 
@@ -420,7 +469,10 @@ func (c *Conn) handshake(username, password, database string) error {
 	}
 
 	// 2. StartupMessage (protocol 3.0).
-	startup := encodeStartupMessage(username, database)
+	startup, err := encodeStartupMessage(username, database)
+	if err != nil {
+		return err
+	}
 	if _, err := c.conn.Write(startup); err != nil {
 		return fmt.Errorf("bloodgres: write StartupMessage: %w", err)
 	}
@@ -446,7 +498,11 @@ func (c *Conn) handshake(username, password, database string) error {
 				if passwordSent {
 					return &PGError{Code: "28P01", Message: "server requested password twice"}
 				}
-				if _, err := c.conn.Write(encodePasswordMessage(password)); err != nil {
+				pwMsg, err := encodePasswordMessage(password)
+				if err != nil {
+					return err
+				}
+				if _, err := c.conn.Write(pwMsg); err != nil {
 					return fmt.Errorf("bloodgres: write PasswordMessage: %w", err)
 				}
 				passwordSent = true
@@ -459,24 +515,31 @@ func (c *Conn) handshake(username, password, database string) error {
 		case 'S':
 			c.recordParam(payload)
 		case 'K':
-			if len(payload) >= 8 {
-				c.backendPID = int32(binary.BigEndian.Uint32(payload[0:4]))
-				c.backendSecretKey = int32(binary.BigEndian.Uint32(payload[4:8]))
+			if len(payload) < 8 {
+				return &PGError{Code: "08P01", Message: "truncated BackendKeyData frame"}
 			}
+			c.backendPID = int32(binary.BigEndian.Uint32(payload[0:4]))
+			c.backendSecretKey = int32(binary.BigEndian.Uint32(payload[4:8]))
+			c.hasBackendKey = true
 		case 'N':
 			// NoticeResponse
 		case 'E':
 			return parseErrorResponse(payload)
 		case 'Z':
-			if len(payload) > 0 {
-				c.txStatus = payload[0]
+			if len(payload) < 1 {
+				return &PGError{Code: "08P01", Message: "truncated ReadyForQuery frame"}
 			}
+			c.txStatus = payload[0]
 			return nil
 		}
 	}
 }
 
 // Query executes a SQL statement via the PostgreSQL Simple Query protocol.
+//
+// On non-fatal errors, Query drains through ReadyForQuery so the connection stays synchronized.
+// On I/O errors, timeouts, framing errors (08P01), or FATAL/PANIC errors, the connection is
+// immediately closed and marked invalid so subsequent queries can never read stale responses.
 func (c *Conn) Query(sql string) (*QueryResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -484,7 +547,12 @@ func (c *Conn) Query(sql string) (*QueryResult, error) {
 	if c.closed {
 		return nil, errors.New("bloodgres: connection is closed")
 	}
-	if _, err := c.conn.Write(encodeSimpleQuery(sql)); err != nil {
+	frame, err := encodeSimpleQuery(sql)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := c.conn.Write(frame); err != nil {
+		c.abortLocked()
 		return nil, fmt.Errorf("bloodgres: write Query: %w", err)
 	}
 
@@ -494,6 +562,7 @@ func (c *Conn) Query(sql string) (*QueryResult, error) {
 	for {
 		tag, payload, err := c.readFrame()
 		if err != nil {
+			c.abortLocked()
 			if pendingErr != nil {
 				return nil, pendingErr
 			}
@@ -501,10 +570,21 @@ func (c *Conn) Query(sql string) (*QueryResult, error) {
 		}
 		switch tag {
 		case 'T':
-			res.Columns, res.TypeOIDs = parseRowDescription(payload)
+			cols, oids, parseErr := parseRowDescription(payload)
+			if parseErr != nil {
+				c.abortLocked()
+				return nil, parseErr
+			}
+			res.Columns = cols
+			res.TypeOIDs = oids
 			res.Rows = nil
 		case 'D':
-			res.Rows = append(res.Rows, parseDataRow(payload))
+			row, parseErr := parseDataRow(payload)
+			if parseErr != nil {
+				c.abortLocked()
+				return nil, parseErr
+			}
+			res.Rows = append(res.Rows, row)
 		case 'C':
 			res.CommandTag = readCString(payload, 0)
 		case 'I':
@@ -514,13 +594,20 @@ func (c *Conn) Query(sql string) (*QueryResult, error) {
 		case 'N':
 			// NoticeResponse
 		case 'E':
+			pgErr := parseErrorResponse(payload)
 			if pendingErr == nil {
-				pendingErr = parseErrorResponse(payload)
+				pendingErr = pgErr
+			}
+			if isFatalSeverity(pgErr.Severity) {
+				c.abortLocked()
+				return nil, pendingErr
 			}
 		case 'Z':
-			if len(payload) > 0 {
-				c.txStatus = payload[0]
+			if len(payload) < 1 {
+				c.abortLocked()
+				return nil, &PGError{Code: "08P01", Message: "truncated ReadyForQuery frame"}
 			}
+			c.txStatus = payload[0]
 			if pendingErr != nil {
 				return nil, pendingErr
 			}
@@ -538,35 +625,65 @@ func (c *Conn) Exec(sql string) (string, error) {
 	return res.CommandTag, nil
 }
 
-// CancelQuery sends an out-of-band PostgreSQL CancelRequest on a fresh TCP socket.
+// CancelQuery sends an out-of-band PostgreSQL CancelRequest on a fresh TCP socket,
+// honoring ctx deadline and cancellation across both dial and write.
 func (c *Conn) CancelQuery(ctx context.Context) error {
-	if c.backendPID == 0 && c.backendSecretKey == 0 {
+	c.mu.Lock()
+	hasKey := c.hasBackendKey
+	pid := c.backendPID
+	secret := c.backendSecretKey
+	host := c.host
+	port := c.port
+	c.mu.Unlock()
+
+	if !hasKey {
 		return errors.New("bloodgres: BackendKeyData not received")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	dialer := net.Dialer{Timeout: 5 * time.Second}
-	raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(c.host, strconv.Itoa(c.port)))
+	raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return err
 	}
 	defer raw.Close()
 
+	deadline := time.Now().Add(5 * time.Second)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+	_ = raw.SetDeadline(deadline)
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = raw.SetDeadline(time.Now())
+	})
+	defer stopCancel()
+
 	var frame [16]byte
 	binary.BigEndian.PutUint32(frame[0:4], 16)
 	binary.BigEndian.PutUint32(frame[4:8], cancelRequestCode)
-	binary.BigEndian.PutUint32(frame[8:12], uint32(c.backendPID))
-	binary.BigEndian.PutUint32(frame[12:16], uint32(c.backendSecretKey))
+	binary.BigEndian.PutUint32(frame[8:12], uint32(pid))
+	binary.BigEndian.PutUint32(frame[12:16], uint32(secret))
 	_, err = raw.Write(frame[:])
+	if err != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	return err
 }
 
 // BackendPID returns the backend process/session ID from BackendKeyData.
-func (c *Conn) BackendPID() int32 { return c.backendPID }
+func (c *Conn) BackendPID() int32 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.backendPID
+}
 
 // TxStatus returns the latest ReadyForQuery transaction status ('I', 'T', or 'E').
-func (c *Conn) TxStatus() byte { return c.txStatus }
+func (c *Conn) TxStatus() byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.txStatus
+}
 
 // Close sends PostgreSQL Terminate ('X') and closes the underlying TCP connection.
 func (c *Conn) Close() error {
@@ -578,6 +695,13 @@ func (c *Conn) Close() error {
 	c.closed = true
 	_, _ = c.conn.Write([]byte{'X', 0, 0, 0, 4})
 	return c.conn.Close()
+}
+
+func (c *Conn) abortLocked() {
+	if !c.closed {
+		c.closed = true
+		_ = c.conn.Close()
+	}
 }
 
 func (c *Conn) readFrame() (byte, []byte, error) {
@@ -610,6 +734,35 @@ func (c *Conn) recordParam(payload []byte) {
 }
 
 // --- Internal Helpers ---
+
+func quoteLibpqValue(v string) string {
+	var b strings.Builder
+	b.Grow(len(v) + 2)
+	b.WriteByte('\'')
+	for i := 0; i < len(v); i++ {
+		switch v[i] {
+		case '\\', '\'':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(v[i])
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+func validateWireString(value, label string) error {
+	if strings.IndexByte(value, 0) >= 0 {
+		return &PGError{
+			Code:    "22021",
+			Message: fmt.Sprintf("embedded NUL byte not permitted in PostgreSQL %s", label),
+		}
+	}
+	return nil
+}
+
+func isFatalSeverity(severity string) bool {
+	return strings.EqualFold(severity, "FATAL") || strings.EqualFold(severity, "PANIC")
+}
 
 func collectDatabases(primary string, extra []string) ([]string, error) {
 	var out []string
@@ -770,9 +923,14 @@ func parseTCPURL(raw string, fallbackPort int, fallbackDB string) (parsedTCPURL,
 	}
 	port := fallbackPort
 	if pStr := u.Port(); pStr != "" {
-		if p, convErr := strconv.Atoi(pStr); convErr == nil && p > 0 {
-			port = p
+		p, convErr := strconv.Atoi(pStr)
+		if convErr != nil || p < 1 || p > 65535 {
+			return parsedTCPURL{}, fmt.Errorf("bloodgres: invalid port %q in TCP_URL", pStr)
 		}
+		port = p
+	}
+	if port < 1 || port > 65535 {
+		return parsedTCPURL{}, fmt.Errorf("bloodgres: out-of-range port %d in TCP_URL", port)
 	}
 	username := "postgres"
 	password := ""
@@ -804,20 +962,43 @@ func formatLogs(logs *limitedBuffer) string {
 }
 
 func redactURLs(text string) string {
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		idx := strings.Index(line, "postgres://")
-		if idx < 0 {
-			continue
+	const scheme = "postgres://"
+	var out strings.Builder
+	out.Grow(len(text))
+
+	pos := 0
+	for pos < len(text) {
+		rel := strings.Index(text[pos:], scheme)
+		if rel < 0 {
+			out.WriteString(text[pos:])
+			break
 		}
-		rest := line[idx+len("postgres://"):]
-		at := strings.IndexByte(rest, '@')
-		colon := strings.IndexByte(rest, ':')
+		schemeStart := pos + rel
+		authStart := schemeStart + len(scheme)
+		out.WriteString(text[pos:authStart])
+
+		// Find end of this URL token (whitespace or end of string).
+		urlEnd := authStart
+		for urlEnd < len(text) && !isWhitespace(text[urlEnd]) {
+			urlEnd++
+		}
+		segment := text[authStart:urlEnd]
+		at := strings.IndexByte(segment, '@')
+		colon := strings.IndexByte(segment, ':')
 		if colon >= 0 && at > colon {
-			lines[i] = line[:idx+len("postgres://")+colon+1] + "***" + rest[at:]
+			out.WriteString(segment[:colon+1])
+			out.WriteString("***")
+			out.WriteString(segment[at:])
+		} else {
+			out.WriteString(segment)
 		}
+		pos = urlEnd
 	}
-	return strings.Join(lines, "\n")
+	return out.String()
+}
+
+func isWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 type limitedBuffer struct {
@@ -850,7 +1031,13 @@ func (b *limitedBuffer) String() string {
 	return b.buf.String()
 }
 
-func encodeStartupMessage(user, database string) []byte {
+func encodeStartupMessage(user, database string) ([]byte, error) {
+	if err := validateWireString(user, "username"); err != nil {
+		return nil, err
+	}
+	if err := validateWireString(database, "database"); err != nil {
+		return nil, err
+	}
 	var body bytes.Buffer
 	var ver [4]byte
 	binary.BigEndian.PutUint32(ver[:], protocolVersion30)
@@ -863,28 +1050,43 @@ func encodeStartupMessage(user, database string) []byte {
 	writeCString(&body, "UTF8")
 	body.WriteByte(0)
 
+	if body.Len() > maxOutboundBytes-4 {
+		return nil, &PGError{Code: "54000", Message: "StartupMessage exceeds 64 MiB wire limit"}
+	}
 	frame := make([]byte, 4+body.Len())
 	binary.BigEndian.PutUint32(frame[0:4], uint32(len(frame)))
 	copy(frame[4:], body.Bytes())
-	return frame
+	return frame, nil
 }
 
-func encodePasswordMessage(password string) []byte {
+func encodePasswordMessage(password string) ([]byte, error) {
+	if err := validateWireString(password, "password"); err != nil {
+		return nil, err
+	}
+	if len(password) > maxOutboundBytes-5 {
+		return nil, &PGError{Code: "54000", Message: "PasswordMessage exceeds 64 MiB wire limit"}
+	}
 	frame := make([]byte, 1+4+len(password)+1)
 	frame[0] = 'p'
 	binary.BigEndian.PutUint32(frame[1:5], uint32(4+len(password)+1))
 	copy(frame[5:], password)
 	frame[len(frame)-1] = 0
-	return frame
+	return frame, nil
 }
 
-func encodeSimpleQuery(sql string) []byte {
+func encodeSimpleQuery(sql string) ([]byte, error) {
+	if err := validateWireString(sql, "sql"); err != nil {
+		return nil, err
+	}
+	if len(sql) > maxOutboundBytes-5 {
+		return nil, &PGError{Code: "54000", Message: "Query exceeds 64 MiB wire limit"}
+	}
 	frame := make([]byte, 1+4+len(sql)+1)
 	frame[0] = 'Q'
 	binary.BigEndian.PutUint32(frame[1:5], uint32(4+len(sql)+1))
 	copy(frame[5:], sql)
 	frame[len(frame)-1] = 0
-	return frame
+	return frame, nil
 }
 
 func writeCString(buf *bytes.Buffer, s string) {
@@ -902,50 +1104,59 @@ func readCString(payload []byte, offset int) string {
 	return string(payload[offset:])
 }
 
-func parseRowDescription(payload []byte) ([]string, []uint32) {
+func parseRowDescription(payload []byte) ([]string, []uint32, error) {
 	if len(payload) < 2 {
-		return nil, nil
+		return nil, nil, &PGError{Code: "08P01", Message: "truncated RowDescription header"}
 	}
 	count := int(binary.BigEndian.Uint16(payload[0:2]))
 	cols := make([]string, 0, count)
 	oids := make([]uint32, 0, count)
 	pos := 2
-	for i := 0; i < count && pos < len(payload); i++ {
+	for i := 0; i < count; i++ {
+		if pos >= len(payload) {
+			return nil, nil, &PGError{Code: "08P01", Message: "truncated RowDescription column list"}
+		}
 		nul := bytes.IndexByte(payload[pos:], 0)
-		if nul < 0 || pos+nul+1+18 > len(payload) {
-			break
+		if nul < 0 || len(payload)-(pos+nul+1) < 18 {
+			return nil, nil, &PGError{Code: "08P01", Message: "truncated RowDescription field metadata"}
 		}
 		cols = append(cols, string(payload[pos:pos+nul]))
 		oidOffset := pos + nul + 1 + 6
 		oids = append(oids, binary.BigEndian.Uint32(payload[oidOffset:oidOffset+4]))
 		pos += nul + 1 + 18
 	}
-	return cols, oids
+	return cols, oids, nil
 }
 
-func parseDataRow(payload []byte) []*string {
+func parseDataRow(payload []byte) ([]*string, error) {
 	if len(payload) < 2 {
-		return nil
+		return nil, &PGError{Code: "08P01", Message: "truncated DataRow header"}
 	}
 	count := int(binary.BigEndian.Uint16(payload[0:2]))
 	row := make([]*string, 0, count)
 	pos := 2
-	for i := 0; i < count && pos+4 <= len(payload); i++ {
+	for i := 0; i < count; i++ {
+		if len(payload)-pos < 4 {
+			return nil, &PGError{Code: "08P01", Message: "truncated DataRow field length"}
+		}
 		fieldLen := int32(binary.BigEndian.Uint32(payload[pos : pos+4]))
 		pos += 4
-		if fieldLen < 0 {
+		if fieldLen == -1 {
 			row = append(row, nil)
 			continue
 		}
-		end := pos + int(fieldLen)
-		if end > len(payload) {
-			end = len(payload)
+		if fieldLen < -1 || int64(fieldLen) > int64(len(payload)-pos) {
+			return nil, &PGError{
+				Code:    "08P01",
+				Message: fmt.Sprintf("invalid DataRow field length %d at column %d", fieldLen, i),
+			}
 		}
+		end := pos + int(fieldLen)
 		val := string(payload[pos:end])
 		row = append(row, &val)
 		pos = end
 	}
-	return row
+	return row, nil
 }
 
 func parseErrorResponse(payload []byte) *PGError {
@@ -954,6 +1165,7 @@ func parseErrorResponse(payload []byte) *PGError {
 		Message:  "unknown PostgreSQL error",
 		Severity: "ERROR",
 	}
+	sawV := false
 	pos := 0
 	for pos < len(payload) {
 		fieldType := payload[pos]
@@ -976,8 +1188,13 @@ func parseErrorResponse(payload []byte) *PGError {
 			pgErr.Detail = val
 		case 'H':
 			pgErr.Hint = val
-		case 'S', 'V':
+		case 'V':
 			pgErr.Severity = val
+			sawV = true
+		case 'S':
+			if !sawV {
+				pgErr.Severity = val
+			}
 		}
 	}
 	return pgErr

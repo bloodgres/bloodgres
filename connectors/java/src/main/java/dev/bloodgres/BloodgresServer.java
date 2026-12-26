@@ -6,8 +6,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -291,15 +294,16 @@ public final class BloodgresServer implements AutoCloseable {
 
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.redirectErrorStream(true);
-            Process proc = pb.start();
 
-            BoundedLogCollector logCollector = new BoundedLogCollector(proc.getInputStream());
-            Thread drainer = new Thread(logCollector, "bloodgres-output-drain");
-            drainer.setDaemon(true);
-            drainer.start();
-
+            Process proc = null;
             boolean started = false;
             try {
+                proc = pb.start();
+                BoundedLogCollector logCollector = new BoundedLogCollector(proc.getInputStream());
+                Thread drainer = new Thread(logCollector, "bloodgres-output-drain");
+                drainer.setDaemon(true);
+                drainer.start();
+
                 Map<String, String> ready = waitForReadyFile(proc, readyFile, startupTimeout, logCollector);
                 String tcpUrl = requireKey(ready, "TCP_URL");
                 String udsUrl = ready.getOrDefault("UDS_URL", tcpUrl);
@@ -320,9 +324,7 @@ public final class BloodgresServer implements AutoCloseable {
                 started = true;
                 return server;
             } finally {
-                deleteQuietly(readyFile);
-                deleteQuietly(readyDir);
-                if (!started) {
+                if (!started && proc != null) {
                     proc.destroyForcibly();
                     try {
                         proc.waitFor(2, TimeUnit.SECONDS);
@@ -330,6 +332,7 @@ public final class BloodgresServer implements AutoCloseable {
                         Thread.currentThread().interrupt();
                     }
                 }
+                deleteRecursiveQuietly(readyDir);
             }
         }
     }
@@ -404,12 +407,16 @@ public final class BloodgresServer implements AutoCloseable {
             Duration timeout,
             BoundedLogCollector logCollector) throws IOException {
         long deadlineNanos = System.nanoTime() + timeout.toNanos();
-        while (System.nanoTime() < deadlineNanos) {
+        while (System.nanoTime() - deadlineNanos < 0) {
             if (Files.isRegularFile(readyFile)) {
-                String content = Files.readString(readyFile, StandardCharsets.UTF_8);
-                Map<String, String> parsed = parseKeyValues(content);
-                if (parsed.containsKey("TCP_URL") && parsed.containsKey("PORT")) {
-                    return parsed;
+                try {
+                    String content = Files.readString(readyFile, StandardCharsets.UTF_8);
+                    Map<String, String> parsed = parseKeyValues(content);
+                    if (parsed.containsKey("TCP_URL") && parsed.containsKey("PORT")) {
+                        return parsed;
+                    }
+                } catch (IOException ignored) {
+                    // Retry transient read errors during atomic rename or AV scan.
                 }
             }
             if (!proc.isAlive()) {
@@ -465,14 +472,18 @@ public final class BloodgresServer implements AutoCloseable {
         String portStr = ready.get("PORT");
         if (portStr != null && !portStr.isEmpty()) {
             try {
-                return Integer.parseInt(portStr);
+                int parsed = Integer.parseInt(portStr);
+                if (parsed >= 1 && parsed <= 65_535) {
+                    return parsed;
+                }
+                throw new IOException("Out-of-range PORT in ready-file: " + parsed);
             } catch (NumberFormatException nfe) {
                 throw new IOException("Invalid PORT in ready-file: " + portStr, nfe);
             }
         }
         int uriPort = URI.create(tcpUrl).getPort();
-        if (uriPort <= 0) {
-            throw new IOException("Could not determine TCP port from ready-file");
+        if (uriPort < 1 || uriPort > 65_535) {
+            throw new IOException("Could not determine valid TCP port from ready-file");
         }
         return uriPort;
     }
@@ -487,6 +498,9 @@ public final class BloodgresServer implements AutoCloseable {
 
         String host = uri.getHost() != null ? uri.getHost() : "127.0.0.1";
         int port = uri.getPort() > 0 ? uri.getPort() : fallbackPort;
+        if (port < 1 || port > 65_535) {
+            throw new IOException("Out-of-range TCP port in TCP_URL: " + port);
+        }
 
         String username = "postgres";
         String password = "";
@@ -530,29 +544,58 @@ public final class BloodgresServer implements AutoCloseable {
 
     static String percentDecode(String encoded) {
         ByteArrayOutputStream out = new ByteArrayOutputStream(encoded.length());
-        for (int i = 0; i < encoded.length(); i++) {
-            char ch = encoded.charAt(i);
-            if (ch == '%' && i + 2 < encoded.length()) {
+        int runStart = 0;
+        int len = encoded.length();
+        for (int i = 0; i < len; ) {
+            if (encoded.charAt(i) == '%' && i + 2 < len) {
                 int hi = Character.digit(encoded.charAt(i + 1), 16);
                 int lo = Character.digit(encoded.charAt(i + 2), 16);
                 if (hi >= 0 && lo >= 0) {
+                    if (i > runStart) {
+                        byte[] utf8 = encoded.substring(runStart, i).getBytes(StandardCharsets.UTF_8);
+                        out.write(utf8, 0, utf8.length);
+                    }
                     out.write((hi << 4) | lo);
-                    i += 2;
+                    i += 3;
+                    runStart = i;
                     continue;
                 }
             }
-            byte[] utf8 = String.valueOf(ch).getBytes(StandardCharsets.UTF_8);
+            i++;
+        }
+        if (runStart < len) {
+            byte[] utf8 = encoded.substring(runStart).getBytes(StandardCharsets.UTF_8);
             out.write(utf8, 0, utf8.length);
         }
         return new String(out.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    private static void deleteQuietly(Path path) {
-        if (path == null) {
+    private static void deleteRecursiveQuietly(Path root) {
+        if (root == null || !Files.exists(root)) {
             return;
         }
         try {
-            Files.deleteIfExists(path);
+            Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                    try {
+                        Files.deleteIfExists(file);
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup.
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+
+                @Override
+                public FileVisitResult postVisitDirectory(Path dir, IOException exc) {
+                    try {
+                        Files.deleteIfExists(dir);
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup.
+                    }
+                    return FileVisitResult.CONTINUE;
+                }
+            });
         } catch (IOException ignored) {
             // Best-effort cleanup.
         }

@@ -1,18 +1,16 @@
 package dev.bloodgres
 
-import org.junit.jupiter.api.extension.AfterAllCallback
-import org.junit.jupiter.api.extension.BeforeAllCallback
-import org.junit.jupiter.api.extension.ExtensionContext
-import org.junit.jupiter.api.extension.ParameterContext
-import org.junit.jupiter.api.extension.ParameterResolver
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermissions
 import java.time.Duration
 import java.util.Locale
@@ -91,6 +89,9 @@ class BloodgresConfig internal constructor() {
 
 /**
  * Entry point for launching embedded Bloodgres PostgreSQL-compatible servers from Kotlin.
+ *
+ * This package has zero third-party runtime dependencies; for JUnit 5 integration see
+ * `dev.bloodgres.junit5.BloodgresJUnit5Extension`.
  */
 object Bloodgres {
 
@@ -263,25 +264,27 @@ class BloodgresInstance internal constructor(
                 add(readyFile.toAbsolutePath().toString())
             }
 
-            val proc = ProcessBuilder(cmd)
-                .redirectErrorStream(true)
-                .start()
-
-            val collector = BoundedLogCollector(proc.inputStream)
-            Thread(collector, "bloodgres-kotlin-drain").apply {
-                isDaemon = true
-                start()
-            }
-
+            var proc: Process? = null
             var started = false
             try {
-                val ready = waitForReadyFile(proc, readyFile, config.startupTimeout, collector)
+                val child = ProcessBuilder(cmd)
+                    .redirectErrorStream(true)
+                    .start()
+                proc = child
+
+                val collector = BoundedLogCollector(child.inputStream)
+                Thread(collector, "bloodgres-kotlin-drain").apply {
+                    isDaemon = true
+                    start()
+                }
+
+                val ready = waitForReadyFile(child, readyFile, config.startupTimeout, collector)
                 val tcpUrl = ready["TCP_URL"]?.takeIf { it.isNotEmpty() }
                     ?: throw IOException("bloodgres ready-file missing TCP_URL")
                 val udsUrl = ready["UDS_URL"]?.takeIf { it.isNotEmpty() } ?: tcpUrl
                 val databaseUrl = ready["DATABASE_URL"]?.takeIf { it.isNotEmpty() } ?: udsUrl
-                val fallbackPort = ready["PORT"]?.toIntOrNull()
-                    ?: throw IOException("bloodgres ready-file missing valid PORT")
+                val fallbackPort = ready["PORT"]?.toIntOrNull()?.takeIf { it in 1..65_535 }
+                    ?: throw IOException("bloodgres ready-file missing valid PORT (1..65535)")
 
                 val parsed = parseTcpUrl(
                     tcpUrl = tcpUrl,
@@ -290,7 +293,7 @@ class BloodgresInstance internal constructor(
                 )
 
                 return BloodgresInstance(
-                    process = proc,
+                    process = child,
                     host = parsed.host,
                     port = parsed.port,
                     username = parsed.username,
@@ -301,9 +304,7 @@ class BloodgresInstance internal constructor(
                     databaseUrl = databaseUrl,
                 ).also { started = true }
             } finally {
-                deleteQuietly(readyFile)
-                deleteQuietly(readyDir)
-                if (!started) {
+                if (!started && proc != null) {
                     proc.destroyForcibly()
                     try {
                         proc.waitFor(2, TimeUnit.SECONDS)
@@ -311,6 +312,7 @@ class BloodgresInstance internal constructor(
                         Thread.currentThread().interrupt()
                     }
                 }
+                deleteRecursiveQuietly(readyDir)
             }
         }
 
@@ -371,11 +373,15 @@ class BloodgresInstance internal constructor(
             collector: BoundedLogCollector,
         ): Map<String, String> {
             val deadline = System.nanoTime() + timeout.toNanos()
-            while (System.nanoTime() < deadline) {
+            while (System.nanoTime() - deadline < 0) {
                 if (Files.isRegularFile(readyFile)) {
-                    val text = Files.readString(readyFile, StandardCharsets.UTF_8)
-                    val map = parseKeyValues(text)
-                    if ("TCP_URL" in map && "PORT" in map) return map
+                    try {
+                        val text = Files.readString(readyFile, StandardCharsets.UTF_8)
+                        val map = parseKeyValues(text)
+                        if ("TCP_URL" in map && "PORT" in map) return map
+                    } catch (_: IOException) {
+                        // Retry transient read errors during atomic rename.
+                    }
                 }
                 if (!proc.isAlive) {
                     throw IOException(
@@ -432,6 +438,9 @@ class BloodgresInstance internal constructor(
             }
             val host = uri.host ?: "127.0.0.1"
             val port = if (uri.port > 0) uri.port else fallbackPort
+            if (port !in 1..65_535) {
+                throw IOException("Out-of-range TCP port in TCP_URL: $port")
+            }
 
             var username = "postgres"
             var password = ""
@@ -475,30 +484,57 @@ class BloodgresInstance internal constructor(
             return sb.toString()
         }
 
-        private fun percentDecode(encoded: String): String {
+        internal fun percentDecode(encoded: String): String {
             val out = ByteArrayOutputStream(encoded.length)
+            var runStart = 0
             var i = 0
             while (i < encoded.length) {
-                val ch = encoded[i]
-                if (ch == '%' && i + 2 < encoded.length) {
+                if (encoded[i] == '%' && i + 2 < encoded.length) {
                     val hi = Character.digit(encoded[i + 1], 16)
                     val lo = Character.digit(encoded[i + 2], 16)
                     if (hi >= 0 && lo >= 0) {
+                        if (i > runStart) {
+                            out.write(encoded.substring(runStart, i).toByteArray(StandardCharsets.UTF_8))
+                        }
                         out.write((hi shl 4) or lo)
                         i += 3
+                        runStart = i
                         continue
                     }
                 }
-                val bytes = ch.toString().toByteArray(StandardCharsets.UTF_8)
-                out.write(bytes)
                 i++
+            }
+            if (runStart < encoded.length) {
+                out.write(encoded.substring(runStart).toByteArray(StandardCharsets.UTF_8))
             }
             return out.toString(StandardCharsets.UTF_8)
         }
 
-        private fun deleteQuietly(path: Path) {
+        private fun deleteRecursiveQuietly(root: Path) {
+            if (!Files.exists(root)) return
             try {
-                Files.deleteIfExists(path)
+                Files.walkFileTree(
+                    root,
+                    object : SimpleFileVisitor<Path>() {
+                        override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                            try {
+                                Files.deleteIfExists(file)
+                            } catch (_: IOException) {
+                                // Best-effort cleanup.
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+
+                        override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                            try {
+                                Files.deleteIfExists(dir)
+                            } catch (_: IOException) {
+                                // Best-effort cleanup.
+                            }
+                            return FileVisitResult.CONTINUE
+                        }
+                    },
+                )
             } catch (_: IOException) {
                 // Best-effort cleanup.
             }
@@ -531,69 +567,4 @@ class BloodgresInstance internal constructor(
             }
         }
     }
-}
-
-/**
- * Zero-Docker JUnit 5 extension managing a [BloodgresInstance] for a test class.
- *
- * Supports both `@RegisterExtension` and parameter injection of [BloodgresInstance].
- * Call [ensureStarted] from Spring Boot `@DynamicPropertySource` methods (which execute before
- * JUnit's `beforeAll`) so the same instance is wired cleanly and shut down in `afterAll`.
- *
- * ```kotlin
- * class OrdersTest {
- *     companion object {
- *         @JvmField
- *         @RegisterExtension
- *         val bloodgres = BloodgresJUnit5Extension {
- *             inMemory()
- *             database("orders_test")
- *         }
- *     }
- * }
- * ```
- */
-class BloodgresJUnit5Extension(
-    private val configure: BloodgresConfig.() -> Unit = { inMemory() },
-) : BeforeAllCallback, AfterAllCallback, ParameterResolver {
-
-    @Volatile
-    private var running: BloodgresInstance? = null
-
-    /** Starts the server lazily if not yet running and returns the active [BloodgresInstance]. */
-    @Synchronized
-    fun ensureStarted(): BloodgresInstance =
-        running ?: Bloodgres.start(configure).also { running = it }
-
-    /** Active [BloodgresInstance], starting lazily if accessed before `beforeAll`. */
-    val instance: BloodgresInstance
-        get() = ensureStarted()
-
-    val jdbcUrl: String get() = instance.jdbcUrl
-    val r2dbcUrl: String get() = instance.r2dbcUrl
-    val username: String get() = instance.username
-    val password: String get() = instance.password
-
-    fun springProperties(db: String = instance.database): Map<String, String> =
-        instance.springProperties(db)
-
-    override fun beforeAll(context: ExtensionContext) {
-        ensureStarted()
-    }
-
-    @Synchronized
-    override fun afterAll(context: ExtensionContext) {
-        running?.close()
-        running = null
-    }
-
-    override fun supportsParameter(
-        parameterContext: ParameterContext,
-        extensionContext: ExtensionContext,
-    ): Boolean = parameterContext.parameter.type == BloodgresInstance::class.java
-
-    override fun resolveParameter(
-        parameterContext: ParameterContext,
-        extensionContext: ExtensionContext,
-    ): Any = ensureStarted()
 }

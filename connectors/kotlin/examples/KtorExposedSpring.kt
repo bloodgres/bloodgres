@@ -4,7 +4,7 @@ import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
 import dev.bloodgres.Bloodgres
 import dev.bloodgres.BloodgresInstance
-import dev.bloodgres.BloodgresJUnit5Extension
+import dev.bloodgres.junit5.BloodgresJUnit5Extension
 import io.ktor.server.application.Application
 import io.ktor.server.application.ApplicationStopped
 import org.jetbrains.exposed.sql.Database
@@ -21,9 +21,11 @@ import org.springframework.test.context.DynamicPropertySource
 import javax.sql.DataSource
 
 /**
- * Idiomatic Kotlin integration patterns for Bloodgres across:
- * 1. Ktor + JetBrains Exposed + HikariCP
- * 2. Spring Boot Kotlin + `@DynamicPropertySource` + [BloodgresJUnit5Extension]
+ * Idiomatic Kotlin integration patterns for Bloodgres (kept outside `src/main/kotlin` so optional
+ * framework dependencies are never compiled into the published `bloodgres-kotlin` JAR):
+ *
+ * 1. Ktor + JetBrains Exposed + HikariCP (with failure-safe cleanup before `ApplicationStopped`)
+ * 2. Spring Boot Kotlin + `@DynamicPropertySource` (JVM-shared for TestContext caching + per-class JUnit 5)
  * 3. jOOQ type-safe PostgreSQL DSL
  * 4. Reactive R2DBC configuration (Spring WebFlux / R2DBC Kotlin coroutines)
  */
@@ -57,25 +59,33 @@ object KtorExposedSpringExamples {
 
     /**
      * Ktor [Application] module that starts a durable Bloodgres database, binds JetBrains Exposed,
-     * and checkpoints cleanly when Ktor stops.
+     * and checkpoints cleanly when Ktor stops (closing both resources if initialization throws).
      */
     fun Application.configureBloodgresExposed(dataDir: String = ".bloodgres/ktor"): Database {
         val bg = Bloodgres.start {
             dataDir(dataDir)
             database("ktor_app")
         }
-        val dataSource = createHikariDataSource(bg)
-        val database = Database.connect(dataSource)
+        var dataSource: HikariDataSource? = null
+        try {
+            val ds = createHikariDataSource(bg)
+            dataSource = ds
+            val database = Database.connect(ds)
 
-        transaction(database) {
-            SchemaUtils.create(UsersTable)
-        }
+            transaction(database) {
+                SchemaUtils.create(UsersTable)
+            }
 
-        monitor.subscribe(ApplicationStopped) {
-            dataSource.close()
+            monitor.subscribe(ApplicationStopped) {
+                ds.close()
+                bg.close()
+            }
+            return database
+        } catch (t: Throwable) {
+            dataSource?.close()
             bg.close()
+            throw t
         }
-        return database
     }
 
     /** Standalone Exposed example using Kotlin `.use {}` automatic cleanup. */
@@ -101,23 +111,39 @@ object KtorExposedSpringExamples {
     // -------------------------------------------------------------------------
 
     /**
-     * Drop-in base class for `@SpringBootTest` / `@DataJpaTest` Kotlin integration tests.
+     * Drop-in base class for `@SpringBootTest` / `@DataJpaTest` Kotlin suites.
      *
-     * Annotate your subclass with `@SpringBootTest` — Bloodgres boots in ~2 ms with zero Docker.
+     * Uses a JVM-lifetime shared [BloodgresInstance] (stopped automatically by its JVM shutdown
+     * hook) rather than stopping in `afterAll()`, keeping Spring's cached `ApplicationContext`
+     * healthy across all subclasses!
      */
     abstract class SpringBootBloodgresTestBase {
         companion object {
-            @JvmField
-            @RegisterExtension
-            val bloodgres = BloodgresJUnit5Extension {
-                inMemory()
-                database("spring_kt_app")
+            val bloodgres: BloodgresInstance by lazy {
+                Bloodgres.start {
+                    inMemory()
+                    database("spring_kt_app")
+                }
             }
 
             @JvmStatic
             @DynamicPropertySource
             fun registerBloodgres(registry: DynamicPropertyRegistry) {
-                bloodgres.ensureStarted().registerDynamicProperties(registry::add)
+                bloodgres.registerDynamicProperties(registry::add)
+            }
+        }
+    }
+
+    /**
+     * Standalone per-class JUnit 5 test using [BloodgresJUnit5Extension] (non-shared context).
+     */
+    abstract class IsolatedJUnit5BloodgresTestBase {
+        companion object {
+            @JvmField
+            @RegisterExtension
+            val bloodgres = BloodgresJUnit5Extension {
+                inMemory()
+                database("isolated_test")
             }
         }
     }

@@ -17,6 +17,7 @@ const PROTOCOL_VERSION_3_0 = 196_608;
 const SSL_REQUEST_CODE = 80_877_103;
 const CANCEL_REQUEST_CODE = 80_877_102;
 const MAX_FRAME_BYTES = 256 * 1024 * 1024;
+const MAX_OUTBOUND_BYTES = 64 * 1024 * 1024;
 const MAX_LOG_BYTES = 16 * 1024;
 const SHUTDOWN_GRACE_MS = 5_000;
 
@@ -48,15 +49,18 @@ export class BloodgresError extends Error {
 }
 
 /**
- * Streaming byte/frame reader over a Node `net.Socket`, safely handling TCP
- * fragmentation and coalesced frames.
+ * O(N) chunk-queue byte/frame reader over a Node `net.Socket`.
+ * Avoids O(N^2) `Buffer.concat` on large responses and copies frames out so
+ * multi-MB socket buffers are never pinned by retained `subarray` slices.
  */
 class SocketFrameReader {
   /** @param {net.Socket} socket */
   constructor(socket) {
     this.socket = socket;
-    /** @type {Buffer} */
-    this.buffer = Buffer.alloc(0);
+    /** @type {Buffer[]} */
+    this.chunks = [];
+    this.headOffset = 0;
+    this.bufferedBytes = 0;
     this.ended = false;
     /** @type {Error | null} */
     this.error = null;
@@ -64,7 +68,9 @@ class SocketFrameReader {
     this.waiters = [];
 
     socket.on("data", (chunk) => {
-      this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk]);
+      if (chunk.length === 0) return;
+      this.chunks.push(chunk);
+      this.bufferedBytes += chunk.length;
       this.#flushWaiters();
     });
 
@@ -85,7 +91,7 @@ class SocketFrameReader {
   }
 
   #flushWaiters() {
-    while (this.waiters.length > 0 && this.buffer.length >= this.waiters[0].needed) {
+    while (this.waiters.length > 0 && this.bufferedBytes >= this.waiters[0].needed) {
       const w = this.waiters.shift();
       w.resolve();
     }
@@ -99,37 +105,93 @@ class SocketFrameReader {
     }
   }
 
-  /** @param {number} count */
-  async ensure(count) {
-    if (this.buffer.length >= count) return;
+  /** @param {number} count @param {number | null} [deadlineMs] */
+  async ensure(count, deadlineMs = null) {
+    if (this.bufferedBytes >= count) return;
     if (this.error) throw this.error;
     if (this.ended) throw new Error("PostgreSQL connection closed unexpectedly");
+
     await new Promise((resolve, reject) => {
-      this.waiters.push({ needed: count, resolve, reject });
+      let timer = null;
+      const waiter = {
+        needed: count,
+        resolve: () => {
+          if (timer) clearTimeout(timer);
+          resolve();
+        },
+        reject: (err) => {
+          if (timer) clearTimeout(timer);
+          reject(err);
+        },
+      };
+      if (deadlineMs !== null) {
+        const remaining = deadlineMs - Date.now();
+        if (remaining <= 0) {
+          reject(new Error("PostgreSQL read timed out"));
+          return;
+        }
+        timer = setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(new Error("PostgreSQL read timed out"));
+        }, remaining);
+        timer.unref();
+      }
+      this.waiters.push(waiter);
     });
   }
 
-  /** @returns {Promise<number>} */
-  async readByte() {
-    await this.ensure(1);
-    const b = this.buffer[0];
-    this.buffer = this.buffer.subarray(1);
+  /**
+   * Consumes exactly `count` bytes into a freshly owned `Buffer` and releases
+   * any fully drained backing chunks immediately.
+   * @param {number} count
+   * @returns {Buffer}
+   */
+  #consume(count) {
+    if (count === 0) return Buffer.alloc(0);
+    const out = Buffer.allocUnsafe(count);
+    let written = 0;
+    while (written < count) {
+      const head = this.chunks[0];
+      const avail = head.length - this.headOffset;
+      const take = Math.min(avail, count - written);
+      head.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      this.bufferedBytes -= take;
+      if (this.headOffset === head.length) {
+        this.chunks.shift();
+        this.headOffset = 0;
+      }
+    }
+    return out;
+  }
+
+  /** @param {number | null} [deadlineMs] @returns {Promise<number>} */
+  async readByte(deadlineMs = null) {
+    await this.ensure(1, deadlineMs);
+    const head = this.chunks[0];
+    const b = head[this.headOffset++];
+    this.bufferedBytes--;
+    if (this.headOffset === head.length) {
+      this.chunks.shift();
+      this.headOffset = 0;
+    }
     return b;
   }
 
-  /** @returns {Promise<{ type: string, payload: Buffer }>} */
-  async readFrame() {
-    await this.ensure(5);
-    const type = String.fromCharCode(this.buffer[0]);
-    const len = this.buffer.readInt32BE(1);
+  /** @param {number | null} [deadlineMs] @returns {Promise<{ type: string, payload: Buffer }>} */
+  async readFrame(deadlineMs = null) {
+    await this.ensure(5, deadlineMs);
+    const header = this.#consume(5);
+    const type = String.fromCharCode(header[0]);
+    const len = header.readInt32BE(1);
     if (len < 4 || len > MAX_FRAME_BYTES) {
       throw new BloodgresError("08P01", `Invalid PostgreSQL frame length: ${len}`);
     }
-    const total = 1 + len;
-    await this.ensure(total);
-    // Copy slice so retaining payload doesn't pin a large underlying buffer.
-    const payload = Buffer.from(this.buffer.subarray(5, total));
-    this.buffer = this.buffer.subarray(total);
+    const payloadLen = len - 4;
+    await this.ensure(payloadLen, deadlineMs);
+    const payload = this.#consume(payloadLen);
     return { type, payload };
   }
 }
@@ -151,6 +213,7 @@ export class PgWireClient {
     this.serverParameters = {};
     this.backendPid = 0;
     this.backendSecretKey = 0;
+    this._hasBackendKey = false;
     this.transactionStatus = "I";
     this.closed = false;
     this._queue = Promise.resolve();
@@ -178,13 +241,16 @@ export class PgWireClient {
     const isUds = Boolean(options.path);
     const host = options.host ?? "127.0.0.1";
     const port = options.port;
-    const user = options.user ?? "postgres";
-    const password = options.password ?? "";
-    const database = options.database ?? "postgres";
+    const user = validateWireString(options.user ?? "postgres", "username");
+    const password = validateWireString(options.password ?? "", "password");
+    const database = validateWireString(options.database ?? "postgres", "database");
     const sendSsl = options.sslRequest ?? !isUds;
     const timeoutMs = options.connectTimeoutMs ?? 10_000;
+    const deadlineMs = Date.now() + timeoutMs;
 
-    const socket = await new Promise((resolve, reject) => {
+    // Attach SocketFrameReader synchronously inside "connect" BEFORE removing onError
+    // so no post-connect "error", "data", "end", or "close" event can race or crash Node.
+    const { socket, reader } = await new Promise((resolve, reject) => {
       const s = isUds
         ? net.createConnection({ path: options.path })
         : net.createConnection({ host, port });
@@ -202,12 +268,12 @@ export class PgWireClient {
       s.once("error", onError);
       s.once("connect", () => {
         clearTimeout(timer);
+        const frameReader = new SocketFrameReader(s);
         s.removeListener("error", onError);
-        resolve(s);
+        resolve({ socket: s, reader: frameReader });
       });
     });
 
-    const reader = new SocketFrameReader(socket);
     const client = new PgWireClient(
       socket,
       reader,
@@ -215,23 +281,25 @@ export class PgWireClient {
     );
 
     try {
-      await client.#handshake({ user, password, database, sendSsl });
+      await client.#handshake({ user, password, database, sendSsl, deadlineMs });
       return client;
     } catch (err) {
-      socket.destroy();
+      client.#abort();
       throw err;
     }
   }
 
-  /** @param {{ user: string, password: string, database: string, sendSsl: boolean }} cfg */
-  async #handshake({ user, password, database, sendSsl }) {
+  /**
+   * @param {{ user: string, password: string, database: string, sendSsl: boolean, deadlineMs: number }} cfg
+   */
+  async #handshake({ user, password, database, sendSsl, deadlineMs }) {
     if (sendSsl) {
       const sslBuf = Buffer.allocUnsafe(8);
       sslBuf.writeInt32BE(8, 0);
       sslBuf.writeInt32BE(SSL_REQUEST_CODE, 4);
       await writeBuffer(this.socket, sslBuf);
 
-      const reply = await this.reader.readByte();
+      const reply = await this.reader.readByte(deadlineMs);
       if (reply !== 0x4e /* 'N' */) {
         throw new BloodgresError(
           "0A000",
@@ -245,7 +313,7 @@ export class PgWireClient {
 
     let passwordSent = false;
     while (true) {
-      const { type, payload } = await this.reader.readFrame();
+      const { type, payload } = await this.reader.readFrame(deadlineMs);
       switch (type) {
         case "R": {
           if (payload.length < 4) {
@@ -270,17 +338,22 @@ export class PgWireClient {
           this.#recordParameterStatus(payload);
           break;
         case "K":
-          if (payload.length >= 8) {
-            this.backendPid = payload.readInt32BE(0);
-            this.backendSecretKey = payload.readInt32BE(4);
+          if (payload.length < 8) {
+            throw new BloodgresError("08P01", "Truncated BackendKeyData message");
           }
+          this.backendPid = payload.readInt32BE(0);
+          this.backendSecretKey = payload.readInt32BE(4);
+          this._hasBackendKey = true;
           break;
         case "N":
           break;
         case "E":
           throw parseErrorResponse(payload);
         case "Z":
-          this.transactionStatus = payload.length > 0 ? String.fromCharCode(payload[0]) : "I";
+          if (payload.length < 1) {
+            throw new BloodgresError("08P01", "Truncated ReadyForQuery message");
+          }
+          this.transactionStatus = String.fromCharCode(payload[0]);
           return;
         default:
           break;
@@ -290,9 +363,12 @@ export class PgWireClient {
 
   /**
    * Executes a SQL statement (or batch) via the PostgreSQL Simple Query protocol.
-   * Always drains through `ReadyForQuery` on error so the connection stays usable.
+   * For non-fatal errors, drains through `ReadyForQuery` so the connection stays usable.
+   * On timeout, socket error, framing error (`08P01`), or `FATAL`/`PANIC`, invalidates and
+   * closes the connection immediately so subsequent calls cannot read stale wire frames.
    *
    * @param {string} sql
+   * @param {{ timeoutMs?: number }} [options]
    * @returns {Promise<{
    *   columns: string[],
    *   columnTypeOids: number[],
@@ -303,18 +379,22 @@ export class PgWireClient {
    *   scalar: () => string | null,
    * }>}
    */
-  query(sql) {
-    const run = this._queue.then(() => this.#executeQuery(sql));
+  query(sql, options = {}) {
+    const run = this._queue.then(() => this.#executeQuery(sql, options));
     this._queue = run.catch(() => {});
     return run;
   }
 
-  /** @param {string} sql */
-  async #executeQuery(sql) {
+  /** @param {string} sql @param {{ timeoutMs?: number }} options */
+  async #executeQuery(sql, options) {
     if (this.closed) {
       throw new Error("PgWireClient is closed");
     }
-    await writeBuffer(this.socket, encodeSimpleQuery(sql));
+    const frame = encodeSimpleQuery(sql);
+    const deadlineMs =
+      typeof options.timeoutMs === "number" && options.timeoutMs > 0
+        ? Date.now() + options.timeoutMs
+        : null;
 
     /** @type {string[]} */
     let columns = [];
@@ -325,95 +405,123 @@ export class PgWireClient {
     let commandTag = "";
     /** @type {BloodgresError | null} */
     let pendingError = null;
+    let synchronizedReady = false;
 
-    while (true) {
-      let frame;
-      try {
-        frame = await this.reader.readFrame();
-      } catch (err) {
-        if (pendingError) throw pendingError;
-        throw err;
-      }
-      const { type, payload } = frame;
-      switch (type) {
-        case "T": {
-          const desc = parseRowDescription(payload);
-          columns = desc.columns;
-          columnTypeOids = desc.typeOids;
-          rows = [];
-          break;
+    try {
+      await writeBuffer(this.socket, frame);
+
+      while (true) {
+        let msg;
+        try {
+          msg = await this.reader.readFrame(deadlineMs);
+        } catch (err) {
+          if (pendingError) throw pendingError;
+          throw err;
         }
-        case "D":
-          rows.push(parseDataRow(payload));
-          break;
-        case "C":
-          commandTag = readCString(payload, 0);
-          break;
-        case "I":
-          commandTag = "";
-          break;
-        case "S":
-          this.#recordParameterStatus(payload);
-          break;
-        case "N":
-          break;
-        case "E":
-          if (!pendingError) {
-            pendingError = parseErrorResponse(payload);
+        const { type, payload } = msg;
+        switch (type) {
+          case "T": {
+            const desc = parseRowDescription(payload);
+            columns = desc.columns;
+            columnTypeOids = desc.typeOids;
+            rows = [];
+            break;
           }
-          break;
-        case "Z": {
-          this.transactionStatus = payload.length > 0 ? String.fromCharCode(payload[0]) : "I";
-          if (pendingError) {
-            throw pendingError;
-          }
-          const rowObjects = rows.map((r) => {
-            /** @type {Record<string, string | null>} */
-            const obj = {};
-            for (let i = 0; i < columns.length && i < r.length; i++) {
-              obj[columns[i]] = r[i];
+          case "D":
+            rows.push(parseDataRow(payload));
+            break;
+          case "C":
+            commandTag = readCString(payload, 0);
+            break;
+          case "I":
+            commandTag = "";
+            break;
+          case "S":
+            this.#recordParameterStatus(payload);
+            break;
+          case "N":
+            break;
+          case "E": {
+            const err = parseErrorResponse(payload);
+            if (!pendingError) {
+              pendingError = err;
             }
-            return obj;
-          });
-          return {
-            columns,
-            columnTypeOids,
-            rows,
-            rowObjects,
-            commandTag,
-            rowCount: rows.length,
-            scalar() {
-              if (rows.length === 0 || rows[0].length === 0) {
-                throw new Error(`Query returned no scalar value (commandTag=${commandTag})`);
+            if (isFatalSeverity(err.severity)) {
+              throw pendingError;
+            }
+            break;
+          }
+          case "Z": {
+            if (payload.length < 1) {
+              throw new BloodgresError("08P01", "Truncated ReadyForQuery message");
+            }
+            this.transactionStatus = String.fromCharCode(payload[0]);
+            synchronizedReady = true;
+            if (pendingError) {
+              throw pendingError;
+            }
+            const rowObjects = rows.map((r) => {
+              /** @type {Record<string, string | null>} */
+              const obj = {};
+              for (let i = 0; i < columns.length && i < r.length; i++) {
+                // Use Object.defineProperty so a column named "__proto__" is stored safely.
+                Object.defineProperty(obj, columns[i], {
+                  value: r[i],
+                  enumerable: true,
+                  writable: true,
+                  configurable: true,
+                });
               }
-              return rows[0][0];
-            },
-          };
+              return obj;
+            });
+            return {
+              columns,
+              columnTypeOids,
+              rows,
+              rowObjects,
+              commandTag,
+              rowCount: rows.length,
+              scalar() {
+                if (rows.length === 0 || rows[0].length === 0) {
+                  throw new Error(`Query returned no scalar value (commandTag=${commandTag})`);
+                }
+                return rows[0][0];
+              },
+            };
+          }
+          default:
+            break;
         }
-        default:
-          break;
       }
+    } catch (err) {
+      if (!synchronizedReady || (pendingError && isFatalSeverity(pendingError.severity))) {
+        this.#abort();
+      }
+      throw err;
     }
   }
 
   /**
    * Executes a SQL statement and returns the PostgreSQL `CommandComplete` tag.
    * @param {string} sql
+   * @param {{ timeoutMs?: number }} [options]
    * @returns {Promise<string>}
    */
-  async execute(sql) {
-    const res = await this.query(sql);
+  async execute(sql, options = {}) {
+    const res = await this.query(sql, options);
     return res.commandTag;
   }
 
   /**
    * Sends an out-of-band PostgreSQL `CancelRequest` on a fresh socket using this
    * session's `BackendKeyData` (`backendPid`, `backendSecretKey`).
+   * @param {{ timeoutMs?: number }} [options]
    */
-  async cancelQuery() {
-    if (this.backendPid === 0 && this.backendSecretKey === 0) {
+  async cancelQuery(options = {}) {
+    if (!this._hasBackendKey) {
       throw new Error("BackendKeyData not received; cannot send CancelRequest");
     }
+    const timeoutMs = options.timeoutMs ?? 5_000;
     const frame = Buffer.allocUnsafe(16);
     frame.writeInt32BE(16, 0);
     frame.writeInt32BE(CANCEL_REQUEST_CODE, 4);
@@ -421,12 +529,27 @@ export class PgWireClient {
     frame.writeInt32BE(this.backendSecretKey, 12);
 
     await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+
       const s = this.endpoint.path
         ? net.createConnection({ path: this.endpoint.path })
         : net.createConnection({ host: this.endpoint.host, port: this.endpoint.port });
-      s.once("error", reject);
+
+      const timer = setTimeout(() => {
+        s.destroy(new Error(`CancelRequest timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
+      timer.unref();
+
+      s.once("error", (err) => done(err));
       s.once("connect", () => {
-        s.end(frame, () => resolve());
+        s.end(frame, () => done(null));
       });
     });
   }
@@ -436,10 +559,18 @@ export class PgWireClient {
     if (this.closed) return;
     this.closed = true;
     try {
-      const term = Buffer.from([0x58, 0x00, 0x00, 0x00, 0x04]);
-      if (!this.socket.destroyed) {
+      if (!this.socket.destroyed && this.socket.writable && !this.socket.writableEnded) {
+        const term = Buffer.from([0x58, 0x00, 0x00, 0x00, 0x04]);
         await new Promise((resolve) => {
-          this.socket.end(term, resolve);
+          let finished = false;
+          const finish = () => {
+            if (finished) return;
+            finished = true;
+            resolve();
+          };
+          this.socket.once("close", finish);
+          this.socket.once("error", finish);
+          this.socket.end(term, finish);
         });
       }
     } catch {
@@ -447,6 +578,11 @@ export class PgWireClient {
     } finally {
       this.socket.destroy();
     }
+  }
+
+  #abort() {
+    this.closed = true;
+    this.socket.destroy();
   }
 
   /** @param {Buffer} payload */
@@ -510,24 +646,22 @@ export class BloodgresServer {
     const bin = resolveBinary(options.binPath ?? null);
     const dir = options.dir ?? null;
     const dbs = [];
-    if (options.database) dbs.push(options.database);
+    if (options.database !== undefined && options.database !== null) {
+      if (typeof options.database !== "string" || options.database === "" || options.database.includes("\0")) {
+        throw new Error("Database name must be non-empty and must not contain NUL");
+      }
+      dbs.push(options.database);
+    }
     if (Array.isArray(options.databases)) {
       for (const db of options.databases) {
+        if (typeof db !== "string" || db === "" || db.includes("\0")) {
+          throw new Error("Database name must be non-empty and must not contain NUL");
+        }
         if (!dbs.includes(db)) dbs.push(db);
-      }
-    }
-    for (const db of dbs) {
-      if (!db || db.includes("\0")) {
-        throw new Error("Database name must be non-empty and must not contain NUL");
       }
     }
 
     const readyDir = await fsp.mkdtemp(path.join(os.tmpdir(), "bloodgres-js-"));
-    try {
-      await fsp.chmod(readyDir, 0o700);
-    } catch {
-      // Windows does not enforce POSIX mode bits.
-    }
     const readyFile = path.join(readyDir, "ready.env");
 
     const args = ["serve"];
@@ -541,58 +675,73 @@ export class BloodgresServer {
     }
     args.push("--ready-file", readyFile);
 
-    const child = spawn(bin, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    const logChunks = [];
-    let logBytes = 0;
-    const capture = (chunk) => {
-      if (logBytes >= MAX_LOG_BYTES) return;
-      const slice = chunk.subarray(0, MAX_LOG_BYTES - logBytes);
-      logChunks.push(slice);
-      logBytes += slice.length;
-    };
-    child.stdout?.on("data", capture);
-    child.stderr?.on("data", capture);
-
-    let exited = false;
-    let exitCode = null;
-    let spawnError = null;
-    const exitPromise = new Promise((resolve) => {
-      child.once("error", (err) => {
-        spawnError = err;
-        exited = true;
-        resolve(null);
-      });
-      child.once("exit", (code) => {
-        exited = true;
-        exitCode = code;
-        resolve(code);
-      });
-    });
-
     const timeoutMs = options.startupTimeoutMs ?? 15_000;
     const deadline = Date.now() + timeoutMs;
 
+    let child = null;
+    let exited = false;
+    let exitCode = null;
+    let exitSignal = null;
+    let spawnError = null;
+    let exitPromise = Promise.resolve(null);
     let started = false;
+
     try {
+      try {
+        await fsp.chmod(readyDir, 0o700);
+      } catch {
+        // Windows does not enforce POSIX mode bits.
+      }
+
+      child = spawn(bin, args, {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const logChunks = [];
+      let logBytes = 0;
+      const capture = (chunk) => {
+        if (logBytes >= MAX_LOG_BYTES) return;
+        const slice = chunk.subarray(0, MAX_LOG_BYTES - logBytes);
+        logChunks.push(slice);
+        logBytes += slice.length;
+      };
+      child.stdout?.on("data", capture);
+      child.stderr?.on("data", capture);
+
+      exitPromise = new Promise((resolve) => {
+        child.once("error", (err) => {
+          spawnError = err;
+          exited = true;
+          resolve(null);
+        });
+        child.once("exit", (code, signal) => {
+          exited = true;
+          exitCode = code;
+          exitSignal = signal;
+          resolve(code);
+        });
+      });
+
       let readyMap = null;
       while (Date.now() < deadline) {
         if (spawnError) {
           throw new Error(`Failed to spawn bloodgres (${bin}): ${spawnError.message}`);
         }
         if (fs.existsSync(readyFile)) {
-          const text = await fsp.readFile(readyFile, "utf8");
-          const parsed = parseKeyValues(text);
-          if (parsed.TCP_URL && parsed.PORT) {
-            readyMap = parsed;
-            break;
+          try {
+            const text = await fsp.readFile(readyFile, "utf8");
+            const parsed = parseKeyValues(text);
+            if (parsed.TCP_URL && parsed.PORT) {
+              readyMap = parsed;
+              break;
+            }
+          } catch {
+            // Retry transient readFile error during atomic ready-file rename.
           }
         }
         if (exited) {
           throw new Error(
-            `bloodgres serve exited prematurely (code=${exitCode})${formatLogs(logChunks)}`,
+            `bloodgres serve exited prematurely (code=${exitCode}, signal=${exitSignal})${formatLogs(logChunks)}`,
           );
         }
         await sleep(10);
@@ -608,7 +757,7 @@ export class BloodgresServer {
       const udsUrl = readyMap.UDS_URL || tcpUrl;
       const databaseUrl = readyMap.DATABASE_URL || udsUrl;
       const port = Number.parseInt(readyMap.PORT, 10);
-      if (!Number.isInteger(port) || port <= 0) {
+      if (!Number.isInteger(port) || port < 1 || port > 65_535) {
         throw new Error(`Invalid PORT emitted in ready-file: ${readyMap.PORT}`);
       }
 
@@ -642,11 +791,11 @@ export class BloodgresServer {
         socketDir,
       });
     } finally {
-      await fsp.rm(readyDir, { recursive: true, force: true }).catch(() => {});
-      if (!started && !exited) {
+      if (!started && child && !exited) {
         child.kill("SIGKILL");
         await exitPromise;
       }
+      await fsp.rm(readyDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
@@ -681,7 +830,7 @@ export class BloodgresServer {
 
   /** Whether the underlying `bloodgres serve` process is still running. */
   get isAlive() {
-    return this._child.exitCode === null && !this._child.killed;
+    return this._child.exitCode === null && this._child.signalCode === null;
   }
 
   /**
@@ -723,7 +872,7 @@ export class BloodgresServer {
   async close() {
     if (this._closed) return;
     this._closed = true;
-    if (this._child.exitCode !== null) {
+    if (this._child.exitCode !== null || this._child.signalCode !== null) {
       await this._exitPromise;
       return;
     }
@@ -732,7 +881,7 @@ export class BloodgresServer {
     let killTimer;
     const timeout = new Promise((resolve) => {
       killTimer = setTimeout(() => {
-        if (this._child.exitCode === null) {
+        if (this._child.exitCode === null && this._child.signalCode === null) {
           this._child.kill("SIGKILL");
         }
         resolve();
@@ -757,6 +906,22 @@ export class BloodgresServer {
 }
 
 // --- Binary Resolution & Wire Encoding Helpers ---
+
+/** @param {string} value @param {string} label */
+function validateWireString(value, label) {
+  if (typeof value !== "string") {
+    throw new BloodgresError("22023", `Expected string for PostgreSQL ${label}`);
+  }
+  if (value.includes("\0")) {
+    throw new BloodgresError("22021", `Embedded NUL byte not permitted in PostgreSQL ${label}`);
+  }
+  return value;
+}
+
+/** @param {string} severity */
+function isFatalSeverity(severity) {
+  return severity === "FATAL" || severity === "PANIC";
+}
 
 /** @param {string | null} explicitPath */
 function resolveBinary(explicitPath) {
@@ -832,6 +997,8 @@ function writeBuffer(socket, buf) {
 
 /** @param {string} user @param {string} database */
 function encodeStartupMessage(user, database) {
+  validateWireString(user, "username");
+  validateWireString(database, "database");
   const parts = [
     Buffer.from([0, 3, 0, 0]), // protocol 3.0 (196608)
     cstr("user"),
@@ -843,6 +1010,9 @@ function encodeStartupMessage(user, database) {
     Buffer.from([0]),
   ];
   const body = Buffer.concat(parts);
+  if (body.length > MAX_OUTBOUND_BYTES - 4) {
+    throw new BloodgresError("54000", "StartupMessage exceeds 64 MiB wire limit");
+  }
   const frame = Buffer.allocUnsafe(4 + body.length);
   frame.writeInt32BE(4 + body.length, 0);
   body.copy(frame, 4);
@@ -851,7 +1021,11 @@ function encodeStartupMessage(user, database) {
 
 /** @param {string} password */
 function encodePasswordMessage(password) {
+  validateWireString(password, "password");
   const pw = Buffer.from(password, "utf8");
+  if (pw.length > MAX_OUTBOUND_BYTES - 5) {
+    throw new BloodgresError("54000", "PasswordMessage exceeds 64 MiB wire limit");
+  }
   const frame = Buffer.allocUnsafe(1 + 4 + pw.length + 1);
   frame[0] = 0x70; // 'p'
   frame.writeInt32BE(4 + pw.length + 1, 1);
@@ -862,7 +1036,11 @@ function encodePasswordMessage(password) {
 
 /** @param {string} sql */
 function encodeSimpleQuery(sql) {
+  validateWireString(sql, "sql");
   const body = Buffer.from(sql, "utf8");
+  if (body.length > MAX_OUTBOUND_BYTES - 5) {
+    throw new BloodgresError("54000", "Query exceeds 64 MiB wire limit");
+  }
   const frame = Buffer.allocUnsafe(1 + 4 + body.length + 1);
   frame[0] = 0x51; // 'Q'
   frame.writeInt32BE(4 + body.length + 1, 1);
@@ -887,16 +1065,23 @@ function readCString(buf, offset) {
 
 /** @param {Buffer} payload */
 function parseRowDescription(payload) {
+  if (payload.length < 2) {
+    throw new BloodgresError("08P01", "Truncated RowDescription header");
+  }
   const columns = [];
   const typeOids = [];
-  if (payload.length < 2) return { columns, typeOids };
   const count = payload.readUInt16BE(0);
   let pos = 2;
-  for (let i = 0; i < count && pos < payload.length; i++) {
+  for (let i = 0; i < count; i++) {
+    if (pos >= payload.length) {
+      throw new BloodgresError("08P01", `Truncated RowDescription column list at index ${i}`);
+    }
     const nul = payload.indexOf(0, pos);
-    if (nul < 0 || nul + 1 + 18 > payload.length) break;
+    if (nul < 0 || payload.length - (nul + 1) < 18) {
+      throw new BloodgresError("08P01", `Truncated RowDescription metadata at index ${i}`);
+    }
     columns.push(payload.subarray(pos, nul).toString("utf8"));
-    typeOids.push(payload.readInt32BE(nul + 1 + 6));
+    typeOids.push(payload.readUInt32BE(nul + 1 + 6));
     pos = nul + 1 + 18;
   }
   return { columns, typeOids };
@@ -904,20 +1089,26 @@ function parseRowDescription(payload) {
 
 /** @param {Buffer} payload */
 function parseDataRow(payload) {
+  if (payload.length < 2) {
+    throw new BloodgresError("08P01", "Truncated DataRow header");
+  }
   /** @type {(string | null)[]} */
   const row = [];
-  if (payload.length < 2) return row;
   const count = payload.readUInt16BE(0);
   let pos = 2;
-  for (let i = 0; i < count && pos + 4 <= payload.length; i++) {
+  for (let i = 0; i < count; i++) {
+    if (payload.length - pos < 4) {
+      throw new BloodgresError("08P01", `Truncated DataRow field length at column ${i}`);
+    }
     const len = payload.readInt32BE(pos);
     pos += 4;
-    if (len < 0) {
+    if (len === -1) {
       row.push(null);
+    } else if (len < -1 || len > payload.length - pos) {
+      throw new BloodgresError("08P01", `Invalid DataRow field length ${len} at column ${i}`);
     } else {
-      const end = Math.min(pos + len, payload.length);
-      row.push(payload.subarray(pos, end).toString("utf8"));
-      pos = end;
+      row.push(payload.subarray(pos, pos + len).toString("utf8"));
+      pos += len;
     }
   }
   return row;
@@ -931,6 +1122,7 @@ function parseErrorResponse(payload) {
   let hint = null;
   let severity = "ERROR";
   let routine = null;
+  let sawNonLocalizedSeverity = false;
 
   let pos = 0;
   while (pos < payload.length) {
@@ -953,9 +1145,14 @@ function parseErrorResponse(payload) {
       case "H":
         hint = val;
         break;
-      case "S":
       case "V":
         severity = val;
+        sawNonLocalizedSeverity = true;
+        break;
+      case "S":
+        if (!sawNonLocalizedSeverity) {
+          severity = val;
+        }
         break;
       case "R":
         routine = val;
@@ -974,3 +1171,10 @@ function sleep(ms) {
     t.unref();
   });
 }
+
+/** Internal wire decoders exported for unit/regression testing. */
+export const _wireInternals = Object.freeze({
+  parseRowDescription,
+  parseDataRow,
+  parseErrorResponse,
+});

@@ -30,6 +30,7 @@ public final class BloodgresConnection implements AutoCloseable {
     private static final int SSL_REQUEST_CODE = 80_877_103;
     private static final int CANCEL_REQUEST_CODE = 80_877_102;
     private static final int MAX_FRAME_BYTES = 256 * 1024 * 1024;
+    static final int MAX_OUTBOUND_BYTES = 64 * 1024 * 1024;
     private static final int DEFAULT_TIMEOUT_MS = 30_000;
 
     private final String host;
@@ -39,10 +40,11 @@ public final class BloodgresConnection implements AutoCloseable {
     private final BufferedOutputStream out;
     private final Map<String, String> serverParameters = new LinkedHashMap<>();
 
-    private int backendPid;
-    private int backendSecretKey;
-    private char transactionStatus = 'I';
-    private boolean closed;
+    private volatile int backendPid;
+    private volatile int backendSecretKey;
+    private volatile boolean hasBackendKeyData;
+    private volatile char transactionStatus = 'I';
+    private volatile boolean closed;
 
     private BloodgresConnection(
             String host,
@@ -53,6 +55,10 @@ public final class BloodgresConnection implements AutoCloseable {
             int timeoutMs) throws IOException {
         this.host = Objects.requireNonNull(host, "host");
         this.port = port;
+        String safeUser = validateWireString(username != null ? username : "postgres", "username");
+        String safePass = validateWireString(password != null ? password : "", "password");
+        String safeDb = validateWireString(database != null ? database : "postgres", "database");
+
         this.socket = new Socket();
         boolean initialized = false;
         try {
@@ -61,10 +67,11 @@ public final class BloodgresConnection implements AutoCloseable {
             this.socket.setSoTimeout(timeoutMs);
             this.in = new DataInputStream(new BufferedInputStream(socket.getInputStream(), 8192));
             this.out = new BufferedOutputStream(socket.getOutputStream(), 8192);
-            handshake(username, password, database);
+            handshake(safeUser, safePass, safeDb);
             initialized = true;
         } finally {
             if (!initialized) {
+                this.closed = true;
                 try {
                     socket.close();
                 } catch (IOException ignored) {
@@ -117,14 +124,17 @@ public final class BloodgresConnection implements AutoCloseable {
         ByteArrayOutputStream body = new ByteArrayOutputStream(128);
         writeInt32(body, PROTOCOL_VERSION_3_0);
         writeCString(body, "user");
-        writeCString(body, username != null ? username : "postgres");
+        writeCString(body, username);
         writeCString(body, "database");
-        writeCString(body, database != null ? database : "postgres");
+        writeCString(body, database);
         writeCString(body, "client_encoding");
         writeCString(body, "UTF8");
         body.write(0);
 
         byte[] bodyBytes = body.toByteArray();
+        if (bodyBytes.length > MAX_OUTBOUND_BYTES - 4) {
+            throw new BloodgresException("54000", "StartupMessage exceeds 64 MiB wire limit");
+        }
         writeInt32(out, 4 + bodyBytes.length);
         out.write(bodyBytes);
         out.flush();
@@ -152,7 +162,7 @@ public final class BloodgresConnection implements AutoCloseable {
                         if (passwordSent) {
                             throw new BloodgresException("28P01", "Server requested password twice");
                         }
-                        sendPassword(password != null ? password : "");
+                        sendPassword(password);
                         passwordSent = true;
                         break;
                     } else {
@@ -166,10 +176,12 @@ public final class BloodgresConnection implements AutoCloseable {
                     break;
                 }
                 case 'K': { // BackendKeyData
-                    if (payload.length >= 8) {
-                        this.backendPid = readInt32(payload, 0);
-                        this.backendSecretKey = readInt32(payload, 4);
+                    if (payload.length < 8) {
+                        throw new BloodgresException("08P01", "Truncated BackendKeyData message");
                     }
+                    this.backendPid = readInt32(payload, 0);
+                    this.backendSecretKey = readInt32(payload, 4);
+                    this.hasBackendKeyData = true;
                     break;
                 }
                 case 'N': { // NoticeResponse
@@ -179,7 +191,10 @@ public final class BloodgresConnection implements AutoCloseable {
                     throw parseErrorResponse(payload);
                 }
                 case 'Z': { // ReadyForQuery
-                    this.transactionStatus = payload.length > 0 ? (char) payload[0] : 'I';
+                    if (payload.length < 1) {
+                        throw new BloodgresException("08P01", "Truncated ReadyForQuery message");
+                    }
+                    this.transactionStatus = (char) payload[0];
                     return;
                 }
                 default:
@@ -191,6 +206,9 @@ public final class BloodgresConnection implements AutoCloseable {
 
     private void sendPassword(String password) throws IOException {
         byte[] pwBytes = password.getBytes(StandardCharsets.UTF_8);
+        if (pwBytes.length > MAX_OUTBOUND_BYTES - 5) {
+            throw new BloodgresException("54000", "PasswordMessage exceeds 64 MiB wire limit");
+        }
         out.write('p');
         writeInt32(out, 4 + pwBytes.length + 1);
         out.write(pwBytes);
@@ -202,88 +220,110 @@ public final class BloodgresConnection implements AutoCloseable {
      * Executes a SQL statement (or semicolon-separated batch) using the PostgreSQL Simple Query
      * protocol and returns the final {@link QueryResult}.
      *
-     * <p>If Bloodgres reports an error, the connection drains through {@code ReadyForQuery} before
-     * throwing {@link BloodgresException} so the session stays synchronized for subsequent queries.
+     * <p>For non-fatal errors, the connection drains through {@code ReadyForQuery} before throwing
+     * {@link BloodgresException} so the session stays synchronized for subsequent queries. On socket
+     * I/O errors, timeouts, framing errors ({@code 08P01}), or {@code FATAL}/{@code PANIC} errors,
+     * the connection is immediately invalidated and closed so no caller can read stale frames.
      */
     public synchronized QueryResult query(String sql) throws IOException {
         ensureOpen();
         Objects.requireNonNull(sql, "sql");
+        validateWireString(sql, "sql");
 
         byte[] sqlBytes = sql.getBytes(StandardCharsets.UTF_8);
-        out.write('Q');
-        writeInt32(out, 4 + sqlBytes.length + 1);
-        out.write(sqlBytes);
-        out.write(0);
-        out.flush();
+        if (sqlBytes.length > MAX_OUTBOUND_BYTES - 5) {
+            throw new BloodgresException("54000", "Query exceeds 64 MiB wire limit");
+        }
 
         List<String> columns = new ArrayList<>();
         List<Integer> typeOids = new ArrayList<>();
         List<List<String>> rows = new ArrayList<>();
         String commandTag = "";
         BloodgresException pendingError = null;
+        boolean synchronizedReady = false;
 
-        while (true) {
-            int tag;
-            try {
-                tag = in.read();
-            } catch (EOFException eof) {
-                if (pendingError != null) {
-                    throw pendingError;
-                }
-                throw eof;
-            }
-            if (tag < 0) {
-                if (pendingError != null) {
-                    throw pendingError;
-                }
-                throw new EOFException("Server closed connection before ReadyForQuery");
-            }
+        try {
+            out.write('Q');
+            writeInt32(out, 4 + sqlBytes.length + 1);
+            out.write(sqlBytes);
+            out.write(0);
+            out.flush();
 
-            byte[] payload = readFramePayload();
-            switch (tag) {
-                case 'T': { // RowDescription
-                    columns = new ArrayList<>();
-                    typeOids = new ArrayList<>();
-                    rows = new ArrayList<>();
-                    parseRowDescription(payload, columns, typeOids);
-                    break;
-                }
-                case 'D': { // DataRow
-                    rows.add(parseDataRow(payload));
-                    break;
-                }
-                case 'C': { // CommandComplete
-                    commandTag = readCString(payload, 0);
-                    break;
-                }
-                case 'I': { // EmptyQueryResponse
-                    commandTag = "";
-                    break;
-                }
-                case 'S': { // ParameterStatus
-                    parseParameterStatus(payload);
-                    break;
-                }
-                case 'N': { // NoticeResponse
-                    break;
-                }
-                case 'E': { // ErrorResponse
-                    BloodgresException err = parseErrorResponse(payload);
-                    if (pendingError == null) {
-                        pendingError = err;
-                    }
-                    break;
-                }
-                case 'Z': { // ReadyForQuery
-                    this.transactionStatus = payload.length > 0 ? (char) payload[0] : 'I';
+            while (true) {
+                int tag;
+                try {
+                    tag = in.read();
+                } catch (EOFException eof) {
                     if (pendingError != null) {
                         throw pendingError;
                     }
-                    return new QueryResult(columns, typeOids, rows, commandTag);
+                    throw eof;
                 }
-                default:
-                    break;
+                if (tag < 0) {
+                    if (pendingError != null) {
+                        throw pendingError;
+                    }
+                    throw new EOFException("Server closed connection before ReadyForQuery");
+                }
+
+                byte[] payload = readFramePayload();
+                switch (tag) {
+                    case 'T': { // RowDescription
+                        columns = new ArrayList<>();
+                        typeOids = new ArrayList<>();
+                        rows = new ArrayList<>();
+                        parseRowDescription(payload, columns, typeOids);
+                        break;
+                    }
+                    case 'D': { // DataRow
+                        rows.add(parseDataRow(payload));
+                        break;
+                    }
+                    case 'C': { // CommandComplete
+                        commandTag = readCString(payload, 0);
+                        break;
+                    }
+                    case 'I': { // EmptyQueryResponse
+                        commandTag = "";
+                        break;
+                    }
+                    case 'S': { // ParameterStatus
+                        parseParameterStatus(payload);
+                        break;
+                    }
+                    case 'N': { // NoticeResponse
+                        break;
+                    }
+                    case 'E': { // ErrorResponse
+                        BloodgresException err = parseErrorResponse(payload);
+                        if (pendingError == null) {
+                            pendingError = err;
+                        }
+                        if (isFatalSeverity(err.severity())) {
+                            throw pendingError;
+                        }
+                        break;
+                    }
+                    case 'Z': { // ReadyForQuery
+                        if (payload.length < 1) {
+                            throw new BloodgresException("08P01", "Truncated ReadyForQuery message");
+                        }
+                        this.transactionStatus = (char) payload[0];
+                        synchronizedReady = true;
+                        if (pendingError != null) {
+                            throw pendingError;
+                        }
+                        return new QueryResult(columns, typeOids, rows, commandTag);
+                    }
+                    default:
+                        break;
+                }
             }
+        } catch (IOException | RuntimeException ex) {
+            if (!synchronizedReady || (pendingError != null && isFatalSeverity(pendingError.severity()))) {
+                abortConnection();
+            }
+            throw ex;
         }
     }
 
@@ -297,12 +337,13 @@ public final class BloodgresConnection implements AutoCloseable {
      * using this connection's {@link #backendPid()} and {@link #backendSecretKey()}.
      */
     public void cancelQuery() throws IOException {
-        if (backendPid == 0 && backendSecretKey == 0) {
+        if (!hasBackendKeyData) {
             throw new IllegalStateException("BackendKeyData not received; cannot send CancelRequest");
         }
         try (Socket cancelSocket = new Socket()) {
             cancelSocket.setTcpNoDelay(true);
             cancelSocket.connect(new InetSocketAddress(host, port), 5_000);
+            cancelSocket.setSoTimeout(5_000);
             byte[] frame = new byte[16];
             writeInt32(frame, 0, 16);
             writeInt32(frame, 4, CANCEL_REQUEST_CODE);
@@ -328,9 +369,14 @@ public final class BloodgresConnection implements AutoCloseable {
         return transactionStatus;
     }
 
-    /** Unmodifiable view of {@code ParameterStatus} pairs reported by the server. */
-    public Map<String, String> serverParameters() {
-        return Collections.unmodifiableMap(serverParameters);
+    /** Immutable snapshot of {@code ParameterStatus} pairs reported by the server. */
+    public synchronized Map<String, String> serverParameters() {
+        return Collections.unmodifiableMap(new LinkedHashMap<>(serverParameters));
+    }
+
+    /** Returns {@code true} if this connection has been closed or invalidated. */
+    public boolean isClosed() {
+        return closed;
     }
 
     @Override
@@ -350,10 +396,32 @@ public final class BloodgresConnection implements AutoCloseable {
         }
     }
 
+    private void abortConnection() {
+        closed = true;
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // Best-effort abort close.
+        }
+    }
+
     private void ensureOpen() {
         if (closed) {
             throw new IllegalStateException("BloodgresConnection is closed");
         }
+    }
+
+    private static boolean isFatalSeverity(String severity) {
+        return "FATAL".equalsIgnoreCase(severity) || "PANIC".equalsIgnoreCase(severity);
+    }
+
+    static String validateWireString(String value, String label) {
+        if (value.indexOf('\0') >= 0) {
+            throw new BloodgresException(
+                    "22021",
+                    "Embedded NUL byte not permitted in PostgreSQL " + label);
+        }
+        return value;
     }
 
     private byte[] readFramePayload() throws IOException {
@@ -376,19 +444,19 @@ public final class BloodgresConnection implements AutoCloseable {
         serverParameters.put(key, value);
     }
 
-    private static void parseRowDescription(
+    static void parseRowDescription(
             byte[] payload,
             List<String> columns,
             List<Integer> typeOids) {
         if (payload.length < 2) {
-            return;
+            throw new BloodgresException("08P01", "Truncated RowDescription header");
         }
         int count = readUInt16(payload, 0);
         int pos = 2;
-        for (int i = 0; i < count && pos < payload.length; i++) {
+        for (int i = 0; i < count; i++) {
             int nul = indexOfZero(payload, pos);
-            if (nul < 0 || nul + 1 + 18 > payload.length) {
-                break;
+            if (nul < 0 || payload.length - (nul + 1) < 18) {
+                throw new BloodgresException("08P01", "Truncated RowDescription field at index " + i);
             }
             columns.add(new String(payload, pos, nul - pos, StandardCharsets.UTF_8));
             int typeOid = readInt32(payload, nul + 1 + 6);
@@ -397,33 +465,40 @@ public final class BloodgresConnection implements AutoCloseable {
         }
     }
 
-    private static List<String> parseDataRow(byte[] payload) {
+    static List<String> parseDataRow(byte[] payload) {
         if (payload.length < 2) {
-            return Collections.emptyList();
+            throw new BloodgresException("08P01", "Truncated DataRow header");
         }
         int count = readUInt16(payload, 0);
         List<String> row = new ArrayList<>(count);
         int pos = 2;
-        for (int i = 0; i < count && pos + 4 <= payload.length; i++) {
+        for (int i = 0; i < count; i++) {
+            if (payload.length - pos < 4) {
+                throw new BloodgresException("08P01", "Truncated DataRow field header at column " + i);
+            }
             int fieldLen = readInt32(payload, pos);
             pos += 4;
-            if (fieldLen < 0) {
+            if (fieldLen == -1) {
                 row.add(null);
+            } else if (fieldLen < -1 || fieldLen > payload.length - pos) {
+                throw new BloodgresException(
+                        "08P01",
+                        "Invalid DataRow field length " + fieldLen + " at column " + i);
             } else {
-                int end = Math.min(pos + fieldLen, payload.length);
-                row.add(new String(payload, pos, end - pos, StandardCharsets.UTF_8));
-                pos = end;
+                row.add(new String(payload, pos, fieldLen, StandardCharsets.UTF_8));
+                pos += fieldLen;
             }
         }
         return row;
     }
 
-    private static BloodgresException parseErrorResponse(byte[] payload) {
+    static BloodgresException parseErrorResponse(byte[] payload) {
         String sqlState = "XX000";
         String message = "Unknown PostgreSQL error";
         String detail = null;
         String hint = null;
         String severity = "ERROR";
+        boolean sawNonLocalizedSeverity = false;
 
         int pos = 0;
         while (pos < payload.length) {
@@ -451,8 +526,13 @@ public final class BloodgresConnection implements AutoCloseable {
                     hint = val;
                     break;
                 case 'V':
-                case 'S':
                     severity = val;
+                    sawNonLocalizedSeverity = true;
+                    break;
+                case 'S':
+                    if (!sawNonLocalizedSeverity) {
+                        severity = val;
+                    }
                     break;
                 default:
                     break;

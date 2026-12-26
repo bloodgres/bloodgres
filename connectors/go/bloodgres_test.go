@@ -3,6 +3,7 @@ package bloodgres
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -34,9 +35,86 @@ func TestParseKeyValuesAndTCPURL(t *testing.T) {
 		t.Fatalf("expected decoded database 'my app', got %q", parsed.database)
 	}
 
-	redacted := redactURLs("TCP_URL=" + kv["TCP_URL"])
+	// Regression for #19: redactURLs must redact ALL postgres:// URLs on the same line.
+	combined := "UDS=" + kv["UDS_URL"] + " TCP=" + kv["TCP_URL"]
+	redacted := redactURLs(combined)
 	if strings.Contains(redacted, parsed.password) {
-		t.Fatalf("redactURLs leaked password: %s", redacted)
+		t.Fatalf("redactURLs leaked password when preceded by UDS URL: %s", redacted)
+	}
+	if !strings.Contains(redacted, "postgres://postgres:***@127.0.0.1:54321/") {
+		t.Fatalf("expected redacted TCP URL placeholder, got: %s", redacted)
+	}
+}
+
+func TestUDSDSNQuotingAndInjectionGuard(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("UDSDSN falls back to TCPURL on Windows")
+	}
+	// Regression for #3: libpq values must be single-quoted with \\ and \' escaped.
+	srv := &Server{
+		socketDir: `/tmp/bg dir/o'clock\1`,
+		port:      54321,
+		username:  "postgres",
+		database:  `my 'app'\db sslmode=require`,
+		tcpURL:    "postgres://postgres:secret@127.0.0.1:54321/db?sslmode=disable",
+	}
+	got := srv.UDSDSN()
+	want := `host='/tmp/bg dir/o\'clock\\1' port=54321 user='postgres' dbname='my \'app\'\\db sslmode=require' sslmode=disable`
+	if got != want {
+		t.Fatalf("UDSDSN quoting mismatch:\n got: %s\nwant: %s", got, want)
+	}
+}
+
+func TestWireParsingAndValidationGuards(t *testing.T) {
+	// Regression for #12: 0x7fffffff overflow, -2 negative len, and truncation -> 08P01.
+	badCases := [][]byte{
+		{0, 1, 0x7f, 0xff, 0xff, 0xff, 'a'},
+		{0, 1, 0xff, 0xff, 0xff, 0xfe},
+		{0, 1, 0, 0, 0, 10, 'h', 'i'},
+	}
+	for i, tc := range badCases {
+		_, err := parseDataRow(tc)
+		var pgErr *PGError
+		if !errors.As(err, &pgErr) || pgErr.Code != "08P01" {
+			t.Fatalf("case %d: expected PGError 08P01, got %v", i, err)
+		}
+	}
+
+	// Valid NULL (-1) + value.
+	row, err := parseDataRow([]byte{0, 2, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 2, 'o', 'k'})
+	if err != nil || len(row) != 2 || row[0] != nil || row[1] == nil || *row[1] != "ok" {
+		t.Fatalf("unexpected valid DataRow decode: row=%v err=%v", row, err)
+	}
+
+	// Truncated RowDescription -> 08P01.
+	if _, _, err := parseRowDescription([]byte{0, 1, 'x', 0, 0, 0, 0, 0}); err == nil {
+		t.Fatal("expected 08P01 on truncated RowDescription")
+	}
+
+	// Regression for #9: embedded NUL rejected in query / startup / password.
+	for _, fn := range []func() error{
+		func() error { _, e := encodeSimpleQuery("SELECT 'a'\x00; SELECT 'b'"); return e },
+		func() error { _, e := encodeStartupMessage("pg\x00x", "app"); return e },
+		func() error { _, e := encodePasswordMessage("pw\x00x"); return e },
+	} {
+		var pgErr *PGError
+		if err := fn(); !errors.As(err, &pgErr) || pgErr.Code != "22021" {
+			t.Fatalf("expected PGError 22021 for embedded NUL, got %v", err)
+		}
+	}
+
+	// Regression for #25: 'V' non-localized severity takes precedence over later 'S'.
+	errPayload := []byte("VFATAL\x00SFEHLER\x00C28P01\x00Mauth failed\x00\x00")
+	parsedErr := parseErrorResponse(errPayload)
+	if parsedErr.Severity != "FATAL" || parsedErr.Code != "28P01" {
+		t.Fatalf("expected Severity=FATAL Code=28P01, got %+v", parsedErr)
+	}
+
+	// Regression for #19: pre-cancelled ctx fails immediately before spawning.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Start(ctx, Options{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on pre-cancelled Start, got %v", err)
 	}
 }
 
@@ -60,8 +138,8 @@ func TestLiveServerIntegration(t *testing.T) {
 	}
 
 	srv := NewTestServer(t, Options{Database: "go_app"})
-	if srv.Port() <= 0 {
-		t.Fatalf("expected positive port, got %d", srv.Port())
+	if srv.Port() < 1 || srv.Port() > 65535 {
+		t.Fatalf("expected valid port, got %d", srv.Port())
 	}
 	if srv.Database() != "go_app" {
 		t.Fatalf("expected database go_app, got %q", srv.Database())

@@ -9,7 +9,7 @@ Bloodgres embeds a full PostgreSQL-dialect engine (MVCC, transactions, savepoint
 | Mode | Artifact / Runtime | Cold Boot | Highlights |
 |---|---|---:|---|
 | **1. Direct In-Process C ABI** | `libbloodgres.a` + `bloodgres.h` | **~0.95 ms** | Zero sockets, sub-millisecond COW `snapshot()`/`branch()`, `dump_image`/`load_image`, `--rt-prefix bloodgres` symbol isolation |
-| **2. Freestanding WebAssembly** | `@bloodgres/bloodgres` (npm & JSR) | **~19 ms** | ~625 KiB gz, 0 host imports, Node 18+ / Deno / Browsers / Edge Workers, multi-session MVCC, OPFS persistence |
+| **2. Freestanding WebAssembly** | `@bloodgres/bloodgres` (npm & JSR) | **~19 ms** | ~602 KiB gz, 0 host imports, Node 18+ / Deno / Browsers / Edge Workers, multi-session MVCC, OPFS persistence |
 | **3. PostgreSQL v3.0 Wire Server** | `bloodgres serve` (UDS + TCP) | **~2.0 ms** | Drop-in PostgreSQL v3.0 wire protocol for any existing driver/ORM, 0700 Unix sockets (26–28 µs PK lookup) & authenticated loopback TCP, durable `--dir` WAL |
 
 ---
@@ -62,12 +62,20 @@ PORT=43869
 - **Loopback TCP (`TCP_URL`):** Bound strictly to `127.0.0.1:<ephemeral>`. Requires a fresh 128-bit cryptographic hex password via `AuthenticationCleartextPassword`; wrong credentials return SQLSTATE `28P01`.
 - **TLS Negotiation:** Loopback TCP accepts PostgreSQL `SSLRequest` (`80877103`) and responds with `'N'`, so clients default cleanly or accept `sslmode=disable`.
 - **Graceful Shutdown:** Always stop `bloodgres serve` with `SIGTERM` / `SIGINT` (not `SIGKILL`) so durable `--dir` databases flush a clean atomic checkpoint before exiting.
-- **Hot Snapshots & Verification:**
+- **Offline Snapshots & Verification (CLI):** Stop any running `bloodgres serve --dir` owner first (CLI `snapshot` acquires `owner.lock` cleanly and fails if a live server owns `--dir`). For **online/hot** snapshots of a live engine, use the in-process APIs (`Engine::dump_image()` in Rust, `bg_dump_image()` in C11, `db.dump_image()` in C++20, or `db.dumpImage()` in WASM):
   ```bash
   bloodgres snapshot --dir ./data/bloodgres --out backup.bgimg
   bloodgres verify backup.bgimg
   bloodgres restore --in backup.bgimg --dir ./data/restored
   ```
+
+### Bloodgres v0.1.0 Compatibility & Current Limits
+
+Keep these v0.1.0 scope boundaries in mind when pairing third-party ORMs and migration tools with `bloodgres serve`:
+
+- **Schema:** Single `public` schema (creating or targeting non-`public` schemas returns SQLSTATE `0A000`).
+- **System Catalogs:** Implements 18 core `pg_catalog` views and 4 `information_schema` views tailored for query builders and application drivers. Schema-diff introspection tools (`prisma db push`, TypeORM `synchronize: true`, EF Core/Hibernate auto-diff, Rails `schema:dump`, Ecto schema introspection) may query views not yet implemented (`pg_sequences`, `pg_indexes`, `pg_description`, `pg_settings`, `pg_stat_*`, `information_schema.table_constraints`, `information_schema.key_column_usage`). Use explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or raw DDL) for deterministic setup.
+- **Protocol & SQL Features Scheduled for Phases 10–11:** `COPY ... FROM/TO STDIN/STDOUT`, `LISTEN`/`NOTIFY`, `MERGE`, `MATERIALIZED VIEW`, `REPEATABLE READ`/`SERIALIZABLE`, roles & `GRANT`/`REVOKE`, Row-Level Security (`CREATE POLICY`), `SCRAM-SHA-256`, and TLS (`sslmode=disable` is required on loopback TCP).
 
 ---
 
@@ -190,18 +198,22 @@ Start `bloodgres serve --dir storage/bloodgres --db laravel --ready-file storage
 
 ```php
 <?php
-// Direct PDO (`pdo_pgsql`) using TCP_URL:
+// Direct PDO (`pdo_pgsql`) using TCP_URL with proper percent-decoding and DSN quoting:
 $url = parse_url(getenv('BLOODGRES_TCP_URL'));
+$quotePdo = static fn(string $v): string => "'" . str_replace(["\\", "'"], ["\\\\", "\\'"], $v) . "'";
 $dsn = sprintf(
     'pgsql:host=%s;port=%d;dbname=%s;sslmode=disable',
-    $url['host'],
-    $url['port'],
-    ltrim($url['path'], '/')
+    $quotePdo(rawurldecode($url['host'] ?? '127.0.0.1')),
+    (int) ($url['port'] ?? 5432),
+    $quotePdo(rawurldecode(ltrim($url['path'] ?? '/postgres', '/')))
 );
 
-$pdo = new PDO($dsn, $url['user'], $url['pass'], [
-    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-]);
+$pdo = new PDO(
+    $dsn,
+    rawurldecode($url['user'] ?? 'postgres'),
+    rawurldecode($url['pass'] ?? ''),
+    [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+);
 $pdo->exec('CREATE TABLE IF NOT EXISTS posts (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL)');
 $pdo->exec("INSERT INTO posts (title) VALUES ('Hello from PHP + Bloodgres')");
 var_dump($pdo->query('SELECT * FROM posts')->fetchAll(PDO::FETCH_ASSOC));
@@ -259,15 +271,15 @@ Or connect directly with `Postgrex` (including native `pgvector` HNSW queries):
 
 ```elixir
 uri = URI.parse(System.fetch_env!("BLOODGRES_TCP_URL"))
-[user, password] = String.split(uri.userinfo, ":", parts: 2)
+[raw_user, raw_password] = String.split(uri.userinfo || "postgres:", ":", parts: 2)
 
 {:ok, pid} =
   Postgrex.start_link(
     hostname: uri.host,
     port: uri.port,
-    username: user,
-    password: password,
-    database: String.trim_leading(uri.path, "/"),
+    username: URI.decode(raw_user),
+    password: URI.decode(raw_password),
+    database: uri.path |> String.trim_leading("/") |> URI.decode(),
     ssl: false
   )
 

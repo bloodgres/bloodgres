@@ -28,15 +28,9 @@ kotlin {
 
 dependencies {
     // Zero runtime dependencies required by dev.bloodgres.Bloodgres.
-    // Optional compile-only integrations for JUnit 5, JDBC, Ktor, Exposed, jOOQ, and Spring Boot:
+    // Optional compile-only support for dev.bloodgres.junit5.BloodgresJUnit5Extension & JDBC:
     compileOnly("org.junit.jupiter:junit-jupiter-api:5.11.3")
     compileOnly("org.postgresql:postgresql:42.7.4")
-    compileOnly("com.zaxxer:HikariCP:5.1.0")
-    compileOnly("io.ktor:ktor-server-core-jvm:3.0.1")
-    compileOnly("org.jetbrains.exposed:exposed-core:0.56.0")
-    compileOnly("org.jetbrains.exposed:exposed-jdbc:0.56.0")
-    compileOnly("org.jooq:jooq:3.19.15")
-    compileOnly("org.springframework.boot:spring-boot-starter-test:3.3.5")
 
     testImplementation(kotlin("test"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.11.3")

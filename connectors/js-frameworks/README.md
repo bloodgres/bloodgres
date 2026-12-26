@@ -4,7 +4,7 @@ Bloodgres gives JS/TS backends two complementary ways to run PostgreSQL-compatib
 
 | Mode | Package / Runtime | Best For | Latency & Footprint |
 |---|---|---|---|
-| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~625 KiB gz, 0 host imports, 11–14 µs PK lookup |
+| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~602 KiB gz, 0 host imports, 11–14 µs PK lookup |
 | **PG v3.0 Wire Server** | `bloodgres serve` + [`pg_wire_client.mjs`](./pg_wire_client.mjs) | Prisma, Drizzle (`node-postgres`), TypeORM, NestJS, Express, Hono on Node, durable `--dir` storage, multi-process access | ~2 ms cold start, native `pgvector` HNSW, WAL group commit |
 
 ---
@@ -61,10 +61,15 @@ model User {
 ### Local Development CLI
 
 ```bash
+mkdir -p .bloodgres && rm -f .bloodgres/ready.env
 bloodgres serve --dir .bloodgres/dev --db app --ready-file .bloodgres/ready.env &
-eval "$(grep '^TCP_URL=' .bloodgres/ready.env | sed 's/^TCP_URL=/export DATABASE_URL=/')"
-npx prisma db push
+for _ in $(seq 1 100); do [ -s .bloodgres/ready.env ] && break; sleep 0.05; done
+export DATABASE_URL="$(sed -n 's/^TCP_URL=//p' .bloodgres/ready.env)"
+rm -f .bloodgres/ready.env
+npx prisma migrate deploy
 ```
+
+> **v0.1.0 ORM & Introspection Note:** Bloodgres v0.1.0 operates in the `public` schema (non-`public` schemas return `0A000`), requires `sslmode=disable` on loopback TCP, and implements a focused subset of `pg_catalog` (18 views) and `information_schema` (4 views). Prefer explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or `CREATE TABLE IF NOT EXISTS`) over live schema-diff introspection (`prisma db push` / TypeORM `synchronize: true`), which may query catalog views scheduled for later phases (`pg_sequences`, `pg_indexes`, `pg_description`, `information_schema.table_constraints`).
 
 ### Zero-Docker Vitest / Jest Integration Test
 
@@ -79,7 +84,7 @@ let prisma: PrismaClient;
 
 beforeAll(async () => {
   bg = await BloodgresServer.inMemory("prisma_test");
-  execFileSync("npx", ["prisma", "db", "push", "--skip-generate"], {
+  execFileSync("npx", ["prisma", "migrate", "deploy"], {
     env: { ...process.env, DATABASE_URL: bg.prismaUrl },
     stdio: "inherit",
   });

@@ -18,7 +18,15 @@ import java.util.function.Supplier;
  * <pre>{@code
  * @SpringBootTest
  * class OrderRepositoryTest {
- *     static final BloodgresServer BLOODGRES = BloodgresServer.inMemory("app");
+ *     static final BloodgresServer BLOODGRES = startBloodgres();
+ *
+ *     private static BloodgresServer startBloodgres() {
+ *         try {
+ *             return BloodgresServer.inMemory("app");
+ *         } catch (IOException e) {
+ *             throw new UncheckedIOException(e);
+ *         }
+ *     }
  *
  *     @DynamicPropertySource
  *     static void configureDatasource(DynamicPropertyRegistry registry) {

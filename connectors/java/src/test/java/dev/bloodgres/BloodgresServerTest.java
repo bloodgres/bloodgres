@@ -2,12 +2,16 @@ package dev.bloodgres;
 
 import dev.bloodgres.spring.BloodgresSpringSupport;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +35,8 @@ public final class BloodgresServerTest {
         testPgvectorHnsw();
         testStatementTimeout57014();
         testOutOfBandCancelRequest();
+        testWireHardeningAndRegressionGuards();
+        testSocketTimeoutInvalidatesConnection();
         testDurableDirectoryReopen();
         testSpringBootSupport();
 
@@ -216,6 +222,127 @@ public final class BloodgresServerTest {
         pass("testOutOfBandCancelRequest");
     }
 
+    private static void testWireHardeningAndRegressionGuards() throws Exception {
+        // 1. Regression for #2: DataRow int32 overflow (Integer.MAX_VALUE), -2, and truncation must raise 08P01.
+        byte[] overflowRow = new byte[] {
+            0, 1, // 1 column
+            0x7F, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, // fieldLen = Integer.MAX_VALUE
+            'a'
+        };
+        assertThrowsSqlState("08P01", () -> BloodgresConnection.parseDataRow(overflowRow), "DataRow MAX_VALUE");
+
+        byte[] negativeTwoRow = new byte[] {
+            0, 1,
+            (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFE // fieldLen = -2
+        };
+        assertThrowsSqlState("08P01", () -> BloodgresConnection.parseDataRow(negativeTwoRow), "DataRow -2");
+
+        byte[] truncatedRow = new byte[] {
+            0, 1,
+            0, 0, 0, 10, // claims 10 bytes, only 2 follow
+            'h', 'i'
+        };
+        assertThrowsSqlState("08P01", () -> BloodgresConnection.parseDataRow(truncatedRow), "DataRow truncated");
+
+        byte[] nullAndValueRow = new byte[] {
+            0, 2,
+            (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, // -1 => SQL NULL
+            0, 0, 0, 2, 'o', 'k'
+        };
+        List<String> decodedRow = BloodgresConnection.parseDataRow(nullAndValueRow);
+        assertEquals(2, decodedRow.size(), "nullAndValueRow size");
+        assertEquals(null, decodedRow.get(0), "SQL NULL column");
+        assertEquals("ok", decodedRow.get(1), "non-null column");
+
+        byte[] truncatedDesc = new byte[] { 0, 1, 'a', 0, 0, 0, 0, 0 }; // < 18 bytes after NUL
+        assertThrowsSqlState(
+                "08P01",
+                () -> BloodgresConnection.parseRowDescription(truncatedDesc, new ArrayList<>(), new ArrayList<>()),
+                "RowDescription truncated");
+
+        // 2. Regression for #18: percentDecode preserves non-BMP UTF-16 surrogate pairs.
+        String nonBmp = "app_\uD83D\uDE80_my%20db";
+        assertEquals("app_\uD83D\uDE80_my db", BloodgresServer.percentDecode(nonBmp), "non-BMP percentDecode");
+
+        // 3. Regression for #25: 'V' non-localized severity takes precedence over 'S'.
+        ByteArrayOutputStream errPayload = new ByteArrayOutputStream();
+        errPayload.write('V');
+        errPayload.write("FATAL".getBytes(StandardCharsets.UTF_8));
+        errPayload.write(0);
+        errPayload.write('S');
+        errPayload.write("FEHLER".getBytes(StandardCharsets.UTF_8));
+        errPayload.write(0);
+        errPayload.write('C');
+        errPayload.write("28P01".getBytes(StandardCharsets.UTF_8));
+        errPayload.write(0);
+        errPayload.write('M');
+        errPayload.write("auth failed".getBytes(StandardCharsets.UTF_8));
+        errPayload.write(0);
+        errPayload.write(0);
+        BloodgresException parsedErr = BloodgresConnection.parseErrorResponse(errPayload.toByteArray());
+        assertEquals("FATAL", parsedErr.severity(), "'V' must win over later 'S'");
+        assertEquals("28P01", parsedErr.sqlState(), "parsed SQLSTATE");
+
+        // 4. Regression for #9: embedded NUL rejected in SQL and startup parameters.
+        try (BloodgresServer server = BloodgresServer.inMemory("nul_app");
+             BloodgresConnection conn = server.connect()) {
+            assertThrowsSqlState(
+                    "22021",
+                    () -> {
+                        try {
+                            conn.query("SELECT 'before'\0; SELECT 'after'");
+                        } catch (IOException e) {
+                            throw new RuntimeException(e);
+                        }
+                    },
+                    "embedded NUL in SQL");
+
+            assertThrowsSqlState(
+                    "22021",
+                    () -> {
+                        try (BloodgresConnection c = BloodgresConnection.connect(
+                                server.host(), server.port(), "postgres\0injected", server.jdbcPassword(), "nul_app")) {
+                            c.execute("SELECT 1");
+                        } catch (IOException e) {
+                            throw new RuntimeException(e);
+                        }
+                    },
+                    "embedded NUL in username");
+        }
+        pass("testWireHardeningAndRegressionGuards");
+    }
+
+    private static void testSocketTimeoutInvalidatesConnection() throws Exception {
+        // Regression for #9: socket timeout mid-query must close/invalidate connection so no stale reply is read.
+        try (BloodgresServer server = BloodgresServer.inMemory("sock_to_app");
+             BloodgresConnection conn = BloodgresConnection.connect(
+                     server.host(),
+                     server.port(),
+                     server.jdbcUsername(),
+                     server.jdbcPassword(),
+                     server.database(),
+                     60)) {
+            conn.execute("SET statement_timeout = '300ms'");
+            boolean timedOut = false;
+            try {
+                conn.query("SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b");
+            } catch (SocketTimeoutException expected) {
+                timedOut = true;
+            }
+            assertTrue(timedOut, "slow query must hit 60ms socket timeout");
+            assertTrue(conn.isClosed(), "connection must be invalidated after socket timeout");
+
+            boolean rejectedReuse = false;
+            try {
+                conn.query("SELECT 'NEW_QUERY'");
+            } catch (IllegalStateException expected) {
+                rejectedReuse = true;
+            }
+            assertTrue(rejectedReuse, "reusing timed-out connection must throw IllegalStateException");
+        }
+        pass("testSocketTimeoutInvalidatesConnection");
+    }
+
     private static void testDurableDirectoryReopen() throws Exception {
         Path tempDir = Files.createTempDirectory("bloodgres-java-durable-");
         try {
@@ -282,6 +409,16 @@ public final class BloodgresServerTest {
             throw new AssertionError(
                     "Assertion failed (" + message + "): expected <" + expected + "> but got <" + actual + ">");
         }
+    }
+
+    private static void assertThrowsSqlState(String expectedState, Runnable action, String label) {
+        try {
+            action.run();
+        } catch (BloodgresException ex) {
+            assertEquals(expectedState, ex.sqlState(), label + " SQLSTATE");
+            return;
+        }
+        throw new AssertionError("Expected BloodgresException(" + expectedState + ") for " + label);
     }
 
     private static void deleteRecursive(Path root) throws IOException {
