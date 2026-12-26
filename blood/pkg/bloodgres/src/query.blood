@@ -1192,6 +1192,8 @@ pub fn run_query_body(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: E
     let rows: Vec<Vec<Val>> = Vec.new()
     if knn_input_rows(plan, st, env, mut cx)? is .Some(near) {
         for r in near { rows.push(project_row(plan.body.core[0u64].targets, r, st, env, mut cx)?) }
+    } else if vector_topk_rows(plan, st, env, mut cx)? is .Some(fast) {
+        return move fast
     } else {
         rows = run_set(plan.body, st, env, mut cx, early)?
     }
@@ -1576,7 +1578,7 @@ fn choose_index(st: EngineState, ti: u64, pinned: Pinned) -> Option<IndexChoice>
     }
     let best = IndexChoice { pk: false, at: 0u64, cols: Vec.new(), key: Vec.new() }
     for i in 0u64..st.indexes.len() {
-        if st.indexes[i].table_oid != st.tables[ti].oid || !st.indexes[i].sec_index.built || st.indexes[i].dropped_xid != 0u64 || text_is(st.indexes[i].method, "hnsw") { continue }
+        if st.indexes[i].table_oid != st.tables[ti].oid || !st.indexes[i].sec_index.built || st.indexes[i].dropped_xid != 0u64 || text_is(st.indexes[i].method, "hnsw") || text_is(st.indexes[i].method, "gin") { continue }
         let key: Vec<Val> = Vec.new()
         let cols: Vec<u64> = Vec.new()
         for name in st.indexes[i].col_names {
@@ -1600,22 +1602,36 @@ fn choose_index(st: EngineState, ti: u64, pinned: Pinned) -> Option<IndexChoice>
     .Some(move best)
 }
 
-/// Ascending positions of the rows that can satisfy `filter`, by primary key or btree index, or
-/// .None to scan. The rows still need their visibility and the whole filter checked.
-pub fn candidate_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> Option<Vec<u64>> needs { QueryWatch } {
-    let .Some(pinned) = pinned_columns(st, env, mut cx, ti, filter) else { return .None }
-    if pinned.null { return .Some(Vec.new()) }
-    let .Some(choice) = choose_index(st, ti, pinned) else { return .None }
-    let ids: Vec<i64> = Vec.new()
-    if choice.pk {
-        if choice.key[0u64] is Val.Int(id) { ids.push(id) }
-    } else {
-        match index_lookup_eq(st.indexes[choice.at], choice.key) {
-            .Some(hits) => for id in hits { ids.push(id) },
-            .None => return .None,
+/// Ascending positions of the rows that can satisfy `filter`, by primary key, btree, or GIN index,
+/// or .None to scan. The rows still need their visibility and the whole filter checked.
+pub fn candidate_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> Option<Vec<u64>> needs { QueryWatch } fails { PgError } {
+    let tree_ids: Option<Vec<i64>> = .None
+    if pinned_columns(st, env, mut cx, ti, filter) is .Some(pinned) {
+        if pinned.null { return .Some(Vec.new()) }
+        if choose_index(st, ti, pinned) is .Some(choice) {
+            if choice.pk {
+                let ids: Vec<i64> = Vec.new()
+                if choice.key[0u64] is Val.Int(id) { ids.push(id) }
+                return .Some(row_positions(st.tables[ti].rows, ids))
+            }
+            if index_lookup_eq(st.indexes[choice.at], choice.key) is .Some(hits) {
+                if hits.len() == 0u64 { return .Some(Vec.new()) }
+                tree_ids = .Some(move hits)
+            }
         }
     }
-    .Some(row_positions(st.tables[ti].rows, ids))
+    let gin_ids = gin_candidate_ids(st, env, mut cx, ti, filter)?
+    let merged: Option<Vec<i64>> = match move tree_ids {
+        .Some(a) => match move gin_ids {
+            .Some(b) => .Some(gin_intersect_two(a.view_of(), b.view_of(), mut cx)?),
+            .None => .Some(move a),
+        },
+        .None => move gin_ids,
+    }
+    match move merged {
+        .Some(ids) => .Some(row_positions(st.tables[ti].rows, ids)),
+        .None => .None,
+    }
 }
 
 /// Every position holding one of `ids`. An id repeats after delete + insert, so there may be
@@ -1702,6 +1718,118 @@ fn knn_input_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
     .None
 }
 
+/// Ultra-fast unindexed brute-force top-K vector scan for
+/// `SELECT ... FROM t [WHERE ...] ORDER BY vec_col (<=> | <-> | <#>) $q [ASC|DESC] [NULLS ...] [OFFSET o] LIMIT k`.
+/// Precomputes the query squared norm once, evaluates distances directly on borrowed Val.Vector
+/// slices via 8-wide unrolled loops (zero per-row heap allocations), and maintains a bounded
+/// top-(k + offset) max-heap so only winning rows are sorted and projected.
+@overflow(wrap)
+fn vector_topk_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { QueryWatch } fails { PgError } {
+    if plan.order.len() != 1u64 || plan.limit.code.len() == 0u64 { return .None }
+    if plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    if core.from.len() != 1u64 || core.from[0u64].src != SRC_TABLE || core.from[0u64].with_xmin || core.from[0u64].lock != 0u8 { return .None }
+    if core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 { return .None }
+    let ti = core.from[0u64].index
+    let sort: view ExprProg = core.targets[plan.order[0u64].col]
+    let n = sort.code.len()
+    if n < 3u64 { return .None }
+    let op = sort.code[n - 1u64].op
+    if !(op == OP_COSINE_DIST || op == OP_L2_DIST || op == OP_INNER_PRODUCT) { return .None }
+    let .Some(term) = column_op(sort, 0u64, n) else { return .None }
+    let vec_col = term.col
+    if vec_col >= st.tables[ti].cols.len() || st.tables[ti].cols[vec_col].oid != OID_VECTOR { return .None }
+
+    let limit_i = row_count_value(plan.limit, "LIMIT", st, env, mut cx)?
+    if limit_i <= 0i64 { return .None }
+    let skip_i: i64 = if plan.offset.code.len() > 0u64 { row_count_value(plan.offset, "OFFSET", st, env, mut cx)? } else { 0i64 }
+    let none: Vec<Val> = Vec.new()
+    let qv = eval_prog(term.value, none, st, env, mut cx)?
+    if val_is_null(qv) { return .None }
+    let query = as_vec_f32(qv)?
+    let q_slice: [f32] = query.view_of()
+    let qdim = q_slice.len()
+    let limit = limit_i.to_u64()
+    let skip = if skip_i > 0i64 { skip_i.to_u64() } else { 0u64 }
+
+    let picked = candidate_rows(st, env, mut cx, ti, core.where_prog)?
+    let total = if picked is .Some(ps) { ps.len() } else { st.tables[ti].rows.len() }
+    let cap = sat_add_u64(skip, limit)
+    if cap > total { cap = total }
+    if cap == 0u64 { return .Some(Vec.new()) }
+
+    let qn: f64 = if op == OP_COSINE_DIST { f32_norm_sq_slice(q_slice) } else { 0.0f64 }
+    let desc = plan.order[0u64].desc
+    let nulls_first = plan.order[0u64].nulls_first
+    let has_where = core.where_prog.code.len() > 0u64
+    let hcap = if cap < 4096u64 { cap } else { 4096u64 }
+    let heap: Vec<TopKItem> = Vec.with_capacity(hcap)
+
+    let idx: u64 = 0u64
+    while idx < total {
+        tick_cx(mut cx)?
+        let ri = if picked is .Some(ps) { ps[idx] } else { idx }
+        let row: view RowRecord = st.tables[ti].rows[ri]
+        let ver = visible_version(st, env.snap, row)
+        if ver == NOT_VISIBLE { idx += 1u64; continue }
+        let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+        if has_where && !eval_pred(core.where_prog, cols, st, env, mut cx)? { idx += 1u64; continue }
+        if vec_col >= cols.len() {
+            topk_consider(mut heap, TopKItem { is_null: true, dist: 0.0f64, row_idx: ri, ver }, cap, desc, nulls_first)
+        } else {
+            match cols[vec_col] {
+                Val.Null => topk_consider(mut heap, TopKItem { is_null: true, dist: 0.0f64, row_idx: ri, ver }, cap, desc, nulls_first),
+                Val.Vector(vs) => {
+                    if vs.len() != qdim {
+                        fail pg_err(SqlState.InvalidTextRep, "different vector dimensions")
+                    }
+                    let d = if op == OP_COSINE_DIST {
+                        fast_cosine_with_qnorm(vs.view_of(), q_slice, qn)
+                    } else if op == OP_L2_DIST {
+                        fast_l2_slice(vs.view_of(), q_slice)
+                    } else {
+                        fast_neg_dot_slice(vs.view_of(), q_slice)
+                    }
+                    topk_consider(mut heap, TopKItem { is_null: false, dist: d, row_idx: ri, ver }, cap, desc, nulls_first)
+                },
+                _ => fail pg_err(SqlState.InvalidTextRep, "expected vector operand"),
+            }
+        }
+        idx += 1u64
+    }
+    charge_steps(mut cx, total)?
+
+    topk_sort(mut heap, desc, nulls_first)
+    let width = plan.cols.len()
+    let end = if heap.len() < sat_add_u64(skip, limit) { heap.len() } else { sat_add_u64(skip, limit) }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(if end > skip { end - skip } else { 0u64 })
+    let w_idx = skip
+    while w_idx < end {
+        let w = heap[w_idx]
+        let row: view RowRecord = st.tables[ti].rows[w.row_idx]
+        let cols: view Vec<Val> = if w.ver == 0u64 { row.cols } else { row.undo[w.ver - 1u64].cols }
+        let projected: Vec<Val> = Vec.with_capacity(width)
+        let c: u64 = 0u64
+        while c < width {
+            if c == plan.order[0u64].col {
+                projected.push(if w.is_null { Val.Null } else { Val.Float(w.dist) })
+            } else {
+                let tprog: view ExprProg = core.targets[c]
+                if tprog.code.len() == 1u64 && tprog.code[0u64].op == OP_LOAD_COL {
+                    let ci = tprog.code[0u64].arg.to_u64()
+                    projected.push(if ci < cols.len() { cols[ci].clone() } else { Val.Null })
+                } else {
+                    projected.push(eval_prog(tprog, cols, st, env, mut cx)?)
+                }
+            }
+            c += 1u64
+        }
+        out.push(move projected)
+        w_idx += 1u64
+    }
+    .Some(move out)
+}
+
 /// Visible rows of a base table that satisfy `filter`, through an index when one applies.
 pub fn scan_table(
     st: EngineState,
@@ -1714,7 +1842,7 @@ pub fn scan_table(
     with_xmin: bool,
 ) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
     let out: Vec<Vec<Val>> = Vec.new()
-    let picked = candidate_rows(st, env, mut cx, ti, filter)
+    let picked = candidate_rows(st, env, mut cx, ti, filter)?
     let count = if picked is .Some(ps) { ps.len() } else { st.tables[ti].rows.len() }
     for n in 0u64..count {
         let ri = if picked is .Some(ps) { ps[n] } else { n }

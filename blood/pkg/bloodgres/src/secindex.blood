@@ -36,6 +36,7 @@ pub struct SecondaryIndex {
     pub entries: u64 = 0u64
     pub stale: u64 = 0u64               // deletes since the last vacuum
     pub hnsw: HnswIndex = HnswIndex {}
+    pub gin: GinIndex = GinIndex {}
 }
 
 /// A row that would violate a unique index. `wait_xid` is 0 for a definite duplicate, or the
@@ -143,17 +144,21 @@ priv fn sidx_unique_ids(move ids: Vec<i64>) -> Vec<i64> {
 
 priv fn sidx_is_tree(method: str) -> bool { text_is(method, "btree") || text_is(method, "hash") }
 
+priv fn sidx_is_gin(method: str) -> bool { text_is(method, "gin") }
+
 /// Column positions of an index, or .None when a name is not a plain column of the table
-/// (expression indexes) or the method has no structure here (gin, gist, ...).
+/// (expression indexes) or the method has no structure here (gist, ...).
 priv fn sidx_columns(ix: IndexDef, cols: Vec<ColumnDef>) -> Option<Vec<u64>> {
     let out: Vec<u64> = Vec.with_capacity(ix.col_names.len())
-    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") { return .None }
+    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") && !sidx_is_gin(ix.method) { return .None }
     for name in ix.col_names {
         let found = resolve_col(cols, name)
         if found < 0i64 { return .None }
         out.push(found.to_u64())
     }
-    if out.len() == 0u64 || (text_is(ix.method, "hnsw") && (out.len() != 1u64 || cols[out[0u64]].oid != OID_VECTOR)) { return .None }
+    if out.len() == 0u64 { return .None }
+    if text_is(ix.method, "hnsw") && (out.len() != 1u64 || cols[out[0u64]].oid != OID_VECTOR) { return .None }
+    if sidx_is_gin(ix.method) && out.len() != 1u64 { return .None }
     .Some(move out)
 }
 
@@ -173,10 +178,10 @@ struct KeyPlan {
     env: Vec<QueryEnv>          // what the programs run in, at most one
 }
 
-/// .None when the index has no structure here (gin, gist, ...) or names something that is not a
+/// .None when the index has no structure here (gist, ...) or names something that is not a
 /// column of the table.
 priv fn sidx_plan(st: EngineState, ix: IndexDef, t: TableDef) -> Option<KeyPlan> {
-    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") { return .None }
+    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") && !sidx_is_gin(ix.method) { return .None }
     let cols: Vec<i64> = Vec.with_capacity(ix.col_names.len())
     let oids: Vec<u32> = Vec.with_capacity(ix.col_names.len())
     let progs: Vec<ExprProg> = []
@@ -204,7 +209,9 @@ priv fn sidx_plan(st: EngineState, ix: IndexDef, t: TableDef) -> Option<KeyPlan>
         cols.push(found)
         oids.push(t.cols[found.to_u64()].oid)
     }
-    if cols.len() == 0u64 || (text_is(ix.method, "hnsw") && (cols.len() != 1u64 || cols[0u64] < 0i64 || oids[0u64] != OID_VECTOR)) { return .None }
+    if cols.len() == 0u64 { return .None }
+    if text_is(ix.method, "hnsw") && (cols.len() != 1u64 || cols[0u64] < 0i64 || oids[0u64] != OID_VECTOR) { return .None }
+    if sidx_is_gin(ix.method) && (cols.len() != 1u64 || cols[0u64] < 0i64) { return .None }
     .Some(KeyPlan { cols: move cols, progs: move progs, filter: move filter, oids: move oids, env: move env })
 }
 
@@ -263,6 +270,10 @@ priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64, deadline_ns:
         sidx_insert(mut ix.sec_index, move key, row_id)
         return
     }
+    if sidx_is_gin(ix.method) {
+        gin_add_row(mut ix.sec_index.gin, key[0u64], row_id)
+        return
+    }
     match key[0u64] {
         Val.Vector(vs) => {
             if !hnsw_dim_ok(ix.sec_index.hnsw, vs) {
@@ -314,6 +325,14 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
     let l2 = st.indexes[index_idx].metric_l2
     let dim = if text_is(st.indexes[index_idx].method, "hnsw") { sidx_declared_dim(st.tables[t].cols[plan.cols[0u64].to_u64()]) } else { 0u64 }
     st.indexes[index_idx].sec_index.hnsw = hnsw_new(dim, l2)
+    if sidx_is_gin(st.indexes[index_idx].method) {
+        let col_oid = plan.oids[0u64]
+        let resolved = gin_resolve_opclass(col_oid, st.indexes[index_idx].opclass)?
+        let code = gin_opclass_code(resolved)
+        st.indexes[index_idx].opclass = move resolved
+        let seed = st.wal_seed ^ st.index_builds ^ (st.next_xid << 17u64) ^ st.now_pg_us.to_u64()
+        st.indexes[index_idx].sec_index.gin = gin_new(code, array_elem_oid(col_oid), seed)
+    }
     let suppress = st.suppress_interrupt
     let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
     let ticks: u64 = 0u64
@@ -768,12 +787,12 @@ pub fn index_vacuum_watched(mut st: EngineState) needs { QueryWatch } {
     let prev = std.mem.replace(mut st.suppress_interrupt, true)
     let i: u64 = 0u64
     while i < st.indexes.len() {
-        let held = st.indexes[i].sec_index.entries + st.indexes[i].sec_index.hnsw.nodes.len()
+        let held = st.indexes[i].sec_index.entries + st.indexes[i].sec_index.hnsw.nodes.len() + st.indexes[i].sec_index.gin.row_versions
         // Cheap bound first: small indexes are never worth rebuilding.
-        if st.indexes[i].sec_index.built && held > 64u64 {
+        if st.indexes[i].sec_index.built && (held > 64u64 || (sidx_is_gin(st.indexes[i].method) && held > 0u64 && st.indexes[i].sec_index.stale >= held)) {
             let ti = sidx_table_of(st, st.indexes[i].table_oid)
             let rows: u64 = if ti < 0i64 { 0u64 } else { st.tables[ti.to_u64()].rows.len() }
-            if held > rows * 2u64 + 64u64 || st.indexes[i].sec_index.stale > held / 2u64 {
+            if held > rows * 2u64 + 64u64 || st.indexes[i].sec_index.stale > held / 2u64 || (sidx_is_gin(st.indexes[i].method) && st.indexes[i].sec_index.stale >= held) {
                 // A row that no longer coerces leaves the index unbuilt, which only costs scans.
                 sidx_fill(mut st, i, true) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {} } }
             }

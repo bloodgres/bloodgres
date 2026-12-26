@@ -1,0 +1,985 @@
+namespace bloodgres
+
+// Phase 9B comprehensive unit & fuzz tests:
+//   1. GIN Inverted Indexes (jsonb_ops, jsonb_path_ops, tsvector_ops, array_ops, gin_trgm_ops)
+//   2. GIN MVCC lifecycle (INSERT/UPDATE/DELETE/TRUNCATE/ALTER/ROLLBACK/SAVEPOINT/VACUUM/persist)
+//   3. Persisted HNSW graphs in db.bg & engine_image (fast load, WAL replay, 60+ corrupt-HNSW fuzz)
+//   4. Ultra-fast unindexed brute-force top-K vector scan (cosine, L2, <#>, NULLs, ties, WHERE, OFFSET/LIMIT)
+
+priv fn p9_open(path: str) -> EngineState needs { std.sys.Fs } fails { PgError } {
+    engine_state_open(path.clone())?
+}
+
+priv fn p9_ok(mut st: EngineState, mut tx: Option<TxnState>, sqls: Vec<str>) needs { std.sys.Fs } fails { PgError } {
+    p1_ok(mut st, mut tx, sqls)?
+}
+
+priv fn p9_rows(mut st: EngineState, mut tx: Option<TxnState>, sql: str) -> str needs { std.sys.Fs } fails { PgError } {
+    t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows)
+}
+
+priv fn p9_state(mut st: EngineState, mut tx: Option<TxnState>, sql: str) -> str needs { std.sys.Fs } {
+    t_state(mut st, mut tx, P1_DB, sql)
+}
+
+/// Verify that `gin_candidate_ids` actually triggers for `where_sql` on table `tbl`, returning
+/// `.Some(ids)` (narrowed candidate set), and return the candidate count (or -1 if scan fallback).
+priv fn p9_gin_cand_count(st: EngineState, tbl: str, where_sql: str) -> i64 fails { PgError } {
+    let snap = engine_take_snapshot_in(st, 0u64, P1_DB)
+    let tidx = find_table_idx(st, snap, tbl)
+    assert tidx >= 0i64
+    let ti = tidx.to_u64()
+    let pl = planner_new(st, snap, Vec.new(), false)
+    pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+    let toks = lex_sql(where_sql)?
+    let p = Parser { toks: move toks, pos: 0u64 }
+    let prog = compile_expr(mut p, mut pl, st)?
+    let cx = exec_cx_for(st)
+    provide { QueryWatch.None } {
+        match gin_candidate_ids(st, pl.env, mut cx, ti, prog)? {
+            .Some(ids) => ids.len().to_i64(),
+            .None => -1i64,
+        }
+    }
+}
+
+/// Patch bytes into an image and recompute its trailing CRC32C checksum.
+priv fn p9_rechecksum(move img: Vec<u8>) -> Vec<u8> {
+    let n = img.len()
+    if n < 4u64 { return move img }
+    let crc = crc32c(img.view_of()[0u64..n - 4u64])
+    img[n - 4u64] = (crc & 255u32).to_u8()
+    img[n - 3u64] = ((crc >> 8u32) & 255u32).to_u8()
+    img[n - 2u64] = ((crc >> 16u32) & 255u32).to_u8()
+    img[n - 1u64] = ((crc >> 24u32) & 255u32).to_u8()
+    move img
+}
+
+/// Find the byte offset of ASCII magic `needle` inside `hay`, or `hay.len()`.
+priv fn p9_find_bytes(hay: [u8], needle: str) -> u64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() { return hay.len() }
+    let i: u64 = 0u64
+    while i + needle.len() <= hay.len() {
+        let ok = true
+        for k in 0u64..needle.len() {
+            if hay[i + k] != needle.byte(k) { ok = false; break }
+        }
+        if ok { return i }
+        i += 1u64
+    }
+    hay.len()
+}
+
+/// Build an image whose catalog+routines prefix comes from `base_img[..bghs_off]` followed by
+/// custom `bghs_body` bytes and a freshly computed valid CRC32C.
+priv fn p9_with_bghs(base_img: Vec<u8>, bghs_off: u64, bghs_body: std.bytes.Bytes) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bghs_off + bghs_body.len() + 4u64)
+    out.push_bytes(base_img.view_of()[0u64..bghs_off])
+    out.push_bytes(bghs_body.view_of())
+    out.push_u32_le(crc32c(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn p9_vec_lit(v: Vec<f32>) -> str {
+    let out = std.bytes.Bytes.new()
+    format_vector_text(v, mut out)
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+// ==============================================================================================
+// 1. GIN opclass inference, explicit opclasses & error rejection
+// ==============================================================================================
+
+test "9B GIN opclass inference, explicit opclasses and invalid combo rejection" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create extension vector",
+            "create table items (id bigserial primary key, doc jsonb, raw_json json, tsv tsvector, tags text[], nums int4[], body text, v varchar(40), n int4, emb vector(2))",
+            // Auto-inferred opclasses
+            "create index idx_doc on items using gin (doc)",
+            "create index if not exists idx_doc on items using gin (doc)",
+            "create index idx_tsv on items using gin (tsv)",
+            "create index idx_tags on items using gin (tags)",
+            "create index idx_nums on items using gin (nums)",
+            "create index idx_body on items using gin (body)",
+            "create index idx_v on items using gin (v)",
+            // Explicit opclasses
+            "create index idx_doc_path on items using gin (doc jsonb_path_ops)",
+            "create index idx_doc_ops on items using gin (doc jsonb_ops)",
+            "create index idx_tsv_ops on items using gin (tsv tsvector_ops)",
+            "create index idx_tags_ops on items using gin (tags array_ops)",
+            "create index idx_body_trgm on items using gin (body gin_trgm_ops)",
+        ])?
+        // Verify resolved opclasses and built flags
+        let checked: u64 = 0u64
+        for ix in st.indexes {
+            if text_is(ix.method, "gin") {
+                assert ix.sec_index.built
+                if text_is(ix.name, "idx_doc") { assert text_is(ix.opclass, "jsonb_ops") && ix.sec_index.gin.opclass == GIN_JSONB_OPS; checked += 1u64 }
+                if text_is(ix.name, "idx_doc_path") { assert text_is(ix.opclass, "jsonb_path_ops") && ix.sec_index.gin.opclass == GIN_JSONB_PATH_OPS; checked += 1u64 }
+                if text_is(ix.name, "idx_tsv") { assert text_is(ix.opclass, "tsvector_ops") && ix.sec_index.gin.opclass == GIN_TSVECTOR_OPS; checked += 1u64 }
+                if text_is(ix.name, "idx_tags") { assert text_is(ix.opclass, "array_ops") && ix.sec_index.gin.opclass == GIN_ARRAY_OPS; checked += 1u64 }
+                if text_is(ix.name, "idx_body") { assert text_is(ix.opclass, "gin_trgm_ops") && ix.sec_index.gin.opclass == GIN_TRGM_OPS; checked += 1u64 }
+            }
+        }
+        assert checked == 5u64
+
+        // Invalid type / opclass combos cleanly rejected with 42804 or 0A000
+        assert p9_state(mut st, mut tx, "create index bad1 on items using gin (n)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad2 on items using gin (emb)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad3 on items using gin (raw_json)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad4 on items using gin (doc array_ops)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad5 on items using gin (body jsonb_ops)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad6 on items using gin (tags tsvector_ops)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad7 on items using gin (tsv gin_trgm_ops)") == "42804"
+        assert p9_state(mut st, mut tx, "create index bad8 on items using gin (doc jsonb_bogus_ops)") == "0A000"
+        assert p9_state(mut st, mut tx, "create index bad9 on items using gin (doc, tags)") == "0A000"
+        assert p9_state(mut st, mut tx, "create unique index bad10 on items using gin (doc)") == "0A000"
+    }
+}
+
+// ==============================================================================================
+// 2. GIN JSONB (jsonb_ops & jsonb_path_ops): @>, <@, ?, ?|, ?&
+// ==============================================================================================
+
+test "9B GIN JSONB jsonb_ops and jsonb_path_ops: @>, <@, ?, ?|, ?& parity" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create table docs (id int primary key, j jsonb)",
+            "insert into docs values (1, '{\"a\": 1, \"b\": \"hi\", \"nested\": {\"x\": [10, 20], \"flag\": true}}')",
+            "insert into docs values (2, '{\"a\": 1.00, \"c\": null, \"tags\": [\"rust\", \"db\"]}')",
+            "insert into docs values (3, '[\"alpha\", \"beta\", 42]')",
+            "insert into docs values (4, '\"solo\"')",
+            "insert into docs values (5, '{\"nested\": {\"x\": [10], \"y\": {\"z\": -0.0}}}')",
+            "insert into docs values (6, '{\"arr\": [{\"k\": 1}, {\"m\": 2}]}')",
+            "insert into docs values (7, '{}')",
+            "insert into docs values (8, null)",
+        ])?
+
+        let queries: Vec<str> = [
+            "select id from docs where j @> '{\"a\": 1}' order by id",
+            "select id from docs where j @> '{\"a\": 1.0}' order by id",
+            "select id from docs where '{\"b\": \"hi\"}'::jsonb <@ j order by id",
+            "select id from docs where j @> '{\"nested\": {\"flag\": true}}' order by id",
+            "select id from docs where j @> '{\"nested\": {\"x\": [20]}}' order by id",
+            "select id from docs where j @> '{\"nested\": {\"y\": {\"z\": 0}}}' order by id",
+            "select id from docs where j @> '{\"c\": null}' order by id",
+            "select id from docs where j @> '{\"tags\": [\"rust\"]}' order by id",
+            "select id from docs where j @> '42'::jsonb order by id",
+            "select id from docs where j @> '\"alpha\"'::jsonb order by id",
+            "select id from docs where j @> '\"solo\"'::jsonb order by id",
+            "select id from docs where j @> '{\"arr\": [{\"k\": 1, \"m\": 2}]}' order by id",
+            "select id from docs where j @> '{\"arr\": [{\"k\": 1}]}' order by id",
+            "select id from docs where j @> '{}' order by id",
+            "select id from docs where j ? 'a' order by id",
+            "select id from docs where j ? 'alpha' order by id",
+            "select id from docs where j ? 'solo' order by id",
+            "select id from docs where j ? 'missing' order by id",
+            "select id from docs where j ?| array['b', 'c', 'solo'] order by id",
+            "select id from docs where j ?| array['nope', null] order by id",
+            "select id from docs where j ?| '{}'::text[] order by id",
+            "select id from docs where j ?& array['a', 'b'] order by id",
+            "select id from docs where j ?& array['alpha', 'beta'] order by id",
+            "select id from docs where j ?& array['a', null] order by id",
+            "select id from docs where j ?& '{}'::text[] order by id",
+            "select id from docs where j @> null::jsonb order by id",
+            "select id from docs where j ? null::text order by id",
+        ]
+
+        // Baseline without any GIN index
+        let expected: Vec<str> = []
+        for q in queries { expected.push(p9_rows(mut st, mut tx, q)?) }
+        // Spot-check key semantic assertions against PostgreSQL
+        assert expected[0u64] == "1;2"
+        assert expected[1u64] == "1;2"
+        assert expected[5u64] == "5"
+        assert expected[6u64] == "2"
+        assert expected[8u64] == "3"
+        assert expected[10u64] == "4"
+        assert expected[11u64] == ""
+        assert expected[12u64] == "6"
+        assert expected[15u64] == "3"
+        assert expected[16u64] == "4"
+        assert expected[18u64] == "1;2;4"
+        assert expected[21u64] == "1"
+        assert expected[22u64] == "3"
+        assert expected[23u64] == ""
+        assert expected[24u64] == "1;2;3;4;5;6;7"
+
+        // Mode A: jsonb_ops
+        p9_ok(mut st, mut tx, ["create index docs_gin_ops on docs using gin (j jsonb_ops)"])?
+        assert p9_gin_cand_count(st, "docs", "j @> '{\"a\": 1}'")? == 2i64
+        assert p9_gin_cand_count(st, "docs", "j ? 'a'")? == 2i64
+        assert p9_gin_cand_count(st, "docs", "j ?| array['b', 'solo']")? == 2i64
+        assert p9_gin_cand_count(st, "docs", "j ?& array['a', 'b']")? == 1i64
+        assert p9_gin_cand_count(st, "docs", "j ? 'missing'")? == 0i64
+        for i in 0u64..queries.len() {
+            assert p9_rows(mut st, mut tx, queries[i])? == expected[i]
+        }
+        assert p9_state(mut st, mut tx, "select id from docs where j @> 'not-json'") == "22P02"
+
+        // Mode B: jsonb_path_ops
+        p9_ok(mut st, mut tx, [
+            "drop index docs_gin_ops",
+            "create index docs_gin_path on docs using gin (j jsonb_path_ops)",
+        ])?
+        assert p9_gin_cand_count(st, "docs", "j @> '{\"nested\": {\"flag\": true}}'")? == 1i64
+        assert p9_gin_cand_count(st, "docs", "j @> '{\"nested\": {\"y\": {\"z\": 0}}}'")? == 1i64
+        // jsonb_path_ops does not accelerate `?`, safely falls back to scan (-1)
+        assert p9_gin_cand_count(st, "docs", "j ? 'a'")? == -1i64
+        for i in 0u64..queries.len() {
+            assert p9_rows(mut st, mut tx, queries[i])? == expected[i]
+        }
+    }
+}
+
+// ==============================================================================================
+// 3. GIN tsvector (tsvector_ops): AND / OR / NOT / phrase / prefix
+// ==============================================================================================
+
+test "9B GIN tsvector_ops: @@ AND, OR, NOT, phrase, prefix and negated-only fallback" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create table articles (id int primary key, body tsvector)",
+            "insert into articles values (1, to_tsvector('english', 'The quick brown fox jumps over the lazy dog'))",
+            "insert into articles values (2, to_tsvector('english', 'Fast vector database indexing in Blood and Rust'))",
+            "insert into articles values (3, to_tsvector('english', 'PostgreSQL inverted index for full text search'))",
+            "insert into articles values (4, to_tsvector('english', 'Fox terrier dogs are playful and quick'))",
+            "insert into articles values (5, to_tsvector('english', 'Bloodgres compiles vector indexes natively'))",
+            "insert into articles values (6, null)",
+        ])?
+
+        let queries: Vec<str> = [
+            "select id from articles where body @@ plainto_tsquery('english', 'quick fox') order by id",
+            "select id from articles where body @@ phraseto_tsquery('english', 'quick brown fox') order by id",
+            "select id from articles where body @@ phraseto_tsquery('english', 'fox quick') order by id",
+            "select id from articles where body @@ to_tsquery('english', 'vector & index') order by id",
+            "select id from articles where body @@ to_tsquery('english', 'rust | postgresql') order by id",
+            "select id from articles where body @@ to_tsquery('english', 'quick & !lazy') order by id",
+            "select id from articles where body @@ to_tsquery('english', '!fox') order by id",
+            "select id from articles where body @@ to_tsquery('english', 'rust | !fox') order by id",
+            "select id from articles where to_tsquery('english', 'blood:*') @@ body order by id",
+            "select id from articles where body @@ websearch_to_tsquery('english', '\"vector index\" or \"brown fox\"') order by id",
+            "select id from articles where body @@ plainto_tsquery('english', 'the and of') order by id",
+            "select id from articles where body @@ null::tsquery order by id",
+        ]
+
+        let expected: Vec<str> = []
+        for q in queries { expected.push(p9_rows(mut st, mut tx, q)?) }
+        assert expected[0u64] == "1;4"
+        assert expected[1u64] == "1"
+        assert expected[2u64] == ""
+        assert expected[3u64] == "2;5"
+        assert expected[4u64] == "2;3"
+        assert expected[5u64] == "4"
+        assert expected[6u64] == "2;3;5"
+        assert expected[8u64] == "2;5"
+        assert expected[9u64] == "1;5"
+        assert expected[10u64] == ""
+
+        p9_ok(mut st, mut tx, ["create index articles_tsv_gin on articles using gin (body)"])?
+        assert p9_gin_cand_count(st, "articles", "body @@ to_tsquery('english', 'vector & index')")? == 2i64
+        assert p9_gin_cand_count(st, "articles", "body @@ to_tsquery('english', 'quick & !lazy')")? == 2i64
+        // Negated-only safely falls back to scan (-1)
+        assert p9_gin_cand_count(st, "articles", "body @@ to_tsquery('english', '!fox')")? == -1i64
+        assert p9_gin_cand_count(st, "articles", "body @@ to_tsquery('english', 'rust | !fox')")? == -1i64
+        assert p9_gin_cand_count(st, "articles", "to_tsquery('english', 'blood:*') @@ body")? == 2i64
+
+        for i in 0u64..queries.len() {
+            assert p9_rows(mut st, mut tx, queries[i])? == expected[i]
+        }
+    }
+}
+
+// ==============================================================================================
+// 4. GIN 1-D Arrays (array_ops): @>, <@, &&
+// ==============================================================================================
+
+test "9B GIN array_ops: @>, <@, && with text[], int4[], numeric[] and NULLs" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create table items (id int primary key, tags text[], nums int4[], vals numeric[])",
+            "insert into items values (1, array['rust', 'postgres', 'ai'], array[1, 2, 3], array[1.0, 2.5])",
+            "insert into items values (2, array['rust', 'wasm'], array[2, 4, null], array[1.00, 3.0])",
+            "insert into items values (3, array['go', 'sqlite'], array[5, 6], array[4.5])",
+            "insert into items values (4, '{}'::text[], '{}'::int4[], '{}'::numeric[])",
+            "insert into items values (5, array['ai', null], array[null::int4], null)",
+            "insert into items values (6, null, null, null)",
+        ])?
+
+        let queries: Vec<str> = [
+            "select id from items where tags @> array['rust'] order by id",
+            "select id from items where tags @> array['rust', 'ai'] order by id",
+            "select id from items where array['wasm'] <@ tags order by id",
+            "select id from items where tags && array['wasm', 'sqlite'] order by id",
+            "select id from items where tags @> array['ai', null] order by id",
+            "select id from items where tags && array[null::text] order by id",
+            "select id from items where tags @> '{}'::text[] order by id",
+            "select id from items where tags && '{}'::text[] order by id",
+            "select id from items where nums @> array[2] order by id",
+            "select id from items where nums @> array[2, 3] order by id",
+            "select id from items where nums && array[3, 5] order by id",
+            "select id from items where nums @> array[null::int4] order by id",
+            "select id from items where vals @> array[1] order by id",
+            "select id from items where vals && array[2.50, 4.5] order by id",
+            "select id from items where tags @> null::text[] order by id",
+        ]
+
+        let expected: Vec<str> = []
+        for q in queries { expected.push(p9_rows(mut st, mut tx, q)?) }
+        assert expected[0u64] == "1;2"
+        assert expected[1u64] == "1"
+        assert expected[2u64] == "2"
+        assert expected[3u64] == "2;3"
+        assert expected[4u64] == ""
+        assert expected[5u64] == ""
+        assert expected[6u64] == "1;2;3;4;5"
+        assert expected[7u64] == ""
+        assert expected[8u64] == "1;2"
+        assert expected[9u64] == "1"
+        assert expected[10u64] == "1;3"
+        assert expected[11u64] == ""
+        assert expected[12u64] == "1;2"
+        assert expected[13u64] == "1;3"
+        assert expected[14u64] == ""
+
+        p9_ok(mut st, mut tx, [
+            "create index items_tags_gin on items using gin (tags)",
+            "create index items_nums_gin on items using gin (nums array_ops)",
+            "create index items_vals_gin on items using gin (vals)",
+        ])?
+        assert p9_gin_cand_count(st, "items", "tags @> array['rust', 'ai']")? == 1i64
+        assert p9_gin_cand_count(st, "items", "tags && array['wasm', 'sqlite']")? == 2i64
+        assert p9_gin_cand_count(st, "items", "nums @> array[2, 3]")? == 1i64
+        assert p9_gin_cand_count(st, "items", "vals @> array[1]")? == 2i64
+        assert p9_gin_cand_count(st, "items", "tags @> array['rust'] and nums && array[4, 5]")? == 1i64
+
+        for i in 0u64..queries.len() {
+            assert p9_rows(mut st, mut tx, queries[i])? == expected[i]
+        }
+        assert p9_state(mut st, mut tx, "select id from items where nums @> array['a']") == "42883"
+    }
+}
+
+// ==============================================================================================
+// 5. GIN pg_trgm (gin_trgm_ops): ILIKE, LIKE, %, similarity() > / >=
+// ==============================================================================================
+
+test "9B GIN gin_trgm_ops: ILIKE, LIKE, %, similarity() > / >= threshold, Unicode & ESCAPE" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create extension if not exists pg_trgm",
+            "create table names (id int primary key, title text)",
+            "insert into names values (1, 'PostgreSQL Database Engine')",
+            "insert into names values (2, 'Bloodgres Embedded Database')",
+            "insert into names values (3, 'São Paulo Cobrança')",
+            "insert into names values (4, 'hello_world 100% pure')",
+            "insert into names values (5, 'ab')",
+            "insert into names values (6, 'PostgreSQL Vector Search')",
+            "insert into names values (7, null)",
+        ])?
+
+        let queries: Vec<str> = [
+            "select id from names where title ilike '%database%' order by id",
+            "select id from names where title like '%Database%' order by id",
+            "select id from names where title like '%database%' order by id",
+            "select id from names where title ilike 'postgre%' order by id",
+            "select id from names where title ilike '%search' order by id",
+            "select id from names where title ilike '%cobrança%' order by id",
+            "select id from names where title like '%100!%%' escape '!' order by id",
+            "select id from names where title ilike '%hello\\_world%' order by id",
+            "select id from names where title ilike '%ab%' order by id",
+            "select id from names where title not ilike '%database%' order by id",
+            "select id from names where title % 'PostgreSQL Database' order by id",
+            "select id from names where 'Bloodgres Embedded' % title order by id",
+            "select id from names where similarity(title, 'PostgreSQL Vector') > 0.4 order by id",
+            "select id from names where 0.4 < similarity(title, 'PostgreSQL Vector') order by id",
+            "select id from names where similarity('Bloodgres Embedded Database', title) >= 0.5 order by id",
+            "select id from names where similarity(title, 'xyz') >= 0.0 order by id",
+            "select id from names where similarity(title, 'xyz') > 0.0 order by id",
+            "select id from names where similarity(title, 'PostgreSQL') > 1.0 order by id",
+            "select id from names where title ilike null order by id",
+        ]
+
+        let expected: Vec<str> = []
+        for q in queries { expected.push(p9_rows(mut st, mut tx, q)?) }
+        assert expected[0u64] == "1;2"
+        assert expected[1u64] == "1;2"
+        assert expected[2u64] == ""
+        assert expected[3u64] == "1;6"
+        assert expected[4u64] == "6"
+        assert expected[5u64] == "3"
+        assert expected[6u64] == "4"
+        assert expected[7u64] == "4"
+        assert expected[8u64] == "1;2;5"
+        assert expected[10u64] == "1;6"
+        assert expected[11u64] == "2"
+        assert expected[12u64] == "6"
+        assert expected[14u64] == "2"
+        assert expected[15u64] == "1;2;3;4;5;6"
+
+        p9_ok(mut st, mut tx, ["create index names_trgm_gin on names using gin (title gin_trgm_ops)"])?
+        assert p9_gin_cand_count(st, "names", "title ilike '%database%'")? == 2i64
+        assert p9_gin_cand_count(st, "names", "title like '%Database%'")? == 2i64
+        assert p9_gin_cand_count(st, "names", "title ilike '%ab%'")? == -1i64
+        assert p9_gin_cand_count(st, "names", "title not ilike '%database%'")? == -1i64
+        assert p9_gin_cand_count(st, "names", "title % 'PostgreSQL Database'")? <= 3i64
+        assert p9_gin_cand_count(st, "names", "similarity(title, 'PostgreSQL Vector') > 0.4")? <= 3i64
+        // `>= 0.0` includes zero-trigram matches, so must fall back safely to scan (-1)
+        assert p9_gin_cand_count(st, "names", "similarity(title, 'xyz') >= 0.0")? == -1i64
+
+        for i in 0u64..queries.len() {
+            assert p9_rows(mut st, mut tx, queries[i])? == expected[i]
+        }
+    }
+}
+
+// ==============================================================================================
+// 6. GIN MVCC lifecycle: rollback, savepoint, vacuum, TRUNCATE, ALTER TABLE, durability
+// ==============================================================================================
+
+test "9B GIN MVCC rollback, savepoint, vacuum, TRUNCATE, ALTER TABLE and persistence" {
+    provide { std.sys.MemFs } {
+        let st = p9_open("/p9gin")?
+        let a = im_session(mut st, 1u32)
+        let b = im_session(mut st, 2u32)
+        let _ = im_ok(mut a, mut st, "create table g (id int primary key, doc jsonb, tags text[], note text)")
+        let _ = im_ok(mut a, mut st, "create index g_doc on g using gin (doc jsonb_path_ops)")
+        let _ = im_ok(mut a, mut st, "create index g_tags on g using gin (tags)")
+        let _ = im_ok(mut a, mut st, "create index g_note on g using gin (note)")
+        let _ = im_ok(mut a, mut st, "insert into g values (1, '{\"k\": \"v1\"}', array['t1'], 'alpha_beta'), (2, '{\"k\": \"v2\"}', array['t2'], 'gamma_delta')")
+
+        // Uncommitted INSERT, UPDATE, DELETE invisible to B, visible to A; ROLLBACK loses nothing.
+        let _ = im_ok(mut a, mut st, "begin")
+        let _ = im_ok(mut a, mut st, "insert into g values (3, '{\"k\": \"v3\"}', array['t3'], 'epsilon_zeta')")
+        let _ = im_ok(mut a, mut st, "update g set doc = '{\"k\": \"v1_new\"}', tags = array['t1_new'], note = 'omega_new' where id = 1")
+        let _ = im_ok(mut a, mut st, "delete from g where id = 2")
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v1_new\"}'").rows == ["1"]
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v3\"}'").rows == ["3"]
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v2\"}'").rows == []
+        // Concurrent session B still sees committed pre-tx state through GIN!
+        assert im_ok(mut b, mut st, "select id from g where doc @> '{\"k\": \"v1\"}'").rows == ["1"]
+        assert im_ok(mut b, mut st, "select id from g where doc @> '{\"k\": \"v2\"}'").rows == ["2"]
+        assert im_ok(mut b, mut st, "select id from g where doc @> '{\"k\": \"v3\"}'").rows == []
+        assert im_ok(mut b, mut st, "select id from g where tags @> array['t1']").rows == ["1"]
+        assert im_ok(mut b, mut st, "select id from g where note ilike '%alpha%'").rows == ["1"]
+        let _ = im_ok(mut a, mut st, "rollback")
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v1\"}'").rows == ["1"]
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v2\"}'").rows == ["2"]
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v3\"}'").rows == []
+
+        // SAVEPOINT / ROLLBACK TO SAVEPOINT
+        let _ = im_ok(mut a, mut st, "begin")
+        let _ = im_ok(mut a, mut st, "insert into g values (10, '{\"k\": \"keep\"}', array['keep'], 'keep_token')")
+        let _ = im_ok(mut a, mut st, "savepoint sp1")
+        let _ = im_ok(mut a, mut st, "delete from g where id = 1")
+        let _ = im_ok(mut a, mut st, "insert into g values (11, '{\"k\": \"drop\"}', array['drop'], 'drop_token')")
+        let _ = im_ok(mut a, mut st, "rollback to savepoint sp1")
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"keep\"}'").rows == ["10"]
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"v1\"}'").rows == ["1"]
+        assert im_ok(mut a, mut st, "select id from g where doc @> '{\"k\": \"drop\"}'").rows == []
+        let _ = im_ok(mut a, mut st, "commit")
+
+        // VACUUM cleans stale GIN postings after deleting >50% of 100 rows
+        let _ = im_ok(mut a, mut st, "begin")
+        for i in 100i64..200i64 {
+            let _ = im_ok(mut a, mut st, "insert into g values (${i}, '{\"bulk\": ${i}}', array['b${i}'], 'item_${i}_xyz')")
+        }
+        let _ = im_ok(mut a, mut st, "commit")
+        let before_entries: u64 = 0u64
+        for ix in st.indexes { if text_is(ix.name, "g_doc") { before_entries = ix.sec_index.gin.entry_count } }
+        assert before_entries >= 100u64
+        let _ = im_ok(mut a, mut st, "delete from g where id >= 120")
+        let after_entries: u64 = 0u64
+        for ix in st.indexes { if text_is(ix.name, "g_doc") { after_entries = ix.sec_index.gin.entry_count } }
+        assert after_entries < before_entries && after_entries <= 30u64
+        assert im_ok(mut a, mut st, "select count(*) from g where doc @> '{\"bulk\": 110}'").rows == ["1"]
+        assert im_ok(mut a, mut st, "select count(*) from g where doc @> '{\"bulk\": 150}'").rows == ["0"]
+
+        // Durable persistence (checkpoint + WAL + reopen) preserves GIN opclass (`jsonb_path_ops`)
+        engine_checkpoint(mut st)?
+        let _ = im_ok(mut a, mut st, "insert into g values (300, '{\"wal\": \"yes\"}', array['waltag'], 'wal_trigram')")
+        let reopened = p9_open("/p9gin")?
+        let r_sess = im_session(mut reopened, 3u32)
+        let saw_path_ops = false
+        for ix in reopened.indexes {
+            if text_is(ix.name, "g_doc") {
+                assert ix.sec_index.built && text_is(ix.opclass, "jsonb_path_ops") && ix.sec_index.gin.opclass == GIN_JSONB_PATH_OPS
+                saw_path_ops = true
+            }
+        }
+        assert saw_path_ops
+        assert im_ok(mut r_sess, mut reopened, "select id from g where doc @> '{\"wal\": \"yes\"}'").rows == ["300"]
+        assert im_ok(mut r_sess, mut reopened, "select id from g where tags && array['waltag']").rows == ["300"]
+        assert im_ok(mut r_sess, mut reopened, "select id from g where note ilike '%trigram%'").rows == ["300"]
+
+        // Snapshot branch rebuilds/preserves GIN cleanly
+        let snap_id = engine_create_db_snapshot(mut reopened)
+        let .Some(branched) = engine_state_from_snapshot(reopened, snap_id) else { assert false; return }
+        let br_sess = im_session(mut branched, 4u32)
+        assert im_ok(mut br_sess, mut branched, "select id from g where doc @> '{\"wal\": \"yes\"}'").rows == ["300"]
+
+        // ALTER TABLE rename column, incompatible type rejected (42804), TRUNCATE rollback & commit
+        let _ = im_ok(mut r_sess, mut reopened, "alter table g rename column note to summary")
+        assert im_ok(mut r_sess, mut reopened, "select id from g where summary ilike '%trigram%'").rows == ["300"]
+        assert w_exchange(mut r_sess, mut reopened, w_query("alter table g alter column doc type int4")).errors == ["42804"]
+        let _ = im_ok(mut r_sess, mut reopened, "begin; truncate g; rollback")
+        assert im_ok(mut r_sess, mut reopened, "select id from g where doc @> '{\"wal\": \"yes\"}'").rows == ["300"]
+        let _ = im_ok(mut r_sess, mut reopened, "truncate g")
+        assert im_ok(mut r_sess, mut reopened, "select count(*) from g where doc @> '{\"wal\": \"yes\"}'").rows == ["0"]
+        for ix in reopened.indexes {
+            if text_is(ix.name, "g_doc") { assert ix.sec_index.gin.entry_count == 0u64 }
+        }
+    }
+}
+
+// ==============================================================================================
+// 7. Persisted HNSW in db.bg & engine_image + WAL replay + 60+ corrupt-HNSW fuzz cases
+// ==============================================================================================
+
+test "9B persisted HNSW: save -> reload -> WAL replay -> KNN recall parity & zero-rebuild load" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = p9_open("/p9hnsw")?
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create extension vector",
+            "create table vecs (id bigserial primary key, tag text, e_cos vector(32), e_l2 vector(32))",
+            "create index vecs_cos_idx on vecs using hnsw (e_cos vector_cosine_ops)",
+            "create index vecs_l2_idx on vecs using hnsw (e_l2 vector_l2_ops)",
+        ])?
+        let seed: u64 = 777123456789u64
+        let qvecs: Vec<Vec<f32>> = []
+        p9_ok(mut st, mut tx, ["begin"])?
+        for i in 0u64..300u64 {
+            let v = hnsw_test_vec(mut seed, 32u64)
+            let lit = p9_vec_lit(v)
+            p9_ok(mut st, mut tx, ["insert into vecs (tag, e_cos, e_l2) values ('r${i}', '${lit}', '${lit}')"])?
+            if i < 10u64 { qvecs.push(move v) }
+        }
+        p9_ok(mut st, mut tx, ["commit"])?
+
+        // Record pre-checkpoint HNSW graph state & top-10 KNN results
+        let pre_cos_entry: u32 = 0u32
+        let pre_cos_rng: u64 = 0u64
+        let pre_cos_nodes: u64 = 0u64
+        for ix in st.indexes {
+            if text_is(ix.name, "vecs_cos_idx") {
+                pre_cos_entry = ix.sec_index.hnsw.entry
+                pre_cos_rng = ix.sec_index.hnsw.rng
+                pre_cos_nodes = ix.sec_index.hnsw.nodes.len()
+            }
+        }
+        assert pre_cos_nodes == 300u64
+
+        let want_cos: Vec<str> = []
+        let want_l2: Vec<str> = []
+        for _ in 0u64..10u64 {
+            let q = p9_vec_lit(hnsw_test_vec(mut seed, 32u64))
+            want_cos.push(p9_rows(mut st, mut tx, "select id from vecs order by e_cos <=> '${q}' limit 10")?)
+            want_l2.push(p9_rows(mut st, mut tx, "select id from vecs order by e_l2 <-> '${q}' limit 10")?)
+        }
+
+        // Checkpoint -> db.bg MUST contain BGHS section
+        engine_checkpoint(mut st)?
+        let db_bytes = std.sys.Fs.read("/p9hnsw/db.bg")?
+        assert p9_find_bytes(db_bytes.view_of(), "BGHS") < db_bytes.len()
+
+        // Warm reopen & verify exact graph metadata loaded directly + identical KNN answers
+        let t0 = std.sys.Clock.now()
+        let warm = p9_open("/p9hnsw")?
+        let load_us = (std.sys.Clock.now() - t0) / 1000u64
+        let _ = dbg("9B persisted HNSW reload (2 x 300 x 32-dim): ${load_us} us")
+        let warm_tx: Option<TxnState> = .None
+        for ix in warm.indexes {
+            if text_is(ix.name, "vecs_cos_idx") {
+                assert ix.sec_index.built
+                assert ix.sec_index.hnsw.entry == pre_cos_entry
+                assert ix.sec_index.hnsw.rng == pre_cos_rng
+                assert ix.sec_index.hnsw.nodes.len() == 300u64
+                assert ix.sec_index.hnsw.refs.len() == 300u64
+            }
+        }
+        // Reset seed to replay the exact same 10 query vectors
+        let qseed: u64 = 777123456789u64
+        for _ in 0u64..300u64 { let _ = hnsw_test_vec(mut qseed, 32u64) }
+        for qi in 0u64..10u64 {
+            let q = p9_vec_lit(hnsw_test_vec(mut qseed, 32u64))
+            assert p9_rows(mut warm, mut warm_tx, "select id from vecs order by e_cos <=> '${q}' limit 10")? == want_cos[qi]
+            assert p9_rows(mut warm, mut warm_tx, "select id from vecs order by e_l2 <-> '${q}' limit 10")? == want_l2[qi]
+        }
+
+        // Now apply WAL mutations AFTER checkpoint (INSERT, UPDATE vec, UPDATE non-vec, UPDATE to NULL, DELETE)
+        let new_v = hnsw_test_vec(mut seed, 32u64)
+        let new_lit = p9_vec_lit(new_v)
+        let upd_v = hnsw_test_vec(mut seed, 32u64)
+        let upd_lit = p9_vec_lit(upd_v)
+        p9_ok(mut warm, mut warm_tx, [
+            "insert into vecs (tag, e_cos, e_l2) values ('wal_ins', '${new_lit}', '${new_lit}')",
+            "update vecs set e_cos = '${upd_lit}', e_l2 = '${upd_lit}' where id = 5",
+            "update vecs set tag = 'non_vec_upd' where id = 6",
+            "update vecs set e_cos = null, e_l2 = null where id = 7",
+            "delete from vecs where id = 1",
+        ])?
+        // Reopen: loads persisted HNSW from db.bg AND replays WAL frames onto the loaded graph!
+        let replayed = p9_open("/p9hnsw")?
+        let rp_tx: Option<TxnState> = .None
+        assert p9_rows(mut replayed, mut rp_tx, "select tag from vecs order by e_cos <=> '${new_lit}' limit 1")? == "wal_ins"
+        assert p9_rows(mut replayed, mut rp_tx, "select id from vecs order by e_cos <=> '${upd_lit}' limit 1")? == "5"
+        assert p9_rows(mut replayed, mut rp_tx, "select id from vecs order by e_l2 <-> '${upd_lit}' limit 1")? == "5"
+        // Deleted row 1 and NULLed row 7 must not appear as top-1 for their old vectors
+        assert p9_rows(mut replayed, mut rp_tx, "select id from vecs order by e_cos <=> '${p9_vec_lit(qvecs[0u64])}' limit 1")? != "1"
+        assert p9_rows(mut replayed, mut rp_tx, "select id from vecs order by e_cos <=> '${p9_vec_lit(qvecs[6u64])}' limit 1")? != "7"
+        assert p9_rows(mut replayed, mut rp_tx, "select tag from vecs where id = 6")? == "non_vec_upd"
+
+        // Checkpoint after un-vacuumed deletes/updates still produces a clean, reloadable image!
+        engine_checkpoint(mut replayed)?
+        let clean_reload = p9_open("/p9hnsw")?
+        let cr_tx: Option<TxnState> = .None
+        assert p9_rows(mut clean_reload, mut cr_tx, "select tag from vecs order by e_cos <=> '${new_lit}' limit 1")? == "wal_ins"
+        let img = engine_image(clean_reload)
+        let from_img = engine_state_from_image(img.view_of())?
+        assert engine_image(from_img).len() == img.len()
+    }
+}
+
+test "9B crafted-corrupt-HNSW fuzz suite (60+ malformed BGHS payloads, zero traps)" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create extension vector",
+            "create table v (id int primary key, e vector(4), n int)",
+            "create index v_n on v (n)",
+            "create index v_e on v using hnsw (e vector_cosine_ops)",
+            "insert into v values (1, '[1,0,0,0]', 10), (2, '[0,1,0,0]', 20), (3, '[0,0,1,0]', 30), (4, '[0,0,0,1]', 40)",
+        ])?
+        let hnsw_oid: u32 = 0u32
+        let btree_oid: u32 = 0u32
+        for ix in st.indexes {
+            if text_is(ix.name, "v_e") { hnsw_oid = ix.oid }
+            if text_is(ix.name, "v_n") { btree_oid = ix.oid }
+        }
+        assert hnsw_oid != 0u32 && btree_oid != 0u32
+
+        let base = std.bytes.Bytes.into_vec(engine_image(st))
+        let bghs_off = p9_find_bytes(base.view_of(), "BGHS")
+        assert bghs_off < base.len()
+
+        let cases: Vec<std.bytes.Bytes> = []
+
+        // 1. Wrong magic
+        let c1 = std.bytes.Bytes.new(); c1.push_str("BGXX"); c1.push_byte(1u8); c1.push_byte(0u8)
+        cases.push(move c1)
+        // 2-4. Unsupported BGHS section versions (0, 2, 255)
+        for bad_ver in [0u8, 2u8, 255u8] {
+            let c = std.bytes.Bytes.new(); c.push_str("BGHS"); c.push_byte(bad_ver); c.push_byte(0u8)
+            cases.push(move c)
+        }
+        // 5. Truncated right after magic
+        let c5 = std.bytes.Bytes.new(); c5.push_str("BGHS")
+        cases.push(move c5)
+        // 6. Count exceeds st.indexes.len()
+        let c6 = std.bytes.Bytes.new(); c6.push_str("BGHS"); c6.push_byte(1u8); c6.push_byte(99u8)
+        cases.push(move c6)
+        // 7. Unknown index OID
+        let c7 = std.bytes.Bytes.new(); c7.push_str("BGHS"); c7.push_byte(1u8); c7.push_byte(1u8); c7.push_u32_le(999999u32)
+        cases.push(move c7)
+        // 8. Index OID points to a btree index, not HNSW
+        let c8 = std.bytes.Bytes.new(); c8.push_str("BGHS"); c8.push_byte(1u8); c8.push_byte(1u8); c8.push_u32_le(btree_oid)
+        cases.push(move c8)
+
+        // Helper closure-free builder for a single-graph BGHS header with custom fields
+        // 9-12. Bad dimensions: 0, 3 (mismatch typmod 4), 16001 (> max), 999999
+        for bad_dim in [0u64, 3u64, 16001u64, 999999u64] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, bad_dim); c.push_byte(0u8); c.push_u32_le(0u32); c.push_u64_le(1u64); hnsw_put_uv(mut c, 1u64)
+            cases.push(move c)
+        }
+        // 13-16. Bad flags (metric_l2 mismatch = 1, unknown bits 4, 8, 255)
+        for bad_flags in [1u8, 4u8, 8u8, 255u8] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, 4u64); c.push_byte(bad_flags); c.push_u32_le(0u32); c.push_u64_le(1u64); hnsw_put_uv(mut c, 1u64)
+            cases.push(move c)
+        }
+        // 17. rng == 0
+        let c17 = std.bytes.Bytes.new()
+        c17.push_str("BGHS"); c17.push_byte(1u8); c17.push_byte(1u8); c17.push_u32_le(hnsw_oid)
+        hnsw_put_uv(mut c17, 4u64); c17.push_byte(0u8); c17.push_u32_le(0u32); c17.push_u64_le(0u64); hnsw_put_uv(mut c17, 1u64)
+        cases.push(move c17)
+        // 18-21. Bad node_count: 0, 100 (> 4*4+64=80), 4294967296 (> u32), huge u64
+        for bad_nc in [0u64, 100u64, 4294967296u64, 999999999999u64] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, 4u64); c.push_byte(0u8); c.push_u32_le(0u32); c.push_u64_le(1u64); hnsw_put_uv(mut c, bad_nc)
+            cases.push(move c)
+        }
+        // 22-23. Bad entry >= node_count (1 when nc=1, u32::MAX)
+        for bad_ent in [1u32, 4294967295u32] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, 4u64); c.push_byte(0u8); c.push_u32_le(bad_ent); c.push_u64_le(1u64); hnsw_put_uv(mut c, 1u64)
+            cases.push(move c)
+        }
+        // 24-25. Missing row_id (999, -5)
+        for bad_rid in [999i64, -5i64] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, 4u64); c.push_byte(0u8); c.push_u32_le(0u32); c.push_u64_le(1u64); hnsw_put_uv(mut c, 1u64)
+            hnsw_put_iv(mut c, bad_rid)
+            for _ in 0u64..4u64 { c.push_u32_le(std.f32.to_bits(1.0f32)) }
+            hnsw_put_uv(mut c, 1u64); hnsw_put_uv(mut c, 0u64)
+            cases.push(move c)
+        }
+        // 26-28. Non-finite vector floats (NaN, +Inf, -Inf)
+        for bad_bits in [0x7FC00000u32, 0x7F800000u32, 0xFF800000u32] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, 4u64); c.push_byte(0u8); c.push_u32_le(0u32); c.push_u64_le(1u64); hnsw_put_uv(mut c, 1u64)
+            hnsw_put_iv(mut c, 1i64)
+            c.push_u32_le(bad_bits); c.push_u32_le(0u32); c.push_u32_le(0u32); c.push_u32_le(0u32)
+            hnsw_put_uv(mut c, 1u64); hnsw_put_uv(mut c, 0u64)
+            cases.push(move c)
+        }
+        // 29-31. Bad num_levels (0, HNSW_MAX_LEVEL + 2 = 14, 999)
+        for bad_lvl in [0u64, 14u64, 999u64] {
+            let c = std.bytes.Bytes.new()
+            c.push_str("BGHS"); c.push_byte(1u8); c.push_byte(1u8); c.push_u32_le(hnsw_oid)
+            hnsw_put_uv(mut c, 4u64); c.push_byte(0u8); c.push_u32_le(0u32); c.push_u64_le(1u64); hnsw_put_uv(mut c, 1u64)
+            hnsw_put_iv(mut c, 1i64)
+            for _ in 0u64..4u64 { c.push_u32_le(std.f32.to_bits(1.0f32)) }
+            hnsw_put_uv(mut c, bad_lvl)
+            cases.push(move c)
+        }
+        // 32-34. Out-of-bounds link target (nb=1 when nc=1), self-loop (nb=0 on node 0), huge deg (50)
+        let c32 = std.bytes.Bytes.new()
+        c32.push_str("BGHS"); c32.push_byte(1u8); c32.push_byte(1u8); c32.push_u32_le(hnsw_oid)
+        hnsw_put_uv(mut c32, 4u64); c32.push_byte(0u8); c32.push_u32_le(0u32); c32.push_u64_le(1u64); hnsw_put_uv(mut c32, 1u64)
+        hnsw_put_iv(mut c32, 1i64); for _ in 0u64..4u64 { c32.push_u32_le(std.f32.to_bits(1.0f32)) }
+        hnsw_put_uv(mut c32, 1u64); hnsw_put_uv(mut c32, 1u64); hnsw_put_uv(mut c32, 1u64)
+        cases.push(move c32)
+
+        let c33 = std.bytes.Bytes.new()
+        c33.push_str("BGHS"); c33.push_byte(1u8); c33.push_byte(1u8); c33.push_u32_le(hnsw_oid)
+        hnsw_put_uv(mut c33, 4u64); c33.push_byte(0u8); c33.push_u32_le(0u32); c33.push_u64_le(1u64); hnsw_put_uv(mut c33, 1u64)
+        hnsw_put_iv(mut c33, 1i64); for _ in 0u64..4u64 { c33.push_u32_le(std.f32.to_bits(1.0f32)) }
+        hnsw_put_uv(mut c33, 1u64); hnsw_put_uv(mut c33, 1u64); hnsw_put_uv(mut c33, 0u64)
+        cases.push(move c33)
+
+        let c34 = std.bytes.Bytes.new()
+        c34.push_str("BGHS"); c34.push_byte(1u8); c34.push_byte(1u8); c34.push_u32_le(hnsw_oid)
+        hnsw_put_uv(mut c34, 4u64); c34.push_byte(0u8); c34.push_u32_le(0u32); c34.push_u64_le(1u64); hnsw_put_uv(mut c34, 1u64)
+        hnsw_put_iv(mut c34, 1i64); for _ in 0u64..4u64 { c34.push_u32_le(std.f32.to_bits(1.0f32)) }
+        hnsw_put_uv(mut c34, 1u64); hnsw_put_uv(mut c34, 50u64)
+        cases.push(move c34)
+
+        // 35. Level-1 link targeting a level-0-only node (would trap hnsw_greedy without pass-2 validation!)
+        let c35 = std.bytes.Bytes.new()
+        c35.push_str("BGHS"); c35.push_byte(1u8); c35.push_byte(1u8); c35.push_u32_le(hnsw_oid)
+        hnsw_put_uv(mut c35, 4u64); c35.push_byte(0u8); c35.push_u32_le(0u32); c35.push_u64_le(1u64); hnsw_put_uv(mut c35, 2u64)
+        // Node 0: 2 levels, level 1 links to node 1
+        hnsw_put_iv(mut c35, 1i64); for _ in 0u64..4u64 { c35.push_u32_le(std.f32.to_bits(1.0f32)) }
+        hnsw_put_uv(mut c35, 2u64); hnsw_put_uv(mut c35, 1u64); hnsw_put_uv(mut c35, 1u64); hnsw_put_uv(mut c35, 1u64); hnsw_put_uv(mut c35, 1u64)
+        // Node 1: ONLY 1 level!
+        hnsw_put_iv(mut c35, 2i64); for _ in 0u64..4u64 { c35.push_u32_le(std.f32.to_bits(0.5f32)) }
+        hnsw_put_uv(mut c35, 1u64); hnsw_put_uv(mut c35, 1u64); hnsw_put_uv(mut c35, 0u64)
+        cases.push(move c35)
+
+        // 36. Non-entry node has higher level than entry node
+        let c36 = std.bytes.Bytes.new()
+        c36.push_str("BGHS"); c36.push_byte(1u8); c36.push_byte(1u8); c36.push_u32_le(hnsw_oid)
+        hnsw_put_uv(mut c36, 4u64); c36.push_byte(0u8); c36.push_u32_le(0u32); c36.push_u64_le(1u64); hnsw_put_uv(mut c36, 2u64)
+        hnsw_put_iv(mut c36, 1i64); for _ in 0u64..4u64 { c36.push_u32_le(std.f32.to_bits(1.0f32)) }
+        hnsw_put_uv(mut c36, 1u64); hnsw_put_uv(mut c36, 0u64)
+        hnsw_put_iv(mut c36, 2i64); for _ in 0u64..4u64 { c36.push_u32_le(std.f32.to_bits(0.5f32)) }
+        hnsw_put_uv(mut c36, 2u64); hnsw_put_uv(mut c36, 0u64); hnsw_put_uv(mut c36, 0u64)
+        cases.push(move c36)
+
+        // 37. Duplicate index_oid in BGHS
+        let c37 = std.bytes.Bytes.new()
+        c37.push_str("BGHS"); c37.push_byte(1u8); c37.push_byte(2u8)
+        for _ in 0u64..2u64 {
+            c37.push_u32_le(hnsw_oid); hnsw_put_uv(mut c37, 4u64); c37.push_byte(0u8); c37.push_u32_le(0u32); c37.push_u64_le(1u64); hnsw_put_uv(mut c37, 1u64)
+            hnsw_put_iv(mut c37, 1i64); for _ in 0u64..4u64 { c37.push_u32_le(std.f32.to_bits(1.0f32)) }
+            hnsw_put_uv(mut c37, 1u64); hnsw_put_uv(mut c37, 0u64)
+        }
+        cases.push(move c37)
+
+        // 38. Trailing garbage byte after valid BGHS
+        let c38 = std.bytes.Bytes.new()
+        c38.push_bytes(base.view_of()[bghs_off..base.len() - 4u64])
+        c38.push_byte(42u8)
+        cases.push(move c38)
+
+        // Every targeted malformed case MUST fail cleanly with XX001 (DataCorrupted)!
+        for c in cases {
+            let forged = p9_with_bghs(base, bghs_off, c)
+            let res = try engine_state_from_image(forged.view_of())
+            assert res is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        }
+
+        // 39..90+: Systematic single-byte tamper & truncation across the entire BGHS payload with valid CRC!
+        let fuzz_count: u64 = 0u64
+        let bghs_end = base.len() - 4u64
+        let off = bghs_off
+        while off < bghs_end {
+            // Truncation at off (with valid CRC)
+            let trunc = std.bytes.Bytes.new()
+            trunc.push_bytes(base.view_of()[bghs_off..off])
+            if off > bghs_off {
+                let res = try engine_state_from_image(p9_with_bghs(base, bghs_off, trunc).view_of())
+                assert res is .Err(PgError { state: SqlState.DataCorrupted, .. })
+                fuzz_count += 1u64
+            }
+            // Byte mutation at off (with valid CRC) -> either XX001 or safe queryable engine
+            for mut_byte in [0u8, 255u8, base[off] ^ 129u8] {
+                let mut_img = base.clone()
+                mut_img[off] = mut_byte
+                let re = p9_rechecksum(move mut_img)
+                let loaded = engine_state_from_image(re.view_of()) catch {
+                    PgError { state, .. } => {
+                        assert state == SqlState.DataCorrupted
+                        fuzz_count += 1u64
+                        continue
+                    },
+                }
+                let s = im_session(mut loaded, 1u32)
+                let _ = w_exchange(mut s, mut loaded, w_query("select id from v order by e <=> '[1,0,0,0]' limit 2"))
+                let _ = w_exchange(mut s, mut loaded, w_query("insert into v values (99, '[0.5,0.5,0,0]', 99)"))
+                fuzz_count += 1u64
+            }
+            off += 1u64
+        }
+        assert fuzz_count >= 100u64
+    }
+}
+
+// ==============================================================================================
+// 8. Ultra-fast unindexed brute-force vector scan: accuracy, edge cases & 2,000x64 benchmark
+// ==============================================================================================
+
+test "9B unindexed brute-force vector scan: cosine, L2, <#>, NULLs, dim mismatch, WHERE, OFFSET/LIMIT, ties" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create extension vector",
+            "create table pts (id int primary key, grp int, tags text[], emb vector(4))",
+            "insert into pts values (1, 1, array['a'], '[1,0,0,0]')",
+            "insert into pts values (2, 1, array['a','b'], '[0.9,0.1,0,0]')",
+            "insert into pts values (3, 1, array['b'], '[0,1,0,0]')",
+            "insert into pts values (4, 2, array['a'], '[0,1,0,0]')",
+            "insert into pts values (5, 2, array['b'], '[0,0,1,0]')",
+            "insert into pts values (6, 2, array['a'], '[-1,0,0,0]')",
+            "insert into pts values (7, 1, array['a'], null)",
+            "insert into pts values (8, 2, array['a'], null)",
+            "insert into pts values (9, 1, array['a'], '[0.5,0.5,0.5,0.5]')",
+            "insert into pts values (10, 1, array['a'], '[2,0,0,0]')",
+        ])?
+
+        // Cosine ASC (1 and 10 tie at cosine distance 0.0 -> stable order 1 then 10!)
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' asc limit 4")? == "1;10;2;9"
+        // Cosine with OFFSET + LIMIT
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' asc limit 3 offset 2")? == "2;9;3"
+        // Cosine reaching NULL rows (NULLS LAST default)
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' asc limit 10")? == "1;10;2;9;3;4;5;6;7;8"
+        // Cosine ASC NULLS FIRST
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' asc nulls first limit 4")? == "7;8;1;10"
+        // Cosine DESC (NULLS FIRST default, then furthest [-1,0,0,0])
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' desc limit 4")? == "7;8;6;3"
+        // Cosine DESC NULLS LAST
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' desc nulls last limit 4")? == "6;3;4;5"
+        // Projecting distance expression itself (`ORDER BY dist`)
+        let with_dist = p9_rows(mut st, mut tx, "select id, round((emb <=> '[1,0,0,0]')::numeric, 4) as d from pts order by emb <=> '[1,0,0,0]' limit 2")?
+        assert with_dist == "1|0.0000;10|0.0000"
+
+        // L2 distance (<->): [1,0,0,0] is at dist 0, [0.9,0.1,0,0] is closer than [2,0,0,0]!
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <-> '[1,0,0,0]' asc limit 4")? == "1;2;9;10"
+        // Ties in L2: rows 3 and 4 both hold [0,1,0,0] -> stable scan order 3 then 4
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <-> '[0,1,0,0]' asc limit 2")? == "3;4"
+
+        // Negative inner product (<#>): [2,0,0,0] has dot=2 -> <#> = -2 (smallest!), then [1,0,0,0] (-1), then [0.9,0.1,0,0] (-0.9)
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <#> '[1,0,0,0]' asc limit 3")? == "10;1;2"
+
+        // WHERE + GIN + unindexed brute-force vector scan combined!
+        p9_ok(mut st, mut tx, ["create index pts_tags_gin on pts using gin (tags)"])?
+        assert p9_rows(mut st, mut tx, "select id from pts where grp = 1 and tags @> array['a'] order by emb <-> '[1,0,0,0]' asc limit 3")? == "1;2;9"
+        assert p9_rows(mut st, mut tx, "select id from pts where grp = 2 order by emb <=> '[1,0,0,0]' asc limit 3")? == "4;5;6"
+
+        // Edge cases: LIMIT 0, OFFSET > rows, NULL query vector
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' limit 0")? == ""
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> '[1,0,0,0]' limit 5 offset 50")? == ""
+        assert p9_rows(mut st, mut tx, "select id from pts order by emb <=> null::vector limit 3")? == "1;2;3"
+
+        // Dimension mismatch -> 22P02, UNLESS excluded by WHERE!
+        p9_ok(mut st, mut tx, [
+            "create table loose_v (id int primary key, grp int, emb vector)",
+            "insert into loose_v values (1, 1, '[1,0,0]'), (2, 1, '[0,1,0]'), (3, 2, '[1,2,3,4]')",
+        ])?
+        assert p9_state(mut st, mut tx, "select id from loose_v order by emb <=> '[1,0,0]' limit 1") == "22P02"
+        assert p9_state(mut st, mut tx, "select id from loose_v order by emb <-> '[1,0,0]' limit 1") == "22P02"
+        assert p9_state(mut st, mut tx, "select id from loose_v order by emb <#> '[1,0,0]' limit 1") == "22P02"
+        assert p9_rows(mut st, mut tx, "select id from loose_v where grp = 1 order by emb <=> '[1,0,0]' limit 2")? == "1;2"
+    }
+}
+
+test "9B unindexed 2,000 x 64-dim vector scan parity & microbenchmark" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9_ok(mut st, mut tx, [
+            "create extension vector",
+            "create table docs (id bigserial primary key, emb vector(64) not null)",
+        ])?
+        let seed: u64 = 3141592653589793u64
+        let rows_vec: Vec<Vec<f32>> = Vec.with_capacity(2000u64)
+        p9_ok(mut st, mut tx, ["begin"])?
+        for _ in 0u64..2000u64 {
+            let v = hnsw_test_vec(mut seed, 64u64)
+            let lit = p9_vec_lit(v)
+            p9_ok(mut st, mut tx, ["insert into docs (emb) values ('${lit}')"])?
+            rows_vec.push(move v)
+        }
+        p9_ok(mut st, mut tx, ["commit"])?
+
+        let q = hnsw_test_vec(mut seed, 64u64)
+        let q_lit = p9_vec_lit(q)
+        // Verify exact top-10 matches independent brute force
+        let exact = hnsw_test_exact(hnsw_new(64u64, false), rows_vec, q, 10u64)
+        let want_ids = ""
+        for i in 0u64..exact.len() {
+            if i > 0u64 { want_ids.push(";") }
+            want_ids.push("${exact[i].0 + 1i64}")
+        }
+        let got_ids = p9_rows(mut st, mut tx, "select id from docs order by emb <=> '${q_lit}' asc limit 10")?
+        assert got_ids == want_ids
+
+        // Measure 20 repeated queries via prepared plan (pure execution)
+        let snap = engine_take_snapshot_in(st, 0u64, P1_DB)
+        let pl = planner_new(st, snap, [Val.Vector(q.clone())], false)
+        let toks = lex_sql("select id from docs order by emb <=> $1::vector asc limit 10")?
+        let p = Parser { toks: move toks, pos: 0u64 }
+        let plan = parse_query(mut p, mut pl, st)?
+        let cx = exec_cx_for(st)
+        let t0 = std.sys.Clock.now()
+        provide { QueryWatch.None } {
+            for _ in 0u64..20u64 {
+                let out = run_query(plan, st, pl.env, mut cx, 0u64)?
+                assert out.len() == 10u64
+            }
+        }
+        let us = (std.sys.Clock.now() - t0) / 20000u64
+        let _ = dbg("9B unindexed 2,000 x 64-dim cosine top-10 (debug test build): ${us} us/query")
+    }
+}

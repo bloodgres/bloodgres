@@ -28,6 +28,8 @@ namespace bloodgres
 
 const DB_MAGIC: str = "BGDB0001"
 const WAL_MAGIC: str = "BGWL0001"
+const HNSW_MAGIC: str = "BGHS"
+const HNSW_SECTION_VER: u8 = 1u8
 const DB_VERSION: u32 = 1u32
 const WAL_VERSION: u32 = 2u32           // 2: salt and offset in frames, restart flag in OP_SEQ_ADVANCE
 const WAL_HEADER_BYTES: u64 = 24u64
@@ -614,7 +616,11 @@ priv fn put_table_indexes(st: EngineState, mut out: std.bytes.Bytes, table_oid: 
         put_str(mut out, ix.name)
         put_strs(mut out, ix.col_names)
         out.push_byte(flag(ix.unique, 1u8) | flag(ix.metric_l2, 2u8) | flag(ix.is_constraint, 4u8) | flag(ix.nulls_not_distinct, 8u8) | flag(ix.deferrable, 16u8) | flag(ix.initially_deferred, 32u8) | flag(ix.expr_toks.len() > 0u64, 64u8) | flag(ix.where_toks.len() > 0u64, 128u8))
-        put_str(mut out, ix.method)
+        if text_is(ix.method, "gin") && ix.opclass.len() > 0u64 {
+            put_str(mut out, "gin:${ix.opclass}")
+        } else {
+            put_str(mut out, ix.method)
+        }
         put_strs(mut out, ix.expr_cols)
         if ix.expr_toks.len() > 0u64 {
             put_uv(mut out, ix.expr_toks.len())
@@ -708,7 +714,14 @@ priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgEr
             let name = get_str(mut r)?
             let col_names = get_strs(mut r)?
             let flags = get_u8(mut r)?
-            let method = get_str(mut r)?
+            let raw_method = get_str(mut r)?
+            let method = raw_method.clone()
+            let opclass = ""
+            if raw_method.starts_with("gin:") {
+                method = "gin"
+                opclass = raw_method[4u64..raw_method.len()].clone()
+                if gin_opclass_code(opclass) == GIN_NONE { fail corrupted("unknown GIN operator class") }
+            }
             let expr_cols = get_strs(mut r)?
             let expr_toks: Vec<Vec<Token>> = []
             if (flags & 64u8) != 0u8 {
@@ -722,6 +735,7 @@ priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgEr
                 col_names: move col_names,
                 unique: (flags & 1u8) != 0u8,
                 metric_l2: (flags & 2u8) != 0u8,
+                opclass: move opclass,
                 method: move method,
                 created_xid: 1u64,
                 expr_cols: move expr_cols,
@@ -1076,21 +1090,33 @@ priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) fails { PgEr
                 let row = recovered_row(row_id, get_vals(mut r, st.tables[ti].cols)?)
                 if known { st.tables[ti].rows[pos] = move row }
                 else { st.tables[ti].rows.insert(pos, move row) catch { NotFound => fail corrupted("a logged row has no place") } }
+                wal_sync_hnsw_row(mut st, ti, pos, row_id)
             },
             2u8 => {
                 let mask = get_u64(mut r)?
+                let changed_cols: Vec<u64> = []
                 if mask != 0u64 {
                     if width > 64u64 || (width < 64u64 && mask >> width != 0u64) { fail corrupted("the log changes an unknown column") }
-                    for c in 0u64..width { if (mask >> c & 1u64) == 1u64 { st.tables[ti].rows[pos].cols[c] = get_col_val(mut r, st.tables[ti].cols[c].oid)? } }
+                    for c in 0u64..width {
+                        if (mask >> c & 1u64) == 1u64 {
+                            st.tables[ti].rows[pos].cols[c] = get_col_val(mut r, st.tables[ti].cols[c].oid)?
+                            changed_cols.push(c)
+                        }
+                    }
                 } else {
                     for _ in 0u64..get_uv(mut r)? {
                         let .Some(c) = r.u16_le() else { fail cut_short() }
                         if c.to_u64() >= width { fail corrupted("the log changes an unknown column") }
                         st.tables[ti].rows[pos].cols[c.to_u64()] = get_col_val(mut r, st.tables[ti].cols[c.to_u64()].oid)?
+                        changed_cols.push(c.to_u64())
                     }
                 }
+                wal_sync_hnsw_update(mut st, ti, pos, row_id, changed_cols)
             },
-            3u8 => st.tables[ti].rows[pos].xmax = 1u64,
+            3u8 => {
+                st.tables[ti].rows[pos].xmax = 1u64
+                wal_sync_hnsw_delete(mut st, ti, row_id)
+            },
             _ => fail corrupted("unknown log operation"),
         }
     }
@@ -1138,7 +1164,7 @@ priv fn wal_header(salt: u64) -> std.bytes.Bytes {
 
 /// The finalizer of SplitMix64: every bit of `x` changes about half of the result.
 @overflow(wrap)
-priv fn mix64(x: u64) -> u64 {
+pub fn mix64(x: u64) -> u64 {
     let z = x + 11400714819323198485u64
     z = (z ^ (z >> 30u64)) * 13787848793156543929u64
     z = (z ^ (z >> 27u64)) * 10723151780598845931u64
@@ -1362,6 +1388,193 @@ priv fn prepare_files(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.
     set_wal_end(mut st, end)
 }
 
+// --- Persisted HNSW graphs ---
+
+/// Does a persisted HNSW graph exactly reflect the committed live rows of `t` with zero tombstones?
+priv fn hnsw_clean_for_committed(st: EngineState, t: TableDef, col: u64, hnsw: HnswIndex) -> bool {
+    if hnsw.nodes.len() == 0u64 || hnsw_has_tombstones(hnsw) { return false }
+    if hnsw.entry.to_u64() >= hnsw.nodes.len() || hnsw.rng == 0u64 { return false }
+    let live_vecs: u64 = 0u64
+    for row in t.rows {
+        let ver = committed_version(st, row, 0u64)
+        if ver == NO_VERSION { continue }
+        let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+        if col < cols.len() && cols[col] is Val.Vector(_) { live_vecs += 1u64 }
+    }
+    if live_vecs != hnsw.nodes.len() { return false }
+    for n in hnsw.nodes {
+        let pos = lower_bound_row_id(t.rows, n.row_id)
+        if pos >= t.rows.len() || t.rows[pos].row_id != n.row_id { return false }
+        let ver = committed_version(st, t.rows[pos], 0u64)
+        if ver == NO_VERSION { return false }
+        let cols: view Vec<Val> = if ver == 0u64 { t.rows[pos].cols } else { t.rows[pos].undo[ver - 1u64].cols }
+        if col >= cols.len() { return false }
+        match cols[col] {
+            Val.Vector(vs) => {
+                if vs.len() != n.vec.len() { return false }
+                let k: u64 = 0u64
+                while k < vs.len() {
+                    if std.f32.to_bits(vs[k]) != std.f32.to_bits(n.vec[k]) { return false }
+                    k += 1u64
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Build a clean tombstone-free HNSW graph over only the committed live rows of `t`.
+priv fn hnsw_build_committed(st: EngineState, t: TableDef, col: u64, metric_l2: bool) -> HnswIndex {
+    let dim = if t.cols[col].oid == OID_VECTOR && t.cols[col].typmod > 0i32 { t.cols[col].typmod.to_u64() } else { 0u64 }
+    let out = hnsw_new(dim, metric_l2)
+    for row in t.rows {
+        let ver = committed_version(st, row, 0u64)
+        if ver == NO_VERSION { continue }
+        let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+        if col < cols.len() {
+            if cols[col] is Val.Vector(vs) {
+                if hnsw_dim_ok(out, vs) { hnsw_add_version(mut out, row.row_id, vs) }
+            }
+        }
+    }
+    move out
+}
+
+/// Collect indexes whose built HNSW graph should be persisted in the BGHS trailer.
+priv fn collect_hnsw_to_persist(st: EngineState) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0u64..st.indexes.len() {
+        let ix: view IndexDef = st.indexes[i]
+        if !text_is(ix.method, "hnsw") || !ix.sec_index.built || ix.col_names.len() != 1u64 || ix.expr_toks.len() > 0u64 { continue }
+        if !object_live(st, ix.created_xid, ix.dropped_xid, 0u64) { continue }
+        let ti = live_table(st, ix.table_oid, 0u64)
+        if ti < 0i64 { continue }
+        let t_idx = ti.to_u64()
+        let ci = resolve_col(st.tables[t_idx].cols, ix.col_names[0u64])
+        if ci < 0i64 || st.tables[t_idx].cols[ci.to_u64()].oid != OID_VECTOR { continue }
+        // Only emit if at least one committed non-null vector exists.
+        let has_vec = false
+        for row in st.tables[t_idx].rows {
+            let ver = committed_version(st, row, 0u64)
+            if ver == NO_VERSION { continue }
+            let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+            if ci.to_u64() < cols.len() && cols[ci.to_u64()] is Val.Vector(_) { has_vec = true; break }
+        }
+        if has_vec { out.push((i, t_idx, ci.to_u64())) }
+    }
+    move out
+}
+
+priv fn put_hnsw_section(st: EngineState, list: Vec<(u64, u64, u64)>, mut out: std.bytes.Bytes) {
+    out.push_str(HNSW_MAGIC)
+    out.push_byte(HNSW_SECTION_VER)
+    put_uv(mut out, list.len())
+    for item in list {
+        let (ix_pos, ti, ci) = item
+        let ix: view IndexDef = st.indexes[ix_pos]
+        if hnsw_clean_for_committed(st, st.tables[ti], ci, ix.sec_index.hnsw) {
+            hnsw_encode_graph(ix.sec_index.hnsw, ix.oid, mut out)
+        } else {
+            let clean = hnsw_build_committed(st, st.tables[ti], ci, ix.metric_l2)
+            hnsw_encode_graph(clean, ix.oid, mut out)
+        }
+    }
+}
+
+priv fn apply_hnsw_section(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    for i in 0u64..HNSW_MAGIC.len() {
+        if get_u8(mut r)? != HNSW_MAGIC.byte(i) { fail corrupted("db.bg has bytes left over") }
+    }
+    let ver = get_u8(mut r)?
+    if ver != HNSW_SECTION_VER { fail corrupted("unsupported HNSW section version") }
+    let count = get_uv(mut r)?
+    if count > st.indexes.len() { fail corrupted("too many HNSW graphs in db.bg") }
+    let seen: Vec<u32> = []
+    for _ in 0u64..count {
+        let index_oid = get_u32(mut r)?
+        if seen.contains(index_oid) { fail corrupted("duplicate HNSW graph OID in db.bg") }
+        seen.push(index_oid)
+        let ix_pos: i64 = -1i64
+        for i in 0u64..st.indexes.len() {
+            if st.indexes[i].oid == index_oid { ix_pos = i.to_i64(); break }
+        }
+        if ix_pos < 0i64 { fail corrupted("HNSW graph references an unknown index") }
+        let ip = ix_pos.to_u64()
+        let ix: view IndexDef = st.indexes[ip]
+        if !text_is(ix.method, "hnsw") || ix.col_names.len() != 1u64 || ix.expr_toks.len() > 0u64 {
+            fail corrupted("HNSW graph does not match an HNSW column index")
+        }
+        let ti = live_table(st, ix.table_oid, 0u64)
+        if ti < 0i64 { fail corrupted("HNSW graph has no table") }
+        let t_idx = ti.to_u64()
+        let ci = resolve_col(st.tables[t_idx].cols, ix.col_names[0u64])
+        if ci < 0i64 || st.tables[t_idx].cols[ci.to_u64()].oid != OID_VECTOR {
+            fail corrupted("HNSW graph does not match a vector column")
+        }
+        let declared_dim = if st.tables[t_idx].cols[ci.to_u64()].typmod > 0i32 { st.tables[t_idx].cols[ci.to_u64()].typmod.to_u64() } else { 0u64 }
+        let hnsw = hnsw_decode_graph(mut r, st.tables[t_idx], st.indexes[ip], declared_dim)?
+        st.index_builds += 1u64
+        st.indexes[ip].build_id = st.index_builds
+        st.indexes[ip].sec_index = SecondaryIndex {
+            built: true,
+            key_oids: [OID_VECTOR],
+            hnsw: move hnsw,
+        }
+    }
+}
+
+priv fn wal_sync_hnsw_row(mut st: EngineState, ti: u64, row_pos: u64, row_id: i64) {
+    let table_oid = st.tables[ti].oid
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != table_oid || !text_is(st.indexes[i].method, "hnsw") || !st.indexes[i].sec_index.built { continue }
+        let ci = resolve_col(st.tables[ti].cols, st.indexes[i].col_names[0u64])
+        if ci < 0i64 || ci.to_u64() >= st.tables[ti].rows[row_pos].cols.len() {
+            st.indexes[i].sec_index = SecondaryIndex {}
+            continue
+        }
+        match st.tables[ti].rows[row_pos].cols[ci.to_u64()] {
+            Val.Vector(vs) => {
+                if hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) {
+                    hnsw_insert(mut st.indexes[i].sec_index.hnsw, row_id, vs)
+                } else {
+                    st.indexes[i].sec_index = SecondaryIndex {}
+                }
+            },
+            Val.Null => hnsw_mark_deleted(mut st.indexes[i].sec_index.hnsw, row_id),
+            _ => { st.indexes[i].sec_index = SecondaryIndex {} },
+        }
+    }
+}
+
+priv fn wal_sync_hnsw_update(mut st: EngineState, ti: u64, row_pos: u64, row_id: i64, changed: Vec<u64>) {
+    let table_oid = st.tables[ti].oid
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != table_oid || !text_is(st.indexes[i].method, "hnsw") || !st.indexes[i].sec_index.built { continue }
+        let ci = resolve_col(st.tables[ti].cols, st.indexes[i].col_names[0u64])
+        if ci < 0i64 || !changed.contains(ci.to_u64()) { continue }
+        match st.tables[ti].rows[row_pos].cols[ci.to_u64()] {
+            Val.Vector(vs) => {
+                if hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) {
+                    hnsw_insert(mut st.indexes[i].sec_index.hnsw, row_id, vs)
+                } else {
+                    st.indexes[i].sec_index = SecondaryIndex {}
+                }
+            },
+            Val.Null => hnsw_mark_deleted(mut st.indexes[i].sec_index.hnsw, row_id),
+            _ => { st.indexes[i].sec_index = SecondaryIndex {} },
+        }
+    }
+}
+
+priv fn wal_sync_hnsw_delete(mut st: EngineState, ti: u64, row_id: i64) {
+    let table_oid = st.tables[ti].oid
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != table_oid || !text_is(st.indexes[i].method, "hnsw") || !st.indexes[i].sec_index.built { continue }
+        hnsw_mark_deleted(mut st.indexes[i].sec_index.hnsw, row_id)
+    }
+}
+
 /// The contents of db.bg for an engine whose catalog no open transaction is changing.
 priv fn encode_image(st: EngineState, last_wal_xid: u64) -> std.bytes.Bytes {
     let image = std.bytes.Bytes.new()
@@ -1372,8 +1585,14 @@ priv fn encode_image(st: EngineState, last_wal_xid: u64) -> std.bytes.Bytes {
     image.push_u64_le(st.catalog_epoch)
     image.push_u64_le(last_wal_xid)
     put_catalog(st, mut image, 0u64, true, [])
+    let hnsw_list = collect_hnsw_to_persist(st)
     // Files from before there were any end here, and one without any is still like them.
-    if st.functions.len() + st.triggers.len() > 0u64 { put_routines(st, mut image, 0u64, true) }
+    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 {
+        put_routines(st, mut image, 0u64, true)
+    }
+    if hnsw_list.len() > 0u64 {
+        put_hnsw_section(st, hnsw_list, mut image)
+    }
     image.push_u32_le(crc32c(image.view_of()))
     move image
 }
@@ -1506,6 +1725,7 @@ priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
     if st.next_xid < 2u64 || !oid_in_range(st.next_oid) || st.next_xid >= XID_LIMIT || st.catalog_epoch >= XID_LIMIT { fail corrupted("db.bg has a counter out of range") }
     apply_catalog(mut st, mut r)?
     if !r.is_empty() { apply_routines(mut st, mut r)? }
+    if !r.is_empty() { apply_hnsw_section(mut st, mut r)? }
     if !r.is_empty() { fail corrupted("db.bg has bytes left over") }
 }
 
@@ -1552,6 +1772,7 @@ priv fn finish_recovery_watched(mut st: EngineState) needs { QueryWatch } {
     for i in 0u64..st.indexes.len() { if st.indexes[i].unique && !index_enforceable(st, i) { misfits.push(st.indexes[i].oid) } }
     if misfits.len() > 0u64 { st.indexes.retain { ix => !misfits.contains(ix.oid) } }
     for i in 0u64..st.indexes.len() {
+        if st.indexes[i].sec_index.built { continue }
         if st.indexes[i].unique { let _ = index_build(mut st, i, 1u64) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {}; 0u64 } } }
         else { index_refill_watched(mut st, i) }
     }
