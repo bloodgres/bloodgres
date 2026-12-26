@@ -54,7 +54,7 @@ fn xml_value(v: Val, oid: u32) -> str {
 }
 
 /// The `<row>` of one result row.
-fn xml_row(mut out: str, cols: Vec<ColDesc>, row: Vec<Val>, nulls: bool, root_attrs: str) {
+fn xml_row(mut out: str, cols: Vec<ColDesc>, row: Vec<Val>, nulls: bool, root_attrs: str) fails { PgError } {
     out.push("<row")
     out.push(root_attrs)
     out.push(">\n")
@@ -62,13 +62,16 @@ fn xml_row(mut out: str, cols: Vec<ColDesc>, row: Vec<Val>, nulls: bool, root_at
         let name = xml_name(cols[i].name)
         if val_is_null(row[i]) {
             if nulls { out.push("  <${name} xsi:nil=\"true\"/>\n") }
+            if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
             continue
         }
         out.push("  <${name}>")
         xml_escape(mut out, xml_value(row[i], cols[i].type_oid))
         out.push("</${name}>\n")
+        if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
     }
     out.push("</row>\n\n")
+    if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
 }
 
 /// `query_to_xml(query, nulls, tableforest, targetns)`: with tableforest a sequence of `<row>`
@@ -78,19 +81,23 @@ fn query_to_xml(args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) 
     if cx.nested >= MAX_XML_NESTED { fail pg_err(SqlState.ProgramLimitExceeded, "query_to_xml calls are nested too deeply") }
     let p = Parser { toks: lex_sql(val_to_str(args[0u64]).trim())?, pos: 0u64 }
     let pl = planner_new(st, env.snap, Vec.new(), false)
+    pl.env.clock_pg_us = env.clock_pg_us
     pl.nesting = pl.nesting + cx.nest
     let plan = parse_query(mut p, mut pl, st)?
     expect_statement_end(p)?
-    if pl.hoisted.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "query_to_xml cannot lock rows") }
+    if plan.for_update || pl.hoisted.len() > 0u64 || needs_driver(plan.ctes) { fail pg_err(SqlState.FeatureNotSupported, "query_to_xml cannot lock rows") }
     let inner = exec_cx_new()
     inner.nested = cx.nested + 1u32
     inner.nest = cx.nest + 1u64
     inner.call_depth = cx.call_depth
     inner.pl_steps = cx.pl_steps
     inner.steps = cx.steps
+    inner.clock_bump = cx.clock_bump
     let rows = run_query(plan, st, pl.env, mut inner, 0u64)?
     cx.steps = inner.steps
     cx.pl_steps = inner.pl_steps
+    cx.clock_bump = inner.clock_bump
+    if inner.locks.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "query_to_xml cannot lock rows") }
     if inner.seqs.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "query_to_xml cannot take sequence values") }
 
     let nulls = args[1u64] is Val.Bool(b) && b
@@ -104,12 +111,14 @@ fn query_to_xml(args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) 
     }
     let out = ""
     if !forest { out.push("<table${attrs}>\n\n") }
+    if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
     let inside = if forest { attrs.clone() } else { "" }
     for row in rows {
         charge_steps(mut cx, 1u64)?
-        xml_row(mut out, plan.cols, row, nulls, inside)
+        xml_row(mut out, plan.cols, row, nulls, inside)?
     }
     if !forest { out.push("</table>\n") }
+    if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
     Val.Text(move out)
 }
 
@@ -128,11 +137,20 @@ fn bad_xml() -> PgError {
     pg_err(SqlState.InvalidArgument, "invalid XML content")
 }
 
+/// Pure byte-level prefix check at byte offset `at`, safe across non-ASCII UTF-8 bytes.
+fn bytes_match_at(s: str, at: u64, mark: str) -> bool {
+    if at + mark.len() > s.len() { return false }
+    for k in 0u64..mark.len() {
+        if s.byte(at + k) != mark.byte(k) { return false }
+    }
+    true
+}
+
 /// The first position from `at` where `mark` starts, or the end.
 fn xml_find(s: str, at: u64, mark: str) -> u64 {
     let i = at
     while i + mark.len() <= s.len() {
-        if s[i..i + mark.len()] == mark { return i }
+        if bytes_match_at(s, i, mark) { return i }
         i = i + 1u64
     }
     s.len()
@@ -149,11 +167,12 @@ fn xml_name_end(s: str, at: u64) -> u64 {
 }
 
 /// The elements of a document or of a forest, parents before children.
-fn parse_xml(s: str) -> Vec<XmlElement> fails { PgError } {
+fn parse_xml(s: str, mut cx: ExecCx) -> Vec<XmlElement> fails { PgError } {
     let out: Vec<XmlElement> = Vec.new()
     let open: Vec<u64> = Vec.new()
     let i: u64 = 0u64
     while i < s.len() {
+        charge_steps(mut cx, 1u64)?
         if s.byte(i) != 60u8 {
             let next = xml_find(s, i, "<")
             if open.len() > 0u64 { out[open[open.len() - 1u64]].texts.push(s[i..next].clone()) }
@@ -164,10 +183,13 @@ fn parse_xml(s: str) -> Vec<XmlElement> fails { PgError } {
         let c = s.byte(i + 1u64)
         if c == 33u8 || c == 63u8 {
             // Comments, CDATA and processing instructions hold no elements.
-            let mark = if i + 4u64 <= s.len() && s[i..i + 4u64] == "<!--" { "-->" } else if i + 9u64 <= s.len() && s[i..i + 9u64] == "<![CDATA[" { "]]>" } else { ">" }
-            let end = xml_find(s, i, mark)
+            let is_comment = bytes_match_at(s, i, "<!--")
+            let is_cdata = !is_comment && bytes_match_at(s, i, "<![CDATA[")
+            let mark = if is_comment { "-->" } else if is_cdata { "]]>" } else { ">" }
+            let search_from = if is_comment { i + 4u64 } else if is_cdata { i + 9u64 } else { i + 2u64 }
+            let end = xml_find(s, search_from, mark)
             if end >= s.len() { fail bad_xml() }
-            if text_is(mark, "]]>") && open.len() > 0u64 {
+            if is_cdata && open.len() > 0u64 {
                 let raw = ""
                 xml_escape(mut raw, s[i + 9u64..end].clone())
                 out[open[open.len() - 1u64]].texts.push(move raw)
@@ -234,7 +256,7 @@ fn xpath(args: Vec<Val>, mut cx: ExecCx) -> Val fails { PgError } {
     }
     let found: Vec<Val> = Vec.new()
     if steps.len() > 0u64 {
-        let elements = parse_xml(doc)?
+        let elements = parse_xml(doc, mut cx)?
         // How many leading steps each element's chain of names matches.
         let depth: Vec<u64> = Vec.new()
         for e in elements {

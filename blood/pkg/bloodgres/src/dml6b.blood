@@ -135,10 +135,15 @@ pub fn run_dml_part(mut st: EngineState, mut tx: TxnState, plan: DmlPlan, env: Q
 
 /// INSERT, UPDATE or DELETE, with or without WITH.
 fn exec_dml(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params: Vec<Val>) -> ExecOutput fails { PgError } {
+    exec_dml_at(mut st, mut tx, mut toks, params, st.now_pg_us)?
+}
+
+fn exec_dml_at(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params: Vec<Val>, stmt_clock: i64) -> ExecOutput fails { PgError } {
     let p = Parser { toks: [], pos: 0u64 }
-    let waiting = resolve_locking_subqueries(mut st, mut tx, mut toks, mut p.toks, params)?
+    let waiting = resolve_locking_subqueries(mut st, mut tx, mut toks, mut p.toks, params, stmt_clock)?
     if waiting != 0u64 { return exec_would_block(waiting) }
     let pl = planner_new(st, tx.snapshot, params, false)
+    pl.env.clock_pg_us = stmt_clock
     let ctes = parse_with_list(mut p, mut pl, st)?
     let mark = pl.deps.len()
     let changed = pl.written.len()
@@ -156,11 +161,28 @@ fn exec_dml(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params:
         run.fired = true
     }
     let hoisted = std.mem.take(mut pl.hoisted)
-    let holder = run_statement_ctes(mut st, mut tx, hoisted, ctes, pl.env, mut cx, mut run)?
-    if holder == 0u64 { holder = run_dml_part(mut st, mut tx, plan, pl.env, mut cx, mut run)? }
-    if holder == 0u64 { holder = finish_dml(mut st, mut tx, mut run, pl.env, mut cx)? }
+    let res: Result<u64, PgError> = try {
+        let h = run_statement_ctes(mut st, mut tx, hoisted, ctes, pl.env, mut cx, mut run)?
+        if h == 0u64 { h = run_dml_part(mut st, mut tx, plan, pl.env, mut cx, mut run)? }
+        if h == 0u64 { h = finish_dml(mut st, mut tx, mut run, pl.env, mut cx)? }
+        Result.Ok(h)
+    } catch {
+        PgError { state, message } => {
+            if state is SqlState.WouldBlock(xid) { Result.Ok(xid) }
+            else { Result.Err(PgError { state, message: move message }) }
+        },
+    }
+    if cx.clock_bump > 0i64 { st.stmt_seq = st.stmt_seq + cx.clock_bump.to_u64() }
+    let holder = match move res {
+        .Ok(h) => h,
+        .Err(PgError { state, message }) => {
+            flush_sequences(mut st, mut cx)
+            fail PgError { state, message: move message }
+        },
+    }
     if holder != 0u64 { return abandon_dml(mut st, move run, holder) }
     flush_gucs(mut st, mut cx)
+    flush_locks(mut st, mut cx)
     let tag = if plan.kind == DML_INSERT { "INSERT 0 ${run.affected}" } else if plan.kind == DML_UPDATE { "UPDATE ${run.affected}" } else { "DELETE ${run.affected}" }
     ExecOutput {
         tag: move tag,
@@ -173,8 +195,69 @@ fn exec_dml(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params:
 
 // --- UPDATE ... FROM / DELETE ... USING ---
 
-fn loads_below(prog: ExprProg, width: u64) -> bool {
-    for ins in prog.code { if ins.op == OP_LOAD_COL && ins.arg.to_u64() < width { return true } }
+/// Does `prog` (or any nested subquery inside it) reference the DML target table's columns
+/// (`0..width` at scope depth `depth`)?
+fn prog_loads_below(prog: ExprProg, depth: u64, width: u64) -> bool {
+    for ins in prog.code {
+        if depth == 0u64 && ins.op == OP_LOAD_COL && ins.arg.to_u64() < width { return true }
+        if depth > 0u64 && ins.op == OP_LOAD_OUTER && ins.aux.to_u64() == depth && ins.arg.to_u64() < width { return true }
+    }
+    for sub in prog.subs {
+        if plan_loads_below(sub, depth, width) { return true }
+    }
+    false
+}
+
+fn plan_loads_below(plan: QueryPlan, depth: u64, width: u64) -> bool {
+    for c in plan.ctes {
+        for b in c.base { if plan_loads_below(b, depth, width) { return true } }
+        for r in c.recursive { if plan_loads_below(r, depth, width) { return true } }
+    }
+    if set_loads_below(plan.body, depth, width) { return true }
+    if prog_loads_below(plan.limit, depth + 1u64, width) { return true }
+    prog_loads_below(plan.offset, depth + 1u64, width)
+}
+
+fn set_loads_below(node: SetNode, depth: u64, width: u64) -> bool {
+    for c in node.core { if core_loads_below(c, depth + 1u64, width) { return true } }
+    for q in node.query { if plan_loads_below(q, depth, width) { return true } }
+    for k in node.kids { if set_loads_below(k, depth, width) { return true } }
+    false
+}
+
+fn core_loads_below(core: CorePlan, depth: u64, width: u64) -> bool {
+    for item in core.from {
+        if prog_loads_below(item.on, depth, width) { return true }
+        for call in item.call {
+            for a in call.args { if prog_loads_below(a, depth, width) { return true } }
+        }
+        for sub in item.sub { if plan_loads_below(sub, depth, width) { return true } }
+    }
+    if prog_loads_below(core.where_prog, depth, width) { return true }
+    for g in core.group { if prog_loads_below(g.prog, depth, width) { return true } }
+    for a in core.aggs {
+        for e in a.args { if prog_loads_below(e, depth, width) { return true } }
+        if prog_loads_below(a.filter, depth, width) { return true }
+        for e in a.order { if prog_loads_below(e, depth, width) { return true } }
+    }
+    if prog_loads_below(core.having, depth, width) { return true }
+    for t in core.targets { if prog_loads_below(t, depth, width) { return true } }
+    for r in core.const_rows {
+        for e in r { if prog_loads_below(e, depth, width) { return true } }
+    }
+    for op in core.post {
+        for e in op.args { if prog_loads_below(e, depth, width) { return true } }
+        for e in op.partition { if prog_loads_below(e, depth, width) { return true } }
+        for e in op.order { if prog_loads_below(e, depth, width) { return true } }
+        for e in op.doc { if prog_loads_below(e, depth, width) { return true } }
+        for a in op.agg {
+            for e in a.args { if prog_loads_below(e, depth, width) { return true } }
+            if prog_loads_below(a.filter, depth, width) { return true }
+        }
+        for call in op.srf {
+            for e in call.args { if prog_loads_below(e, depth, width) { return true } }
+        }
+    }
     false
 }
 
@@ -185,9 +268,12 @@ fn parse_dml_from(mut p: Parser, mut pl: Planner, st: EngineState, width: u64, m
     parse_from_clause(mut p, mut pl, st, mut from)?
     pl.from_floor = 0u64
     for item in from {
-        let bad = item.lateral || loads_below(item.on, width)
+        let bad = item.lateral || prog_loads_below(item.on, 0u64, width)
         for call in item.call {
-            for a in call.args { if loads_below(a, width) { bad = true } }
+            for a in call.args { if prog_loads_below(a, 0u64, width) { bad = true } }
+        }
+        for sub in item.sub {
+            if plan_loads_below(sub, 0u64, width) { bad = true }
         }
         if bad { fail pg_err(SqlState.FeatureNotSupported, "FROM items of UPDATE and DELETE cannot refer to the target table") }
     }
