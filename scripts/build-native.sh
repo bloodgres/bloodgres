@@ -40,6 +40,10 @@ check_core_is_safe() {
             found=1
         fi
     done <<<"$files"
+    if grep -n -w -E 'ffi|extern' "$CORE_DIR/package.blood" >/dev/null 2>&1; then
+        echo "$CORE_DIR/package.blood: contains FFI block" >&2
+        found=1
+    fi
     [ "$found" -eq 0 ] || die "unsafe or FFI code in pkg/bloodgres"
     echo "core    : no unsafe or FFI in $count files under pkg/bloodgres/src"
 }

@@ -27,7 +27,7 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 | **HNSW Top-10 (`2,000×64`, beam 128)** | **0.236 ms** p50 (`1.000` recall@10) | **0.248 ms** p50 (`1.000` recall@10) | 0.473 ms p50 (`0.998` recall@10) | **1.9× – 2.0× faster** (+ higher recall) |
 | **HNSW Insert (`2,000×64`)** | **367 ms** | **372 ms** | 1,566 ms | **4.2× faster** |
 | **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,963 jobs/s** | 187 jobs/s *(per-commit `fsync`)* | 1,259 jobs/s *(group commit)* | **2.35× faster** (`:memory:`) |
-| **Staticlib (`libbloodgres.a`)** | **4.45 MB** (`822 KB` `.text`) | **4.45 MB** (`822 KB` `.text`) | 10.55 MB `postgres` (~45 MB install) | **10× smaller install** |
+| **Staticlib / WASM Artifact** | **4.53 MB** `.a` (`825 KB` `.text`) / **328 KiB** gz WASM (0 imports) | **4.53 MB** `.a` (`1.35 MB` `.crate`) | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **9–10× smaller** |
 
 *Trade-off note: Durable single-commit latency (`4.92 ms` vs. PG's `3.24 ms`) and concurrent durable queue throughput (`187` vs. `1,259 jobs/s`) currently reflect per-commit synchronous `fsync` without group commit. Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`): 43/43 AI SDK queries + 6/6 Phase 1 parity tests (`migrations!()`, `drop_all`, `refresh_database()`, `Decimal` binary base-10000, `JSONB` operators & `jsonb_set`, JOIN/GROUP BY/HAVING/`upsert`, `laravel::search` FTS + `ts_rank`, and 2,000×16 HNSW recall@10 = `1.000`).*
 
@@ -80,6 +80,29 @@ let handle = bloodgres::shared("storage/bloodgres")?;
 let url = handle.url("app");
 ```
 
+### Usage in TypeScript / JavaScript (`npm` & `JSR` — `@bloodgres/bloodgres`)
+
+```ts
+import { Bloodgres } from "@bloodgres/bloodgres";
+
+const db = await Bloodgres.create(); // 328 KiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
+db.exec(`
+  CREATE EXTENSION IF NOT EXISTS vector;
+  CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, title TEXT, embedding vector(4));
+  CREATE INDEX docs_emb ON docs USING hnsw (embedding vector_cosine_ops);
+`);
+db.query("INSERT INTO docs (title, embedding) VALUES ($1, $2::vector)", ["Napa", "[1,0,0,0]"]);
+const hits = db.query("SELECT title FROM docs ORDER BY embedding <=> $1::vector LIMIT 5", ["[0.9,0.1,0,0]"]);
+
+// Multi-session concurrency (FOR UPDATE SKIP LOCKED), COW branching & CRC32C image persistence:
+const s2 = db.openSession();
+const snap = db.snapshot();
+const branch = db.branch(snap);
+const bytes = db.dumpImage(); // Save to OPFS / IndexedDB / fs; restore with Bloodgres.fromImage(bytes)
+```
+
+See [docs/PACKAGING.md](docs/PACKAGING.md) for zero-Blood Cargo prebuilt crate distribution, platform support matrix, and CI release packaging.
+
 ---
 
 ## Repository Structure
@@ -90,10 +113,14 @@ bloodgres/
 │   ├── workspace.blood              # Pinned Blood 0.0.23 workspace
 │   └── pkg/
 │       ├── bloodgres/               # Pure-Blood core (0 unsafe, 0 FFI)
-│       └── bloodgres_cabi/          # @export("bloodgres_*") C/WASM ABI
+│       ├── bloodgres_cabi/          # Native @export("bloodgres_*") C ABI (--rt-prefix bloodgres)
+│       └── bloodgres_wasm/          # Freestanding zero-import wasm32-unknown ABI
 ├── crates/
-│   ├── bloodgres-sys/               # Raw C-ABI bindings + staticlib linker
+│   ├── bloodgres-sys/               # Raw C-ABI bindings + 4-tier prebuilt/offline/from-source build.rs
 │   └── bloodgres/                   # Safe Rust API, UDS/TCP PG v3.0 server, flock owner, duel bench
+├── js/                              # @bloodgres/bloodgres (npm & JSR, Node 18+ / Deno / Browser)
+├── scripts/                         # build-native.sh, build-wasm.sh, package-prebuilt.sh
+├── docs/PACKAGING.md                # Cargo prebuilt distribution, CI matrix & WASM packaging guide
 ├── corpus/
 │   └── laravel_050_ai_corpus.sql    # Frozen SQL corpus captured from Laravel Rust 0.5.0 + AI SDK
 ├── AGENT.md                         # Engineering handbook & Blood 0.0.23 laws for agents/contributors
@@ -108,7 +135,7 @@ bloodgres/
 - [x] **Phase 1:** Full joins, CTEs (`WITH` / `WITH RECURSIVE`), aggregates/`GROUP BY`/`HAVING`, `ON CONFLICT DO UPDATE`, real MVCC `pg_catalog` & Laravel `refresh_database()` / `drop_all` (`POSTGRES_OBJECTS`), exact base-10000 binary `NUMERIC` & 1-D arrays, `JSONB` operators & `jsonb_set`, full-text search (`to_tsvector`/`ts_rank`), secondary B-tree indexes, in-engine HNSW vector index, and `40P01` deadlock detection.
 - [x] **Phase 2:** Durable 2-file storage (`db.bg` + `wal.bg`) over `std.sys.Fs`, CRC32C v2 salted redo WAL replay & atomic checkpointing, 708 simulated power-cut crash tests, authenticated loopback TCP, and multi-process `flock` directory ownership (`bloodgres::shared`).
 - [x] **Phase 3:** O(1) MVCC visibility watermark, O(touched-tables) rollback/savepoints, prepared-statement PK fast path (`24.9 µs` UDS p50 / `0.52 µs` in-engine), zero-alloc HNSW layer search, −97 KB `.text` code-density trim, and reproducible live head-to-head duel (`examples/bench_vs_pg16.rs`) vs. PostgreSQL 16.16 + `pgvector 0.6.0`.
-- [ ] **Phase 4:** Zero-Blood Cargo distribution (prebuilt platform crates), CI matrix, and `@bloodgres/bloodgres` WASM package for npm & JSR.
+- [x] **Phase 4:** Zero-Blood Cargo prebuilt distribution (`crates/bloodgres-sys/build.rs`, 1.35 MB `.crate`, `DOCS_RS` & musl verified), GitHub Actions CI & release workflows, and freestanding zero-import **328 KiB gz WASM** (`@bloodgres/bloodgres` for npm & JSR, verified on Node 18 & Deno).
 
 ## License
 

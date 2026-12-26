@@ -33,7 +33,7 @@ export declare class BloodgresError extends Error {
     readonly severity: string;
     /** The routine that reported the error, such as `"RevalidateCachedQuery"`. */
     readonly routine: string;
-    constructor(message: string, code: string, routine?: string, severity?: string);
+    constructor(message: string, code: string, routine?: string, severity?: string, options?: ErrorOptions);
 }
 /** Several messages in one buffer, to be sent together. */
 export declare class MessageWriter {

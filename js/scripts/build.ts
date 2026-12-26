@@ -23,12 +23,14 @@ function emit(name: string, source: string): [file: string, text: string][] {
   if (problems.length > 0) throw new Error(problems.map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n")).join("\n"));
   // Types for `./wire.js` are looked up in wire.d.ts.
   const link = (text: string, extension: string) => text.replace(/(from "\.\/\w+)\.ts"/g, `$1.${extension}"`);
-  return [[`${name}.mjs`, link(js.outputText, "mjs")], [`${name}.d.ts`, link(types.outputText, "js")]];
+  // Inside dist/mod.mjs the engine sits right next to the script, not up and back down `../dist/`.
+  const jsOut = link(js.outputText, "mjs").replaceAll("../dist/bloodgres.oz.wasm", "./bloodgres.oz.wasm");
+  return [[`${name}.mjs`, jsOut], [`${name}.d.ts`, link(types.outputText, "js")]];
 }
 
 const check = Deno.args.includes("--check");
 let stale = false;
-await Deno.mkdir(new URL("dist/", root), { recursive: true });
+if (!check) await Deno.mkdir(new URL("dist/", root), { recursive: true });
 for (const name of modules) {
   const source = await Deno.readTextFile(new URL(`src/${name}.ts`, root));
   for (const [file, text] of emit(name, source)) {

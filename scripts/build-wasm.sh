@@ -11,6 +11,15 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="$HOME/.blood/bin:$PATH"
+BLOOD_VERSION="0.0.23"
+
+command -v blood >/dev/null || { echo "error: blood not found on PATH" >&2; exit 1; }
+command -v wasm-opt >/dev/null || { echo "error: wasm-opt (binaryen) not found on PATH" >&2; exit 1; }
+blood_ver="$(blood --version)"
+case "$blood_ver" in
+    *"$BLOOD_VERSION"*) ;;
+    *) echo "error: expected Blood $BLOOD_VERSION, got: $blood_ver" >&2; exit 1 ;;
+esac
 
 if [ -z "${BLOOD_WASM_LD:-}" ]; then
     BLOOD_WASM_LD="$(command -v wasm-ld || true)"

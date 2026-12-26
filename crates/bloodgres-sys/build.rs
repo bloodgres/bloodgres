@@ -225,7 +225,7 @@ fn link(dir: &Path, library: &Candidate, target: &Target) {
             println!("cargo:rustc-link-lib=dylib={lib}");
         }
     }
-    if target.os == "macos" && target.arch == "aarch64" {
+    if target.os == "macos" {
         check_deployment_target();
     }
 }
@@ -286,9 +286,11 @@ fn build_from_source(blood_dir: &Path, target: &Target) -> PathBuf {
          arm64 Apple targets, not {}. Set BLOODGRES_LIB_DIR instead.",
         target.triple
     );
-    for input in ["workspace.blood", "pkg"] {
-        println!("cargo:rerun-if-changed={}", blood_dir.join(input).display());
-    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        blood_dir.join("workspace.blood").display()
+    );
+    watch_tree(&blood_dir.join("pkg"));
 
     let out_dir = PathBuf::from(env_string("OUT_DIR"));
     let mut command = Command::new("blood");
@@ -312,6 +314,23 @@ fn build_from_source(blood_dir: &Path, target: &Target) -> PathBuf {
         String::from_utf8_lossy(&output.stderr)
     );
     out_dir
+}
+
+fn watch_tree(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            watch_tree(&path);
+        } else if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("blood" | "c" | "h")
+        ) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 }
 
 fn file_names(candidates: &[Candidate]) -> String {

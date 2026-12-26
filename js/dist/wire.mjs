@@ -60,8 +60,8 @@ export class BloodgresError extends Error {
     severity;
     /** The routine that reported the error, such as `"RevalidateCachedQuery"`. */
     routine;
-    constructor(message, code, routine = "", severity = "ERROR") {
-        super(message);
+    constructor(message, code, routine = "", severity = "ERROR", options) {
+        super(message, options);
         this.name = "BloodgresError";
         this.code = code;
         this.routine = routine;
@@ -115,7 +115,11 @@ export class MessageWriter {
         this.#i32(0);
     }
     #end() {
-        this.#view.setInt32(this.#start, this.#len - this.#start);
+        const bodyLen = this.#len - this.#start;
+        if (bodyLen > 67_108_864) {
+            throw new BloodgresError("frontend message exceeds 64 MiB limit", "54000");
+        }
+        this.#view.setInt32(this.#start, bodyLen);
         return this;
     }
     /** The first message of a connection. */
@@ -234,6 +238,8 @@ class BodyReader {
     }
     cstr() {
         const end = this.#bytes.indexOf(0, this.#at);
+        if (end === -1)
+            throw new RangeError("unterminated C-string in wire message");
         const s = decoder.decode(this.#bytes.subarray(this.#at, end));
         this.#at = end + 1;
         return s;
@@ -426,6 +432,8 @@ function asBytes(value) {
     return undefined;
 }
 function encodeVector(values) {
+    if (values.length > 0xffff)
+        throw new RangeError(`vector has ${values.length} dimensions, max is 65535`);
     const out = new DataView(new ArrayBuffer(4 + values.length * 4));
     out.setUint16(0, values.length);
     for (let i = 0; i < values.length; i++)

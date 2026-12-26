@@ -23,8 +23,10 @@ export { BloodgresError, type FieldInfo };
 export interface BloodgresOptions {
     /** Where to load the WebAssembly module from. By default it is the one in this package. */
     wasmUrl?: URL | string;
-    /** The WebAssembly module itself, for environments that cannot load it from a URL. */
+    /** The WebAssembly module bytes itself, for environments that cannot load it from a URL. */
     wasmBytes?: Uint8Array;
+    /** A pre-compiled WebAssembly module, for runtimes that restrict dynamic compilation. */
+    wasmModule?: WebAssembly.Module;
     /** The database to connect to, created if it does not exist. By default `"postgres"`. */
     database?: string;
     /** An image made by {@link Bloodgres.dumpImage} to start from, instead of an empty database. */
@@ -49,6 +51,8 @@ export declare class BloodgresSession {
     readonly database: string;
     /** @internal Use {@link Bloodgres.openSession}. */
     constructor(instance: unknown, handle: bigint, database: string, onClose: (session: BloodgresSession) => void);
+    /** @internal Whether this session is closed or terminated. */
+    get closed(): boolean;
     /**
      * Send bytes of the PostgreSQL v3.0 wire protocol and return the reply, for drivers and adapters.
      *

@@ -344,7 +344,19 @@ export function cases({ Bloodgres, BloodgresError }, readFile) {
       assert.match(plain(driver.execProtocolRaw(message("Q", "SELECT nope\0"))), /C42703\0/);
       driver.execProtocolRaw(message("X", ""));
       assert.throws(() => driver.query("SELECT 1"), /terminated/);
+      // Partial raw message must reject subsequent query() calls instead of returning empty rows.
+      const partial = db.openSession();
+      partial.exec("SELECT 1");
+      assert.equal(partial.execProtocolRaw(Uint8Array.of(81, 0, 0)).length, 0);
+      assert.throws(() => partial.query("SELECT 2"), /incomplete message/);
+      partial.close();
       assert.deepEqual(rows(db, "SELECT 1"), [[1]]);
+    }),
+
+    "oversized message over 64 MiB fails 54000 without killing the session": withDb((db) => {
+      db.exec("CREATE TABLE blobs (b BYTEA)");
+      throwsCode("54000", () => db.query("INSERT INTO blobs VALUES ($1)", [new Uint8Array(68 * 1024 * 1024)]));
+      assert.deepEqual(rows(db, "SELECT 42"), [[42]]);
     }),
 
     "large values and results": withDb((db) => {
@@ -371,10 +383,14 @@ export function cases({ Bloodgres, BloodgresError }, readFile) {
 
     "options": async () => {
       const wasmBytes = await readFile(wasmUrl);
+      const wasmModule = await WebAssembly.compile(wasmBytes);
       const db = await Bloodgres.create({ wasmBytes, database: "mine" });
       assert.equal(db.database, "mine");
       assert.deepEqual(rows(db, "SELECT current_database()"), [["mine"]]);
       db.close();
+      const fromMod = await Bloodgres.create({ wasmModule });
+      assert.deepEqual(rows(fromMod, "SELECT 7"), [[7]]);
+      fromMod.close();
       (await Bloodgres.create({ wasmUrl })).close();
       (await Bloodgres.create({ wasmUrl: wasmUrl.href })).close();
       await assert.rejects(Bloodgres.create({ wasmUrl: new URL("missing.wasm", wasmUrl) }));

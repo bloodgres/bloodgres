@@ -37,8 +37,10 @@ export { BloodgresError, type FieldInfo };
 export interface BloodgresOptions {
   /** Where to load the WebAssembly module from. By default it is the one in this package. */
   wasmUrl?: URL | string;
-  /** The WebAssembly module itself, for environments that cannot load it from a URL. */
+  /** The WebAssembly module bytes itself, for environments that cannot load it from a URL. */
   wasmBytes?: Uint8Array;
+  /** A pre-compiled WebAssembly module, for runtimes that restrict dynamic compilation. */
+  wasmModule?: WebAssembly.Module;
   /** The database to connect to, created if it does not exist. By default `"postgres"`. */
   database?: string;
   /** An image made by {@link Bloodgres.dumpImage} to start from, instead of an empty database. */
@@ -81,10 +83,12 @@ interface Exports {
 
 const ABI_VERSION = 1;
 const OK = 1;
+const NEED_MORE = 2;
 const BUF_SMALL = 3;
 const WOULD_BLOCK = 4;
 const TERMINATED = 5;
 const EMPTY = new Uint8Array(0);
+const MAX_WASM_ALLOC = 0x7fff_ffff;
 
 /** Buffers begin with this size, and are given back after use if they have grown beyond the other. */
 const FIRST_BYTES = 1 << 16;
@@ -106,14 +110,18 @@ class Instance {
   /** Goes up whenever tables may have changed, so that sessions prepare their statements anew. */
   catalogVersion = 0;
 
-  constructor(module: WebAssembly.Module) {
-    this.#wasm = new WebAssembly.Instance(module, {}).exports as unknown as Exports;
+  constructor(wasmInstance: WebAssembly.Instance) {
+    this.#wasm = wasmInstance.exports as unknown as Exports;
     this.#wasm.__wasm_call_ctors();
     const abi = this.#wasm.bloodgres_abi_version();
     if (abi !== ABI_VERSION) throw new Error(`the WebAssembly module has ABI version ${abi}, not ${ABI_VERSION}`);
     this.#cell = this.#wasm.blood_alloc(8, 8) >>> 0;
     this.#reserve(this.#input, FIRST_BYTES);
     this.#reserve(this.#output, FIRST_BYTES);
+  }
+
+  static async instantiate(module: WebAssembly.Module): Promise<Instance> {
+    return new Instance(await WebAssembly.instantiate(module, {}));
   }
 
   /**
@@ -132,6 +140,9 @@ class Instance {
 
   #reserve(buf: WasmBuffer, size: number): void {
     if (size <= buf.size) return;
+    if (!Number.isSafeInteger(size) || size < 0 || size > MAX_WASM_ALLOC) {
+      throw new RangeError(`invalid WebAssembly buffer size ${size}`);
+    }
     const ptr = this.#call((w) => w.blood_alloc(size, 16)) >>> 0;
     if (ptr === 0) throw new RangeError(`out of WebAssembly memory for ${size} bytes`);
     this.#release(buf);
@@ -250,8 +261,20 @@ class Instance {
       if (status <= 0) throw new Error(`the session does not exist (${status})`);
       const count = Number(this.#count());
       if (status === BUF_SMALL) {
-        // The input has been handled; only its reply is still to be fetched.
-        this.#reserve(this.#output, count);
+        // The input has been handled; only its reply is still to be fetched. If reserving the
+        // output buffer fails now, the caller MUST close the session so stale reply bytes in
+        // `tx_buf` can never merge into a subsequent query.
+        try {
+          this.#reserve(this.#output, count);
+        } catch (cause) {
+          throw new BloodgresError(
+            `out of WebAssembly memory for ${count}-byte reply`,
+            "53200",
+            undefined,
+            "ERROR",
+            { cause },
+          );
+        }
         length = 0;
         cancel = false;
         continue;
@@ -284,8 +307,10 @@ async function compileUrl(url: URL): Promise<WebAssembly.Module> {
 }
 
 function loadModule(options: BloodgresOptions): Promise<WebAssembly.Module> {
+  if (options.wasmModule) return Promise.resolve(options.wasmModule);
   if (options.wasmBytes) return WebAssembly.compile(options.wasmBytes as Uint8Array<ArrayBuffer>);
-  const url = new URL(options.wasmUrl ?? DEFAULT_WASM_URL, import.meta.url);
+  const base = options.wasmUrl === undefined ? import.meta.url : (globalThis.location?.href ?? import.meta.url);
+  const url = options.wasmUrl instanceof URL ? options.wasmUrl : new URL(options.wasmUrl ?? DEFAULT_WASM_URL, base);
   let module = compiled.get(url.href);
   if (!module) {
     module = compileUrl(url);
@@ -333,6 +358,7 @@ export class BloodgresSession {
   #state: "new" | "connecting" | "ready" | "closed" = "new";
   /** The reply to {@link execProtocolRaw} was empty because a statement waits for a lock. */
   #waiting = false;
+  #partial = false;
   /** The open transaction may have changed tables. */
   #changesCatalog = false;
 
@@ -344,6 +370,11 @@ export class BloodgresSession {
     this.#onClose = onClose;
   }
 
+  /** @internal Whether this session is closed or terminated. */
+  get closed(): boolean {
+    return this.#state === "closed";
+  }
+
   /**
    * Send bytes of the PostgreSQL v3.0 wire protocol and return the reply, for drivers and adapters.
    *
@@ -352,6 +383,7 @@ export class BloodgresSession {
    * bytes once the other session is done.
    */
   execProtocolRaw(input: Uint8Array): Uint8Array {
+    if (!(input instanceof Uint8Array)) throw new TypeError("execProtocolRaw expects a Uint8Array");
     // Only the messages before a session has started have no tag, and so begin with a zero.
     if (this.#state === "new" && input.length > 0) {
       if (input[0] === 0) this.#state = "connecting";
@@ -359,6 +391,7 @@ export class BloodgresSession {
     }
     const { status, output } = this.#feed(input);
     this.#waiting = status === WOULD_BLOCK;
+    this.#partial = status === NEED_MORE;
     this.#instance.catalogVersion++; // whatever that was
     if (this.#state === "connecting" && output[0] === 82) this.#state = "ready"; // 'R', AuthenticationOk
     return output;
@@ -399,13 +432,22 @@ export class BloodgresSession {
 
   #feed(input: Uint8Array | null): { status: number; output: Uint8Array } {
     if (this.#state === "closed") throw new Error("the session is closed");
-    return this.#instance.feed(this.#handle, input);
+    try {
+      return this.#instance.feed(this.#handle, input);
+    } catch (err) {
+      // Output-buffer OOM after the engine consumed the input leaves an undrained reply in
+      // `tx_buf`: close the session cleanly (rolling back uncommitted work) so it can never merge
+      // into a subsequent query.
+      if (err instanceof BloodgresError && err.code === "53200") this.close();
+      throw err;
+    }
   }
 
   #connect(): void {
     if (this.#state === "closed") throw new Error("the session is closed");
     if (this.#state === "connecting") throw new Error("the connection begun with execProtocolRaw has not been completed");
     if (this.#waiting) throw new Error("the statement sent with execProtocolRaw is still waiting for a lock");
+    if (this.#partial) throw new Error("an incomplete message sent with execProtocolRaw is still pending");
     if (this.#state === "ready") return;
     this.#state = "ready";
     this.#run(new MessageWriter().startup("postgres", this.database), false);
@@ -440,6 +482,7 @@ export class BloodgresSession {
     while (status === WOULD_BLOCK) ({ status, output } = this.#feed(null));
     const reply: Reply = { fields: [], rows: [], paramTypes: [], command: "" };
     let error: BloodgresError | undefined;
+    let ready = false;
     for (const { tag, body } of readMessages(output)) {
       switch (tag) {
         case "T":
@@ -459,14 +502,20 @@ export class BloodgresSession {
           error ??= readError(body);
           break;
         case "Z":
+          ready = true;
           // Others see the changes when the transaction is over, and that counts as one more.
           if (this.#changesCatalog) this.#instance.catalogVersion++;
           if (body[0] === 73) this.#changesCatalog = false; // 'I', idle
           break;
       }
     }
+    if (status === TERMINATED) {
+      this.close();
+      if (error) throw error;
+      throw new Error("the session has been terminated");
+    }
     if (error) throw error;
-    if (status === TERMINATED) throw new Error("the session has been terminated");
+    if (!ready) throw new Error("incomplete PostgreSQL wire reply (missing ReadyForQuery)");
     return reply;
   }
 }
@@ -477,47 +526,59 @@ export class BloodgresSession {
 export class Bloodgres {
   readonly #instance: Instance;
   readonly #engine: bigint;
+  readonly #database: string;
   readonly #sessions: Set<BloodgresSession> = new Set();
-  readonly #main: BloodgresSession;
+  #main: BloodgresSession;
   #closed = false;
 
   /** @internal Use {@link Bloodgres.create}. */
   constructor(instance: unknown, engine: bigint, database: string) {
     this.#instance = instance as Instance;
     this.#engine = engine;
+    this.#database = database;
     this.#main = this.openSession(database);
   }
 
   /** Load the engine and create a database, empty or from an image. */
   static async create(options: BloodgresOptions = {}): Promise<Bloodgres> {
-    const instance = new Instance(await loadModule(options));
+    if (options.image !== undefined && !(options.image instanceof Uint8Array)) {
+      throw new TypeError("image must be a Uint8Array");
+    }
+    const instance = await Instance.instantiate(await loadModule(options));
     const engine = options.image ? instance.loadEngine(options.image) : instance.openEngine();
     return new Bloodgres(instance, engine, options.database ?? "postgres");
   }
 
   /** Create a database from an image made by {@link dumpImage}. Fails with `XX001` if it is damaged. */
   static fromImage(image: Uint8Array, options: Omit<BloodgresOptions, "image"> = {}): Promise<Bloodgres> {
+    if (!(image instanceof Uint8Array)) return Promise.reject(new TypeError("image must be a Uint8Array"));
     return Bloodgres.create({ ...options, image });
+  }
+
+  #activeMain(): BloodgresSession {
+    this.#check();
+    if (this.#main.closed) this.#main = this.openSession(this.#database);
+    return this.#main;
   }
 
   /** The database that queries go to. */
   get database(): string {
-    return this.#main.database;
+    return this.#database;
   }
 
   /** See {@link BloodgresSession.execProtocolRaw}. */
   execProtocolRaw(input: Uint8Array): Uint8Array {
-    return this.#main.execProtocolRaw(input);
+    return this.#activeMain().execProtocolRaw(input);
   }
 
   /** See {@link BloodgresSession.exec}. */
   exec(sql: string): void {
-    this.#main.exec(sql);
+    this.#activeMain().exec(sql);
   }
 
   /** See {@link BloodgresSession.query}. */
   query<T = Record<string, unknown>>(sql: string, params: readonly unknown[] = []): QueryResult<T> {
-    return this.#main.query<T>(sql, params);
+    return this.#activeMain().query<T>(sql, params);
   }
 
   /**
