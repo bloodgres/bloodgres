@@ -10,6 +10,9 @@ pub const FEED_OK: i32 = 1i32
 pub const FEED_NEED_MORE: i32 = 2i32
 pub const FEED_WOULD_BLOCK: i32 = 4i32
 pub const FEED_TERMINATED: i32 = 5i32
+// Between session_step and session_turn only, on engines that commit in groups:
+pub const FEED_COMMIT_SYNC: i32 = 6i32  // `st.staged` must be logged, then session_commit_done called
+pub const FEED_EXCLUSIVE: i32 = 7i32    // the message at the front must run while nobody else commits
 
 pub struct PreparedStmt {
     pub name: str
@@ -38,6 +41,10 @@ pub struct Session {
     pub skip_until_sync: bool  // extended protocol: discard messages after an error
     pub batch_pos: u64         // simple query: statement to resume at after a lock wait
     pub implicit_block: bool   // active_txn belongs to the running simple query, not to a BEGIN
+    // The commit that session_step stopped for:
+    pub commit_mark: u64 = 0u64         // where in tx_buf the response of its statement begins
+    pub commit_in_query: bool = false   // that is one of a simple query, still at the front of rx_buf,
+    pub commit_ends_query: bool = false // and the last one
 }
 
 pub fn session_new(id: u32) -> Session {
@@ -163,9 +170,11 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
         let wb = handle_frontend_msg(mut sess, mut st, tag, body.view_of())
         if wb {
             // Leave the blocking message in rx_buf so caller can retry cleanly once lock releases!
-            return FEED_WOULD_BLOCK
+            if std.mem.replace(mut st.wants_exclusive, false) { return FEED_EXCLUSIVE }
+            return if st.staged is .Some(_) { FEED_COMMIT_SYNC } else { FEED_WOULD_BLOCK }
         }
         sess.rx_buf.consume(total)
+        if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
     }
     FEED_OK
 }
@@ -191,6 +200,39 @@ pub fn session_cancel_wait(mut sess: Session, mut st: EngineState) -> i32 needs 
         extended_error(mut sess, SqlState.LockNotAvailable, message)
     }
     session_step(mut sess, mut st, [])
+}
+
+/// Go on after FEED_COMMIT_SYNC: the commit is durable, or `failed` and rolled back. The response in
+/// tx_buf says it succeeded, and is taken back if not. Neither needs the engine, for which there may be a
+/// queue. What else is in rx_buf waits for the next session_step.
+pub fn session_commit_done(mut sess: Session, move failed: Option<PgError>) {
+    let ok = failed is .None
+    if !sess.commit_in_query {
+        if move failed is .Some(PgError { state, message }) {
+            sess.tx_buf.truncate(sess.commit_mark)
+            extended_error(mut sess, state, message)
+        }
+        // Nearly always this is all that follows.
+        if sess.rx_buf.view_of() == b"S\x00\x00\x00\x04" {
+            sess.rx_buf.clear()
+            sync_message(mut sess)
+        }
+        return
+    }
+    sess.commit_in_query = false
+    if ok && !sess.commit_ends_query { return }
+    if move failed is .Some(PgError { state, message }) {
+        sess.tx_buf.truncate(sess.commit_mark)
+        write_error_response(mut sess.tx_buf, state, message)
+    }
+    sess.batch_pos = 0u64
+    sess.rx_buf.consume(1u64 + read_u32_be(sess.rx_buf.view_of(), 1u64).to_u64())
+    finish_simple_query(mut sess)
+}
+
+fn sync_message(mut sess: Session) {
+    sess.skip_until_sync = false
+    write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
 }
 
 fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u8]) -> bool needs { std.sys.Fs } {
@@ -307,8 +349,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
 
     // 'S' Sync
     if tag == 83u8 {
-        sess.skip_until_sync = false
-        write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
+        sync_message(mut sess)
         return false
     }
 
@@ -417,6 +458,7 @@ fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: Pre
     match run_prepared(mut sess, mut st, mut meta, params) {
         .Ok(out) => {
             if out.would_block { return true }
+            sess.commit_mark = sess.tx_buf.len()
             // Encode with the described types so rows can never disagree with them.
             if out.has_rows { write_data_rows(mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
             if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) } else { write_empty_query(mut sess.tx_buf) }
@@ -501,6 +543,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                     sess.batch_pos = i
                     return true
                 }
+                sess.commit_mark = sess.tx_buf.len()
                 if out.has_rows {
                     let fmts: Vec<u16> = Vec.new() // Simple query always uses text (0)
                     write_row_description(mut sess.tx_buf, out.cols, fmts)
@@ -508,6 +551,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                 }
                 if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) }
                 else { write_empty_query(mut sess.tx_buf) }
+                if st.staged is .Some(_) { return stop_for_commit(mut sess, i + 1u64, i + 1u64 == stmts.len()) }
             },
             .Err(PgError { state, message }) => {
                 end_failed_query(mut sess, mut st, state, message)
@@ -517,10 +561,28 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
         i = i + 1u64
     }
     if sess.implicit_block && sess.active_txn is .Some(_) {
-        if move run_statement(mut sess, mut st, "COMMIT", Vec.new()) is .Err(PgError { state, message }) { write_error_response(mut sess.tx_buf, state, message) }
+        sess.commit_mark = sess.tx_buf.len()
+        match move run_statement(mut sess, mut st, "COMMIT", Vec.new()) {
+            .Ok(out) => {
+                if out.would_block {
+                    sess.batch_pos = stmts.len()
+                    return true
+                }
+                if st.staged is .Some(_) { return stop_for_commit(mut sess, stmts.len(), true) }
+            },
+            .Err(PgError { state, message }) => write_error_response(mut sess.tx_buf, state, message),
+        }
     }
     finish_simple_query(mut sess)
     false
+}
+
+/// A statement of a simple query has staged a commit. The query goes on at statement `next`.
+fn stop_for_commit(mut sess: Session, next: u64, last: bool) -> bool {
+    sess.batch_pos = next
+    sess.commit_in_query = true
+    sess.commit_ends_query = last
+    true
 }
 
 /// Report the error that ends a simple query, and undo the statements that ran as one with it.

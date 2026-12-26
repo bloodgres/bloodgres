@@ -4,22 +4,28 @@ namespace bloodgres
 
 pub linear struct EngineBox {
     pub state: std.sync.Shared<std.sync.Mutex<EngineState>>
+    pub wal: std.sync.Shared<std.sync.Mutex<WalWriter>>     // see groupcommit.blood for these two
+    pub queue: std.sync.Shared<std.sync.Mutex<WalQueue>>
     pub next_session_id: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 pub linear struct SessionBox {
     pub engine: std.sync.Shared<std.sync.Mutex<EngineState>>
+    pub wal: std.sync.Shared<std.sync.Mutex<WalWriter>>
+    pub queue: std.sync.Shared<std.sync.Mutex<WalQueue>>
     pub session: Session
 }
 
 fn drop_engine_box(move eb: EngineBox) {
-    let EngineBox { state, next_session_id } = move eb
+    let EngineBox { state, wal, queue, next_session_id } = move eb
     std.sync.Shared.release_mutex(move state)
+    release_writer(move wal)
+    release_queue(move queue)
     std.sync.Shared.release_atomic(move next_session_id)
 }
 
 fn drop_session_box(move sb: SessionBox) {
-    let SessionBox { engine, session } = move sb
+    let SessionBox { engine, wal, queue, session } = move sb
     let Session { id, active_txn, .. } = move session
     std.sync.Shared.with_mutex(engine) { mut st =>
         end_session(mut st, id)
@@ -33,12 +39,18 @@ fn drop_session_box(move sb: SessionBox) {
         .None => {},
     }
     std.sync.Shared.release_mutex(move engine)
+    release_writer(move wal)
+    release_queue(move queue)
 }
 
 /// The handle of a new engine with state `st`, or 0 if there is no room for one.
 fn engine_publish(move st: EngineState) -> u64 {
+    st.group_commit = is_durable(st)
+    let writer = wal_writer_new(st)
     let box_val = EngineBox {
         state: std.sync.Shared.new_mutex(move st),
+        wal: std.sync.Shared.new_mutex(move writer),
+        queue: std.sync.Shared.new_mutex(wal_queue_new()),
         next_session_id: std.sync.Shared.new_atomic(1u64),
     }
     let res = std.hot.try_box_new_shared(move box_val)
@@ -68,7 +80,12 @@ pub fn engine_close_handle(raw: u64) -> bool needs { std.sys.Fs } {
     let opt = std.hot.try_box_into_inner<EngineBox>(raw)
     match move opt {
         .Some(eb) => {
-            let _ = std.sync.Shared.try_with_mutex(eb.state) { mut st => (try engine_checkpoint(mut st)).is_ok() }
+            std.sync.Shared.with_mutex(eb.wal) { mut w =>
+                let _ = std.sync.Shared.try_with_mutex(eb.state) { mut st => checkpoint_alone(mut w, eb.queue, mut st) }
+                // Sessions may outlive the engine's handle. They close what they open from now on.
+                close_writer(mut w)
+                w.closed = true
+            }
             drop_engine_box(move eb)
             true
         },
@@ -79,8 +96,17 @@ pub fn engine_close_handle(raw: u64) -> bool needs { std.sys.Fs } {
 /// Run a checkpoint now. .None if there is no such engine, false if the checkpoint failed.
 pub fn engine_checkpoint_handle(raw: u64) -> Option<bool> needs { std.sys.Fs } {
     std.hot.try_with_box<EngineBox, bool>(raw) { eb =>
-        std.sync.Shared.with_mutex(eb.state) { mut st => (try engine_checkpoint(mut st)).is_ok() }
+        std.sync.Shared.with_mutex(eb.wal) { mut w =>
+            std.sync.Shared.with_mutex(eb.state) { mut st => checkpoint_alone(mut w, eb.queue, mut st) }
+        }
     }
+}
+
+fn checkpoint_alone(mut w: WalWriter, queue: view std.sync.Shared<std.sync.Mutex<WalQueue>>, mut st: EngineState) -> bool needs { std.sys.Fs } {
+    let grouped = enter_alone(mut w, queue, mut st)
+    let ok = (try engine_checkpoint(mut st)).is_ok()
+    leave_alone(mut w, mut st, grouped)
+    ok
 }
 
 pub fn engine_snapshot_handle(raw: u64) -> Option<u64> {
@@ -136,6 +162,8 @@ pub fn session_open_handle(engine_raw: u64) -> u64 {
         }
         SessionBox {
             engine: std.sync.Shared.share(eb.state),
+            wal: std.sync.Shared.share(eb.wal),
+            queue: std.sync.Shared.share(eb.queue),
             session: session_new(sid.to_u32()),
         }
     }
@@ -180,14 +208,83 @@ pub fn session_cancel_handle(session_raw: u64, mut out: [u8], mut needed: u64) -
     session_turn(session_raw, [], true, mut out, mut needed)
 }
 
+/// Handle `input`, or give up waiting for a lock, until the session needs more input, waits for a lock or
+/// ends. Commits on the way are durable by then. Returns a FEED_ status.
+fn session_run(mut sb: SessionBox, now: i64, input: [u8], cancel: bool) -> i32 needs { std.sys.Clock, std.sys.Fs } {
+    let status = session_pass(mut sb, session_locked(mut sb, now, input, cancel))
+    // A row that many update is nearly always locked by a commit. Its end is worth waiting for here, but
+    // not without limit: the caller may want to shut down.
+    let retries: u64 = 0u64
+    while true {
+        if status == FEED_EXCLUSIVE {
+            status = session_pass(mut sb, session_alone(mut sb, now))
+        } else if status == FEED_COMMIT_SYNC || (status == PASS_BLOCKED_BY_COMMIT && retries < 100u64) {
+            if status == PASS_BLOCKED_BY_COMMIT { retries = retries + 1u64 }
+            status = session_pass(mut sb, session_locked(mut sb, now, [], false))
+        } else {
+            return if status == PASS_BLOCKED_BY_COMMIT { FEED_WOULD_BLOCK } else { status }
+        }
+    }
+    status
+}
+
+/// FEED_WOULD_BLOCK, but the lock was that of a commit on its way to the log, and may be free now.
+const PASS_BLOCKED_BY_COMMIT: i32 = 8i32
+
+/// How far one pass over a session's input came.
+linear struct Turn {
+    status: i32
+    blocked_by_commit: bool
+    seat: Option<Seat>          // FEED_COMMIT_SYNC: the commit to wait for
+}
+
+/// Wait for the commit that ended a pass. Returns the status to go on with.
+fn session_pass(mut sb: SessionBox, move turn: Turn) -> i32 needs { std.sys.Clock, std.sys.Fs } {
+    let Turn { status, blocked_by_commit, seat } = move turn
+    match move seat {
+        .Some(place) => {
+            let failed = await_commit(sb, move place)
+            session_commit_done(mut sb.session, move failed)
+            if sb.session.rx_buf.len() == 0u64 { FEED_OK } else { FEED_COMMIT_SYNC }
+        },
+        .None => {
+            if !blocked_by_commit { return status }
+            write_queue(sb, false)
+            PASS_BLOCKED_BY_COMMIT
+        },
+    }
+}
+
+fn session_locked(mut sb: SessionBox, now: i64, input: [u8], cancel: bool) -> Turn needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(sb.engine) { mut st =>
+        st.now_pg_us = now
+        let status = if cancel { session_cancel_wait(mut sb.session, mut st) } else { session_step(mut sb.session, mut st, input) }
+        let seat: Option<Seat> = match move std.mem.take(mut st.staged) {
+            .Some(c) => .Some(std.sync.Shared.with_mutex(sb.queue) { mut q => queue_push(mut q, move c) }),
+            .None => .None,
+        }
+        Turn { status, blocked_by_commit: status == FEED_WOULD_BLOCK && waits_for_commit(st, sb.session.id), seat: move seat }
+    }
+}
+
+/// After FEED_EXCLUSIVE: the same while nobody else commits, and with commits logged at once.
+fn session_alone(mut sb: SessionBox, now: i64) -> Turn needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex(sb.wal) { mut w =>
+        std.sync.Shared.with_mutex(sb.engine) { mut st =>
+            let grouped = enter_alone(mut w, sb.queue, mut st)
+            st.now_pg_us = now
+            let status = session_step(mut sb.session, mut st, [])
+            leave_alone(mut w, mut st, grouped)
+            Turn { status, blocked_by_commit: false, seat: .None }
+        }
+    }
+}
+
 fn session_turn(session_raw: u64, input: [u8], cancel: bool, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.wall().ns / 1000i64 - PG_EPOCH_UNIX_US
     let res = std.hot.try_with_box_mut<SessionBox, (i32, u64)>(session_raw) { mut sb =>
         let status = if cancel || sb.session.tx_buf.len() == 0u64 || input.len() > 0u64 || sb.session.rx_buf.len() > 0u64 {
-            std.sync.Shared.with_mutex(sb.engine) { mut st =>
-                st.now_pg_us = now
-                if cancel { session_cancel_wait(mut sb.session, mut st) } else { session_step(mut sb.session, mut st, input) }
-            }
+            session_run(mut sb, now, input, cancel)
         } else {
             FEED_OK
         }

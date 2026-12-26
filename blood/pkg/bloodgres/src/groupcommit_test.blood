@@ -1,0 +1,551 @@
+namespace bloodgres
+
+// Tests of groupcommit.blood. Most play the sessions and the leader one after the other on a simulated
+// disk, so that each commit is where the test wants it; the last ones run real threads.
+// Helpers (pt_*, p1_*, t_*, w_*, p3_*) are in the other test files.
+
+/// An engine that commits in groups, without the locks around it.
+priv fn gc_open() -> EngineState needs { std.sys.Fs } fails { PgError } {
+    let st = pt_open()?
+    st.group_commit = true
+    move st
+}
+
+priv fn gc_session(mut st: EngineState, id: u32) -> Session needs { std.sys.Fs } {
+    let s = session_new(id)
+    w_connect(mut s, mut st, "postgres")
+    move s
+}
+
+/// What a session does by itself: DDL, checkpoints.
+priv fn gc_alone(mut s: Session, mut st: EngineState, mut w: WalWriter, sql: str) -> bool needs { std.sys.Fs } {
+    close_writer(mut w)
+    st.group_commit = false
+    let ok = w_exchange(mut s, mut st, w_query(sql)).errors.len() == 0u64
+    leave_alone(mut w, mut st, true)
+    ok
+}
+
+/// Run `sql` up to its commit.
+priv fn gc_stage(mut s: Session, mut st: EngineState, mut group: Vec<StagedCommit>, sql: str) needs { std.sys.Fs } {
+    let status = session_step(mut s, mut st, w_query(sql).view_of())
+    if status != FEED_COMMIT_SYNC { dbg("${sql}: status ${status}") }
+    assert status == FEED_COMMIT_SYNC
+    if move std.mem.take(mut st.staged) is .Some(c) { group.push(move c) }
+}
+
+/// Log and finish `group` as its leader does.
+priv fn gc_flush(mut st: EngineState, mut w: WalWriter, mut group: Vec<StagedCommit>) -> Vec<(u64, PgError)> needs { std.sys.Fs } {
+    let all = std.mem.take(mut group)
+    let wrote = try write_group(mut w, mut all)
+    finish_group(mut st, mut w, move all, move wrote)
+}
+
+/// The response after a commit ended, as w_exchange.
+priv fn gc_reply(mut s: Session, mut st: EngineState, failures: Vec<(u64, PgError)>, at: u64) -> WireReply needs { std.sys.Fs } {
+    session_commit_done(mut s, if at < failures.len() { .Some(pg_err(failures[at].1.state, failures[at].1.message.clone())) } else { .None })
+    w_exchange(mut s, mut st, std.bytes.Bytes.new())
+}
+
+priv fn gc_drop(move w: WalWriter) needs { std.sys.Fs } {
+    close_writer(mut w)
+    let WalWriter { fd, .. } = move w
+    if move fd is .Some(open) { std.sys.Fs.close_quiet(move open) }
+}
+
+// The checks of the other tests, for while a WalWriter is alive: that may not leave by a failure.
+priv fn gc_recovers(mut st: EngineState) needs { std.sys.Fs } {
+    let ok = try pt_check_recovery(mut st)
+    assert ok is .Ok(_)
+}
+
+priv fn gc_eq(mut st: EngineState, sql: str, want: str) needs { std.sys.Fs } {
+    let tx: Option<TxnState> = .None
+    let grouped = st.group_commit
+    st.group_commit = false
+    let ok = try p1_eq(mut st, mut tx, sql, want)
+    st.group_commit = grouped
+    assert ok is .Ok(_)
+}
+
+priv fn gc_log() -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read(PT_WAL) catch { _ => { assert false; [] } }
+}
+
+/// Another engine on the same files.
+priv fn gc_second_engine(does: str, len: u64) needs { std.sys.Fs } fails { PgError, std.sys.IoError } {
+    let second = pt_open()?
+    let tx: Option<TxnState> = .None
+    p1_eq(mut second, mut tx, "select id from t order by id", "1;2;3")?
+    assert std.sys.Fs.read(PT_WAL)?.len() == len
+    if does == "commits" {
+        p1_ok(mut second, mut tx, ["insert into t values (100)"])?
+        // Even if it is still the same file and as long as it was.
+        let log = std.sys.Fs.read(PT_WAL)?
+        let written = log.len()
+        while log.len() < WAL_ROOM_STEP { log.push(0u8) }
+        let fd = std.sys.Fs.open(PT_WAL, std.sys.OpenHow.ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let _ = std.sys.Fs.write_at(fd, written, log.view_of()[written..])?
+    }
+    if does == "checkpoints" { p1_ok(mut second, mut tx, ["CHECKPOINT"])? }
+}
+
+priv fn gc_lose_log() needs { std.sys.Fs } {
+    std.sys.Fs.remove(PT_WAL) catch { _ => { assert false } }
+}
+
+/// Groups of up to three transactions, each of two rows as large as several sectors. `acked` gets the
+/// numbers of those reported as committed. A group begins after every multiple of ten.
+priv fn gc_workload(mut acked: Vec<u64>) needs { std.sys.Fs } {
+    let st = gc_open() catch { PgError { .. } => return }
+    let w = wal_writer_new(st)
+    let ss: Vec<Session> = []
+    for id in 1u32..=3u32 { ss.push(gc_session(mut st, id)) }
+    let fill = "x".repeat(700u64)
+    let ok = gc_alone(mut ss[0u64], mut st, mut w, "create table t (id int8 primary key, a text)")
+    for round in 1u64..=6u64 {
+        if !ok { break }
+        let group: Vec<StagedCommit> = []
+        // The first and the fourth have the log to themselves.
+        let n = if round % 3u64 == 1u64 { 1u64 } else { 3u64 }
+        for i in 0u64..n { gc_stage(mut ss[i], mut st, mut group, "insert into t values (${round * 10u64 + i}, '${fill}'), (${round * 10u64 + i + 1000u64}, '${fill}')") }
+        let told: u64 = 0u64
+        if round == 5u64 {
+            // The log is due for a checkpoint when the first is logged and the others are still to be.
+            st.checkpoint_at = 1u64
+            let first = next_group(mut group, 1u64)
+            ok = gc_flush(mut st, mut w, mut first).len() == 0u64
+            if !ok { break }
+            assert st.active_xids.len() == 2u64
+            assert gc_reply(mut ss[0u64], mut st, [], 0u64).tags == ["INSERT 0 2"]
+            acked.push(50u64)
+            told = 1u64
+        }
+        ok = gc_flush(mut st, mut w, mut group).len() == 0u64
+        if !ok { break }
+        for i in told..n {
+            assert gc_reply(mut ss[i], mut st, [], 0u64).tags == ["INSERT 0 2"]
+            acked.push(round * 10u64 + i)
+        }
+        if round == 4u64 { ok = gc_alone(mut ss[0u64], mut st, mut w, "CHECKPOINT") }
+    }
+    gc_drop(move w)
+}
+
+/// Which of the groups of gc_workload transaction `id` was in.
+priv fn gc_group(id: u64) -> u64 { if id == 50u64 { 9u64 } else { id / 5u64 } }
+
+test "power cut at every disk operation takes all of a group or nothing" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let all: Vec<u64> = []
+        gc_workload(mut all)
+        assert all.len() == 14u64
+        let edges = pt_cut_state()?.0
+        assert edges > 25u64
+        let checks: u64 = 0u64
+        let kept: u64 = 0u64
+        for at in 1u64..=edges {
+            for before in [true, false] {
+                for seed in 0u64..8u64 {
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                    let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before })?
+                    let acked: Vec<u64> = []
+                    gc_workload(mut acked)
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+
+                    // It must open, whatever the disk did to the last frame.
+                    let back = pt_open()?
+                    let tx: Option<TxnState> = .None
+                    if back.tables.len() == 0u64 { assert acked.len() == 0u64; continue }
+                    let ids: Vec<u64> = []
+                    for r in t_run(mut back, mut tx, P1_DB, "select id from t where id < 1000 order by id")?.rows { ids.push(val_as_i64(r[0u64]).to_u64()) }
+                    p1_eq(mut back, mut tx, "select count(*), min(length(a)) is null or min(length(a)) = 700 from t", "${2u64 * ids.len()}|t")?
+                    assert ids == all.slice(0u64, ids.len()) && ids.len() >= acked.len()
+                    // Behind what was acknowledged there is the group that was on its way, or not.
+                    if ids.len() > acked.len() {
+                        kept = kept + 1u64
+                        let next = gc_group(all[acked.len()])
+                        for i in 0u64..all.len() { assert (gc_group(all[i]) <= next) == (i < ids.len()) }
+                    }
+                    p1_ok(mut back, mut tx, ["insert into t values (999, 'on')"])?
+                    pt_check_recovery(mut back)?
+                    checks = checks + 1u64
+                }
+            }
+        }
+        dbg("power cuts of groups: ${edges} disk operations, ${checks} crashes, ${kept} with a whole group nobody was told of")
+        assert checks > 300u64 && kept > 0u64
+    }
+}
+
+test "a group that cannot be written fails for all in it, and the next one does not" {
+    // Which disk operation fails, or how much of a write gets through.
+    let failed: u64 = 0u64
+    for kind in 0u64..3u64 {
+        for at in 1u64..=40u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let st = gc_open()?
+                let a = gc_session(mut st, 1u32)
+                let b = gc_session(mut st, 2u32)
+                let c = gc_session(mut st, 3u32)
+                let w = wal_writer_new(st)
+                assert gc_alone(mut a, mut st, mut w, "create table t (id int8 primary key, a text); insert into t values (1, 'one'), (2, 'two')")
+                let group: Vec<StagedCommit> = []
+                gc_stage(mut a, mut st, mut group, "insert into t values (3, 'a')")
+                gc_stage(mut b, mut st, mut group, "update t set a = 'b' where id = 1; select a from t where id = 1")
+                gc_stage(mut c, mut st, mut group, "delete from t where id = 2 returning a")
+                std.sim.Disk.faults(match kind {
+                    0u64 => std.sim.SimFsFaults { eio_at: at, space: std.u64.MAX },
+                    1u64 => std.sim.SimFsFaults { eio_at: 0u64, short_write_at: at, space: std.u64.MAX },
+                    _ => std.sim.SimFsFaults { eio_at: 0u64, space: at * 6u64 },
+                })
+                let bad = gc_flush(mut st, mut w, mut group)
+                std.sim.Disk.faults(PT_ROOM)
+                assert st.active_xids.len() == 0u64 && st.locks.len() == 0u64 && st.committing.len() == 0u64
+                if bad.len() > 0u64 {
+                    failed = failed + 1u64
+                    assert bad.len() == 3u64 && w.fd is .None
+                    for reply in [gc_reply(mut a, mut st, bad, 0u64), gc_reply(mut c, mut st, bad, 2u64)] {
+                        assert reply.errors == ["58030"] && reply.tags.len() == 0u64 && reply.rows.len() == 0u64
+                    }
+                    // Both statements were answered before the end of the query, which commits.
+                    let both = gc_reply(mut b, mut st, bad, 1u64)
+                    assert both.errors == ["58030"] && both.tags == ["UPDATE 1", "SELECT 1"]
+                    gc_eq(mut st, "select id, a from t order by id", "1|one;2|two")
+                } else {
+                    assert gc_reply(mut a, mut st, bad, 0u64).tags == ["INSERT 0 1"]
+                    assert gc_reply(mut b, mut st, bad, 0u64).rows == ["b"]
+                    assert gc_reply(mut c, mut st, bad, 0u64).rows == ["two"]
+                }
+                // The same rows are free for the next group, which must not carry the failed one along.
+                gc_stage(mut b, mut st, mut group, "update t set a = 'next' where id = 1")
+                gc_stage(mut a, mut st, mut group, "insert into t values (4, 'next')")
+                assert gc_flush(mut st, mut w, mut group).len() == 0u64
+                assert gc_reply(mut b, mut st, [], 0u64).tags == ["UPDATE 1"] && gc_reply(mut a, mut st, [], 0u64).tags == ["INSERT 0 1"]
+                gc_drop(move w)
+                pt_check_recovery(mut st)?
+                std.sim.Disk.crash(at)
+                pt_check_recovery(mut st)?
+            }
+        }
+    }
+    dbg("groups that failed: ${failed}")
+    assert failed > 10u64
+}
+
+test "a commit on its way to the log is seen by nobody and keeps its locks" { provide { std.sys.MemFs } {
+    let st = gc_open()?
+    let a = gc_session(mut st, 1u32)
+    let b = gc_session(mut st, 2u32)
+    let w = wal_writer_new(st)
+    assert gc_alone(mut a, mut st, mut w, "create table jobs (id bigserial primary key, s text); insert into jobs (s) values ('new'), ('new'), ('new')")
+    let dequeue = "update jobs set s = 'run' where id = (select id from jobs where s = 'new' order by id for update skip locked limit 1) returning id"
+    let group: Vec<StagedCommit> = []
+    gc_stage(mut a, mut st, mut group, dequeue)
+    // The next worker gets the next job at once, and whoever wants the first has to wait for the log.
+    gc_stage(mut b, mut st, mut group, dequeue)
+    let c = gc_session(mut st, 3u32)
+    assert w_exchange(mut c, mut st, w_query("select count(*) from jobs where s = 'new'")).rows == ["3"]
+    assert session_step(mut c, mut st, w_query("update jobs set s = 'mine' where id = 1").view_of()) == FEED_WOULD_BLOCK
+    assert waits_for_commit(st, 3u32) && !waits_for_commit(st, 2u32)
+    assert gc_flush(mut st, mut w, mut group).len() == 0u64
+    assert gc_reply(mut a, mut st, [], 0u64).rows == ["1"] && gc_reply(mut b, mut st, [], 0u64).rows == ["2"]
+    assert session_step(mut c, mut st, []) == FEED_COMMIT_SYNC
+    if move std.mem.take(mut st.staged) is .Some(s) { group.push(move s) }
+    assert gc_flush(mut st, mut w, mut group).len() == 0u64
+    assert gc_reply(mut c, mut st, [], 0u64).tags == ["UPDATE 1"]
+    assert w_exchange(mut c, mut st, w_query("select id, s from jobs order by id")).rows == ["1|mine", "2|run", "3|new"]
+    // Reading needs no log.
+    assert st.staged is .None && st.active_xids.len() == 0u64
+    gc_drop(move w)
+    pt_check_recovery(mut st)?
+} }
+
+test "one frame has the commits in their order, and any number of frames can share a queue" { provide { std.sys.MemFs } {
+    let st = gc_open()?
+    let a = gc_session(mut st, 1u32)
+    let b = gc_session(mut st, 2u32)
+    let w = wal_writer_new(st)
+    assert gc_alone(mut a, mut st, mut w, "create sequence s; create table t (id int8 primary key, a text)")
+    // The last to begin commits first: the frame has the highest XID, not the last.
+    assert w_exchange(mut a, mut st, w_query("begin; insert into t values (1, 'a')")).errors.len() == 0u64
+    let group: Vec<StagedCommit> = []
+    gc_stage(mut b, mut st, mut group, "insert into t values (2, 'b')")
+    gc_stage(mut a, mut st, mut group, "commit")
+    let highest = group[0u64].tx.xid
+    assert highest > group[1u64].tx.xid
+    let commits = st.wal_commits
+    let at = st.wal_file_bytes
+    let counted = st.wal_bytes_written
+    assert gc_flush(mut st, mut w, mut group).len() == 0u64
+    assert st.wal_last_xid == highest && st.wal_commits == commits + 2u64 && st.wal_file_bytes - at == st.wal_bytes_written - counted
+    let _ = gc_reply(mut b, mut st, [], 0u64)
+    let _ = gc_reply(mut a, mut st, [], 0u64)
+    gc_recovers(mut st)
+
+    // A limit that two fit under and three do not.
+    for i in 3u64..=7u64 {
+        let s = gc_session(mut st, i.to_u32())
+        gc_stage(mut s, mut st, mut group, "insert into t values (${i}, 'c')")
+    }
+    let one = group[0u64].frame.len() - FRAME_HEADER_BYTES
+    let sizes: Vec<u64> = []
+    while group.len() > 0u64 {
+        let part = next_group(mut group, FRAME_MIN_BYTES + 2u64 * one)
+        sizes.push(part.len())
+        assert gc_flush(mut st, mut w, mut part).len() == 0u64
+    }
+    assert sizes == [2u64, 2u64, 1u64]
+    for i in 10u64..=11u64 {
+        let s = gc_session(mut st, i.to_u32())
+        gc_stage(mut s, mut st, mut group, "insert into t values (${i}, 'c')")
+    }
+    assert next_group(mut group, 1u64).len() == 1u64 && group.len() == 1u64
+    gc_drop(move w)
+} }
+
+test "the room behind the last frame is used, and is nobody else's" {
+    for other in ["", "opens", "commits", "checkpoints"] {
+        provide { std.sys.MemFs } {
+            let st = gc_open()?
+            let a = gc_session(mut st, 1u32)
+            let b = gc_session(mut st, 2u32)
+            let w = wal_writer_new(st)
+            assert gc_alone(mut a, mut st, mut w, "create table t (id int8 primary key)")
+            let group: Vec<StagedCommit> = []
+            // One session alone takes no more than it needs.
+            gc_stage(mut a, mut st, mut group, "insert into t values (1)")
+            assert gc_flush(mut st, mut w, mut group).len() == 0u64
+            let _ = gc_reply(mut a, mut st, [], 0u64)
+            assert gc_log().len() == st.wal_file_bytes
+            gc_stage(mut a, mut st, mut group, "insert into t values (2)")
+            gc_stage(mut b, mut st, mut group, "insert into t values (3)")
+            assert gc_flush(mut st, mut w, mut group).len() == 0u64
+            let _ = gc_reply(mut a, mut st, [], 0u64)
+            let _ = gc_reply(mut b, mut st, [], 0u64)
+            assert gc_log().len() == WAL_ROOM_STEP && st.wal_room == WAL_ROOM_STEP && st.wal_file_bytes < 1000u64
+
+            if other != "" {
+                let ok: Option<()> = try gc_second_engine(other, st.wal_file_bytes)
+                assert ok is .Some(_)
+            }
+            let before = gc_log()
+            gc_stage(mut a, mut st, mut group, "insert into t values (4)")
+            let bad = gc_flush(mut st, mut w, mut group)
+            let reply = gc_reply(mut a, mut st, bad, 0u64)
+            let lost = other == "commits" || other == "checkpoints"
+            if lost {
+                // A checkpoint would lose the other's commits just as well.
+                assert reply.errors == ["58030"] && gc_log() == before
+                assert !gc_alone(mut a, mut st, mut w, "CHECKPOINT") && gc_log() == before
+            } else {
+                assert reply.tags == ["INSERT 0 1"]
+                assert gc_log().len() == if other == "" { WAL_ROOM_STEP } else { st.wal_file_bytes }
+            }
+            gc_drop(move w)
+            let back = pt_open()?
+            let tx: Option<TxnState> = .None
+            p1_eq(mut back, mut tx, "select id from t order by id", if other == "commits" { "1;2;3;100" } else if lost { "1;2;3" } else { "1;2;3;4" })?
+        }
+    }
+}
+
+test "changes to the catalog have the log to themselves" { provide { std.sys.MemFs } {
+    let st = gc_open()?
+    let a = gc_session(mut st, 1u32)
+    let b = gc_session(mut st, 2u32)
+    let w = wal_writer_new(st)
+    assert gc_alone(mut a, mut st, mut w, "create table t (id int8 primary key, a text)")
+    // None of these leaves anything behind before it runs again.
+    let before = pt_image(mut st)
+    for sql in ["create type mood as enum ('sad')", "drop table t", "truncate t", "alter table t add column b int8", "create database app", "CHECKPOINT", "create table u (x int8); create index u_x on u (x)"] {
+        assert session_step(mut a, mut st, w_query(sql).view_of()) == FEED_EXCLUSIVE
+        if a.active_txn is .None { assert st.active_xids.len() == 0u64 && pt_image(mut st) == before }
+        assert !st.wants_exclusive && st.staged is .None
+        // Go on as session_alone does.
+        st.group_commit = false
+        assert w_exchange(mut a, mut st, std.bytes.Bytes.new()).errors.len() == 0u64
+        leave_alone(mut w, mut st, true)
+        assert st.active_xids.len() == 0u64
+        gc_recovers(mut st)
+        if sql == "drop table t" { assert gc_alone(mut a, mut st, mut w, "create table t (id int8 primary key, a text)") }
+        before = pt_image(mut st)
+    }
+    // In a block only COMMIT has to run again.
+    assert w_exchange(mut a, mut st, w_query("begin; create table v (x int8); insert into v values (1)")).errors.len() == 0u64
+    assert session_step(mut a, mut st, w_query("commit").view_of()) == FEED_EXCLUSIVE && a.active_txn is .Some(_)
+
+    // One that is alone first writes what is in the queue: it could be lost behind the other's record.
+    let queue = std.sync.Shared.new_mutex(wal_queue_new())
+    assert session_step(mut b, mut st, w_query("insert into t values (7, 'queued')").view_of()) == FEED_COMMIT_SYNC
+    let xid: u64 = 0u64
+    if move std.mem.take(mut st.staged) is .Some(c) {
+        let Seat { xid: x, leads, done } = std.sync.Shared.with_mutex(queue) { mut q => queue_push(mut q, move c) }
+        xid = x
+        assert leads
+        let grouped = enter_alone(mut w, queue, mut st)
+        assert grouped && !st.group_commit && !st.active_xids.contains(x)
+        assert std.sync.Shared.with(done) { l => l.try_wait() }
+        std.sync.Shared.release(move done)
+        assert w_exchange(mut a, mut st, std.bytes.Bytes.new()).tags == ["COMMIT"]
+        leave_alone(mut w, mut st, grouped)
+    }
+    assert xid > 0u64
+    release_queue(move queue)
+    assert gc_reply(mut b, mut st, [], 0u64).tags == ["INSERT 0 1"]
+    assert w_exchange(mut b, mut st, w_query("select t.a, v.x from t, v")).rows == ["queued|1"]
+    gc_drop(move w)
+} }
+
+/// How many descriptors are open: the simulated disk hands out the lowest free one.
+priv fn gc_lowest_fd() -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("/probe", std.sys.OpenHow.Truncate)?
+    let raw = std.os.into_raw(move fd)
+    std.sys.Fs.close(std.os.from_raw(raw))?
+    raw
+}
+
+test "wal.bg stays open between commits and is closed in the end" {
+    for session_first in [true, false] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+            let free = gc_lowest_fd()?
+            for round in 0u64..5u64 {
+                let engine = engine_open_handle(std.bytes.of_str(PT_PATH).view_of())
+                let s = session_open_handle(engine)
+                let _ = pt_feed(s, w_startup("app"))
+                if round == 0u64 { assert pt_feed(s, w_query("create table t (id bigserial primary key, a text)")).contains("CREATE TABLE") }
+                assert gc_lowest_fd()? == free
+                for _ in 0u64..3u64 {
+                    assert pt_feed(s, w_query("insert into t (a) values ('x')")).contains("INSERT 0 1")
+                    assert gc_lowest_fd()? == free + 1i32
+                }
+                assert pt_feed(s, w_query("CHECKPOINT")).contains("CHECKPOINT") && gc_lowest_fd()? == free
+                assert pt_feed(s, w_query("insert into t (a) values ('y')")).contains("INSERT 0 1") && gc_lowest_fd()? == free + 1i32
+                if session_first {
+                    assert session_close_handle(s) && engine_close_handle(engine)
+                } else {
+                    // A session may go on without the engine's handle.
+                    assert engine_close_handle(engine) && gc_lowest_fd()? == free
+                    assert pt_feed(s, w_query("insert into t (a) values ('z')")).contains("INSERT 0 1")
+                    assert session_close_handle(s)
+                }
+                assert gc_lowest_fd()? == free
+            }
+            let back = pt_open()?
+            let tx: Option<TxnState> = .None
+            assert t_dump(t_run(mut back, mut tx, "app", "select count(*) from t")?.rows) == if session_first { "20" } else { "25" }
+        }
+    }
+}
+
+test "what a session sends at once is answered in order, with commits on the way" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let engine = engine_open_handle(std.bytes.of_str(PT_PATH).view_of())
+        let s = session_open_handle(engine)
+        let _ = pt_feed(s, w_startup("postgres"))
+        // Several commits in one simple query, a block that ends inside it, DDL, and an error.
+        let got = pt_feed(s, w_query("begin; create table t (id int8 primary key, a text); commit; insert into t values (1, 'a'); insert into t values (2, 'b') returning a; begin; update t set a = 'c'; commit; select 'end'"))
+        for part in ["CREATE TABLE", "INSERT 0 1", "UPDATE 2", "COMMIT", "end"] { assert got.contains(part) }
+        assert pt_feed(s, w_query("begin; insert into t values (3, 'x'); commit; insert into t values (3, 'y'); insert into t values (4, 'z')")).contains("23505")
+        assert pt_feed(s, w_query("insert into t values (5, 'x'); insert into t values (5, 'y')")).contains("23505")
+
+        // The same with the extended protocol, all before the first answer is read.
+        let _ = pt_feed(s, p3_parse("up", "update t set a = a || '!' where id = $1 returning a"))
+        let all = std.bytes.Bytes.new()
+        for id in ["1", "2", "1", "9", "1"] { all.push_bytes(p3_run("up", .Some(id.clone()), []).view_of()) }
+        all.push_bytes(w_query("select id, a from t order by id").view_of())
+        let answers = pt_feed(s, all)
+        for part in ["c!", "c!!", "c!!!", "UPDATE 1", "UPDATE 0", "SELECT 3"] { assert answers.contains(part) }
+        assert answers.split("UPDATE").len() == 6u64
+
+        // A failure takes back the rows of the statement, and the rest up to Sync is ignored.
+        std.sys.Fs.remove(PT_WAL)?
+        let refused = pt_feed(s, p3_run("up", .Some("2"), []))
+        assert refused.contains("58030") && !refused.contains("c!!") && !refused.contains("UPDATE")
+        let batch = pt_feed(s, w_query("select 'first'; insert into t values (6, 'x') returning 'gone'; select 'last'"))
+        assert batch.contains("first") && batch.contains("last") && batch.contains("gone") && batch.contains("58030")
+        let single = pt_feed(s, w_query("insert into t values (6, 'x') returning 'gone'"))
+        assert single.contains("58030") && !single.contains("gone") && !single.contains("INSERT")
+        assert pt_feed(s, w_query("select count(*) from t")).contains("3")
+        assert session_close_handle(s) && engine_close_handle(engine)
+    }
+}
+
+test "indexes are cleaned up although there is always a commit on its way" { provide { std.sys.MemFs } {
+    let st = gc_open()?
+    let a = gc_session(mut st, 1u32)
+    let b = gc_session(mut st, 2u32)
+    let w = wal_writer_new(st)
+    assert gc_alone(mut a, mut st, mut w, "create table t (id int8 primary key, k int8); create index t_k on t (k); insert into t values (1, 0), (2, 0)")
+    let ga: Vec<StagedCommit> = []
+    let gb: Vec<StagedCommit> = []
+    gc_stage(mut a, mut st, mut ga, "update t set k = 1 where id = 1")
+    for n in 2u64..400u64 {
+        // One is always staged while the other finishes.
+        gc_stage(mut b, mut st, mut gb, "update t set k = ${n} where id = 2")
+        assert gc_flush(mut st, mut w, mut ga).len() == 0u64
+        let _ = gc_reply(mut a, mut st, [], 0u64)
+        gc_stage(mut a, mut st, mut ga, "update t set k = ${n} where id = 1")
+        assert gc_flush(mut st, mut w, mut gb).len() == 0u64
+        let _ = gc_reply(mut b, mut st, [], 0u64)
+        for ix in st.indexes { if ix.name == "t_k" { assert ix.sec_index.entries < 200u64 } }
+    }
+    // The open one's old version is still found through the index, and is there if it fails.
+    assert w_exchange(mut b, mut st, w_query("select id from t where k = 398")).rows == ["1"]
+    gc_lose_log()
+    let bad = gc_flush(mut st, mut w, mut ga)
+    assert gc_reply(mut a, mut st, bad, 0u64).errors == ["58030"]
+    assert w_exchange(mut b, mut st, w_query("select id from t where k = 398")).rows == ["1"]
+    assert w_exchange(mut b, mut st, w_query("select id from t where k = 399")).rows == ["2"]
+    gc_drop(move w)
+} }
+
+@timeout(ms: 60000)
+test "sessions on threads of their own lose nothing and see every commit once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        // The runner removes it.
+        let path = std.path.join(std.r#test.TempDir.with_prefix("bg-group")?.keep(), "db")
+        let engine = engine_open_handle(std.bytes.of_str(path).view_of())
+        assert engine != 0u64
+        let s = session_open_handle(engine)
+        let _ = pt_feed(s, w_startup("postgres"))
+        assert pt_feed(s, w_query("create table hot (id int8 primary key, n int8); insert into hot values (1, 0); create table t (id bigserial primary key, who int8, n int8)")).contains("CREATE TABLE")
+        // An engine's handle serves one call at a time and refuses others, so open the sessions here.
+        let workers: Vec<(u64, u64)> = []
+        for who in 1u64..=8u64 { workers.push((who, session_open_handle(engine))) }
+        let good = std.tasks.par_map(workers) { w =>
+            let (who, mine) = w
+            let hello = pt_feed(mine, w_startup("postgres"))
+            if mine == 0u64 || !hello.contains("server_version") { dbg("worker ${who}: session ${mine}, ${hello}") }
+            let done: u64 = 0u64
+            for n in 1u64..=10u64 {
+                // The hot row makes them wait for each other, a table of one's own needs the log alone.
+                let got = gc_patient(mine, w_query("begin; insert into t (who, n) values (${who}, ${n}); update hot set n = n + 1 where id = 1; commit"))
+                if got.contains("UPDATE 1") && !got.contains("ERROR") { done = done + 1u64 } else { dbg("worker ${who}: ${got}") }
+                if n == 5u64 { if gc_patient(mine, w_query("create table own${who} (x int8)")).contains("CREATE TABLE") { done = done + 1000u64 } }
+                if n == who { if gc_patient(mine, w_query("CHECKPOINT")).contains("CHECKPOINT") { done = done + 0u64 } }
+            }
+            let _ = session_close_handle(mine)
+            done
+        }
+        for g in good { assert g == 1010u64 }
+        // A crash: what recovery finds in the files, not what closing would write.
+        let back = engine_state_open(path.clone())?
+        let tx: Option<TxnState> = .None
+        p1_eq(mut back, mut tx, "select n from hot", "80")?
+        p1_eq(mut back, mut tx, "select count(*), sum(n) from t", "80|440")?
+        assert back.tables.len() == 10u64
+        assert session_close_handle(s) && engine_close_handle(engine)
+    }
+}
+
+/// pt_feed for a session that may have to wait for a row.
+priv fn gc_patient(session: u64, input: std.bytes.Bytes) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let got = pt_feed(session, input)
+    while got == "status 4" {
+        std.sys.Clock.sleep(std.time.Duration { ns: 200000 })
+        got = pt_feed(session, std.bytes.Bytes.new())
+    }
+    move got
+}

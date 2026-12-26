@@ -1,0 +1,339 @@
+namespace bloodgres
+
+// Group commit: sessions that commit at about the same time share one write and one sync of wal.bg.
+//
+// A session runs its statements under the lock of the engine's state. There a commit only becomes a
+// StagedCommit in the queue. Its transaction stays active, so nobody sees its changes yet, and its locks
+// stay, so SKIP LOCKED goes past its rows. Then the session lets go of the state. The first commit in an
+// empty queue leads: once the commits before it are done, its session takes the whole queue, writes it as
+// one frame, syncs, and finishes all of those transactions. The others wait for that.
+//
+// Locks are taken in this order, and any may be left out:
+//
+//   log (WalWriter)   held over the disk's work, until its commits are finished
+//   state             never held while the disk works, but for what follows
+//   queue (WalQueue)  held for a few instructions
+//
+// Commits enter the queue under the lock of the state, so the log has them in the order in which their
+// frames were made. Whoever holds the log and the state and has emptied the queue is alone: every
+// commit in wal.bg is then finished, and none is on its way there. That is what a checkpoint needs, which
+// drops wal.bg and writes only what is finished, and what the record of a change to the catalog needs,
+// which lists what is finished (see enter_alone).
+
+/// How long a leader waits at most for the others it expects, however slow the disk is.
+const GATHER_NS: u64 = 2500000u64
+
+/// How often a waiting session looks if a trap has ended the one that leads.
+const LEADER_CHECK_NS: i64 = 1000000000i64
+
+/// wal.bg, open between commits, and what is known of it. While others may hold the state this has the
+/// right values, and the state gets them when a commit is finished.
+pub linear struct WalWriter {
+    pub fd: Option<std.os.Fd>
+    pub file: Option<std.sys.FileId> = .None    // of `fd`
+    pub path: str
+    pub end: WalEnd
+    pub db_last_xid: u64
+    pub closed: bool = false        // the engine's handle is gone: leave nothing open
+    pub sync_ns: u64 = 0u64         // what the last group cost
+}
+
+pub linear struct WalQueue {
+    pub pending: Vec<StagedCommit>
+    pub done: Option<std.sync.Shared<std.sync.Latch>>   // opens when all of `pending` are finished
+    pub awaited: Option<std.sync.Shared<std.sync.Latch>>    // counts the commits a leader waits for
+    pub crowd: u64 = 1u64           // how many sessions seem to be committing
+    pub failures: Vec<(u64, PgError)> = []      // XIDs whose sessions have yet to hear of it
+}
+
+/// A session's place in a group.
+pub linear struct Seat {
+    pub xid: u64
+    pub leads: bool
+    pub done: std.sync.Shared<std.sync.Latch>
+}
+
+pub fn wal_writer_new(st: EngineState) -> WalWriter {
+    WalWriter { fd: .None, path: st.path.clone(), end: wal_end(st), db_last_xid: st.db_last_xid }
+}
+
+pub fn wal_queue_new() -> WalQueue {
+    WalQueue { pending: [], done: .None, awaited: .None }
+}
+
+pub fn release_writer(move s: std.sync.Shared<std.sync.Mutex<WalWriter>>) {
+    std.sync.Shared.release_mutex_with(move s) { move w =>
+        let WalWriter { fd, .. } = move w
+        // engine_close_handle has closed it, and nobody has opened it since.
+        if move fd is .Some(open) { let _ = std.os.into_raw(move open) }
+    }
+}
+
+pub fn release_queue(move s: std.sync.Shared<std.sync.Mutex<WalQueue>>) {
+    std.sync.Shared.release_mutex_with(move s) { move q =>
+        let WalQueue { done, awaited, .. } = move q
+        release_latch(move done)
+        release_latch(move awaited)
+    }
+}
+
+priv fn release_latch(move l: Option<std.sync.Shared<std.sync.Latch>>) {
+    if move l is .Some(latch) { std.sync.Shared.release(move latch) }
+}
+
+pub fn close_writer(mut w: WalWriter) needs { std.sys.Fs } {
+    if move std.mem.replace(mut w.fd, .None) is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+// --- The queue ---
+
+pub fn queue_push(mut q: WalQueue, move c: StagedCommit) -> Seat {
+    let xid = c.tx.xid
+    let leads = q.pending.len() == 0u64
+    q.pending.push(move c)
+    if q.awaited is .Some(latch) { std.sync.Shared.with(latch) { l => l.count_down() } }
+    if q.done is .Some(latch) { return Seat { xid, leads, done: std.sync.Shared.share(latch) } }
+    let fresh = std.sync.Shared.new(std.sync.Latch.new(1u64))
+    let mine = std.sync.Shared.share(fresh)
+    release_latch(move std.mem.replace(mut q.done, .Some(move fresh)))
+    Seat { xid, leads, done: move mine }
+}
+
+/// Everything in the queue has been finished, but for `failures`: tell the sessions.
+priv fn announce(queue: view std.sync.Shared<std.sync.Mutex<WalQueue>>, move done: Option<std.sync.Shared<std.sync.Latch>>, count: u64, move failures: Vec<(u64, PgError)>) {
+    std.sync.Shared.with_mutex(queue) { mut q =>
+        // Those who came meanwhile will have to wait for some that are being told now to come again.
+        q.crowd = count + q.pending.len()
+        for f in failures { q.failures.push((f.0, pg_err(f.1.state, f.1.message.clone()))) }
+    }
+    if done is .Some(latch) { std.sync.Shared.with(latch) { l => l.count_down() } }
+    release_latch(move done)
+}
+
+priv fn take_failure(mut q: WalQueue, xid: u64) -> Option<PgError> {
+    for i in 0u64..q.failures.len() {
+        if q.failures[i].0 == xid {
+            let (_, e) = q.failures.remove(i) catch { NotFound => return .None }
+            return .Some(move e)
+        }
+    }
+    .None
+}
+
+// --- The log ---
+
+/// Split off as many commits as fit into one frame of at most `max` bytes, but at least one.
+pub fn next_group(mut commits: Vec<StagedCommit>, max: u64) -> Vec<StagedCommit> {
+    let size = FRAME_MIN_BYTES
+    let n: u64 = 0u64
+    while n < commits.len() {
+        size = size + commits[n].frame.len() - FRAME_HEADER_BYTES
+        if n > 0u64 && size > max { break }
+        n = n + 1u64
+    }
+    if n == commits.len() { return std.mem.take(mut commits) }
+    let group: Vec<StagedCommit> = []
+    let rest: Vec<StagedCommit> = []
+    for c in move std.mem.take(mut commits) { if group.len() < n { group.push(move c) } else { rest.push(move c) } }
+    commits = move rest
+    move group
+}
+
+/// Write one frame for all of `group`. Returns its XID and its length.
+///
+/// They must not get a frame each. The disk may keep a later one of them and tear an earlier one, and
+/// recovery would take that for damage to a commit that had been acknowledged.
+pub fn write_group(mut w: WalWriter, mut group: Vec<StagedCommit>) -> (u64, u64) needs { std.sys.Fs } fails { PgError } {
+    let frame = std.mem.take(mut group[0u64].frame)
+    let ops = group[0u64].ops
+    let xid = group[0u64].tx.xid
+    for i in 1u64..group.len() {
+        frame.push_bytes(group[i].frame.view_of()[FRAME_HEADER_BYTES..group[i].frame.len()])
+        ops = ops + group[i].ops
+        if group[i].tx.xid > xid { xid = group[i].tx.xid }
+    }
+    seal_frame(mut frame, ops, xid, w.end.salt, w.end.bytes)
+    let len = frame.len()
+    append_open(mut w, mut frame, group.len() > 1u64) catch {
+        std.sys.IoError { kind, path } => {
+            // After a failed sync only what is read from the disk again can be relied on.
+            close_writer(mut w)
+            fail io_error(kind, path)
+        },
+        PgError { state, message } => {
+            let reason = message.clone()
+            close_writer(mut w)
+            fail pg_err(state, move reason)
+        },
+    }
+    if w.closed { close_writer(mut w) }
+    (xid, len)
+}
+
+priv fn append_open(mut w: WalWriter, mut frame: std.bytes.Bytes, add_room: bool) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
+    if w.fd is .None {
+        let fd = open_wal(w.path, w.end, w.db_last_xid)?
+        release_none(move std.mem.replace(mut w.fd, .Some(move fd)))
+        w.file = .None
+        if w.fd is .Some(open) { w.file = std.sys.Fs.stat_fd(open)?.file_id() }
+    }
+    // Another engine's checkpoint would have put another file in the place of ours, and we would be
+    // writing to one that no longer has a name. Its commits would be behind our last frame.
+    let now = std.sys.Fs.stat(wal_file(w.path))?
+    if now.file_id() != w.file { fail changed_elsewhere(w.path) }
+    let end = w.end
+    let res: Result<(), PgError> = .Ok(())
+    if w.fd is .Some(fd) {
+        check_wal_tail(end, w.path, fd, now.len)?
+        if now.len == end.bytes { end.room = now.len }
+        res = try {
+            clean_wal_tail(mut end, w.path, fd)?
+            write_frame(mut end, fd, mut frame, add_room)?
+            Result.Ok(())
+        } catch {
+            std.sys.IoError { kind, path } => Result.Err(io_error(kind, path)),
+        }
+    }
+    w.end = end
+    if move res is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
+}
+
+/// There was no file to close.
+priv fn release_none(move fd: Option<std.os.Fd>) {
+    if move fd is .Some(open) { let _ = std.os.into_raw(move open) }
+}
+
+/// End the transactions of `group`, whose write came out as `wrote`. Returns those that failed.
+pub fn finish_group(mut st: EngineState, mut w: WalWriter, move group: Vec<StagedCommit>, move wrote: Result<(u64, u64), PgError>) -> Vec<(u64, PgError)> needs { std.sys.Fs } {
+    set_wal_end(mut st, w.end)
+    let failures: Vec<(u64, PgError)> = []
+    match move wrote {
+        .Ok(frame) => {
+            st.wal_last_xid = frame.0
+            st.wal_bytes_written = st.wal_bytes_written + frame.1
+            st.wal_commits = st.wal_commits + group.len()
+            for c in group { finish_commit(mut st, c.tx.xid) }
+            if checkpoint_due(st) {
+                // Some systems do not let an open file be replaced.
+                close_writer(mut w)
+                run_due_checkpoint(mut st)
+                follow_state(mut w, st)
+            }
+        },
+        .Err(PgError { state, message }) => {
+            for c in move group {
+                let StagedCommit { tx, .. } = move c
+                failures.push((tx.xid, pg_err(state, message.clone())))
+                engine_rollback_txn(mut st, move tx)
+            }
+        },
+    }
+    move failures
+}
+
+priv fn follow_state(mut w: WalWriter, st: EngineState) {
+    w.end = wal_end(st)
+    w.db_last_xid = st.db_last_xid
+}
+
+// --- Being alone ---
+
+/// With the log and the state in hand: write and finish what is in the queue. From here to leave_alone
+/// commits are logged one by one, at once, and so are checkpoints. Returns what leave_alone needs.
+pub fn enter_alone(mut w: WalWriter, queue: view std.sync.Shared<std.sync.Mutex<WalQueue>>, mut st: EngineState) -> bool needs { std.sys.Fs } {
+    if !st.group_commit { return false }
+    let (commits, done) = take_queue(queue)
+    let count = commits.len()
+    if count > 0u64 {
+        let failures: Vec<(u64, PgError)> = []
+        while commits.len() > 0u64 {
+            let group = next_group(mut commits, FRAME_MAX_BYTES)
+            let wrote = try write_group(mut w, mut group)
+            failures.append_move(finish_group(mut st, mut w, move group, move wrote))
+        }
+        announce(queue, move done, count, move failures)
+    } else {
+        release_latch(move done)
+    }
+    close_writer(mut w)
+    st.group_commit = false
+    true
+}
+
+pub fn leave_alone(mut w: WalWriter, mut st: EngineState, grouped: bool) {
+    if !grouped { return }
+    st.group_commit = true
+    follow_state(mut w, st)
+}
+
+priv fn take_queue(queue: view std.sync.Shared<std.sync.Mutex<WalQueue>>) -> (Vec<StagedCommit>, Option<std.sync.Shared<std.sync.Latch>>) {
+    std.sync.Shared.with_mutex(queue) { mut q =>
+        let commits = std.mem.take(mut q.pending)
+        let done = std.mem.replace(mut q.done, .None)
+        (move commits, move done)
+    }
+}
+
+// --- Sessions ---
+
+/// Wait until the commit of `seat` has ended, doing the work if it leads. Returns the error if it failed.
+pub fn await_commit(sb: SessionBox, move seat: Seat) -> Option<PgError> needs { std.sys.Fs, std.sys.Clock } {
+    let Seat { xid, leads, done } = move seat
+    if leads { write_queue(sb, true) }
+    while !std.sync.Shared.with(done, { l => l.wait_timeout(std.time.Duration { ns: LEADER_CHECK_NS }) }) {
+        // If the leader has trapped, this traps too.
+        let _ = std.sync.Shared.try_with_mutex(sb.wal) { mut _w => true }
+    }
+    std.sync.Shared.release(move done)
+    std.sync.Shared.with_mutex(sb.queue) { mut q => take_failure(mut q, xid) }
+}
+
+/// Wait for the commits before, then write and finish everything in the queue.
+pub fn write_queue(sb: SessionBox, gather: bool) needs { std.sys.Fs, std.sys.Clock } {
+    std.sync.Shared.with_mutex(sb.wal) { mut w =>
+        if gather { await_crowd(sb.queue, w.sync_ns) }
+        let (commits, done) = take_queue(sb.queue)
+        let count = commits.len()
+        if count == 0u64 {
+            release_latch(move done)
+            return
+        }
+        let failures: Vec<(u64, PgError)> = []
+        while commits.len() > 0u64 {
+            let group = next_group(mut commits, FRAME_MAX_BYTES)
+            let started = std.sys.Clock.now()
+            let wrote = try write_group(mut w, mut group)
+            let ended = std.sys.Clock.now()
+            w.sync_ns = if ended > started { ended - started } else { 0u64 }
+            failures.append_move(std.sync.Shared.with_mutex(sb.engine) { mut st => finish_group(mut st, mut w, move group, move wrote) })
+        }
+        announce(sb.queue, move done, count, move failures)
+    }
+}
+
+/// Sessions that were told of their last commit together are likely to commit again together. Without
+/// this wait the first of them would start a sync alone and the others would share the next: two for what
+/// one can do. Nobody waits when only one session is committing, or longer than the last sync took.
+priv fn await_crowd(queue: view std.sync.Shared<std.sync.Mutex<WalQueue>>, limit: u64) needs { std.sys.Clock } {
+    let latch: Option<std.sync.Shared<std.sync.Latch>> = std.sync.Shared.with_mutex(queue) { mut q =>
+        let have = q.pending.len()
+        if have == 0u64 || have >= q.crowd { return Option<std.sync.Shared<std.sync.Latch>>.None }
+        let fresh = std.sync.Shared.new(std.sync.Latch.new(q.crowd - have))
+        let mine = std.sync.Shared.share(fresh)
+        release_latch(move std.mem.replace(mut q.awaited, .Some(move fresh)))
+        Option.Some(move mine)
+    }
+    if move latch is .Some(others) {
+        let most = if limit < GATHER_NS { limit } else { GATHER_NS }
+        let _ = std.sync.Shared.with(others) { l => l.wait_timeout(std.time.Duration { ns: most.to_i64() }) }
+        std.sync.Shared.release(move others)
+        std.sync.Shared.with_mutex(queue) { mut q => release_latch(move std.mem.replace(mut q.awaited, .None)) }
+    }
+}
+
+/// Does the session wait for a transaction that only waits for the log?
+pub fn waits_for_commit(st: EngineState, session_id: u32) -> bool {
+    let node = session_node(session_id)
+    for e in st.wait_edges { if e.0 == node && st.committing.contains(e.1) { return true } }
+    false
+}
