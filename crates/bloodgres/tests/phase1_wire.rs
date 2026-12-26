@@ -428,13 +428,26 @@ async fn h7_to_h12_values_defaults_and_settings() {
     client.batch_execute("INSERT INTO e (x, d) VALUES ('b', '2030-01-02')").await.expect("insert");
     assert_eq!(rows(&client, "SELECT count(DISTINCT at) FROM e").await, ["2"], "DEFAULT now() is evaluated by each INSERT");
 
+    client
+        .batch_execute(
+            "CREATE TABLE tokens (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), \
+             expires_at TIMESTAMPTZ DEFAULT (now() + interval '10 minutes'));
+             INSERT INTO tokens DEFAULT VALUES; INSERT INTO tokens DEFAULT VALUES",
+        )
+        .await
+        .expect("DEFAULT expressions");
+    assert_eq!(
+        rows(&client, "SELECT count(DISTINCT id), min(expires_at) > now() FROM tokens").await,
+        ["2|t"]
+    );
     for (sql, want) in [
         ("INSERT INTO e (s) VALUES (32768)", "22003"),
         ("INSERT INTO e (sum) VALUES (2147483648)", "22003"),
         ("SELECT 'NaN'::float8::bigint", "22003"),
         ("SELECT '-Infinity'::float8::int4", "22003"),
         ("INSERT INTO e (name) VALUES ('four')", "22001"),
-        ("CREATE TABLE z (id UUID DEFAULT gen_random_uuid())", "0A000"),
+        ("CREATE TABLE z (a INT, b INT DEFAULT a + 1)", "0A000"),
+        ("CREATE TABLE z (at TIMESTAMPTZ DEFAULT gen_random_uuid())", "42804"),
         ("CREATE INDEX z ON e USING hash (x)", "0A000"),
         ("ALTER TABLE e ALTER COLUMN x TYPE INT USING length(x)", "0A000"),
         ("SELECT 'open", "42601"),

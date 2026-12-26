@@ -26,10 +26,11 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 | **WAL / Indexed 2-Col `UPDATE`** | **27.0 B** (narrow) / **263 B** (200B bio) | **66.0 B** (narrow) / **263 B** (200B bio) | 797 B (narrow) / 684 B (post-ckpt 200B) | **2.6× – 29.5× less WAL** |
 | **HNSW Top-10 (`2,000×64`, beam 128)** | **0.236 ms** p50 (`1.000` recall@10) | **0.248 ms** p50 (`1.000` recall@10) | 0.473 ms p50 (`0.998` recall@10) | **1.9× – 2.0× faster** (+ higher recall) |
 | **HNSW Insert (`2,000×64`)** | **367 ms** | **372 ms** | 1,566 ms | **4.2× faster** |
-| **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,963 jobs/s** | 187 jobs/s *(per-commit `fsync`)* | 1,259 jobs/s *(group commit)* | **2.35× faster** (`:memory:`) |
-| **Staticlib / WASM Artifact** | **4.53 MB** `.a` (`825 KB` `.text`) / **328 KiB** gz WASM (0 imports) | **4.53 MB** `.a` (`1.35 MB` `.crate`) | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **9–10× smaller** |
+| **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,963 jobs/s** | **1,273 jobs/s** *(WAL group commit)* | 1,173 jobs/s *(median of 7)* | **1.09× – 2.35× faster** |
+| **Single Durable `UPDATE` (fsync)** | **0.075 ms** | **3.36 ms** *(prealloc + `fdatasync`)* | 4.33 ms *(median of 7)* | **1.29× faster** |
+| **Staticlib / WASM Artifact** | **5.66 MB** `.a` (`1.06 MB` `.text`) / **441 KiB** gz WASM (0 imports) | **5.66 MB** `.a` | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **~7–8× smaller** |
 
-*Trade-off note: Durable single-commit latency (`4.92 ms` vs. PG's `3.24 ms`) and concurrent durable queue throughput (`187` vs. `1,259 jobs/s`) currently reflect per-commit synchronous `fsync` without group commit. Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`): 43/43 AI SDK queries + 6/6 Phase 1 parity tests (`migrations!()`, `drop_all`, `refresh_database()`, `Decimal` binary base-10000, `JSONB` operators & `jsonb_set`, JOIN/GROUP BY/HAVING/`upsert`, `laravel::search` FTS + `ts_rank`, and 2,000×16 HNSW recall@10 = `1.000`).*
+*Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`): 43/43 AI SDK queries + 6/6 Phase 1 parity tests (`migrations!()`, `drop_all`, `refresh_database()`, `Decimal` binary base-10000, `JSONB` operators & `jsonb_set`, JOIN/GROUP BY/HAVING/`upsert`, `laravel::search` FTS + `ts_rank`, and 2,000×16 HNSW recall@10 = `1.000`), plus **205/205 Blood tests** (incl. `--asan` and **1,290 simulated power-cut crashes**).*
 
 ---
 
@@ -85,7 +86,7 @@ let url = handle.url("app");
 ```ts
 import { Bloodgres } from "@bloodgres/bloodgres";
 
-const db = await Bloodgres.create(); // 328 KiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
+const db = await Bloodgres.create(); // 441 KiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
 db.exec(`
   CREATE EXTENSION IF NOT EXISTS vector;
   CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, title TEXT, embedding vector(4));
@@ -135,7 +136,8 @@ bloodgres/
 - [x] **Phase 1:** Full joins, CTEs (`WITH` / `WITH RECURSIVE`), aggregates/`GROUP BY`/`HAVING`, `ON CONFLICT DO UPDATE`, real MVCC `pg_catalog` & Laravel `refresh_database()` / `drop_all` (`POSTGRES_OBJECTS`), exact base-10000 binary `NUMERIC` & 1-D arrays, `JSONB` operators & `jsonb_set`, full-text search (`to_tsvector`/`ts_rank`), secondary B-tree indexes, in-engine HNSW vector index, and `40P01` deadlock detection.
 - [x] **Phase 2:** Durable 2-file storage (`db.bg` + `wal.bg`) over `std.sys.Fs`, CRC32C v2 salted redo WAL replay & atomic checkpointing, 708 simulated power-cut crash tests, authenticated loopback TCP, and multi-process `flock` directory ownership (`bloodgres::shared`).
 - [x] **Phase 3:** O(1) MVCC visibility watermark, O(touched-tables) rollback/savepoints, prepared-statement PK fast path (`24.9 µs` UDS p50 / `0.52 µs` in-engine), zero-alloc HNSW layer search, −97 KB `.text` code-density trim, and reproducible live head-to-head duel (`examples/bench_vs_pg16.rs`) vs. PostgreSQL 16.16 + `pgvector 0.6.0`.
-- [x] **Phase 4:** Zero-Blood Cargo prebuilt distribution (`crates/bloodgres-sys/build.rs`, 1.35 MB `.crate`, `DOCS_RS` & musl verified), GitHub Actions CI & release workflows, and freestanding zero-import **328 KiB gz WASM** (`@bloodgres/bloodgres` for npm & JSR, verified on Node 18 & Deno).
+- [x] **Phase 4:** Zero-Blood Cargo prebuilt distribution (`crates/bloodgres-sys/build.rs`, `DOCS_RS` & musl verified), GitHub Actions CI & release workflows, and freestanding zero-import WASM (`@bloodgres/bloodgres` for npm & JSR, verified on Node 18 & Deno).
+- [x] **Phase 5:** Leader/follower WAL group commit & 1 MiB WAL preallocation (durable `SKIP LOCKED` queue `1,273 jobs/s` and single durable commit `3.36 ms` beating PG 16.16; 1,290 simulated power-cut crashes), full foreign-key enforcement (`CASCADE`/`RESTRICT`/`SET NULL [(cols)]`), `DEFERRABLE` + `SET CONSTRAINTS`, partial & expression unique indexes + `NULLS NOT DISTINCT` + partial `ON CONFLICT WHERE`, custom session/tx GUCs, `COMMIT AND CHAIN`, savepoint lock release, `INTERVAL` + 73 IANA time zones + `AT TIME ZONE`/`EXTRACT`/`date_trunc`/`to_char`, POSIX regex (`~`/`regexp_replace`), Unicode case-folding + `unaccent` + `pg_trgm` (`similarity`) + Portuguese FTS, JSONB `-`/`||`/`jsonb_build_object`/`jsonb_path_query_array`, typed arrays, and table-free `DEFAULT` expressions.
 
 ## License
 

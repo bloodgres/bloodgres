@@ -45,8 +45,9 @@ const DIR_MODE: u32 = 448u32        // 0700
 /// Files hold `next_oid` below this, and allocate_oid stops before it.
 pub const OID_LIMIT: u32 = 4294967000u32
 
-/// Room is added to wal.bg in steps of this size.
-pub const WAL_ROOM_STEP: u64 = 262144u64
+/// Room is added to wal.bg in steps of this size: a commit that finds none left makes some, with zeros
+/// that its own sync covers, and the thousands after it only overwrite those.
+pub const WAL_ROOM_STEP: u64 = 1048576u64
 
 /// WAL size at which a commit runs a checkpoint.
 pub const CHECKPOINT_WAL_BYTES: u64 = 4194304u64
@@ -384,9 +385,10 @@ priv fn put_table(mut out: std.bytes.Bytes, t: TableDef) {
         put_str(mut out, c.name)
         out.push_u32_le(c.oid)
         put_iv(mut out, c.typmod.to_i64())
-        out.push_byte(flag(c.not_null, 1u8) | flag(c.is_pk, 2u8) | flag(c.auto_inc, 4u8) | flag(c.default_now, 8u8))
+        out.push_byte(flag(c.not_null, 1u8) | flag(c.is_pk, 2u8) | flag(c.auto_inc, 4u8) | flag(c.default_now, 8u8) | flag(c.default_toks.len() > 0u64, 16u8))
         encode_val(mut out, c.default_val)
         put_uv(mut out, c.default_seq.to_u64())
+        if c.default_toks.len() > 0u64 { put_tokens(mut out, c.default_toks) }
     }
     put_tokens(mut out, t.view_toks)
     put_uv(mut out, t.view_deps.len())
@@ -422,6 +424,7 @@ priv fn get_table(mut r: std.bytes.Reader) -> TableDef fails { PgError } {
             default_now: (flags & 8u8) != 0u8,
             default_val: move default_val,
             default_seq: get_uv(mut r)?.to_u32(),
+            default_toks: if (flags & 16u8) != 0u8 { get_expression(mut r)? } else { Vec.new() },
         })
     }
     if pk_col < -1i64 || pk_col >= cols.len().to_i64() { fail corrupted("a primary key is not a column") }
@@ -1070,9 +1073,26 @@ priv fn overwrite_sync() -> std.os.SyncMode {
 /// frame is taken back out, now or before anything else is written. Only if the engine ends before
 /// either succeeds can its transactions, reported as failed, turn up as committed.
 ///
-/// With `add_room`, a file that has to grow grows by more than the frame, all in the same write. A later
-/// frame that fits in the room costs the disk about half as much, as the file does not change.
-pub fn write_frame(mut end: WalEnd, fd: std.os.Fd, mut frame: std.bytes.Bytes, add_room: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// A file that has to grow grows by more than the frame, all in the same write. A later frame that fits
+/// in the room costs the disk about half as much, as the file does not change. A disk too full for the
+/// room may still have a place for the frame.
+pub fn write_frame(mut end: WalEnd, fd: std.os.Fd, mut frame: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let len = frame.len()
+    write_frame_as(mut end, fd, mut frame, true) catch {
+        std.sys.IoError { kind, path } => {
+            if !is_disk_full(kind) || end.tail_dirty { fail std.sys.io(kind, path) }
+            frame.truncate(len)
+            write_frame_as(mut end, fd, mut frame, false)?
+        },
+    }
+}
+
+/// ENOSPC, which Linux and macOS number alike, or what Windows has for it.
+priv fn is_disk_full(kind: std.sys.IoKind) -> bool {
+    match kind { std.sys.IoKind.Other { code } => code == 28i32 || code == 112i32, _ => false }
+}
+
+priv fn write_frame_as(mut end: WalEnd, fd: std.os.Fd, mut frame: std.bytes.Bytes, add_room: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let after = end.bytes + frame.len()
     let fits = after <= end.room
     let room = if fits { end.room } else if add_room { (after / WAL_ROOM_STEP + 1u64) * WAL_ROOM_STEP } else { after }
@@ -1105,8 +1125,10 @@ priv fn append_wal(mut st: EngineState, mut frame: std.bytes.Bytes) needs { std.
 priv fn append_alone(st: EngineState, mut end: WalEnd, mut frame: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
     let fd = open_wal(st.path, end, st.db_last_xid)?
     defer std.sys.Fs.close_quiet(move fd)
+    // Another engine that opened the database since has taken the room away.
+    if std.sys.Fs.size(fd)? == end.bytes { end.room = end.bytes }
     clean_wal_tail(mut end, st.path, fd)?
-    write_frame(mut end, fd, mut frame, false)?
+    write_frame(mut end, fd, mut frame)?
 }
 
 /// Open wal.bg to write to it, if neither it nor db.bg was changed by somebody else.
@@ -1262,9 +1284,21 @@ priv fn frame_at(data: [u8], at: u64, salt: u64) -> Option<Frame> {
 /// is written, so power loss can damage only the last frame. If another one was begun behind it, the
 /// damaged one had been committed, and must not be thrown away. The other's header is proof enough,
 /// so no checksum is computed here and the time does not depend on what the bytes are.
+///
+/// In a sound log what is at `at` is the room, all zeros. That alone does not end the search: zeros in
+/// the place of a frame that has others behind it are damage too. But no header lies in the zeros at the
+/// very end, since a salt is never 0.
 priv fn all_torn_after(data: [u8], at: u64, salt: u64) -> bool {
-    for i in at + 1u64..data.len() { if is_frame_header(data, i, salt) { return false } }
+    for i in at + 1u64..end_of_data(data, at) { if is_frame_header(data, i, salt) { return false } }
     true
+}
+
+/// Where the zeros at the end of `data` begin, to within eight bytes, but not before `from`.
+@overflow(wrap)
+priv fn end_of_data(data: [u8], from: u64) -> u64 {
+    let end = data.len()
+    while end >= from + 8u64 && std.bytes.load_u64_le(data, end - 8u64) == 0u64 { end = end - 8u64 }
+    end
 }
 
 priv fn all_zero(data: [u8]) -> bool {

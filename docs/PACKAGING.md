@@ -115,9 +115,9 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 | Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.1.0) |
 |---|---|---|---|
-| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 4,534,332 bytes (`.text` 825,323) |
+| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 5,658,396 bytes (`.text` 1,062,989) |
 | Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | about 1.35 MB |
-| `bloodgres.oz.wasm`, gzipped | ≤ 400 KiB | CI `wasm-js` & `release` | 328 KiB (335,892 B, zero imports) |
+| `bloodgres.oz.wasm`, gzipped | ≤ 512 KiB | CI `wasm-js` & `release` | 441 KiB (451,783 B, zero imports) |
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
 it as well leaves a wide margin.

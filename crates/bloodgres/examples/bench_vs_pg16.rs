@@ -767,13 +767,10 @@ mod bench {
         update_ms: f64,
     }
 
-    /// The log position the engine reports. For durable Bloodgres, the size of `wal.bg` on disk.
+    /// The log position the engine reports. The size of `wal.bg` says nothing: it has room at its end.
     async fn wal_position(db: &Db, client: &Client) -> Result<u64> {
         Ok(match db {
-            Db::Bg(bg) => match &bg.dir {
-                Some(dir) => fs::metadata(dir.join("wal.bg"))?.len(),
-                None => bg.server.engine().wal_bytes_written(),
-            },
+            Db::Bg(bg) => bg.server.engine().wal_bytes_written(),
             Db::Pg(_) => scalar(
                 client,
                 "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '0/0')::int8",
@@ -788,10 +785,6 @@ mod bench {
         let update = client
             .prepare("UPDATE accounts SET score = $1, bio = $2 WHERE id = $3")
             .await?;
-        let counted = match db {
-            Db::Bg(bg) => Some(bg.server.engine().wal_bytes_written()),
-            Db::Pg(_) => None,
-        };
         let before = wal_position(db, client).await?;
         let mut rng = Rng(100 + round as u64);
         let t = Instant::now();
@@ -802,10 +795,6 @@ mod bench {
         }
         let millis = ms(t) / UPDATES as f64;
         let logged = wal_position(db, client).await? - before;
-        if let (Db::Bg(bg), Some(counted)) = (db, counted) {
-            // Catches a checkpoint having truncated `wal.bg` in the middle of the measurement.
-            assert_eq!(logged, bg.server.engine().wal_bytes_written() - counted);
-        }
         Ok((logged as f64 / UPDATES as f64, millis))
     }
 
@@ -1453,8 +1442,8 @@ mod bench {
              3. Server processes only, client excluded. Bloodgres: one helper process hosting just the server. \
              PG: postmaster and all children ({} processes), measured after a restart. Summed RSS counts \
              shared pages once per process; PSS does not.\n\
-             4. {UPDATES} autocommit updates of `score` and a {BIO_BYTES}-byte `bio`. Bloodgres durable is the growth of \
-             `wal.bg` on disk; `:memory:` is what it would have logged; PG is the `pg_current_wal_lsn()` delta.\n\
+             4. {UPDATES} autocommit updates of `score` and a {BIO_BYTES}-byte `bio`. Bloodgres durable is the bytes of \
+             the frames it logged, without the room kept at the end of `wal.bg`; `:memory:` is what it would have logged; PG is the `pg_current_wal_lsn()` delta.\n\
              5. Median of {QUEUE_ROUNDS} rounds. Every round dequeued each of the {JOBS} jobs exactly once.\n\
              6. {VECTOR_QUERIES} queries after {VECTOR_WARMUP} warm-up, random unit vectors, m=16 and ef_construction=64 on both. \
              With {VECTOR_QUERIES} samples p99 is the slowest query. Bloodgres searches with a beam of \
