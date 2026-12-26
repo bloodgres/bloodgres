@@ -643,7 +643,23 @@ fn parse_group_key(mut p: Parser, mut pl: Planner, st: EngineState, targets: Vec
     if !is_input {
         let col = parse_output_ref(mut p, cols)?
         if col >= 0i64 {
-            let _ = targets
+            let width = current_width(pl)
+            let target_prog: view ExprProg = targets[col.to_u64()]
+            for ins in target_prog.code {
+                if ins.op == OP_LOAD_SLOT {
+                    let is_win = false
+                    for op in pl.post {
+                        if op.kind == POST_WINDOW && ins.arg.to_u64() >= op.slot && ins.arg.to_u64() < op.slot + op.width {
+                            is_win = true
+                        }
+                    }
+                    if is_win { fail pg_err(SqlState.WindowingError, "window functions are not allowed in GROUP BY") }
+                    fail pg_err(SqlState.GroupingError, "set-returning functions are not allowed in GROUP BY")
+                }
+                if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= width {
+                    fail pg_err(SqlState.GroupingError, "aggregate functions are not allowed in GROUP BY")
+                }
+            }
             return GroupKey { target: col, prog: empty_prog() }
         }
     }
@@ -1095,7 +1111,17 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
 
     let offset = current_width(pl)
     let level = pl.scopes.len() - 1u64
-    for d in defs { scope_push_col(mut pl.scopes[level], rel, d.name, d.oid, false) }
+    let right_nullable = join == JOIN_LEFT || join == JOIN_FULL
+    if join == JOIN_RIGHT || join == JOIN_FULL {
+        for ci in pl.from_floor..offset { pl.scopes[level].cols[ci].nullable_join = true }
+    }
+    for d in defs {
+        scope_push_col(mut pl.scopes[level], rel, d.name, d.oid, false)
+        if right_nullable {
+            let last = pl.scopes[level].cols.len() - 1u64
+            pl.scopes[level].cols[last].nullable_join = true
+        }
+    }
     let with_xmin = src == SRC_TABLE && push_xmin(mut pl.scopes[level], p.toks, rel)
     let lock = if src == SRC_TABLE { lock_mode_for(pl.lock_clauses, ascii_lower(rel)) } else { 0u8 }
     if lock != 0u8 {
@@ -1138,15 +1164,19 @@ pub fn run_subquery(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: Exe
 }
 
 pub fn run_query(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
-    // Locks are taken by lock_query or exec_locking_select; anywhere else a FOR clause cannot be honored.
-    if plan.for_update { fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not supported in this subquery") }
     if cx.nest >= MAX_NESTING { fail pg_err(SqlState.ProgramLimitExceeded, "statement is too deeply nested") }
     cx.nest = cx.nest + 1u64
     let res: Result<Vec<Vec<Val>>, PgError> = try {
-        for c in plan.ctes {
-            run_cte(c, st, env, mut cx)?
+        if plan.for_update {
+            let out = exec_locking_select(st, plan, env, mut cx)?
+            if out.would_block { fail PgError { state: SqlState.WouldBlock(out.wait_xid), message: "" } }
+            Result.Ok(move out.rows)
+        } else {
+            for c in plan.ctes {
+                run_cte(c, st, env, mut cx)?
+            }
+            Result.Ok(run_query_body(plan, st, env, mut cx, max_rows)?)
         }
-        Result.Ok(run_query_body(plan, st, env, mut cx, max_rows)?)
     } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
     cx.nest = cx.nest - 1u64
     match move res {
@@ -1748,9 +1778,12 @@ fn scan_source(item: FromItem, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
     }
     // Derived table / view: one scope level below, with no sibling row.
     cx.outer.push(Vec.new())
-    let rows = run_subquery(item.sub[0u64], st, env, mut cx, 0u64)?
+    let res = try run_subquery(item.sub[0u64], st, env, mut cx, 0u64)
     let _ = try cx.outer.pop()
-    move rows
+    match move res {
+        .Ok(rows) => move rows,
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
 }
 
 /// Top-level `AND`-joined `left_col = right_col` pairs from a join's ON predicate.
@@ -1788,16 +1821,12 @@ fn fnv_mix_u64(h: u64, u: u64) -> u64 {
 }
 
 /// Tag (0 = NULL, 1..6 = exact-hashable class, 255 = bail to nested loop) and 32-bit FNV-1a hash.
+/// Enum values bail to nested loop so cross-enum comparisons always match `val_cmp` exactly.
 fn join_key_hash(v: Val, h: u64) -> (u8, u64) {
     match v {
         Val.Null => (0u8, h),
         Val.Int(n) => (1u8, fnv_mix_u64(h, n.to_u64())),
         Val.Text(s) => {
-            let x = h
-            for i in 0u64..s.len() { x = fnv_mix_u32(x, s.byte(i).to_u64()) }
-            (2u8, fnv_mix_u32(x, s.len()))
-        },
-        Val.Enum(_, s) => {
             let x = h
             for i in 0u64..s.len() { x = fnv_mix_u32(x, s.byte(i).to_u64()) }
             (2u8, fnv_mix_u32(x, s.len()))
@@ -1828,39 +1857,50 @@ fn try_hash_join(
     let pairs = equijoin_pairs(item.on, left_width, item.width)
     if pairs.len() == 0u64 { return .None }
 
+    // Per-query non-constant FNV-1a seed to defeat unseeded hash-collision DoS.
+    let now_bits: u64 = if env.now_pg_us < 0i64 { (0i64 - (env.now_pg_us + 1i64)).to_u64() } else { env.now_pg_us.to_u64() }
+    let seed = fnv_mix_u64(2166136261u64, now_bits)
+    seed = fnv_mix_u64(seed, st.next_xid)
+    seed = fnv_mix_u64(seed, st.wal_salt ^ st.wal_seed)
+    seed = fnv_mix_u64(seed, st.stmt_seq)
+
     // Verify all key values on both sides belong to one exact-hashable class per pair before hashing.
     let kinds = Vec.filled(pairs.len(), 0u8)
     let rhashes: Vec<u64> = Vec.with_capacity(right.len())
     let rnulls: Vec<bool> = Vec.with_capacity(right.len())
     charge_steps(mut cx, right.len())?
     for ri in 0u64..right.len() {
-        let h: u64 = 2166136261u64
+        let h = seed
         let any_null = false
         for pi in 0u64..pairs.len() {
-            let (tag, nh) = join_key_hash(right[ri][pairs[pi].1], h)
+            let key: view Val = right[ri][pairs[pi].1]
+            if key is Val.Text(s) && s.len() >= 64u64 { charge_steps(mut cx, s.len() / 64u64)? }
+            let (tag, nh) = join_key_hash(key, h)
             h = nh
             if tag == 255u8 { return .None }
             if tag == 0u8 { any_null = true }
             else if kinds[pi] == 0u8 { kinds[pi] = tag }
             else if kinds[pi] != tag { return .None }
         }
-        rhashes.push(h)
+        rhashes.push(fnv_mix_u32(h, seed))
         rnulls.push(any_null)
     }
     let lhashes: Vec<u64> = Vec.with_capacity(left.len())
     let lnulls: Vec<bool> = Vec.with_capacity(left.len())
     charge_steps(mut cx, left.len())?
     for li in 0u64..left.len() {
-        let h: u64 = 2166136261u64
+        let h = seed
         let any_null = false
         for pi in 0u64..pairs.len() {
-            let (tag, nh) = join_key_hash(left[li][pairs[pi].0], h)
+            let key: view Val = left[li][pairs[pi].0]
+            if key is Val.Text(s) && s.len() >= 64u64 { charge_steps(mut cx, s.len() / 64u64)? }
+            let (tag, nh) = join_key_hash(key, h)
             h = nh
             if tag == 255u8 { return .None }
             if tag == 0u8 { any_null = true }
             else if kinds[pi] != 0u8 && kinds[pi] != tag { return .None }
         }
-        lhashes.push(h)
+        lhashes.push(fnv_mix_u32(h, seed))
         lnulls.push(any_null)
     }
 
@@ -1893,13 +1933,19 @@ fn try_hash_join(
             }
         }
         if !matched && (item.join == JOIN_LEFT || item.join == JOIN_FULL) {
+            charge_steps(mut cx, 1u64)?
             out.push(concat_rows(left[li], null_row(item.width)))
+            if out.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
         }
     }
     if item.join == JOIN_RIGHT || item.join == JOIN_FULL {
         let pad = null_row(left_width)
         for ri in 0u64..right.len() {
-            if !right_used[ri] { out.push(concat_rows(pad, right[ri])) }
+            if !right_used[ri] {
+                charge_steps(mut cx, 1u64)?
+                out.push(concat_rows(pad, right[ri]))
+                if out.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
+            }
         }
     }
     .Some(move out)
@@ -1935,13 +1981,19 @@ fn join_rows(
             ri = ri + 1u64
         }
         if !matched && (item.join == JOIN_LEFT || item.join == JOIN_FULL) {
+            charge_steps(mut cx, 1u64)?
             out.push(concat_rows(l, null_row(item.width)))
+            if out.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
         }
     }
     if item.join == JOIN_RIGHT || item.join == JOIN_FULL {
         let pad = null_row(left_width)
         for ri in 0u64..right.len() {
-            if !right_used[ri] { out.push(concat_rows(pad, right[ri])) }
+            if !right_used[ri] {
+                charge_steps(mut cx, 1u64)?
+                out.push(concat_rows(pad, right[ri]))
+                if out.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
+            }
         }
     }
     move out
@@ -1951,6 +2003,10 @@ fn join_rows(
 fn join_from(from: Vec<FromItem>, start: u64, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
     let w = width
     for i in start..from.len() {
+        if rows.len() == 0u64 && from[i].join != JOIN_RIGHT && from[i].join != JOIN_FULL {
+            w = w + from[i].width
+            continue
+        }
         if from[i].src == SRC_FUNC || from[i].lateral {
             let joined: Vec<Vec<Val>> = Vec.new()
             for l in rows {
@@ -1969,6 +2025,64 @@ fn join_from(from: Vec<FromItem>, start: u64, move rows: Vec<Vec<Val>>, width: u
     move rows
 }
 
+/// Top-level `AND`-joined instruction spans of `prog`, in left-to-right order.
+fn and_conjuncts(prog: ExprProg) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let todo: Vec<(u64, u64)> = [(0u64, prog.code.len())]
+    while todo.len() > 0u64 {
+        let (start, end) = todo.pop() catch { NotFound => break }
+        if end <= start { continue }
+        if prog.code[end - 1u64].op == OP_AND {
+            if operand_start(prog, end - 1u64) is .Some(mid) {
+                todo.push((mid, end - 1u64))
+                todo.push((start, mid))
+                continue
+            }
+        }
+        out.push((start, end))
+    }
+    move out
+}
+
+/// Extract pure top-level `AND` conjuncts of `core.where_prog` that only load columns of
+/// `core.from[0]` (plus parameters and outer columns), when no later join can NULL-pad `from[0]`.
+fn pushdown_first_filter(core: CorePlan) -> ExprProg {
+    let out = empty_prog()
+    if core.from.len() <= 1u64 || core.where_prog.code.len() == 0u64 { return move out }
+    for i in 1u64..core.from.len() {
+        if core.from[i].join == JOIN_RIGHT || core.from[i].join == JOIN_FULL { return move out }
+    }
+    let w0 = core.from[0u64].width
+    let count: u64 = 0u64
+    for span in and_conjuncts(core.where_prog) {
+        let (start, end) = span
+        let ok = true
+        for i in start..end {
+            let ins = core.where_prog.code[i]
+            if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= w0 { ok = false; break }
+            if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB || ins.op == OP_ROW_SUB { ok = false; break }
+            if ins.op == OP_CALL_FN && (ins.arg == FN_GEN_RANDOM_UUID || ins.arg == FN_CLOCK_TIMESTAMP || ins.arg >= FN_SESSION_BASE || is_fn6b(ins.arg)) { ok = false; break }
+            if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < start || ins.arg.to_u64() > end) { ok = false; break }
+        }
+        if !ok { continue }
+        let base = out.code.len()
+        for i in start..end {
+            let ins = core.where_prog.code[i]
+            if ins.op == OP_PUSH_CONST {
+                emit_const(mut out, core.where_prog.consts[ins.arg.to_u64()].clone())
+            } else if ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE {
+                emit_op(mut out, ins.op, ins.aux, (ins.arg.to_u64() - start + base).to_u32())
+            } else {
+                out.code.push(ins)
+            }
+        }
+        if count > 0u64 { emit_op(mut out, OP_AND, 0u8, 0u32) }
+        count = count + 1u64
+    }
+    if count > 0u64 { out.result_oid = OID_BOOL }
+    move out
+}
+
 fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
     if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
         let ids: Vec<i64> = Vec.new()
@@ -1981,7 +2095,23 @@ fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, ma
     if core.from.len() == 0u64 {
         rows.push(Vec.new())
     } else {
-        let first = scan_source(core.from[0u64], st, env, mut cx)?
+        let pre = pushdown_first_filter(core)
+        let first: Vec<Vec<Val>> = Vec.new()
+        if pre.code.len() > 0u64 && core.from[0u64].src == SRC_TABLE {
+            let ids: Vec<i64> = Vec.new()
+            first = scan_table(st, env, mut cx, core.from[0u64].index, pre, 0u64, mut ids, core.from[0u64].with_xmin)?
+            if core.from[0u64].lock != 0u8 { append_row_ids(mut first, ids) }
+        } else {
+            first = scan_source(core.from[0u64], st, env, mut cx)?
+            if pre.code.len() > 0u64 {
+                let filtered: Vec<Vec<Val>> = Vec.new()
+                for r in move first {
+                    charge_steps(mut cx, 1u64)?
+                    if eval_pred(pre, r, st, env, mut cx)? { filtered.push(move r) }
+                }
+                first = move filtered
+            }
+        }
         rows = join_from(core.from, 1u64, move first, core.from[0u64].width, st, env, mut cx)?
     }
     if core.where_prog.code.len() > 0u64 {
@@ -2162,7 +2292,10 @@ fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: Eng
     }
     let items: Vec<Val> = Vec.new()
     for t in inputs { items.push(t[0u64].clone()) }
-    if spec.kind == AGG_JSONB || spec.kind == AGG_JSON { return json_agg_value(items, spec.kind == AGG_JSON)? }
+    if spec.kind == AGG_JSONB || spec.kind == AGG_JSON {
+        let raw_json = spec.args.len() > 0u64 && spec.args[0u64].result_oid == OID_JSON
+        return json_agg_value(items, spec.kind == AGG_JSON, raw_json)?
+    }
     Val.Text(array_text(items))
 }
 
@@ -2186,8 +2319,13 @@ pub fn select_output(move cols: Vec<ColDesc>, move rows: Vec<Vec<Val>>) -> ExecO
 
 /// `toks` is given back unless this fails, like that of the other functions that run a statement.
 pub fn exec_select(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params: Vec<Val>) -> ExecOutput fails { PgError } {
+    exec_select_at(mut st, mut tx, mut toks, params, st.now_pg_us)?
+}
+
+pub fn exec_select_at(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, params: Vec<Val>, stmt_clock: i64) -> ExecOutput fails { PgError } {
     let p = Parser { toks: std.mem.take(mut toks), pos: 0u64 }
     let pl = planner_new(st, tx.snapshot, params, false)
+    pl.env.clock_pg_us = stmt_clock
     let plan = parse_query(mut p, mut pl, st)?
     expect_statement_end(p)?
     std.mem.swap(mut toks, mut p.toks)
@@ -2201,26 +2339,46 @@ pub fn exec_select(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, 
             guard_statement(mut st, mut tx)?
             run.fired = true
         }
-        let holder = run_statement_ctes(mut st, mut tx, hoisted, plan.ctes, pl.env, mut cx, mut run)?
         let rows: Vec<Vec<Val>> = Vec.new()
-        if holder == 0u64 && plan.for_update {
-            holder = lock_query(mut st, tx, plan, pl.env, mut cx, false, mut rows)?
-        } else if holder == 0u64 {
-            rows = run_query_body(plan, st, pl.env, mut cx, 0u64)?
+        let res: Result<u64, PgError> = try {
+            let h = run_statement_ctes(mut st, mut tx, hoisted, plan.ctes, pl.env, mut cx, mut run)?
+            if h == 0u64 && plan.for_update {
+                h = lock_query(mut st, tx, plan, pl.env, mut cx, false, mut rows)?
+            } else if h == 0u64 {
+                rows = run_query_body(plan, st, pl.env, mut cx, 0u64)?
+            }
+            if h == 0u64 { h = finish_dml(mut st, mut tx, mut run, pl.env, mut cx)? }
+            Result.Ok(h)
+        } catch {
+            PgError { state, message } => {
+                if state is SqlState.WouldBlock(xid) { Result.Ok(xid) }
+                else { Result.Err(PgError { state, message: move message }) }
+            },
         }
-        if holder == 0u64 { holder = finish_dml(mut st, mut tx, mut run, pl.env, mut cx)? }
+        if cx.clock_bump > 0i64 { st.stmt_seq = st.stmt_seq + cx.clock_bump.to_u64() }
+        let holder = match move res {
+            .Ok(h) => h,
+            .Err(PgError { state, message }) => {
+                flush_sequences(mut st, mut cx)
+                fail PgError { state, message: move message }
+            },
+        }
         if holder != 0u64 { return abandon_dml(mut st, move run, holder) }
         flush_gucs(mut st, mut cx)
+        flush_locks(mut st, mut cx)
         if calls.len() > 0u64 { run_hoisted(mut st, mut tx, calls, mut rows)? }
         return select_output(plan.cols.clone(), move rows)
     }
     let res = try run_query(plan, st, pl.env, mut cx, 0u64)
+    if cx.clock_bump > 0i64 { st.stmt_seq = st.stmt_seq + cx.clock_bump.to_u64() }
     let rows = match move res {
         .Ok(found) => {
             flush_gucs(mut st, mut cx)
+            flush_locks(mut st, mut cx)
             move found
         },
         .Err(PgError { state, message }) => {
+            if state is SqlState.WouldBlock(xid) { return exec_would_block(xid) }
             flush_sequences(mut st, mut cx)
             fail PgError { state, message: move message }
         },

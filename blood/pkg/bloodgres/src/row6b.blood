@@ -27,6 +27,28 @@ fn p_at_row(p: Parser) -> bool {
     false
 }
 
+/// Coerce a literal in place for a row element, including enum literals (which cannot emit a
+/// trailing OP_CAST into the middle of an already-compiled row).
+fn coerce_row_literal(st: EngineState, snap: Snapshot, mut prog: ExprProg, start: u64, end: u64, oid: u32) fails { PgError } {
+    if is_user_type(oid) {
+        if !is_single_text_const(prog, start, end) { return }
+        let ci = prog.code[start].arg.to_u64()
+        let label = val_to_str(prog.consts[ci])
+        for ty in st.types {
+            if ty.oid != oid || !type_visible(st, snap, ty) { continue }
+            for i in 0u64..ty.labels.len() {
+                if ty.labels[i] == label {
+                    prog.consts[ci] = Val.Enum(i.to_u32(), move label)
+                    return
+                }
+            }
+            fail pg_err(SqlState.InvalidTextRep, "invalid input value for enum ${ty.typname}: \"${label}\"")
+        }
+        fail pg_err_of(SqlState.UndefinedObject, "type with OID % does not exist", "${oid}")
+    }
+    coerce_literal(mut prog, start, end, oid)?
+}
+
 /// `[ROW](e1, ...)`. Each element takes the type of the matching element of `like`, so that untyped
 /// literals and parameters are read the way they are beside a plain column.
 fn compile_row(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, like: Vec<Operand>, mut elems: Vec<Operand>) fails { PgError } {
@@ -39,8 +61,13 @@ fn compile_row(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPr
         let oid = prog.result_oid
         if elems.len() < like.len() {
             let want = like[elems.len()].oid
-            infer_param(mut pl, mut prog, start, prog.code.len(), want)
-            coerce_literal(mut prog, start, prog.code.len(), want)?
+            let end = prog.code.len()
+            infer_param(mut pl, mut prog, start, end, want)
+            if is_user_type(want) && is_single_text_const(prog, start, end) {
+                coerce_row_literal(st, pl.env.snap, mut prog, start, end, want)?
+            } else {
+                coerce_literal(mut prog, start, end, want)?
+            }
         }
         elems.push(Operand { start, end: prog.code.len(), oid })
         if !p_eat_sym(mut p, ",") { break }
@@ -52,11 +79,12 @@ fn compile_row(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPr
 }
 
 /// Parameters and literals of the left row adopt the types of the right one.
-fn adopt_row_types(mut pl: Planner, mut prog: ExprProg, lhs: Vec<Operand>, rhs: Vec<Operand>) fails { PgError } {
+fn adopt_row_types(mut pl: Planner, st: EngineState, mut prog: ExprProg, mut lhs: Vec<Operand>, rhs: Vec<Operand>) fails { PgError } {
     for i in 0u64..lhs.len() {
         infer_param(mut pl, mut prog, lhs[i].start, lhs[i].end, rhs[i].oid)
-        // An enum literal needs an instruction of its own, which cannot be put in the middle.
-        if !is_user_type(rhs[i].oid) { coerce_literal(mut prog, lhs[i].start, lhs[i].end, rhs[i].oid)? }
+        let untyped = is_single_text_const(prog, lhs[i].start, lhs[i].end) || lhs[i].oid == OID_UNSPECIFIED
+        coerce_row_literal(st, pl.env.snap, mut prog, lhs[i].start, lhs[i].end, rhs[i].oid)?
+        if untyped && rhs[i].oid != OID_UNSPECIFIED { lhs[i].oid = rhs[i].oid }
     }
 }
 
@@ -73,7 +101,10 @@ fn compile_row_predicate(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
         if p_at_query(p) {
             let sub = plan_nested(mut p, mut pl, st)?
             if sub.cols.len() != lhs.len() { fail pg_err(SqlState.SyntaxError, "subquery has too many or too few columns") }
-            for i in 0u64..lhs.len() { infer_param(mut pl, mut prog, lhs[i].start, lhs[i].end, sub.cols[i].type_oid) }
+            for i in 0u64..lhs.len() {
+                infer_param(mut pl, mut prog, lhs[i].start, lhs[i].end, sub.cols[i].type_oid)
+                coerce_row_literal(st, pl.env.snap, mut prog, lhs[i].start, lhs[i].end, sub.cols[i].type_oid)?
+            }
             prog.subs.push(move sub)
             emit_op(mut prog, OP_ROW_SUB, 0u8, (prog.subs.len() - 1u64).to_u32())
         } else {
@@ -82,7 +113,7 @@ fn compile_row_predicate(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
                 if !p_at_row(p) { fail pg_err(SqlState.SyntaxError, "expected a row in the IN list") }
                 rhs.truncate(0u64)
                 compile_row(mut p, mut pl, st, mut prog, lhs, mut rhs)?
-                if count == 0u32 { adopt_row_types(mut pl, mut prog, lhs, rhs)? }
+                if count == 0u32 { adopt_row_types(mut pl, st, mut prog, mut lhs, rhs)? }
                 count = count + 1u32
                 if !p_eat_sym(mut p, ",") { break }
             }
@@ -105,7 +136,7 @@ fn compile_row_predicate(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
         }
         if !p_at_row(p) { fail pg_err(SqlState.FeatureNotSupported, "a row can only be compared with a row") }
         compile_row(mut p, mut pl, st, mut prog, lhs, mut rhs)?
-        adopt_row_types(mut pl, mut prog, lhs, rhs)?
+        adopt_row_types(mut pl, st, mut prog, mut lhs, rhs)?
         emit_op(mut prog, OP_ROW_CMP, how, 0u32)
     }
     prog.result_oid = OID_BOOL
@@ -180,23 +211,32 @@ fn compile_whole_row(mut p: Parser, pl: Planner, mut prog: ExprProg, plain_json:
     let at = level.to_u64()
     let depth = pl.scopes.len() - 1u64 - at
     let count: u32 = 0u32
+    let nullable = false
     for k in 0u64..pl.scopes[at].cols.len() {
-        if pl.scopes[at].cols[k].rel != name { continue }
-        emit_const(mut prog, Val.Text(pl.scopes[at].cols[k].label.clone()))
+        let col = pl.scopes[at].cols[k]
+        if col.rel != name || col.hidden { continue }
+        if col.nullable_join { nullable = true }
+        emit_const(mut prog, Val.Text(col.label.clone()))
         if depth == 0u64 { emit_op(mut prog, OP_LOAD_COL, 0u8, k.to_u32()) }
         else { emit_op(mut prog, OP_LOAD_OUTER, depth.to_u8(), k.to_u32()) }
-        // JSON shows a timestamp without time zone without one.
-        if pl.scopes[at].cols[k].oid == OID_TIMESTAMP { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TS_ISO) }
+        // JSON shows a timestamp without time zone without one, and embeds JSON values raw.
+        if col.oid == OID_TIMESTAMP { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TS_ISO) }
+        else if col.oid == OID_TIME { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TIME_TEXT) }
+        else if col.oid == OID_JSON {
+            if plain_json { emit_op(mut prog, OP_CALL_FN, 1u8, FN_JSON_RAW) }
+            else { emit_op(mut prog, OP_CAST, 0u8, OID_JSONB) }
+        }
         count = count + 1u32
     }
-    emit_op(mut prog, OP_JSON_ROW, if plain_json { 1u8 } else { 0u8 }, count)
+    let flags: u8 = (if plain_json { 1u8 } else { 0u8 }) | (if nullable { 2u8 } else { 0u8 })
+    emit_op(mut prog, OP_JSON_ROW, flags, count)
     p.pos = p.pos + 2u64
     true
 }
 
-/// The object for `pairs`, name before value. A row that is all NULL is the missing side of an outer
-/// join, whose document is NULL.
-pub fn row_document(pairs: Vec<Val>, plain_json: bool) -> Val fails { PgError } {
+/// The object for `pairs`, name before value. Only a row from a nullable outer-join side whose
+/// columns are all NULL yields SQL NULL; a real row with all-NULL columns renders as `{...: null}`.
+pub fn row_document(pairs: Vec<Val>, plain_json: bool, nullable: bool) -> Val fails { PgError } {
     let present = false
     let out = std.bytes.Bytes.new()
     out.push_byte(123u8)
@@ -211,21 +251,30 @@ pub fn row_document(pairs: Vec<Val>, plain_json: bool) -> Val fails { PgError } 
             present = true
             out.push_str(val_to_jsonb(pairs[i + 1u64])?)
         }
+        if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
         i = i + 2u64
     }
     out.push_byte(125u8)
-    if !present { return Val.Null }
+    if nullable && !present { return Val.Null }
     let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
     if plain_json { Val.Text(move text) } else { Val.Jsonb(jsonb_canonical(text)?) }
 }
 
-/// `jsonb_agg` / `json_agg` of `items`.
-pub fn json_agg_value(items: Vec<Val>, plain_json: bool) -> Val fails { PgError } {
+/// `jsonb_agg` / `json_agg` of `items`. When `raw_json` is true (OID_JSON input), text values are
+/// embedded as raw JSON documents instead of being quoted as strings.
+pub fn json_agg_value(items: Vec<Val>, plain_json: bool, raw_json: bool) -> Val fails { PgError } {
     let out = std.bytes.Bytes.new()
     out.push_byte(91u8)
     for i in 0u64..items.len() {
         if i > 0u64 { out.push_str(", ") }
-        if val_is_null(items[i]) { out.push_str("null") } else { out.push_str(val_to_jsonb(items[i])?) }
+        if val_is_null(items[i]) {
+            out.push_str("null")
+        } else if raw_json && items[i] is Val.Text(s) {
+            let canon = jsonb_canonical(s)?
+            out.push_str(if plain_json { s } else { canon })
+        } else {
+            out.push_str(val_to_jsonb(items[i])?)
+        }
         if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
     }
     out.push_byte(93u8)

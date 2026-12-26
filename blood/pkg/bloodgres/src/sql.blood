@@ -173,27 +173,42 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { PgError } {
             push_tok(mut toks, TOK_PARAM, "$", pnum)
             continue
         }
-        // Numbers
+        // Numbers (supporting PG 16+ visual grouping underscores between digits)
         if is_digit(b) {
-            let start = i
+            let num_buf = std.bytes.Bytes.new()
             let is_flt = false
-            while i < n && is_digit(sql.byte(i)) { i = i + 1u64 }
-            if i + 1u64 < n && sql.byte(i) == 46u8 && is_digit(sql.byte(i + 1u64)) {
-                is_flt = true
-                i = i + 1u64
-                while i < n && is_digit(sql.byte(i)) { i = i + 1u64 }
+            scan_digits_underscores(sql, mut i, mut num_buf)?
+            if i < n && sql.byte(i) == 46u8 {
+                if i + 1u64 < n && sql.byte(i + 1u64) == 95u8 {
+                    fail pg_err(SqlState.SyntaxError, "trailing junk after numeric literal")
+                }
+                if i + 1u64 < n && is_digit(sql.byte(i + 1u64)) {
+                    is_flt = true
+                    num_buf.push_byte(46u8)
+                    i = i + 1u64
+                    scan_digits_underscores(sql, mut i, mut num_buf)?
+                }
             }
             // Exponent: e or E, an optional sign, then at least one digit.
             if i < n && (sql.byte(i) == 101u8 || sql.byte(i) == 69u8) {
                 let k = i + 1u64
-                if k < n && (sql.byte(k) == 43u8 || sql.byte(k) == 45u8) { k = k + 1u64 }
+                let sign: u8 = 0u8
+                if k < n && (sql.byte(k) == 43u8 || sql.byte(k) == 45u8) {
+                    sign = sql.byte(k)
+                    k = k + 1u64
+                }
+                if k < n && sql.byte(k) == 95u8 {
+                    fail pg_err(SqlState.SyntaxError, "trailing junk after numeric literal")
+                }
                 if k < n && is_digit(sql.byte(k)) {
                     is_flt = true
+                    num_buf.push_byte(sql.byte(i))
+                    if sign != 0u8 { num_buf.push_byte(sign) }
                     i = k
-                    while i < n && is_digit(sql.byte(i)) { i = i + 1u64 }
+                    scan_digits_underscores(sql, mut i, mut num_buf)?
                 }
             }
-            let slice_s = sql_slice_ascii(sql, start, i)
+            let slice_s = try { num_buf.to_str()? } catch { std.Malformed { .. } => "" }
             if is_flt {
                 push_tok(mut toks, TOK_FLOAT, move slice_s, 0i64)
             } else {
@@ -278,6 +293,26 @@ pub fn dollar_quote_end(sql: str, at: u64) -> u64 {
         i = i + 1u64
     }
     0u64
+}
+
+/// Scan a run of digits with optional single `_` separators between digits (PG 16+ syntax).
+/// Rejects trailing or consecutive underscores.
+fn scan_digits_underscores(sql: str, mut i: u64, mut buf: std.bytes.Bytes) fails { PgError } {
+    let n = sql.len()
+    while i < n {
+        let c = sql.byte(i)
+        if is_digit(c) {
+            buf.push_byte(c)
+            i = i + 1u64
+        } else if c == 95u8 {
+            if i + 1u64 >= n || !is_digit(sql.byte(i + 1u64)) {
+                fail pg_err(SqlState.SyntaxError, "trailing junk after numeric literal")
+            }
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
 }
 
 fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
@@ -481,12 +516,22 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
         p.pos = 1u64
         while !p_is_sym(p, "(") && !p_at_end(p) { p.pos = p.pos + 1u64 }
         p_require_sym(mut p, "(")?
+        let args: Vec<ExprProg> = Vec.new()
         while !p_is_sym(p, ")") && !p_at_end(p) {
-            let prog = compile_expr(mut p, mut pl, st)?
-            infer_param(mut pl, mut prog, 0u64, prog.code.len(), OID_INT8)
+            args.push(compile_expr(mut p, mut pl, st)?)
             if !p_eat_sym(mut p, ",") { break }
         }
         p_require_sym(mut p, ")")?
+        if text_is(advisory, "pg_advisory_unlock_all") {
+            if args.len() != 0u64 { fail pg_err(SqlState.UndefinedFunction, "function ${advisory} does not accept ${args.len()} arguments") }
+        } else {
+            if args.len() != 1u64 && args.len() != 2u64 { fail pg_err(SqlState.UndefinedFunction, "function ${advisory} does not accept ${args.len()} arguments") }
+            let want = if args.len() == 2u64 { OID_INT4 } else { OID_INT8 }
+            for i in 0u64..args.len() {
+                let end = args[i].code.len()
+                infer_param(mut pl, mut args[i], 0u64, end, want)
+            }
+        }
         let _ = p_eat_kw(mut p, "as")
         if p.toks[p.pos].kind == TOK_IDENT { p.pos = p.pos + 1u64 }
         expect_statement_end(p)?
@@ -948,6 +993,7 @@ pub fn execute_tokens(
     tx.queried = true
 
     let wall = std.mem.replace(mut st.now_pg_us, tx.now_us)
+    let stmt_clock = if wall >= tx.now_us { wall } else { tx.now_us }
     st.running_xid = tx.xid
     st.running_session = session_id
     st.running_iso = tx.iso
@@ -965,7 +1011,7 @@ pub fn execute_tokens(
     let wal_mark = tx.pending_wal.len()
     let checks_mark = tx.pending_checks.len()
     let res: Result<ExecOutput, PgError> = try {
-        let out = waiting_output(try dispatch_statement(mut st, mut tx, mut toks, params, implicit, session_id))?
+        let out = waiting_output(try dispatch_statement_at(mut st, mut tx, mut toks, params, implicit, session_id, stmt_clock))?
         // An autocommit statement ends its transaction: deferred constraints are due.
         if implicit && !out.would_block {
             let wait = finish_deferred(mut st, mut tx, true)?
@@ -1157,17 +1203,29 @@ fn dispatch_statement(
     implicit_tx: bool,
     session_id: u32,
 ) -> ExecOutput fails { PgError } {
+    dispatch_statement_at(mut st, mut tx, mut toks, params, implicit_tx, session_id, st.now_pg_us)?
+}
+
+fn dispatch_statement_at(
+    mut st: EngineState,
+    mut tx: TxnState,
+    mut toks: Vec<Token>,
+    params: Vec<Val>,
+    implicit_tx: bool,
+    session_id: u32,
+    stmt_clock: i64,
+) -> ExecOutput fails { PgError } {
     let first = statement_head(toks)
     let altering = altered_table_holder(st, tx.snapshot, toks, params, Vec.new())
     if altering != 0u64 { return exec_would_block(altering) }
     let main = main_head(toks)
-    if is_dml_head(main) { return exec_dml(mut st, mut tx, mut toks, params)? }
+    if is_dml_head(main) { return exec_dml_at(mut st, mut tx, mut toks, params, stmt_clock)? }
     if is_query_head(first) {
         let advisory = advisory_call_name(toks)
         if advisory.len() > 0u64 {
-            return exec_advisory(mut st, mut tx, std.mem.take(mut toks), params, advisory, session_id)?
+            return exec_advisory_at(mut st, mut tx, std.mem.take(mut toks), params, advisory, session_id, stmt_clock)?
         }
-        return exec_select(mut st, mut tx, mut toks, params)?
+        return exec_select_at(mut st, mut tx, mut toks, params, stmt_clock)?
     }
     if text_is(first, "show") { return exec_show(st, toks, tx.iso, session_isolation(st, session_id), false)? }
     if text_is(first, "explain") { return exec_explain(mut st, mut tx, toks, params)? }
@@ -1278,19 +1336,28 @@ fn exec_advisory(
     name: str,
     session_id: u32,
 ) -> ExecOutput fails { PgError } {
+    exec_advisory_at(mut st, mut tx, move toks, params, name, session_id, st.now_pg_us)?
+}
+
+fn exec_advisory_at(
+    mut st: EngineState,
+    mut tx: TxnState,
+    move toks: Vec<Token>,
+    params: Vec<Val>,
+    name: str,
+    session_id: u32,
+    stmt_clock: i64,
+) -> ExecOutput fails { PgError } {
     let label = advisory_column_name(toks, name)
     let p = Parser { toks: move toks, pos: 1u64 }
     while !p_is_sym(p, "(") && !p_at_end(p) { p.pos = p.pos + 1u64 }
     p_require_sym(mut p, "(")?
 
     let pl = planner_new(st, tx.snapshot, params, false)
-    let keys: Vec<i64> = Vec.new()
-    let cx = exec_cx_new()
-    let empty_row: Vec<Val> = Vec.new()
+    pl.env.clock_pg_us = stmt_clock
+    let progs: Vec<ExprProg> = Vec.new()
     while !p_is_sym(p, ")") && !p_at_end(p) {
-        let prog = compile_expr(mut p, mut pl, st)?
-        let v = eval_prog(prog, empty_row, st, pl.env, mut cx)?
-        if val_is_null(v) { keys.push(0i64) } else { keys.push(val_as_i64(val_coerce(v, OID_INT8)?)) }
+        progs.push(compile_expr(mut p, mut pl, st)?)
         if !p_eat_sym(mut p, ",") { break }
     }
     p_require_sym(mut p, ")")?
@@ -1298,12 +1365,38 @@ fn exec_advisory(
     if p.toks[p.pos].kind == TOK_IDENT { p.pos = p.pos + 1u64 }
     expect_statement_end(p)?
 
+    let is_unlock_all = text_is(name, "pg_advisory_unlock_all")
+    if is_unlock_all {
+        if progs.len() != 0u64 { fail pg_err(SqlState.UndefinedFunction, "function ${name} does not accept ${progs.len()} arguments") }
+    } else if progs.len() != 1u64 && progs.len() != 2u64 {
+        fail pg_err(SqlState.UndefinedFunction, "function ${name} does not accept ${progs.len()} arguments")
+    }
+
+    let keys: Vec<i64> = Vec.new()
+    let cx = exec_cx_new()
+    let empty_row: Vec<Val> = Vec.new()
+    let eval_res: Result<(), PgError> = try {
+        for prog in progs {
+            let v = eval_prog(prog, empty_row, st, pl.env, mut cx)?
+            if val_is_null(v) { keys.push(0i64) } else { keys.push(val_as_i64(val_coerce(v, OID_INT8)?)) }
+        }
+        Result.Ok(())
+    } catch {
+        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+    }
+    if cx.clock_bump > 0i64 { st.stmt_seq = st.stmt_seq + cx.clock_bump.to_u64() }
+    if move eval_res is .Err(PgError { state, message }) {
+        flush_sequences(mut st, mut cx)
+        fail PgError { state, message: move message }
+    }
+
     // Two int4 keys pack into one 64-bit key.
     let key: i64 = 0i64
     if keys.len() == 1u64 {
         key = keys[0u64]
     } else if keys.len() == 2u64 {
-        if keys[0u64] < -2147483648i64 || keys[0u64] > 2147483647i64 {
+        if keys[0u64] < -2147483648i64 || keys[0u64] > 2147483647i64 || keys[1u64] < -2147483648i64 || keys[1u64] > 2147483647i64 {
+            flush_sequences(mut st, mut cx)
             fail pg_err(SqlState.NumericOverflow, "integer out of range")
         }
         key = keys[0u64] * 4294967296i64 + (keys[1u64] & 4294967295i64)
@@ -1314,7 +1407,7 @@ fn exec_advisory(
     let xact = name.contains("_xact_")
     let value = Val.Text("")
 
-    if text_is(name, "pg_advisory_unlock_all") {
+    if is_unlock_all {
         release_session_advisory(mut st, session_id)
     } else if text_is(name, "pg_advisory_unlock") {
         let found = false
@@ -1341,9 +1434,13 @@ fn exec_advisory(
             if is_try { value = Val.Bool(true) }
         }
     } else {
+        flush_sequences(mut st, mut cx)
         fail pg_err_of(SqlState.FeatureNotSupported, "function % is not supported", name)
     }
 
+    flush_sequences(mut st, mut cx)
+    flush_gucs(mut st, mut cx)
+    flush_locks(mut st, mut cx)
     let cols: Vec<ColDesc> = Vec.new()
     cols.push(col_desc_new(move label, advisory_result_oid(name)))
     let row: Vec<Val> = Vec.new()
@@ -1724,7 +1821,7 @@ fn has_for_update(toks: Vec<Token>, from: u64, to: u64) -> bool {
     let i = from
     while i + 1u64 < to {
         if toks[i].kind == TOK_IDENT && toks[i].num == 0i64 && text_is(toks[i].text, "for") {
-            if text_is(toks[i + 1u64].text, "update") || text_is(toks[i + 1u64].text, "share") || text_is(toks[i + 1u64].text, "no") { return true }
+            if text_is(toks[i + 1u64].text, "update") || text_is(toks[i + 1u64].text, "share") || text_is(toks[i + 1u64].text, "no") || text_is(toks[i + 1u64].text, "key") { return true }
         }
         i = i + 1u64
     }
@@ -1742,7 +1839,7 @@ fn push_literal(mut toks: Vec<Token>, v: Val) {
 /// Run each `(SELECT ... FOR UPDATE ...)` subquery once, taking its row locks, and splice
 /// the locked keys back into the statement as literals. Returns 0, or whom to wait for. The result
 /// goes to `toks`; `original` moves there if it has no such subquery, and stays as it is if it may.
-fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut original: Vec<Token>, mut toks: Vec<Token>, params: Vec<Val>) -> u64 fails { PgError } {
+fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut original: Vec<Token>, mut toks: Vec<Token>, params: Vec<Val>, stmt_clock: i64) -> u64 fails { PgError } {
     if !has_for_update(original, 0u64, original.len()) {
         std.mem.swap(mut original, mut toks)
         return 0u64
@@ -1755,6 +1852,7 @@ fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut origina
         if value && toks[i].kind == TOK_SYM && text_is(toks[i].text, "(") && toks[i + 1u64].kind == TOK_IDENT && text_is(toks[i + 1u64].text, "select") {
             let close = matching_paren(toks, i)?
             if has_for_update(toks, i, close) {
+                let is_eq = text_is(toks[i - 1u64].text, "=")
                 let sub: Vec<Token> = Vec.new()
                 let j = i + 1u64
                 while j < close {
@@ -1762,10 +1860,13 @@ fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut origina
                     j = j + 1u64
                 }
                 push_tok(mut sub, TOK_EOF, "", 0i64)
-                let out = exec_select(mut st, mut tx, mut sub, params)?
+                let out = exec_select_at(mut st, mut tx, mut sub, params, stmt_clock)?
                 next_statement(mut st)
                 if out.would_block { return out.wait_xid }
                 if out.cols.len() != 1u64 { fail pg_err(SqlState.SyntaxError, "subquery must return only one column") }
+                if is_eq && out.rows.len() > 1u64 {
+                    fail pg_err(SqlState.CardinalityViolation, "more than one row returned by a subquery used as an expression")
+                }
 
                 let rebuilt: Vec<Token> = Vec.new()
                 let k: u64 = 0u64
@@ -1774,7 +1875,10 @@ fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut origina
                     k = k + 1u64
                 }
                 if out.rows.len() == 0u64 {
+                    push_tok(mut rebuilt, TOK_IDENT, "select", 0i64)
                     push_tok(mut rebuilt, TOK_IDENT, "null", 0i64)
+                    push_tok(mut rebuilt, TOK_IDENT, "where", 0i64)
+                    push_tok(mut rebuilt, TOK_IDENT, "false", 0i64)
                 } else {
                     for r in 0u64..out.rows.len() {
                         if r > 0u64 { push_tok(mut rebuilt, TOK_SYM, ",", 0i64) }
@@ -1931,6 +2035,7 @@ fn expression_default(st: EngineState, ti: u64, ci: u64, env: QueryEnv, mut cx: 
     while at < cx.defaults.len() && !(cx.defaults[at].table_oid == table_oid && cx.defaults[at].ci == ci) { at = at + 1u64 }
     if at == cx.defaults.len() {
         let pl = planner_new(st, env.snap, Vec.new(), false)
+        pl.env.clock_pg_us = env.clock_pg_us
         pl.scopes.push(scope_new())
         let p = Parser { toks: st.tables[ti].cols[ci].default_toks.clone(), pos: 0u64 }
         cx.defaults.push(DefaultProg { table_oid, ci, prog: compile_expr(mut p, mut pl, st)? })
@@ -2105,7 +2210,7 @@ fn build_insert_row(
     // A primary key without a default is assigned from the table sequence.
     let pk = st.tables[ti].pk_col
     if pk >= 0i32 && val_is_null(row[pk.to_u64()]) && !supplied[pk.to_u64()] {
-        row[pk.to_u64()] = Val.Int(st.tables[ti].next_seq)
+        row[pk.to_u64()] = coerce_to_column(st, Val.Int(next_sequence_value(mut st, ti)?), st.tables[ti].cols[pk.to_u64()])?
     }
     move row
 }
