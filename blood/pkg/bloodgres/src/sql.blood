@@ -800,15 +800,39 @@ pub fn execute_tokens(
         return exec_tag_only("ROLLBACK")
     }
     if text_is(first, "commit") || text_is(first, "end") {
-        let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
+        // A COMMIT that waits for a deferred constraint is run again from the same tokens.
+        let p = Parser { toks: toks.clone(), pos: 1u64 }
         let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
         let chain = parse_chain(mut p)?
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let iso = tx.iso
                 let tag = if tx.aborted { "ROLLBACK" } else { "COMMIT" }
-                if tx.aborted { engine_rollback_txn(mut st, move tx) }
-                else { commit_or_roll_back(mut st, move tx)? }
+                if tx.aborted {
+                    engine_rollback_txn(mut st, move tx)
+                } else {
+                    // Deferred constraints are due. A violation ends the transaction.
+                    let due: Result<u64, PgError> = try {
+                        let wait = if tx.pending_checks.len() > 0u64 { run_pending_checks(mut st, mut tx, 0u64, true, false)? } else { 0u64 }
+                        if wait != 0u64 && !begin_wait(mut st, tx.xid, session_id, wait) { fail deadlock_error() }
+                        Result.Ok(wait)
+                    } catch {
+                        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+                    }
+                    match move due {
+                        .Ok(wait) => {
+                            if wait != 0u64 {
+                                txn = .Some(move tx)
+                                return exec_would_block(wait)
+                            }
+                            commit_or_roll_back(mut st, move tx)?
+                        },
+                        .Err(PgError { state, message }) => {
+                            engine_rollback_txn(mut st, move tx)
+                            fail PgError { state, message: move message }
+                        },
+                    }
+                }
                 if chain { txn = .Some(new_txn(mut st, iso, db_name)) }
                 return exec_tag_only(tag)
             },
@@ -866,6 +890,9 @@ pub fn execute_tokens(
         return exec_tag_only(if text_is(first, "savepoint") { "SAVEPOINT" } else { "RELEASE" })
     }
 
+    if text_is(first, "set") && toks.len() > 2u64 && text_is(ascii_lower(toks[1u64].text), "constraints") {
+        return exec_set_constraints(mut st, mut txn, std.mem.take(mut toks))?
+    }
     if text_is(first, "set") || text_is(first, "reset") { return exec_set(mut st, mut txn, std.mem.take(mut toks), session_id)? }
     if text_is(first, "checkpoint") { return exec_checkpoint(mut st, txn, toks, session_id)? }
     if text_is(first, "discard") {
@@ -899,13 +926,20 @@ pub fn execute_tokens(
     st.running_gucs = std.mem.take(mut tx.local_gucs)
     let guc_mark = st.running_gucs.len()
     let wal_mark = tx.pending_wal.len()
+    let checks_mark = tx.pending_checks.len()
     let res: Result<ExecOutput, PgError> = try {
         let out = dispatch_statement(mut st, mut tx, mut toks, params, implicit, session_id)?
+        // An autocommit statement ends its transaction: deferred constraints are due.
+        if implicit && !out.would_block && tx.pending_checks.len() > 0u64 {
+            let wait = run_pending_checks(mut st, mut tx, 0u64, true, false)?
+            if wait != 0u64 { out = exec_would_block(wait) }
+        }
         if out.would_block {
             // The statement runs again from the start, so nothing of it may remain but its locks.
             undo_sequence_moves(mut st)
             tx.pending_wal.truncate(wal_mark)
             st.running_gucs.truncate(guc_mark)
+            tx.pending_checks.truncate(checks_mark)
             if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) { fail deadlock_error() }
         } else {
             wal_sequences(st, mut tx)
@@ -996,6 +1030,8 @@ fn push_savepoint(st: EngineState, mut tx: TxnState, move name: str) fails { PgE
         wal_len: tx.pending_wal.len(),
         lock_mark: st.lock_seq,
         guc_len: tx.local_gucs.len(),
+        checks_len: tx.pending_checks.len(),
+        modes_len: tx.constraint_modes.len(),
     })
 }
 
@@ -1020,6 +1056,8 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) fails
     tx.pending_wal.truncate(tx.savepoints[idx].wal_len)
     release_locks_since(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     tx.local_gucs.truncate(tx.savepoints[idx].guc_len)
+    tx.pending_checks.truncate(tx.savepoints[idx].checks_len)
+    tx.constraint_modes.truncate(tx.savepoints[idx].modes_len)
 }
 
 fn release_savepoint(mut tx: TxnState, name: str) fails { PgError } {
@@ -1237,7 +1275,7 @@ struct SetAssign {
 }
 
 struct ConflictPlan {
-    arbiter_cols: Vec<u64>   // empty = any unique index (DO NOTHING only)
+    arbiter: Vec<u32>        // OIDs of the unique indexes meant; with no target, any one
     has_target: bool
     do_update: bool
     assigns: Vec<SetAssign>
@@ -1450,31 +1488,47 @@ fn plan_insert(mut p: Parser, mut pl: Planner, st: EngineState) -> InsertPlan fa
 }
 
 fn plan_conflict(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64) -> ConflictPlan fails { PgError } {
-    let arbiter: Vec<u64> = Vec.new()
+    let arbiter: Vec<u32> = Vec.new()
     let has_target = false
+    let table_oid = st.tables[ti].oid
     if p_eat_sym(mut p, "(") {
         has_target = true
+        let items: Vec<ArbiterItem> = []
         while !p_is_sym(p, ")") && !p_at_end(p) {
-            let cn = p_expect_ident(mut p)?
-            let ci = find_col_idx(st.tables[ti].cols, cn)
-            if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cn) }
-            arbiter.push(ci.to_u64())
+            if p.toks[p.pos].kind == TOK_IDENT && !p_sym_at(p, p.pos + 1u64, "(") {
+                let cn = p_expect_ident(mut p)?
+                let ci = find_col_idx(st.tables[ti].cols, cn)
+                if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cn) }
+                items.push(ArbiterItem { col: ci, toks: Vec.new() })
+            } else {
+                items.push(ArbiterItem { col: -1i64, toks: take_expression(mut p, mut pl, st)? })
+            }
             if !p_eat_sym(mut p, ",") { break }
         }
         p_require_sym(mut p, ")")?
+        let given: Vec<Token> = []
+        if p_eat_kw(mut p, "where") { given = take_expression(mut p, mut pl, st)? }
+        let deferrable = false
+        for ix in st.indexes {
+            if ix.table_oid != table_oid || !ix.unique || index_dropped_by(ix, pl.env.snap.self_xid) { continue }
+            if !arbiter_matches(st.tables[ti], ix, items) || !predicate_implied(ix.where_toks, given) { continue }
+            if ix.deferrable { deferrable = true } else { arbiter.push(ix.oid) }
+        }
+        if arbiter.len() == 0u64 {
+            if deferrable { fail pg_err(SqlState.FeatureNotSupported, "ON CONFLICT does not support deferrable unique constraints as arbiters") }
+            fail pg_err(SqlState.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification")
+        }
     } else if p_eat_kw(mut p, "on") {
         p_require_kw(mut p, "constraint")?
         let cname = p_expect_ident(mut p)?
         has_target = true
         for ix in st.indexes {
-            if ix.table_oid == st.tables[ti].oid && ix.unique && ix.name == cname && !index_dropped_by(ix, pl.env.snap.self_xid) {
-                for col in ix.col_names { arbiter.push(find_col_idx(st.tables[ti].cols, col).to_u64()) }
+            if ix.table_oid == table_oid && ix.unique && ix.name == cname && !index_dropped_by(ix, pl.env.snap.self_xid) {
+                if ix.deferrable { fail pg_err(SqlState.FeatureNotSupported, "ON CONFLICT does not support deferrable unique constraints as arbiters") }
+                arbiter.push(ix.oid)
             }
         }
         if arbiter.len() == 0u64 { fail pg_err_of(SqlState.UndefinedObject, "constraint '%' does not exist", cname) }
-    }
-    if has_target && !has_unique_on(st, ti, arbiter, pl.env.snap.self_xid) {
-        fail pg_err(SqlState.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification")
     }
 
     p_require_kw(mut p, "do")?
@@ -1494,7 +1548,7 @@ fn plan_conflict(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64) -> Co
         if p_eat_kw(mut p, "where") { where_prog = compile_expr(mut p, mut pl, st)? }
         pl.scopes[level].cols.truncate(base)
     }
-    ConflictPlan { arbiter_cols: move arbiter, has_target, do_update, assigns: move assigns, where_prog: move where_prog }
+    ConflictPlan { arbiter: move arbiter, has_target, do_update, assigns: move assigns, where_prog: move where_prog }
 }
 
 fn plan_update(mut p: Parser, mut pl: Planner, st: EngineState) -> UpdatePlan fails { PgError } {
@@ -1625,16 +1679,21 @@ fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut origina
 /// A unique index: its position in `st.indexes` and its column positions.
 struct UniqueSet {
     ix: u64
-    cols: Vec<u64>
+    cols: Vec<u64>      // every column its keys and WHERE clause use
 }
 
-/// Every unique constraint / index on table `ti` that transaction `xid` must respect.
+/// Every unique constraint / index on table `ti` that transaction `xid` must respect at once;
+/// deferrable ones are checked through `pending_checks`.
 fn unique_sets(st: EngineState, ti: u64, xid: u64) -> Vec<UniqueSet> {
     let out: Vec<UniqueSet> = Vec.new()
     for i in 0u64..st.indexes.len() {
-        if st.indexes[i].table_oid != st.tables[ti].oid || !st.indexes[i].unique || index_dropped_by(st.indexes[i], xid) { continue }
+        if st.indexes[i].table_oid != st.tables[ti].oid || !st.indexes[i].unique || st.indexes[i].deferrable || index_dropped_by(st.indexes[i], xid) { continue }
         let cols: Vec<u64> = Vec.new()
         for name in st.indexes[i].col_names {
+            let ci = find_col_idx(st.tables[ti].cols, name)
+            if ci >= 0i64 { cols.push(ci.to_u64()) }
+        }
+        for name in st.indexes[i].expr_cols {
             let ci = find_col_idx(st.tables[ti].cols, name)
             if ci >= 0i64 { cols.push(ci.to_u64()) }
         }
@@ -1643,29 +1702,41 @@ fn unique_sets(st: EngineState, ti: u64, xid: u64) -> Vec<UniqueSet> {
     move out
 }
 
-fn same_column_set(a: Vec<u64>, b: Vec<u64>) -> bool {
-    if a.len() != b.len() { return false }
-    for c in a {
-        if !b.contains(c) { return false }
+/// One item of an ON CONFLICT target: a column, or an expression.
+struct ArbiterItem {
+    col: i64              // -1 for an expression
+    toks: Vec<Token>
+}
+
+/// Do the key items of a unique index and of an ON CONFLICT target name the same things?
+fn arbiter_matches(t: TableDef, ix: IndexDef, items: Vec<ArbiterItem>) -> bool {
+    if ix.col_names.len() != items.len() { return false }
+    let used: Vec<u64> = []
+    for k in 0u64..ix.col_names.len() {
+        let expression = k < ix.expr_toks.len() && ix.expr_toks[k].len() > 0u64
+        let found = false
+        for i in 0u64..items.len() {
+            if used.contains(i) { continue }
+            let same = if expression { items[i].col < 0i64 && same_expression(ix.expr_toks[k], items[i].toks) }
+                else { items[i].col >= 0i64 && items[i].col == find_col_idx(t.cols, ix.col_names[k]) }
+            if same {
+                used.push(i)
+                found = true
+                break
+            }
+        }
+        if !found { return false }
     }
     true
 }
 
-fn has_unique_on(st: EngineState, ti: u64, cols: Vec<u64>, xid: u64) -> bool {
-    let sets = unique_sets(st, ti, xid)
-    for s in sets {
-        if same_column_set(s.cols, cols) { return true }
-    }
-    false
-}
-
-/// NULLs never collide.
-fn key_matches(row: Vec<Val>, key_row: Vec<Val>, cols: Vec<u64>) -> bool {
-    for c in cols {
-        if c >= row.len() || val_is_null(row[c]) || val_is_null(key_row[c]) { return false }
-        if val_cmp_nullable(row[c], key_row[c]) != 0i32 { return false }
-    }
-    true
+/// The tokens of the expression at the cursor, which is moved past it.
+fn take_expression(mut p: Parser, mut pl: Planner, st: EngineState) -> Vec<Token> fails { PgError } {
+    let start = p.pos
+    let _ = compile_expr(mut p, mut pl, st)?
+    let toks: Vec<Token> = []
+    for i in start..p.pos { toks.push(p.toks[i].clone()) }
+    move toks
 }
 
 fn enforce_not_null(st: EngineState, ti: u64, row: Vec<Val>) fails { PgError } {
@@ -1791,6 +1862,7 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
     }
     index_insert_row(mut st, ti, row_id, row)?
     wal_insert(mut tx, st.tables[ti].oid, row_id, row)?
+    note_unique_checks(st, mut tx, ti, row)?
     insert_clustered_row(mut st.tables[ti].rows, RowRecord {
         row_id,
         xmin: tx.xid,
@@ -1818,6 +1890,7 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
     }
     index_insert_row(mut st, ti, rid, new_cols)?
     wal_update(mut tx, table_oid, rid, changed, new_cols)
+    note_unique_checks(st, mut tx, ti, new_cols)?
     // Push the prior version only if another XID wrote it.
     if st.tables[ti].rows[ri].xmin != tx.xid {
         let old_xmin = st.tables[ti].rows[ri].xmin
@@ -1927,9 +2000,11 @@ fn exec_insert(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
     let ret_rows: Vec<Vec<Val>> = Vec.new()
     let affected: u64 = 0u64
     let done: Vec<RowUndo> = Vec.new()
+    let checks_mark = tx.pending_checks.len()
     let holder = apply_insert(mut st, mut tx, plan, new_rows, sets, pl.env, mut cx, mut ret_rows, mut affected, mut done)?
+    if holder == 0u64 { holder = run_pending_checks(mut st, mut tx, checks_mark, false, true)? }
     if holder != 0u64 {
-        undo_rows(mut st, ti, move done)
+        undo_rows(mut st, move done)
         return exec_would_block(holder)
     }
 
@@ -1945,15 +2020,16 @@ fn exec_insert(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
 
 /// How to take back one row change of the running statement.
 struct RowUndo {
+    ti: u64                     // its table
     at: u64                     // position of the row when it was changed
     prior: Option<RowRecord>    // the row before, or .None if it was inserted
 }
 
 /// Undo a statement's row changes, newest first, so every position is what it was. Index entries
 /// stay: they are candidates that lookups check again.
-fn undo_rows(mut st: EngineState, ti: u64, move done: Vec<RowUndo>) {
+fn undo_rows(mut st: EngineState, move done: Vec<RowUndo>) {
     while true {
-        let RowUndo { at, prior } = done.pop() catch { NotFound => break }
+        let RowUndo { ti, at, prior } = done.pop() catch { NotFound => break }
         match move prior {
             .Some(r) => st.tables[ti].rows[at] = move r,
             .None => { let _ = try st.tables[ti].rows.remove(at) },
@@ -1976,13 +2052,14 @@ fn apply_insert(
     mut done: Vec<RowUndo>,
 ) -> u64 fails { PgError } {
     let ti = plan.ti
-    let can_wait = plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update
+    // Keep what it takes to undo the rows, if anything can make the statement wait after writing.
+    let can_wait = (plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update) || checked_at_end(st, ti, tx.xid)
     let touched: Vec<i64> = Vec.new()
     for row in new_rows {
         let arbiter_hit: Option<u64> = .None
         if plan.conflict.len() > 0u64 {
             for s in sets {
-                if plan.conflict[0u64].has_target && !same_column_set(s.cols, plan.conflict[0u64].arbiter_cols) { continue }
+                if plan.conflict[0u64].has_target && !plan.conflict[0u64].arbiter.contains(st.indexes[s.ix].oid) { continue }
                 if index_find_conflict(st, s.ix, row, .None, tx.xid)? is .Some(found) {
                     arbiter_hit = .Some(found.row)
                     break
@@ -2031,14 +2108,7 @@ fn apply_insert(
             }
             let pk = st.tables[ti].pk_col
             touched.push(if pk >= 0i32 { val_as_i64(updated[pk.to_u64()]) } else { rid })
-            let prior = st.tables[ti].rows[ri].clone()
-            let count = st.tables[ti].rows.len()
-            rewrite_row(mut st, mut tx, ti, ri, move updated, changed)?
-            // A changed primary key has deleted the row and inserted another.
-            let new_id = touched[touched.len() - 1u64]
-            let inserted = if st.tables[ti].rows.len() > count { own_row_at(st.tables[ti].rows, new_id, tx.xid) } else { count }
-            done.push(RowUndo { at: ri, prior: .Some(move prior) })
-            if st.tables[ti].rows.len() > count { done.push(RowUndo { at: inserted, prior: .None }) }
+            journaled_rewrite(mut st, mut tx, ti, ri, move updated, changed, mut done)?
             affected = affected + 1u64
             continue
         }
@@ -2049,11 +2119,39 @@ fn apply_insert(
             ret_rows.push(project_row(plan.returning, row, st, env, mut cx)?)
         }
         let id = store_row(mut st, mut tx, ti, row.clone())?
-        if can_wait { done.push(RowUndo { at: own_row_at(st.tables[ti].rows, id, tx.xid), prior: .None }) }
+        if can_wait { done.push(RowUndo { ti, at: own_row_at(st.tables[ti].rows, id, tx.xid), prior: .None }) }
         touched.push(id)
         affected = affected + 1u64
     }
     0u64
+}
+
+/// Can the checks made when the statement ends send it back to wait?
+fn checked_at_end(st: EngineState, ti: u64, xid: u64) -> bool {
+    for ix in st.indexes {
+        if ix.table_oid == st.tables[ti].oid && ix.unique && ix.deferrable && !index_dropped_by(ix, xid) { return true }
+    }
+    false
+}
+
+/// rewrite_row, noting how to undo it.
+fn journaled_rewrite(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed: Vec<u64>, mut done: Vec<RowUndo>) fails { PgError } {
+    let pk = st.tables[ti].pk_col
+    let new_id = if pk >= 0i32 { val_as_i64(new_cols[pk.to_u64()]) } else { st.tables[ti].rows[ri].row_id }
+    let prior = st.tables[ti].rows[ri].clone()
+    let count = st.tables[ti].rows.len()
+    rewrite_row(mut st, mut tx, ti, ri, move new_cols, changed)?
+    done.push(RowUndo { ti, at: ri, prior: .Some(move prior) })
+    // A changed primary key has deleted the row and inserted another.
+    if st.tables[ti].rows.len() > count { done.push(RowUndo { ti, at: own_row_at(st.tables[ti].rows, new_id, tx.xid), prior: .None }) }
+}
+
+/// Delete record `ri`, noting how to undo it.
+fn journaled_delete(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, mut done: Vec<RowUndo>) {
+    done.push(RowUndo { ti, at: ri, prior: .Some(st.tables[ti].rows[ri].clone()) })
+    wal_delete(mut tx, st.tables[ti].oid, st.tables[ti].rows[ri].row_id)
+    st.tables[ti].rows[ri].xmax = tx.xid
+    index_delete_row(mut st, ti)
 }
 
 /// Position of the live row `id` that transaction `xid` wrote.
@@ -2155,14 +2253,18 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
             if s.cols.contains(a.col_idx) { assigned = true }
         }
         if !assigned { continue }
+        let keys: Vec<Option<Vec<Val>>> = Vec.new()
+        for row in new_rows { keys.push(index_row_key(st, s.ix, row)?) }
         for i in 0u64..new_rows.len() {
             if index_find_conflict(st, s.ix, new_rows[i], .Some(old_ids[i].to_u64()), tx.xid)? is .Some(found) {
                 if found.wait_xid != 0u64 { return exec_would_block(found.wait_xid) }
                 // A collision with a row this statement is also rewriting is judged on new values.
                 if !old_ids.contains(found.row.to_i64()) { fail unique_violation(st.indexes[s.ix]) }
             }
-            for j in 0u64..i {
-                if key_matches(new_rows[j], new_rows[i], s.cols) { fail unique_violation(st.indexes[s.ix]) }
+            if keys[i] is .Some(mine) {
+                for j in 0u64..i {
+                    if keys[j] is .Some(other) && index_keys_equal(mine, other) { fail unique_violation(st.indexes[s.ix]) }
+                }
             }
         }
     }
@@ -2179,24 +2281,28 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
     if plan.returning.len() > 0u64 {
         for row in new_rows { ret_rows.push(project_row(plan.returning, row, st, pl.env, mut cx)?) }
     }
+    let done: Vec<RowUndo> = Vec.new()
+    let checks_mark = tx.pending_checks.len()
+    let journal = checked_at_end(st, ti, tx.xid)
     if !shift_possible {
         for i in 0u64..new_rows.len() {
-            rewrite_row(mut st, mut tx, ti, old_ids[i].to_u64(), new_rows[i].clone(), changed)?
+            if journal { journaled_rewrite(mut st, mut tx, ti, old_ids[i].to_u64(), new_rows[i].clone(), changed, mut done)? }
+            else { rewrite_row(mut st, mut tx, ti, old_ids[i].to_u64(), new_rows[i].clone(), changed)? }
             updated = updated + 1u64
         }
     } else {
         // Retire all old versions first, then insert the new ones by key.
-        let table_oid = st.tables[ti].oid
-        for i in 0u64..new_rows.len() {
-            let ri = old_ids[i].to_u64()
-            wal_delete(mut tx, table_oid, st.tables[ti].rows[ri].row_id)
-            st.tables[ti].rows[ri].xmax = tx.xid
-            index_delete_row(mut st, ti)
-        }
+        for i in 0u64..new_rows.len() { journaled_delete(mut st, mut tx, ti, old_ids[i].to_u64(), mut done) }
         for row in new_rows {
-            let _ = store_row(mut st, mut tx, ti, row.clone())?
+            let id = store_row(mut st, mut tx, ti, row.clone())?
+            done.push(RowUndo { ti, at: own_row_at(st.tables[ti].rows, id, tx.xid), prior: .None })
             updated = updated + 1u64
         }
+    }
+    let waiting_on = run_pending_checks(mut st, mut tx, checks_mark, false, true)?
+    if waiting_on != 0u64 {
+        undo_rows(mut st, move done)
+        return exec_would_block(waiting_on)
     }
 
     flush_gucs(mut st, mut cx)
@@ -2225,7 +2331,8 @@ fn exec_delete(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
 
     let ret_rows: Vec<Vec<Val>> = Vec.new()
     let deleted: u64 = 0u64
-    let table_oid = st.tables[ti].oid
+    let done: Vec<RowUndo> = Vec.new()
+    let checks_mark = tx.pending_checks.len()
     for m in matched {
         let ri = m.to_u64()
         if plan.returning.len() > 0u64 {
@@ -2233,11 +2340,14 @@ fn exec_delete(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
                 ret_rows.push(project_row(plan.returning, cur, st, pl.env, mut cx)?)
             }
         }
-        wal_delete(mut tx, table_oid, st.tables[ti].rows[ri].row_id)
-        st.tables[ti].rows[ri].xmax = tx.xid
-        index_delete_row(mut st, ti)
+        journaled_delete(mut st, mut tx, ti, ri, mut done)
         st.tables[ti].page_max_xid = tx.xid
         deleted = deleted + 1u64
+    }
+    let waiting_on = run_pending_checks(mut st, mut tx, checks_mark, false, true)?
+    if waiting_on != 0u64 {
+        undo_rows(mut st, move done)
+        return exec_would_block(waiting_on)
     }
 
     flush_gucs(mut st, mut cx)
