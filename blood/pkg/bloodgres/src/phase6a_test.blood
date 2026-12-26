@@ -773,11 +773,12 @@ test "functions and triggers under concurrency" { provide { std.sys.MemFs } {
     assert p6_q(mut s, mut st, "insert into t (a) values (1) returning a") == "1"
     assert p6_events(mut s, mut st) == ""
 
-    // A replaced function counts at once, as the catalog does in PostgreSQL, whatever the isolation.
+    // Under REPEATABLE READ, an open snapshot keeps seeing the version of a function that existed when it began.
     assert p6_err(mut o, mut st, "begin isolation level repeatable read; select one()") == ""
     assert p6_err(mut s, mut st, "create or replace function one() returns int language sql return 3") == ""
-    assert p6_q(mut o, mut st, "select one()") == "3"
+    assert p6_q(mut o, mut st, "select one()") == "2"
     assert p6_err(mut o, mut st, "commit") == ""
+    assert p6_q(mut o, mut st, "select one()") == "3"
 
     // A lock taken in a function, called in an autocommit statement, in an expression and in a trigger.
     assert p6_err(mut s, mut st, "create table acc (id int primary key, n int); insert into acc values (1, 0), (2, 0); create function lock_it(k int) returns int language plpgsql as $$$$ declare v int; begin select n into v from acc where id = k for update; insert into events (note) values ('locked'); return v; end $$$$; create function peek(k int) returns boolean language plpgsql as $$$$ begin perform 1 from acc where id = k for share; return found; end $$$$") == ""
@@ -1023,4 +1024,442 @@ test "an index whose function comes to use the index" { provide { std.sys.MemFs 
     let again = p6_open("/indexloop")?
     let other = p6_session(mut again, 2u32)
     assert p6_q(mut other, mut again, "select a from t order by 1") == "4;4;4;5"
+} }
+
+test "C1: hostile WHERE false / LIMIT 0 / multi-row traps in PL/pgSQL never trap" { provide { std.sys.MemFs } {
+    let st = p6_open("/c1")?
+    let s = p6_session(mut st, 1u32)
+    // RAISE with 0 rows or >1 rows
+    assert p6_err(mut s, mut st, "do $$$$ begin raise exception '%', 1 where false; end $$$$") == "42601"
+    assert p6_err(mut s, mut st, "do $$$$ begin raise notice '%', 1 limit 0; end $$$$") == "42601"
+    assert p6_err(mut s, mut st, "do $$$$ begin raise exception '%', 1 from (values (1), (2)) v(x); end $$$$") == "21000"
+    assert p6_err(mut s, mut st, "do $$$$ begin raise exception 'x' using message = 'm' where false; end $$$$") == "42601"
+    // EXECUTE and dynamic FOR ... IN EXECUTE with 0 rows or >1 rows
+    assert p6_err(mut s, mut st, "do $$$$ begin execute 'select 1' where false; end $$$$") == "42601"
+    assert p6_err(mut s, mut st, "do $$$$ declare r record; begin for r in execute 'select 1' where false loop null; end loop; end $$$$") == "42601"
+    assert p6_err(mut s, mut st, "do $$$$ begin execute 'select 1' from (values (1), (2)) v(x); end $$$$") == "21000"
+    // Integer FOR loop with 0 rows, wrong column count, or >1 rows
+    assert p6_err(mut s, mut st, "do $$$$ begin for i in 1..2 by 1 where false loop null; end loop; end $$$$") == "42601"
+    assert p6_err(mut s, mut st, "do $$$$ begin for i in 1..2 by 1, 99 loop null; end loop; end $$$$") == "42601"
+    assert p6_err(mut s, mut st, "do $$$$ begin for i in 1..2 by 1 from (values (1), (2)) v(x) loop null; end loop; end $$$$") == "21000"
+    // Valid forms still work
+    assert p6_err(mut s, mut st, "do $$$$ declare x int := 0; begin for i in 1..3 loop x := x + i; end loop; if x <> 6 then raise exception 'bad'; end if; end $$$$") == ""
+} }
+
+test "C2: CREATE INDEX / DROP INDEX inside trigger refuse table in use and helpers track OIDs" { provide { std.sys.MemFs } {
+    let (st, s) = p6_trigger_db("/c2")?
+    assert p6_err(mut s, mut st, "create index t_a_idx on t (a)") == ""
+    assert p6_err(mut s, mut st, "create function run_ddl() returns trigger language plpgsql as $$$$ begin execute tg_argv[0]; return new; end $$$$") == ""
+    for sql in ["create index t_b_idx on t (b)", "drop index t_a_idx", "alter index t_a_idx rename to t_a_new"] {
+        assert p6_err(mut s, mut st, "create or replace trigger w before insert on t for each row execute function run_ddl('${sql}')") == ""
+        assert p6_err(mut s, mut st, "insert into t (a) values (1)") == "55006"
+    }
+    // push_tables_in_use / pop_tables_in_use stack discipline
+    let m1 = push_tables_in_use(mut st, [100u32, 200u32, 0u32, 100u32])
+    assert m1 == 0u64 && st.tables_in_use.len() == 2u64
+    let m2 = push_tables_in_use(mut st, [200u32, 300u32])
+    assert m2 == 2u64 && st.tables_in_use.len() == 3u64
+    pop_tables_in_use(mut st, m2)
+    assert st.tables_in_use.len() == 2u64 && st.tables_in_use.contains(100u32) && st.tables_in_use.contains(200u32)
+    pop_tables_in_use(mut st, m1)
+    assert st.tables_in_use.len() == 0u64
+} }
+
+/// Build a valid `db.bg` image from a base state plus raw routine bytes (re-checksummed).
+fn p6_crafted_routine_image(base: EngineState, routines: std.bytes.Bytes) -> Vec<u8> {
+    let raw = engine_image(base)
+    let out = std.bytes.Bytes.new()
+    // Strip the trailing 4-byte CRC32C of the routine-free base image.
+    out.push_bytes(raw.view_of()[0u64..raw.len() - 4u64])
+    out.push_bytes(routines.view_of())
+    out.push_u32_le(crc32c(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn p6_put_uv(mut out: std.bytes.Bytes, v: u64) {
+    let n = v
+    while n >= 128u64 {
+        out.push_byte((n & 127u64).to_u8() | 128u8)
+        n = n >> 7u64
+    }
+    out.push_byte(n.to_u8())
+}
+
+fn p6_put_str(mut out: std.bytes.Bytes, s: str) {
+    p6_put_uv(mut out, s.len())
+    out.push_str(s)
+}
+
+fn p6_put_fn_bytes(
+    mut out: std.bytes.Bytes,
+    oid: u32,
+    nargs: u64,
+    lang: u8,
+    volatility: u8,
+    fflags: u8,
+    def_missing_eof: bool,
+    expr_missing_eof: bool,
+) {
+    p6_put_uv(mut out, 0u64) // gone = 0
+    p6_put_uv(mut out, 1u64) // 1 function
+    out.push_u32_le(oid)
+    p6_put_str(mut out, "crafted")
+    p6_put_str(mut out, "app")
+    p6_put_uv(mut out, nargs)
+    for i in 0u64..nargs { p6_put_str(mut out, "a${i}") }
+    for _ in 0u64..nargs {
+        out.push_u32_le(OID_INT4)
+        out.push_byte(0u8)
+        if def_missing_eof {
+            p6_put_uv(mut out, 1u64)
+            out.push_byte(TOK_INT)
+            p6_put_str(mut out, "1")
+            out.push_byte(2u8) // zigzag(1)
+        } else {
+            p6_put_uv(mut out, 0u64)
+        }
+    }
+    out.push_u32_le(OID_INT4)
+    out.push_byte(lang)
+    out.push_byte(volatility)
+    out.push_byte(fflags)
+    if (fflags & 2u8) != 0u8 {
+        p6_put_uv(mut out, 1u64)
+        p6_put_str(mut out, "x")
+        out.push_u32_le(OID_INT4)
+        out.push_u32_le((-1i32).to_u32())
+    }
+    p6_put_str(mut out, "select 1")
+    if expr_missing_eof {
+        p6_put_uv(mut out, 1u64)
+        out.push_byte(TOK_IDENT)
+        p6_put_str(mut out, "select")
+        out.push_byte(0u8)
+    } else {
+        p6_put_uv(mut out, 0u64)
+    }
+    p6_put_uv(mut out, 0u64) // 0 triggers
+}
+
+fn p6_put_trig_bytes(mut out: std.bytes.Bytes, table_oid: u32, events: u8, flags: u8, when_missing_eof: bool) {
+    p6_put_uv(mut out, 0u64) // gone = 0
+    p6_put_uv(mut out, 0u64) // 0 functions
+    p6_put_uv(mut out, 1u64) // 1 trigger
+    out.push_u32_le(29000u32)
+    p6_put_str(mut out, "tr")
+    out.push_u32_le(table_oid)
+    out.push_u32_le(28000u32)
+    p6_put_uv(mut out, 0u64) // args
+    out.push_byte(events)
+    out.push_byte(flags)
+    p6_put_uv(mut out, 0u64) // columns
+    if when_missing_eof {
+        p6_put_uv(mut out, 1u64)
+        out.push_byte(TOK_IDENT)
+        p6_put_str(mut out, "select")
+        out.push_byte(0u8)
+    } else {
+        p6_put_uv(mut out, 0u64)
+    }
+}
+
+test "C3: crafted db.bg routine records are rejected as XX001 and never trap" { provide { std.sys.MemFs } {
+    let base = engine_state_new(":memory:")
+    let s = p6_session(mut base, 1u32)
+    assert p6_err(mut s, mut base, "create table t (id int primary key)") == ""
+    let toid = base.tables[0u64].oid
+
+    // 1. 255-argument function (previously wrapped u8 in compile_user_call and trapped)
+    let r1 = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut r1, 25001u32, 255u64, LANG_SQL, 118u8, 0u8, false, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, r1).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    // 2. arg_defaults missing trailing TOK_EOF
+    let r2 = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut r2, 25002u32, 1u64, LANG_SQL, 118u8, 0u8, true, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, r2).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    // 3. expr_toks missing trailing TOK_EOF
+    let r3 = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut r3, 25003u32, 0u64, LANG_SQL, 118u8, 0u8, false, true)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, r3).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    // 4. invalid lang, ret_set with PL/pgSQL, invalid volatility
+    let r4 = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut r4, 25004u32, 0u64, 99u8, 118u8, 0u8, false, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, r4).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    let r5 = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut r5, 25005u32, 0u64, LANG_PLPGSQL, 118u8, 2u8, false, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, r5).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    let r6 = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut r6, 25006u32, 0u64, LANG_SQL, 42u8, 0u8, false, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, r6).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    // 5. trigger invalid events (0 or high bits), unknown flags (64/128), when_toks missing TOK_EOF
+    let t1 = std.bytes.Bytes.new()
+    p6_put_trig_bytes(mut t1, toid, 0u8, 32u8, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, t1).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    let t2 = std.bytes.Bytes.new()
+    p6_put_trig_bytes(mut t2, toid, 17u8, 32u8, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, t2).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    let t3 = std.bytes.Bytes.new()
+    p6_put_trig_bytes(mut t3, toid, ON_INSERT, 96u8, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, t3).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    let t4 = std.bytes.Bytes.new()
+    p6_put_trig_bytes(mut t4, toid, ON_INSERT, 32u8, true)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, t4).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+    // Valid routine record loads cleanly
+    let ok = std.bytes.Bytes.new()
+    p6_put_fn_bytes(mut ok, 25010u32, 1u64, LANG_SQL, 105u8, 1u8, false, false)
+    assert (try engine_state_from_image(p6_crafted_routine_image(base, ok).view_of())).is_ok()
+} }
+
+test "H1: rollback and savepoint rollback preserve dropped_horizon so dead tables are pruned" { provide { std.sys.MemFs } {
+    let st = p6_open("/h1")?
+    let s1 = p6_session(mut st, 1u32)
+    let s2 = p6_session(mut st, 2u32)
+    assert p6_err(mut s1, mut st, "create table big (id int primary key, v text); insert into big values (1, 'a')") == ""
+    // Rollback case
+    assert p6_err(mut s1, mut st, "begin; create table tmp (id int)") == ""
+    assert p6_err(mut s2, mut st, "drop table big") == ""
+    assert p6_err(mut s1, mut st, "rollback") == ""
+    assert st.tables.len() == 0u64 && st.indexes.len() == 0u64
+
+    // Savepoint rollback + commit case
+    assert p6_err(mut s1, mut st, "create table big2 (id int primary key); insert into big2 values (1)") == ""
+    assert p6_err(mut s1, mut st, "begin; create table keep (id int); savepoint sp; create table tmp2 (id int)") == ""
+    assert p6_err(mut s2, mut st, "drop table big2") == ""
+    assert p6_err(mut s1, mut st, "rollback to savepoint sp; commit") == ""
+    assert st.tables.len() == 1u64 && st.tables[0u64].name == "keep" && st.indexes.len() == 0u64
+} }
+
+test "H2: REPEATABLE READ preserves indexes, types, extensions, functions and triggers across concurrent DROPs" { provide { std.sys.MemFs } {
+    let st = p6_open("/h2")?
+    let rr = p6_session(mut st, 1u32)
+    let wr = p6_session(mut st, 2u32)
+    assert p6_err(mut wr, mut st, "create extension vector; create type mood as enum ('ok', 'sad')") == ""
+    assert p6_err(mut wr, mut st, "create table t (id int primary key, m mood); insert into t values (1, 'ok')") == ""
+    assert p6_err(mut wr, mut st, "create table log (note text)") == ""
+    assert p6_err(mut wr, mut st, "create function f() returns int language sql return 10") == ""
+    assert p6_err(mut wr, mut st, "create function tr_fn() returns trigger language plpgsql as $$$$ begin insert into log values ('hit'); return new; end $$$$") == ""
+    assert p6_err(mut wr, mut st, "create trigger tr after insert on t for each row execute function tr_fn()") == ""
+
+    // Open REPEATABLE READ snapshot seeing everything
+    assert p6_err(mut rr, mut st, "begin isolation level repeatable read; select * from t") == ""
+
+    // Concurrent session drops table, type, extension, function
+    assert p6_err(mut wr, mut st, "drop table t; drop type mood; drop extension vector; drop function f(); drop function tr_fn()") == ""
+
+    // RR snapshot STILL sees table, PK index, enum type, extension, function and trigger!
+    assert p6_q(mut rr, mut st, "select count(*) from pg_index where indrelid = 't'::regclass") == "1"
+    assert p6_q(mut rr, mut st, "select count(*) from pg_type where typname = 'mood'") == "1"
+    assert p6_q(mut rr, mut st, "select count(*) from pg_extension where extname = 'vector'") == "1"
+    assert p6_q(mut rr, mut st, "select f()") == "10"
+    assert p6_q(mut rr, mut st, "select count(*) from pg_trigger where tgname = 'tr'") == "1"
+    // Inserting a duplicate PK into `t` inside RR MUST still fail 23505 (index was not prematurely pruned)!
+    assert p6_err(mut rr, mut st, "savepoint sp; insert into t values (1, 'sad')") == "23505"
+    assert p6_err(mut rr, mut st, "rollback to savepoint sp") == ""
+    // Inserting a fresh PK inside RR still fires `tr` and coerces `mood`!
+    assert p6_err(mut rr, mut st, "insert into t values (2, 'sad')") == ""
+    assert p6_q(mut rr, mut st, "select count(*) from log") == "1"
+    assert p6_err(mut rr, mut st, "rollback") == ""
+
+    // Once RR ends, all dead objects are reclaimed!
+    assert st.tables.len() == 1u64 && st.tables[0u64].name == "log"
+    assert st.indexes.len() == 0u64
+    assert st.extensions.len() == 0u64
+    assert st.functions.len() == 0u64
+    assert st.triggers.len() == 0u64
+    let mood_left = false
+    for ty in st.types { if ty.typname == "mood" { mood_left = true } }
+    assert !mood_left
+} }
+
+test "H3: concurrent DROP TABLE / ALTER TABLE block on trigger DDL and double DROP TABLE" { provide { std.sys.MemFs } {
+    let (st, s1) = p6_trigger_db("/h3")?
+    let s2 = p6_session(mut st, 2u32)
+
+    // Race 1: Tx1 CREATE TRIGGER vs Tx2 DROP TABLE
+    assert p6_err(mut s1, mut st, "begin; create trigger tr1 after insert on t for each row execute function note_event()") == ""
+    assert session_step(mut s2, mut st, w_query("drop table t").view_of()) == FEED_WOULD_BLOCK
+    assert p6_err(mut s1, mut st, "commit") == ""
+    assert w_exchange(mut s2, mut st, std.bytes.Bytes.new()).errors.len() == 0u64
+    assert p6_err(mut s1, mut st, "select * from t") == "42P01"
+    assert p6_q(mut s1, mut st, "select count(*) from pg_trigger") == "0"
+
+    // Race 2: Tx1 DROP TRIGGER vs Tx2 ALTER TABLE DISABLE TRIGGER
+    assert p6_err(mut s1, mut st, "create table t2 (id int); create trigger tr2 after insert on t2 for each row execute function note_event()") == ""
+    assert p6_err(mut s1, mut st, "begin; drop trigger tr2 on t2") == ""
+    assert session_step(mut s2, mut st, w_query("alter table t2 disable trigger tr2").view_of()) == FEED_WOULD_BLOCK
+    assert p6_err(mut s1, mut st, "commit") == ""
+    assert w_exchange(mut s2, mut st, std.bytes.Bytes.new()).errors == ["42704"]
+    assert p6_q(mut s1, mut st, "select count(*) from pg_trigger where tgname = 'tr2'") == "0"
+
+    // Race 3: Double DROP TABLE cannot resurrect a dropped table
+    assert p6_err(mut s1, mut st, "begin; drop table t2") == ""
+    assert p6_err(mut s2, mut st, "begin") == ""
+    assert session_step(mut s2, mut st, w_query("drop table t2").view_of()) == FEED_WOULD_BLOCK
+    assert p6_err(mut s1, mut st, "commit") == ""
+    assert w_exchange(mut s2, mut st, std.bytes.Bytes.new()).errors == ["42P01"]
+    assert p6_err(mut s2, mut st, "rollback") == ""
+    assert p6_err(mut s1, mut st, "select * from t2") == "42P01"
+} }
+
+test "H4: hoist_calls refuses ORDER BY and DISTINCT on writing functions instead of wrong data" { provide { std.sys.MemFs } {
+    let st = p6_open("/h4")?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create table log (n int)") == ""
+    assert p6_err(mut s, mut st, "create function bump(x int) returns int language plpgsql as $$$$ begin insert into log values (x); return 100 - x; end $$$$") == ""
+    assert p6_err(mut s, mut st, "create function const42(x int) returns int language plpgsql as $$$$ begin insert into log values (x); return 42; end $$$$") == ""
+    assert p6_err(mut s, mut st, "select bump(v) as b from (values (1), (2)) s(v) order by b asc") == "0A000"
+    assert p6_err(mut s, mut st, "select distinct const42(v) from (values (1), (2)) s(v)") == "0A000"
+    assert p6_q(mut s, mut st, "select count(*) from log") == "0"
+    // Without ORDER BY / DISTINCT, top-level writing SELECT still works
+    assert p6_q(mut s, mut st, "select bump(v) from (values (1), (2)) s(v)") == "99;98"
+    assert p6_q(mut s, mut st, "select count(*) from log") == "2"
+} }
+
+test "M1: DROP COLUMN CHECK/view/generated-PK, DROP TABLE CASCADE function_user, DROP TYPE RETURNS TABLE" { provide { std.sys.MemFs } {
+    let st = p6_open("/m1")?
+    let s = p6_session(mut st, 1u32)
+    // 1. CHECK (length(a) > 0) must NOT be dropped when dropping column `length`
+    assert p6_err(mut s, mut st, "create table t_chk (a text, length int, check (length(a) > 0))") == ""
+    assert p6_err(mut s, mut st, "alter table t_chk drop column length") == ""
+    assert p6_err(mut s, mut st, "insert into t_chk (a) values ('')") == "23514"
+    assert p6_err(mut s, mut st, "insert into t_chk (a) values ('ok')") == ""
+
+    // 2. View dependency: ignore arithmetic `*`, catch whole-row refs `to_jsonb(t)` / `to_jsonb(alias)`
+    assert p6_err(mut s, mut st, "create table t_vw (a int, b int, c int); create view v_mul as select a * 2 as d from t_vw") == ""
+    assert p6_err(mut s, mut st, "alter table t_vw drop column c") == ""
+    assert p6_err(mut s, mut st, "create view v_row as select to_jsonb(t_vw) as j from t_vw") == ""
+    assert p6_err(mut s, mut st, "alter table t_vw drop column b") == "2BP01"
+    assert p6_err(mut s, mut st, "drop view v_row; create view v_alias as select to_jsonb(x) as j from t_vw as x") == ""
+    assert p6_err(mut s, mut st, "alter table t_vw drop column b") == "2BP01"
+    assert p6_err(mut s, mut st, "drop view v_alias; alter table t_vw drop column b") == ""
+
+    // 3. DROP COLUMN ... CASCADE on generated PK referenced by FK cleans up FK and unclusters
+    assert p6_err(mut s, mut st, "create table parent_g (a int, u int unique, g int generated always as (a * 2) stored primary key)") == ""
+    assert p6_err(mut s, mut st, "create table child_g (id int primary key, g_id int references parent_g(g))") == ""
+    assert p6_err(mut s, mut st, "insert into parent_g (a, u) values (5, 1); insert into child_g values (1, 10)") == ""
+    assert p6_err(mut s, mut st, "alter table parent_g drop column a") == "2BP01"
+    assert p6_err(mut s, mut st, "alter table parent_g drop column a cascade") == ""
+    // Parent table is unclustered (hidden rowids) and its remaining unique index on `u` still enforces uniqueness
+    assert p6_err(mut s, mut st, "insert into parent_g (u) values (1)") == "23505"
+    assert p6_err(mut s, mut st, "insert into parent_g (u) values (2)") == ""
+    // Child FK was dropped by CASCADE
+    assert p6_err(mut s, mut st, "insert into child_g values (2, 999)") == ""
+
+    // 4. DROP TABLE CASCADE checks function_user on row-type functions
+    assert p6_err(mut s, mut st, "create table t1 (id int); create function use_t1(r t1) returns int language sql immutable return r.id") == ""
+    assert p6_err(mut s, mut st, "create table t2 (doc jsonb, check (use_t1(doc) > 0))") == ""
+    assert p6_err(mut s, mut st, "drop table t1 cascade") == "2BP01"
+    assert p6_err(mut s, mut st, "drop table t2; drop table t1 cascade") == ""
+
+    // 5. DROP TYPE checks RETURNS TABLE column OIDs
+    assert p6_err(mut s, mut st, "create type mood as enum ('ok', 'sad')") == ""
+    assert p6_err(mut s, mut st, "create function moods() returns table (x mood) language sql as $$$$ select 'ok'::mood $$$$") == ""
+    assert p6_err(mut s, mut st, "drop type mood") == "2BP01"
+    assert p6_err(mut s, mut st, "drop type mood cascade") == ""
+    assert p6_err(mut s, mut st, "select * from moods()") == "42883"
+} }
+
+test "M2: tg_argv in non-triggers, fill_record jsonb strings, run_steps refresh, RETURNS TABLE 0-row schema check" { provide { std.sys.MemFs } {
+    let st = p6_open("/m2")?
+    let s = p6_session(mut st, 1u32)
+    // 1. tg_argv in non-trigger function must NOT shift by +1
+    assert p6_err(mut s, mut st, "create function my_arr() returns int language plpgsql as $$$$ declare tg_argv int[] := array[10, 20, 30]; begin return tg_argv[1]; end $$$$") == ""
+    assert p6_q(mut s, mut st, "select my_arr()") == "10"
+
+    // 2. fill_record preserves JSONB string values and SQL NULLs
+    assert p6_err(mut s, mut st, "create table docs (id int primary key, doc jsonb, tags text[])") == ""
+    assert p6_err(mut s, mut st, "insert into docs values (1, '\"hello\"'::jsonb, array['a','b']), (2, '{\"k\":1}'::jsonb, null), (3, null, array[]::text[])") == ""
+    assert p6_err(mut s, mut st, "create function get_doc(r docs) returns jsonb language sql as $$$$ select r.doc $$$$") == ""
+    assert p6_err(mut s, mut st, "create function get_tags(r docs) returns text[] language sql as $$$$ select r.tags $$$$") == ""
+    assert p6_q(mut s, mut st, "select id, get_doc(docs), get_tags(docs) from docs order by id") == "1|\"hello\"|{a,b};2|{\"k\": 1}|NULL;3|NULL|{}"
+
+    // 3. run_steps error handler refreshes `at` even after st.functions mutates before error
+    assert p6_err(mut s, mut st, "create function shift_err() returns text language plpgsql as $$$$ begin begin create function tmp_fn() returns int language sql return 1; raise exception 'boom'; exception when others then return sqlerrm; end; end $$$$") == ""
+    assert p6_q(mut s, mut st, "select shift_err()") == "boom"
+
+    // 4. RETURNS TABLE detects column count mismatch even when 0 rows are returned
+    assert p6_err(mut s, mut st, "create table empty_t (a int, b text)") == ""
+    assert p6_err(mut s, mut st, "create function list_t() returns table (a int, b text) language sql as $$$$ select * from empty_t $$$$") == ""
+    assert p6_q(mut s, mut st, "select * from list_t()") == ""
+    assert p6_err(mut s, mut st, "alter table empty_t add column c int") == ""
+    assert p6_err(mut s, mut st, "select * from list_t()") == "42804"
+} }
+
+test "L1 and check_names persistence: 63-byte limit and CHECK constraint names survive reload" { provide { std.sys.MemFs } {
+    let st = p6_open("/l1chk")?
+    let s = p6_session(mut st, 1u32)
+    let long_tbl = "t_abcdefghijklmnopqrstuvwxyz_0123456789_abcdefghijklmnop" // 56 bytes
+    assert p6_err(mut s, mut st, "create table ${long_tbl} (id int primary key, a int unique, b int unique, check (a > 0), check (a < 100), check (b > 0))") == ""
+    assert p6_err(mut s, mut st, "create table ${long_tbl}_c (id int primary key, r1 int references ${long_tbl}(id), r2 int references ${long_tbl}(id))") == ""
+    assert p6_err(mut s, mut st, "create index on ${long_tbl} (a); create index on ${long_tbl} (a)") == ""
+    // Multi-byte UTF-8 table name near 63 bytes: numbered suffixes never split UTF-8 or exceed 63 bytes
+    let utf8_tbl = "t_áéíóúáéíóúáéíóúáéíóúáéíóúáé" // 58 bytes
+    assert p6_err(mut s, mut st, "create table \"${utf8_tbl}\" (id int primary key, a int, check (a > 0), check (a < 10))") == ""
+    // Every constraint and index name fits in 63 bytes (NAMEDATALEN - 1)
+    for tbl in st.tables {
+        for cn in tbl.check_names { assert cn.len() > 0u64 && cn.len() <= 63u64 }
+        for fk in tbl.fks { assert fk.name.len() > 0u64 && fk.name.len() <= 63u64 }
+    }
+    for ix in st.indexes { assert ix.name.len() > 0u64 && ix.name.len() <= 63u64 }
+    assert p6_q(mut s, mut st, "select count(distinct conname) from pg_constraint where contype = 'c' and conrelid = '${long_tbl}'::regclass") == "3"
+    assert p6_q(mut s, mut st, "select count(distinct conname) from pg_constraint where contype = 'f' and conrelid = '${long_tbl}_c'::regclass") == "2"
+    assert p6_q(mut s, mut st, "select count(distinct conname) from pg_constraint where contype = 'c' and conrelid = '\"${utf8_tbl}\"'::regclass") == "2"
+
+    // Named and unnamed CHECK constraints persist across WAL replay and checkpoint
+    assert p6_err(mut s, mut st, "create table invoices (id int primary key, typed_withheld_cents int, typed_withheld_kind text check (typed_withheld_kind in ('a', 'b')), constraint invoices_typed_withheld_kind check ((typed_withheld_cents is null) = (typed_withheld_kind is null)), extra int check (extra >= 0))") == ""
+    let want_chks = "invoices_extra_check;invoices_typed_withheld_kind;invoices_typed_withheld_kind_check"
+    assert p6_q(mut s, mut st, "select conname from pg_constraint where contype = 'c' and conrelid = 'invoices'::regclass order by conname") == want_chks
+    for round in 0u64..2u64 {
+        if round == 1u64 { engine_checkpoint(mut st)? }
+        let again = p6_open("/l1chk")?
+        let r = p6_session(mut again, 2u32)
+        assert p6_q(mut r, mut again, "select conname from pg_constraint where contype = 'c' and conrelid = 'invoices'::regclass order by conname") == want_chks
+    }
+    // Alignment after DROP COLUMN, RENAME CONSTRAINT, DROP CONSTRAINT
+    assert p6_err(mut s, mut st, "alter table invoices drop column extra") == ""
+    assert p6_q(mut s, mut st, "select conname from pg_constraint where contype = 'c' and conrelid = 'invoices'::regclass order by conname") == "invoices_typed_withheld_kind;invoices_typed_withheld_kind_check"
+    assert p6_err(mut s, mut st, "alter table invoices rename constraint invoices_typed_withheld_kind to inv_pair_chk") == ""
+    assert p6_q(mut s, mut st, "select conname from pg_constraint where contype = 'c' and conrelid = 'invoices'::regclass order by conname") == "inv_pair_chk;invoices_typed_withheld_kind_check"
+    assert p6_err(mut s, mut st, "alter table invoices drop constraint inv_pair_chk") == ""
+    assert p6_q(mut s, mut st, "select conname from pg_constraint where contype = 'c' and conrelid = 'invoices'::regclass order by conname") == "invoices_typed_withheld_kind_check"
+} }
+
+test "savepoint subtransaction display_xmin foundation in storage and plpgsql" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let snap = engine_take_snapshot(st, 10u64)
+    let tx = TxnState {
+        xid: 10u64, iso: IsolationLevel.ReadCommitted, aborted: false, snapshot: snap.clone(),
+        ddl_backup: .None, ddl_types_backup: .None, ddl_indexes_backup: .None, ddl_ext_backup: .None,
+        pending_wal: [], savepoints: [],
+    }
+    assert tx_display_xmin(tx) == 10u64
+    tx.sub_xid = 42u64
+    assert tx_display_xmin(tx) == 42u64
+
+    // seen_xmin prefers display_xmin on both head and undo versions, falling back to xmin when 0
+    let row = RowRecord {
+        row_id: 1i64, xmin: 10u64, xmax: 0u64, cols: [Val.Int(1i64)],
+        undo: [UndoVersion { xmin: 1u64, xmax: 10u64, cols: [Val.Int(0i64)], display_xmin: 33u64 }],
+        display_xmin: 42u64,
+    }
+    assert seen_xmin(st, snap, row) == 42i64
+    let other_snap = engine_take_snapshot(st, 0u64)
+    st.active_xids.push(10u64)
+    let other_snap2 = engine_take_snapshot(st, 0u64)
+    assert seen_xmin(st, other_snap2, row) == 33i64
+
+    // row_without_xid restores prev.display_xmin from UndoVersion
+    let .Some(reverted) = row_without_xid(move row, 10u64) else { assert false; return }
+    assert reverted.xmin == 1u64 && reverted.display_xmin == 33u64
+    assert seen_xmin(st, other_snap, reverted) == 33i64
 } }
