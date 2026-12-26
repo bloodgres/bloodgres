@@ -608,17 +608,562 @@ test "phase7: dump_image and load_image roundtrip preserves data and supports ca
         assert engine_load_image(bad.view_of()) == 0u64
         assert engine_load_image([]) == 0u64
 
-        // Load valid image into fresh engine and verify data + BackendKeyData + cancel
+        // Load valid image into fresh engine and verify data + BackendKeyData + idle cancel ignored
         let eng2 = engine_load_image(img.view_of())
         assert eng2 != 0u64
         let (s2, pid2, sec2) = p7_open_started(eng2)
         assert p7_first_row(p7_exec_ok(s2, "SELECT sum(v) FROM kv").view_of()) == "30"
+        // H1: Cancel sent while session is idle MUST NOT kill the next statement!
         assert engine_cancel_query(eng2, pid2, sec2) == 1i32
-        assert p7_expect_err(s2, "SELECT sum(v) FROM kv", "57014", "user request") == 73u8
         assert p7_first_row(p7_exec_ok(s2, "SELECT sum(v) FROM kv").view_of()) == "30"
 
         assert session_close_handle(s2) && engine_close_handle(eng2)
         assert session_close_handle(s) && engine_close_handle(eng)
         assert engine_dump_image(eng, mut img.items.slice_mut(0u64, needed), mut got) == -2i32
+    }
+}
+
+priv fn p7_ssl_request() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(8u32)
+    b.push_u32_be(80877103u32)
+    move b
+}
+
+priv fn p7_parse_msg(stmt: str, sql: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    w_cstr(mut body, stmt)
+    w_cstr(mut body, sql)
+    body.push_u16_be(0u16)
+    let out = std.bytes.Bytes.new()
+    w_frame(mut out, 80u8, body)
+    move out
+}
+
+priv fn p7_bind_exec_sync(stmt: str, text_param: Option<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let bind = std.bytes.Bytes.new()
+    w_cstr(mut bind, "")
+    w_cstr(mut bind, stmt)
+    bind.push_u16_be(0u16) // all text param formats
+    match text_param {
+        .Some(v) => {
+            bind.push_u16_be(1u16)
+            bind.push_u32_be(v.len().to_u32())
+            bind.push_str(v)
+        },
+        .None => bind.push_u16_be(0u16),
+    }
+    bind.push_u16_be(0u16) // all text result formats
+    w_frame(mut out, 66u8, bind)
+    let exec = std.bytes.Bytes.new()
+    w_cstr(mut exec, "")
+    exec.push_u32_be(0u32)
+    w_frame(mut out, 69u8, exec)
+    let sync = std.bytes.Bytes.new()
+    w_frame(mut out, 83u8, sync)
+    move out
+}
+
+test "phase7 audit H1: idle cancel ignored (plain, inside BEGIN, extended protocol)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, pid, sec) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE TABLE t (id BIGINT PRIMARY KEY, val INT)")
+        let _ = p7_exec_ok(s, "INSERT INTO t VALUES (1, 10)")
+
+        // 1. Plain idle cancel via engine_cancel_query AND wire CancelRequest -> next query succeeds
+        assert engine_cancel_query(eng, pid, sec) == 1i32
+        assert p7_first_row(p7_exec_ok(s, "SELECT val FROM t WHERE id = 1").view_of()) == "10"
+
+        let cs = session_open_handle(eng)
+        let (cst, _) = p7_feed_raw(cs, p7_cancel_frame(pid, sec))
+        assert cst == FEED_TERMINATED && session_close_handle(cs)
+        assert p7_first_row(p7_exec_ok(s, "SELECT val FROM t WHERE id = 1").view_of()) == "10"
+
+        // 2. Idle cancel inside open BEGIN transaction MUST NOT abort the transaction ('T' stays 'T')!
+        let _ = p7_exec_ok(s, "BEGIN")
+        let _ = p7_exec_ok(s, "INSERT INTO t VALUES (2, 20)")
+        assert engine_cancel_query(eng, pid, sec) == 1i32
+        let w_tx = p7_exec_ok(s, "SELECT sum(val) FROM t")
+        assert p7_first_row(w_tx.view_of()) == "30"
+        assert p7_ready_status(w_tx.view_of()) == 84u8 // 'T' active, NOT 'E' aborted!
+        let _ = p7_exec_ok(s, "COMMIT")
+        assert p7_first_row(p7_exec_ok(s, "SELECT count(*) FROM t").view_of()) == "2"
+
+        // 3. Idle cancel before extended protocol (both full pipeline and split Parse -> idle cancel -> Bind+Execute+Sync)
+        assert engine_cancel_query(eng, pid, sec) == 1i32
+        let (est1, ewire1) = p7_feed_raw(s, w_extended("SELECT val FROM t WHERE id = 1", .None))
+        assert est1 == FEED_OK && p7_first_error(ewire1.view_of()) is .None
+        assert p7_first_row(ewire1.view_of()) == "10"
+
+        let (est2, ewire2) = p7_feed_raw(s, p7_parse_msg("p_idle", "SELECT val FROM t WHERE id = $1"))
+        assert est2 == FEED_OK && p7_first_error(ewire2.view_of()) is .None
+        assert engine_cancel_query(eng, pid, sec) == 1i32
+        let (est3, ewire3) = p7_feed_raw(s, p7_bind_exec_sync("p_idle", .Some("2")))
+        assert est3 == FEED_OK && p7_first_error(ewire3.view_of()) is .None
+        assert p7_first_row(ewire3.view_of()) == "20"
+
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+@timeout(ms: 30000)
+test "phase7 audit H1+M1: mutex-queued query honors statement_timeout and valid cancel" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let eng = engine_open_handle([])
+        let (sa, _, _) = p7_open_started(eng)
+        let (sb, pid_b, sec_b) = p7_open_started(eng)
+        let (sc, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(sa, "CREATE TABLE kv (id BIGINT PRIMARY KEY, v INT)")
+        let _ = p7_exec_ok(sa, "INSERT INTO kv VALUES (1, 42)")
+        let _ = p7_exec_ok(sa, "SET statement_timeout = '90ms'")
+        let _ = p7_exec_ok(sb, "SET statement_timeout = '20ms'")
+        let _ = p7_exec_ok(sc, "SET statement_timeout = '20ms'")
+        // Pre-parse a point lookup on sc so we also verify execute_point respects mutex-queued timeout
+        let (pst, pwire) = p7_feed_raw(sc, p7_parse_msg("pt", "SELECT v FROM kv WHERE id = $1"))
+        assert pst == FEED_OK && p7_first_error(pwire.view_of()) is .None
+
+        // Part 1: M1 — sa holds EngineState mutex for ~90ms while sb (simple query) and sc (extended point lookup)
+        // queue on the mutex with 20ms timeout -> BOTH must fail with 57014 statement timeout!
+        let hold_started = std.sync.Shared.new_atomic(0u64)
+        let hs0 = std.sync.Shared.share(hold_started)
+        let hs1 = std.sync.Shared.share(hold_started)
+        let hs2 = std.sync.Shared.share(hold_started)
+        let res1 = std.tasks.par_map([0u64, 1u64, 2u64]) { role =>
+            if role == 0u64 {
+                std.sync.Shared.with(hs0) { a => a.store(1u64, std.sync.Ordering.Release) }
+                let _ = p7_feed_raw(sa, w_query("DO $$$$ DECLARE i INT := 0; BEGIN WHILE i < 5000000 LOOP i := i + 1; END LOOP; END $$$$"))
+                1i32
+            } else if role == 1u64 {
+                while (std.sync.Shared.with(hs1) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10000000i64 })
+                let (st, w) = p7_feed_raw(sb, w_query("SELECT 1"))
+                if st == FEED_OK {
+                    if p7_first_error(w.view_of()) is .Some((c, m)) {
+                        if c == "57014" && m.contains("statement timeout") { return 1i32 }
+                    }
+                }
+                10i32
+            } else {
+                while (std.sync.Shared.with(hs2) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10000000i64 })
+                let (st, w) = p7_feed_raw(sc, p7_bind_exec_sync("pt", .Some("1")))
+                if st == FEED_OK {
+                    if p7_first_error(w.view_of()) is .Some((c, m)) {
+                        if c == "57014" && m.contains("statement timeout") { return 1i32 }
+                    }
+                }
+                20i32
+            }
+        }
+        std.sync.Shared.release_atomic(move hs0)
+        std.sync.Shared.release_atomic(move hs1)
+        std.sync.Shared.release_atomic(move hs2)
+        std.sync.Shared.release_atomic(move hold_started)
+        assert res1[0u64] == 1i32 && res1[1u64] == 1i32 && res1[2u64] == 1i32
+
+        // Part 2: H1 — valid cancel arriving WHILE sb is queued on EngineState mutex STILL fires!
+        let _ = p7_exec_ok(sb, "SET statement_timeout = 0")
+        let phase = std.sync.Shared.new_atomic(0u64)
+        let p0 = std.sync.Shared.share(phase)
+        let p1 = std.sync.Shared.share(phase)
+        let p2 = std.sync.Shared.share(phase)
+        let res2 = std.tasks.par_map([0u64, 1u64, 2u64]) { role =>
+            if role == 0u64 {
+                std.sync.Shared.with(p0) { a => a.store(1u64, std.sync.Ordering.Release) }
+                let _ = p7_feed_raw(sa, w_query("DO $$$$ DECLARE i INT := 0; BEGIN WHILE i < 5000000 LOOP i := i + 1; END LOOP; END $$$$"))
+                1i32
+            } else if role == 1u64 {
+                while (std.sync.Shared.with(p1) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 10000000i64 })
+                std.sync.Shared.with(p1) { a => a.store(2u64, std.sync.Ordering.Release) }
+                let (st, w) = p7_feed_raw(sb, w_query("SELECT 123"))
+                if st == FEED_OK {
+                    if p7_first_error(w.view_of()) is .Some((c, m)) {
+                        if c == "57014" && m.contains("user request") { return 1i32 }
+                    }
+                }
+                30i32
+            } else {
+                while (std.sync.Shared.with(p2) { a => a.load(std.sync.Ordering.Acquire) < 2u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                // Give role 1 time to clear its idle cancel flag and block on EngineState mutex
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000i64 })
+                engine_cancel_query(eng, pid_b, sec_b)
+            }
+        }
+        std.sync.Shared.release_atomic(move p0)
+        std.sync.Shared.release_atomic(move p1)
+        std.sync.Shared.release_atomic(move p2)
+        std.sync.Shared.release_atomic(move phase)
+        assert res2[0u64] == 1i32 && res2[1u64] == 1i32 && res2[2u64] == 1i32
+
+        assert session_close_handle(sa) && session_close_handle(sb) && session_close_handle(sc)
+        assert engine_close_handle(eng)
+    }
+}
+
+@timeout(ms: 30000)
+test "phase7 audit H4: concurrent dump_image + open_session + cancel_query has zero spurious NOT_FOUND" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let eng = engine_open_handle([])
+        let (s_busy, _, _) = p7_open_started(eng)
+        let (s_target, pid_t, sec_t) = p7_open_started(eng)
+        let _ = p7_exec_ok(s_busy, "CREATE TABLE stress (id BIGINT PRIMARY KEY, payload TEXT)")
+        let _ = p7_exec_ok(s_busy, "INSERT INTO stress SELECT g, 'row-' || g FROM generate_series(1, 200) AS g")
+
+        let done = std.sync.Shared.new_atomic(0u64)
+        let d0 = std.sync.Shared.share(done)
+        let d1 = std.sync.Shared.share(done)
+        let d2 = std.sync.Shared.share(done)
+        let d3 = std.sync.Shared.share(done)
+
+        let errs = std.tasks.par_map([0u64, 1u64, 2u64, 3u64]) { role =>
+            let failures: i32 = 0i32
+            if role == 0u64 {
+                // Repeatedly dump_image + snapshot + wal_bytes while EngineState mutex is contended
+                let buf = Vec.filled(131072u64, 0u8)
+                for _ in 0u64..25u64 {
+                    let needed: u64 = 0u64
+                    let rc = engine_dump_image(eng, mut buf.items.slice_mut(0u64, 131072u64), mut needed)
+                    if rc != 1i32 && rc != 3i32 { failures = failures + 1i32 }
+                    if engine_snapshot_handle(eng) is .None { failures = failures + 1i32 }
+                    let _ = engine_read_wal_bytes(eng)
+                }
+                std.sync.Shared.with(d0) { a => a.store(1u64, std.sync.Ordering.Release) }
+            } else if role == 1u64 {
+                // Repeatedly open and close sessions concurrently with dump_image and queries
+                while (std.sync.Shared.with(d1) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    let h = session_open_handle(eng)
+                    if h == 0u64 {
+                        failures = failures + 1i32
+                    } else {
+                        if !session_close_handle(h) { failures = failures + 1i32 }
+                    }
+                }
+            } else if role == 2u64 {
+                // Repeatedly call engine_cancel_query concurrently with dump_image & open_session
+                while (std.sync.Shared.with(d2) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    let rc = engine_cancel_query(eng, pid_t, sec_t)
+                    if rc != 1i32 { failures = failures + 1i32 }
+                }
+            } else {
+                // Hold EngineState mutex in short bursts to maximize contention on EngineBox + EngineState
+                while (std.sync.Shared.with(d3) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    let _ = p7_exec_ok(s_busy, "SELECT sum(id) FROM stress")
+                }
+            }
+            failures
+        }
+        std.sync.Shared.release_atomic(move d0)
+        std.sync.Shared.release_atomic(move d1)
+        std.sync.Shared.release_atomic(move d2)
+        std.sync.Shared.release_atomic(move d3)
+        std.sync.Shared.release_atomic(move done)
+
+        assert errs[0u64] == 0i32 && errs[1u64] == 0i32 && errs[2u64] == 0i32 && errs[3u64] == 0i32
+        assert session_close_handle(s_target) && session_close_handle(s_busy) && engine_close_handle(eng)
+    }
+}
+
+test "phase7 audit H5: O(N) bulk row locking, bulk UPDATE/DELETE/TRUNCATE timeouts, FTS and string op timeouts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        // 1. Direct O(N) row lock speed check: locking 50,000 rows must complete in well under 1s (would take >30s if O(N^2)!)
+        let st = engine_state_new(":memory:")
+        let t0 = std.sys.Clock.now()
+        let i: i64 = 1i64
+        while i <= 50000i64 {
+            assert acquire_row_lock(mut st, 16384u32, i, 10u64) == 0u64
+            i = i + 1i64
+        }
+        assert st.locks.len() == 50000u64
+        // Verify conflict detection & duplicate self-lock are O(1) and exact
+        assert conflicting_lock(st, 16384u32, 25000i64, 11u64, LOCK_UPDATE) == 10u64
+        assert conflicting_lock(st, 16384u32, 50001i64, 11u64, LOCK_UPDATE) == 0u64
+        assert acquire_row_lock(mut st, 16384u32, 25000i64, 10u64) == 0u64
+        assert st.locks.len() == 50000u64
+        release_locks_since(mut st, 10u64, 40000u64)
+        assert st.locks.len() == 40000u64
+        assert conflicting_lock(st, 16384u32, 40001i64, 11u64, LOCK_UPDATE) == 0u64
+        assert conflicting_lock(st, 16384u32, 40000i64, 11u64, LOCK_UPDATE) == 10u64
+        release_xid_locks(mut st, 10u64)
+        assert st.locks.len() == 0u64
+        assert conflicting_lock(st, 16384u32, 1i64, 11u64, LOCK_UPDATE) == 0u64
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        assert elapsed_ms < 2000u64
+    }
+
+    // 2. Deterministic timeout checks inside bulk UPDATE, bulk DELETE, TRUNCATE, to_tsvector, repeat, lpad, regexp_replace, LIKE
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE TABLE bulk (id BIGINT PRIMARY KEY, v INT)")
+        let _ = p7_exec_ok(s, "INSERT INTO bulk SELECT g, g FROM generate_series(1, 2000) AS g")
+
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000i64 })
+        let _ = p7_exec_ok(s, "SET statement_timeout = '3ms'")
+
+        // Bulk UPDATE times out cleanly and rolls back all changes
+        assert p7_expect_err(s, "UPDATE bulk SET v = v + 1", "57014", "statement timeout") == 73u8
+        // Bulk DELETE times out cleanly and rolls back all changes
+        assert p7_expect_err(s, "DELETE FROM bulk", "57014", "statement timeout") == 73u8
+        // TRUNCATE times out cleanly and leaves all 2000 rows intact
+        assert p7_expect_err(s, "TRUNCATE TABLE bulk", "57014", "statement timeout") == 73u8
+
+        // to_tsvector, repeat, lpad, regexp_replace, and LIKE backtracking all time out cleanly
+        assert p7_expect_err(s, "SELECT to_tsvector('english', repeat('quick brown fox ', 3000))", "57014", "statement timeout") == 73u8
+        assert p7_expect_err(s, "SELECT length(repeat('ab', 50000))", "57014", "statement timeout") == 73u8
+        assert p7_expect_err(s, "SELECT length(lpad('x', 50000, 'y'))", "57014", "statement timeout") == 73u8
+        assert p7_expect_err(s, "SELECT length(regexp_replace(repeat('ab', 3000), 'a', 'c', 'g'))", "57014", "statement timeout") == 73u8
+        assert p7_expect_err(s, "SELECT repeat('a', 3000) LIKE '%' || repeat('a', 1500) || 'b'", "57014", "statement timeout") == 73u8
+
+        // Verify bulk table is completely untouched after timed-out UPDATE / DELETE / TRUNCATE
+        let _ = p7_exec_ok(s, "SET statement_timeout = 0")
+        assert p7_first_row(p7_exec_ok(s, "SELECT count(*), min(v), max(v) FROM bulk").view_of()) == "2000|1|2000"
+
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+test "phase7 audit M2: deferred constraint triggers enforce statement_timeout at COMMIT and SET CONSTRAINTS" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE TABLE def_t (id BIGINT PRIMARY KEY)")
+        let _ = p7_exec_ok(s, "CREATE FUNCTION slow_def_trig() RETURNS trigger LANGUAGE plpgsql AS $$$$ DECLARE i INT := 0; BEGIN WHILE i < 50000 LOOP i := i + 1; END LOOP; RETURN NULL; END $$$$")
+        let _ = p7_exec_ok(s, "CREATE CONSTRAINT TRIGGER tr_def AFTER INSERT ON def_t DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow_def_trig()")
+
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000i64 })
+
+        // 1. COMMIT fires deferred trigger under statement_timeout -> 57014 and rolls back txn cleanly!
+        let _ = p7_exec_ok(s, "BEGIN")
+        let _ = p7_exec_ok(s, "INSERT INTO def_t VALUES (1)")
+        let _ = p7_exec_ok(s, "SET LOCAL statement_timeout = '3ms'")
+        assert p7_expect_err(s, "COMMIT", "57014", "statement timeout") == 73u8 // 'I' rolled back
+        assert p7_first_row(p7_exec_ok(s, "SELECT count(*) FROM def_t").view_of()) == "0"
+
+        // 2. SET CONSTRAINTS ALL IMMEDIATE fires deferred trigger under statement_timeout -> 57014, 'E', savepoint recovers!
+        let _ = p7_exec_ok(s, "BEGIN")
+        let _ = p7_exec_ok(s, "SAVEPOINT sp_def")
+        let _ = p7_exec_ok(s, "INSERT INTO def_t VALUES (2)")
+        let _ = p7_exec_ok(s, "SET LOCAL statement_timeout = '3ms'")
+        assert p7_expect_err(s, "SET CONSTRAINTS ALL IMMEDIATE", "57014", "statement timeout") == 69u8 // 'E' aborted
+        let rb = p7_exec_ok(s, "ROLLBACK TO SAVEPOINT sp_def")
+        assert p7_ready_status(rb.view_of()) == 84u8 // 'T' recovered
+        let _ = p7_exec_ok(s, "COMMIT")
+        assert p7_first_row(p7_exec_ok(s, "SELECT count(*) FROM def_t").view_of()) == "0"
+
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+@timeout(ms: 30000)
+test "phase7 audit M3: engine_cancel_all cancels in-flight and lock-waiting sessions without touching idle sessions" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let eng = engine_open_handle([])
+        let (s_hold, _, _) = p7_open_started(eng)
+        let (s_wait, _, _) = p7_open_started(eng)
+        let (s_cpu, _, _) = p7_open_started(eng)
+        let (s_idle, _, _) = p7_open_started(eng)
+
+        let _ = p7_exec_ok(s_hold, "CREATE TABLE m3 (id BIGINT PRIMARY KEY, v INT)")
+        let _ = p7_exec_ok(s_hold, "INSERT INTO m3 VALUES (1, 1)")
+        let _ = p7_exec_ok(s_hold, "BEGIN")
+        let _ = p7_exec_ok(s_hold, "SELECT v FROM m3 WHERE id = 1 FOR UPDATE")
+
+        // Park s_wait on row 1 lock
+        let (wst, _) = p7_feed_raw(s_wait, w_query("UPDATE m3 SET v = 2 WHERE id = 1"))
+        assert wst == FEED_WOULD_BLOCK
+
+        // Run in-flight CPU loop on s_cpu in worker 0, call engine_cancel_all from worker 1
+        let started = std.sync.Shared.new_atomic(0u64)
+        let st0 = std.sync.Shared.share(started)
+        let st1 = std.sync.Shared.share(started)
+        let res = std.tasks.par_map([0u64, 1u64]) { role =>
+            if role == 0u64 {
+                std.sync.Shared.with(st0) { a => a.store(1u64, std.sync.Ordering.Release) }
+                let (st, w) = p7_feed_raw(s_cpu, w_query("DO $$$$ DECLARE i INT := 0; BEGIN WHILE i < 5000000 LOOP i := i + 1; END LOOP; END $$$$"))
+                if st == FEED_OK {
+                    if p7_first_error(w.view_of()) is .Some((c, m)) {
+                        if c == "57014" && m.contains("user request") { return 1i32 }
+                    }
+                }
+                10i32
+            } else {
+                while (std.sync.Shared.with(st1) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 15000000i64 })
+                engine_cancel_all(eng)
+            }
+        }
+        std.sync.Shared.release_atomic(move st0)
+        std.sync.Shared.release_atomic(move st1)
+        std.sync.Shared.release_atomic(move started)
+        assert res[0u64] == 1i32 && res[1u64] == 1i32
+
+        // Parked s_wait was also canceled by engine_cancel_all!
+        let (wst2, wwire2) = p7_feed_raw(s_wait, std.bytes.Bytes.new())
+        assert wst2 == FEED_OK
+        let .Some((wc, wm)) = p7_first_error(wwire2.view_of()) else { assert false; return }
+        assert wc == "57014" && wm.contains("user request")
+
+        // Idle s_idle ignores the cancel on its next query!
+        assert p7_first_row(p7_exec_ok(s_idle, "SELECT 77").view_of()) == "77"
+
+        let _ = p7_exec_ok(s_hold, "ROLLBACK")
+        assert session_close_handle(s_hold) && session_close_handle(s_wait)
+        assert session_close_handle(s_cpu) && session_close_handle(s_idle)
+        assert engine_close_handle(eng)
+        assert engine_cancel_all(eng) == -2i32
+        assert engine_cancel_all(0u64) == -2i32
+    }
+}
+
+test "phase7 audit M5: crafted image with missing or non-trigger function is rejected cleanly (never traps)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        let (tx1, _) = execute_sql(mut st, move tx, "CREATE TABLE m5_t (id BIGINT PRIMARY KEY)", Vec.new())?
+        let (tx2, _) = execute_sql(mut st, move tx1, "CREATE FUNCTION not_a_trig() RETURNS INT LANGUAGE plpgsql AS $$$$ BEGIN RETURN 1; END $$$$", Vec.new())?
+        let (tx3, _) = execute_sql(mut st, move tx2, "CREATE FUNCTION good_trig() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN RETURN NEW; END $$$$", Vec.new())?
+        let (tx4, _) = execute_sql(mut st, move tx3, "CREATE TRIGGER tr_m5 BEFORE INSERT ON m5_t FOR EACH ROW EXECUTE FUNCTION good_trig()", Vec.new())?
+        assert tx4 is .None
+
+        // Valid baseline image loads cleanly
+        let good_img = engine_image(st)
+        let ok_eng = engine_load_image(good_img.view_of())
+        assert ok_eng != 0u64 && engine_close_handle(ok_eng)
+
+        let bad_fn_oid = st.functions[0u64].oid
+        assert st.functions[0u64].ret_oid != OID_TRIGGER
+        assert st.triggers.len() == 1u64
+
+        // 1. Crafted image: trigger points to a non-existent function OID -> rejected with XX001 PgError
+        st.triggers[0u64].function_oid = 999999u32
+        let missing_img = engine_image(st)
+        let res_missing = try engine_state_from_image(missing_img.view_of())
+        assert res_missing is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        assert engine_load_image(missing_img.view_of()) == 0u64
+
+        // 2. Crafted image: trigger points to a real PL/pgSQL function that returns INT instead of trigger -> rejected with XX001 PgError
+        st.triggers[0u64].function_oid = bad_fn_oid
+        let wrong_ret_img = engine_image(st)
+        let res_wrong = try engine_state_from_image(wrong_ret_img.view_of())
+        assert res_wrong is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        assert engine_load_image(wrong_ret_img.view_of()) == 0u64
+    }
+}
+
+@timeout(ms: 30000)
+test "phase7 audit M7 & Low: PL/pgSQL WHEN query_canceled & lock_not_available, 64KiB startup limit, SSLRequest+CancelRequest" {
+    // 1. PL/pgSQL EXCEPTION WHEN query_canceled catches user cancel cleanly (cancel flag cleared!) while WHEN OTHERS does not
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let eng = engine_open_handle([])
+        let (s, pid, sec) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE TABLE audit_log (msg TEXT)")
+
+        let started = std.sync.Shared.new_atomic(0u64)
+        let st0 = std.sync.Shared.share(started)
+        let st1 = std.sync.Shared.share(started)
+        let res = std.tasks.par_map([0u64, 1u64]) { role =>
+            if role == 0u64 {
+                std.sync.Shared.with(st0) { a => a.store(1u64, std.sync.Ordering.Release) }
+                let (st, w) = p7_feed_raw(s, w_query("DO $$$$ DECLARE i INT := 0; BEGIN BEGIN WHILE i < 5000000 LOOP i := i + 1; END LOOP; EXCEPTION WHEN query_canceled THEN INSERT INTO audit_log VALUES ('caught_user_cancel'); END; END $$$$"))
+                if st == FEED_OK && p7_first_error(w.view_of()) is .None { return 1i32 }
+                10i32
+            } else {
+                while (std.sync.Shared.with(st1) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 15000000i64 })
+                engine_cancel_query(eng, pid, sec)
+            }
+        }
+        std.sync.Shared.release_atomic(move st0)
+        std.sync.Shared.release_atomic(move st1)
+        std.sync.Shared.release_atomic(move started)
+        assert res[0u64] == 1i32 && res[1u64] == 1i32
+        assert p7_first_row(p7_exec_ok(s, "SELECT msg FROM audit_log").view_of()) == "caught_user_cancel"
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+
+    // 2. PL/pgSQL EXCEPTION WHEN query_canceled (timeout) vs WHEN OTHERS, EXCEPTION WHEN lock_not_available,
+    //    64 KiB startup frame limit on first 4 bytes, and SSLRequest + CancelRequest in a single feed!
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (a, _, _) = p7_open_started(eng)
+        let (b, pid_b, sec_b) = p7_open_started(eng)
+        let _ = p7_exec_ok(a, "CREATE TABLE m7 (id BIGINT PRIMARY KEY, v INT)")
+        let _ = p7_exec_ok(a, "CREATE TABLE m7_log (msg TEXT)")
+        let _ = p7_exec_ok(a, "INSERT INTO m7 VALUES (1, 100)")
+
+        // 2a. PL/pgSQL EXCEPTION WHEN lock_not_available catches 55P03 lock_timeout cleanly!
+        let _ = p7_exec_ok(a, "BEGIN")
+        let _ = p7_exec_ok(a, "SELECT v FROM m7 WHERE id = 1 FOR UPDATE")
+        let _ = p7_exec_ok(b, "SET lock_timeout = '20ms'")
+        let (lst1, _) = p7_feed_raw(b, w_query("DO $$$$ BEGIN BEGIN UPDATE m7 SET v = 999 WHERE id = 1; EXCEPTION WHEN lock_not_available THEN INSERT INTO m7_log VALUES ('caught_lock_timeout'); END; END $$$$"))
+        assert lst1 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25000000i64 })
+        let (lst2, lwire2) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert lst2 == FEED_OK && p7_first_error(lwire2.view_of()) is .None
+        assert p7_ready_status(lwire2.view_of()) == 73u8
+        assert p7_first_row(p7_exec_ok(b, "SELECT msg FROM m7_log").view_of()) == "caught_lock_timeout"
+
+        // 2b. Single-feed SSLRequest (8B) + CancelRequest (16B) replies 'N' and cancels parked session b!
+        let _ = p7_exec_ok(b, "SET lock_timeout = 0")
+        let (wst1, _) = p7_feed_raw(b, w_query("UPDATE m7 SET v = 888 WHERE id = 1"))
+        assert wst1 == FEED_WOULD_BLOCK
+        let combined = p7_ssl_request()
+        combined.push_bytes(p7_cancel_frame(pid_b, sec_b).view_of())
+        let c_sess = session_open_handle(eng)
+        let (cst, cwire) = p7_feed_raw(c_sess, combined)
+        assert cst == FEED_TERMINATED
+        assert cwire.len() == 1u64 && cwire[0u64] == 78u8 // 'N' declining SSL
+        assert session_close_handle(c_sess)
+        let (wst2, wwire2) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert wst2 == FEED_OK
+        let .Some((wc, wm)) = p7_first_error(wwire2.view_of()) else { assert false; return }
+        assert wc == "57014" && wm.contains("user request")
+
+        let _ = p7_exec_ok(a, "ROLLBACK")
+
+        // 2c. Direct FFI split startup frame rejects oversized (>64KiB) and undersized (<8B) lengths on FIRST 4 bytes!
+        let bad_hi_sess = session_open_handle(eng)
+        let hi_hdr = std.bytes.Bytes.new()
+        hi_hdr.push_u32_be(100000u32) // > 65536
+        let (hst, hwire) = p7_feed_raw(bad_hi_sess, hi_hdr)
+        assert hst == FEED_TERMINATED
+        let .Some((hc, _)) = p7_first_error(hwire.view_of()) else { assert false; return }
+        assert hc == "42601"
+        assert session_close_handle(bad_hi_sess)
+
+        let bad_lo_sess = session_open_handle(eng)
+        let lo_hdr = std.bytes.Bytes.new()
+        lo_hdr.push_u32_be(4u32) // < 8
+        let (l_st, l_wire) = p7_feed_raw(bad_lo_sess, lo_hdr)
+        assert l_st == FEED_TERMINATED
+        let .Some((lc, _)) = p7_first_error(l_wire.view_of()) else { assert false; return }
+        assert lc == "42601"
+        assert session_close_handle(bad_lo_sess)
+
+        // 2d. PL/pgSQL EXCEPTION WHEN query_canceled catches statement_timeout cleanly while WHEN OTHERS still does NOT!
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000i64 })
+        let _ = p7_exec_ok(b, "SET statement_timeout = '3ms'")
+        let _ = p7_exec_ok(b, "DO $$$$ DECLARE i INT := 0; BEGIN BEGIN WHILE i < 100000 LOOP i := i + 1; END LOOP; EXCEPTION WHEN query_canceled THEN INSERT INTO m7_log VALUES ('caught_stmt_timeout'); END; END $$$$")
+        let _ = p7_exec_ok(b, "SET statement_timeout = 0")
+        assert p7_first_row(p7_exec_ok(b, "SELECT count(*) FROM m7_log WHERE msg = 'caught_stmt_timeout'").view_of()) == "1"
+        let _ = p7_exec_ok(b, "SET statement_timeout = '3ms'")
+        assert p7_expect_err(b, "DO $$$$ DECLARE i INT := 0; BEGIN BEGIN WHILE i < 100000 LOOP i := i + 1; END LOOP; EXCEPTION WHEN OTHERS THEN INSERT INTO m7_log VALUES ('must_not_catch'); END; END $$$$", "57014", "statement timeout") == 73u8
+
+        assert session_close_handle(a) && session_close_handle(b) && engine_close_handle(eng)
     }
 }

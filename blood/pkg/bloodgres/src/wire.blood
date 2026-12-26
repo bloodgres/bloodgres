@@ -53,6 +53,7 @@ pub struct Session {
     pub lock_wait_start_ns: u64 = 0u64  // monotonic ns when current lock wait began
     pub wait_has_lock_mark: bool = false
     pub wait_lock_mark: u64 = 0u64  // EngineState.lock_seq before the parked statement began
+    pub lock_timed_out: bool = false    // deliver 55P03 inside the retried statement
 }
 
 @overflow(wrap)
@@ -95,6 +96,7 @@ fn clear_wait_timing(mut sess: Session) {
     sess.lock_wait_start_ns = 0u64
     sess.wait_has_lock_mark = false
     sess.wait_lock_mark = 0u64
+    sess.lock_timed_out = false
 }
 
 fn session_timeout_ns(sess: Session, name: str) -> u64 {
@@ -125,7 +127,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         let avail = sess.rx_buf.len()
         if !sess.started {
             // Untagged startup/SSLRequest frame: [u32 len][u32 code]
-            if avail < 8u64 {
+            if avail < 4u64 {
                 return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
             }
             let view = sess.rx_buf.view_of()
@@ -173,6 +175,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
 
         // Standard tagged PG v3.0 message: [u8 tag][u32 len][body: len-4 bytes]
         if avail < 5u64 {
+            if !sess.waiting { sess.has_stmt_start = false }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
         }
         let view = sess.rx_buf.view_of()
@@ -185,6 +188,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         }
         let total = 1u64 + body_len_plus_4
         if avail < total {
+            if !sess.waiting { sess.has_stmt_start = false }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
         }
 
@@ -231,9 +235,17 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                 let lock_hit = lock_dl != 0u64 && now_ns >= lock_dl
                 if stmt_hit || lock_hit {
                     if lock_hit && (!stmt_hit || lock_dl < stmt_dl) {
-                        return abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
+                        // When only lock_timeout expired on a Query/Execute, deliver 55P03 inside
+                        // the retried statement so PL/pgSQL EXCEPTION WHEN lock_not_available can
+                        // catch it cleanly!
+                        if !stmt_hit && (tag == 81u8 || tag == 69u8) {
+                            sess.lock_timed_out = true
+                        } else {
+                            return abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
+                        }
+                    } else {
+                        return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, "canceling statement due to statement timeout")
                     }
-                    return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, "canceling statement due to statement timeout")
                 }
             }
         }
@@ -259,7 +271,11 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             }
             return FEED_WOULD_BLOCK
         }
-        clear_wait_timing(mut sess)
+        // Keep pre-mutex stmt_start_ns across non-waiting Parse/Bind/Describe into Execute in
+        // pipelined extended queries; clear wait timing once an execution or Sync completes.
+        if sess.waiting || tag == 81u8 || tag == 69u8 || tag == 83u8 {
+            clear_wait_timing(mut sess)
+        }
         sess.rx_buf.consume(total)
         if tag == 81u8 || tag == 83u8 { QueryWatch.clear_cancel() }
         if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
@@ -557,9 +573,16 @@ fn read_formats(body: [u8], mut at: u64) -> Vec<u16> fails { PgError } {
     move out
 }
 
+fn stmt_deadline_expired(sess: Session) -> bool needs { QueryWatch } {
+    if !sess.has_stmt_start || !QueryWatch.has_clock() { return false }
+    let stmt_ns = session_timeout_ns(sess, "statement_timeout")
+    if stmt_ns == 0u64 { return false }
+    QueryWatch.now_ns() >= sat_add_u64(sess.stmt_start_ns, stmt_ns)
+}
+
 /// Run portal `at`, whose plan and parameters are `meta` and `params`. Returns true to wait.
 fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } {
-    if !QueryWatch.is_canceled() && execute_point(mut sess, mut st, at, meta, params) { return false }
+    if !QueryWatch.is_canceled() && !stmt_deadline_expired(sess) && execute_point(mut sess, mut st, at, meta, params) { return false }
     match run_prepared(mut sess, mut st, mut meta, params) {
         .Ok(out) => {
             if out.would_block { return true }
@@ -637,7 +660,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
     let i = std.mem.replace(mut sess.batch_pos, 0u64)
     let as_one = runs_as_one(stmts)
     while i < stmts.len() {
-        if !sess.waiting && QueryWatch.has_clock() {
+        if !sess.waiting && !sess.has_stmt_start && QueryWatch.has_clock() {
             sess.stmt_start_ns = QueryWatch.now_ns()
             sess.has_stmt_start = true
         }
@@ -672,6 +695,10 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
         i = i + 1u64
     }
     if sess.implicit_block && sess.active_txn is .Some(_) {
+        if !sess.waiting && !sess.has_stmt_start && QueryWatch.has_clock() {
+            sess.stmt_start_ns = QueryWatch.now_ns()
+            sess.has_stmt_start = true
+        }
         sess.commit_mark = sess.tx_buf.len()
         match move run_statement(mut sess, mut st, "COMMIT", Vec.new()) {
             .Ok(out) => {
@@ -784,10 +811,17 @@ fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<V
     st.session_gucs = std.mem.take(mut sess.gucs)
     st.stmt_start_hint_set = sess.has_stmt_start
     st.stmt_start_hint_ns = sess.stmt_start_ns
+    st.lock_timeout_fired = std.mem.replace(mut sess.lock_timed_out, false)
     let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
     st.stmt_start_hint_set = false
+    st.lock_timeout_fired = false
     sess.gucs = std.mem.take(mut st.session_gucs)
-    if res is .Err(_) { mark_aborted_if_in_tx(mut sess) }
+    if res is .Err(_) {
+        if sess.wait_has_lock_mark {
+            if sess.active_txn is .Some(tx) { release_locks_since(mut st, tx.xid, sess.wait_lock_mark) }
+        }
+        mark_aborted_if_in_tx(mut sess)
+    }
     move res
 }
 
@@ -801,10 +835,17 @@ fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, 
     st.session_gucs = std.mem.take(mut sess.gucs)
     st.stmt_start_hint_set = sess.has_stmt_start
     st.stmt_start_hint_ns = sess.stmt_start_ns
+    st.lock_timeout_fired = std.mem.replace(mut sess.lock_timed_out, false)
     let res = try execute_tokens_watched(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
     st.stmt_start_hint_set = false
+    st.lock_timeout_fired = false
     sess.gucs = std.mem.take(mut st.session_gucs)
-    if res is .Err(_) { mark_aborted_if_in_tx(mut sess) }
+    if res is .Err(_) {
+        if sess.wait_has_lock_mark {
+            if sess.active_txn is .Some(tx) { release_locks_since(mut st, tx.xid, sess.wait_lock_mark) }
+        }
+        mark_aborted_if_in_tx(mut sess)
+    }
     move res
 }
 

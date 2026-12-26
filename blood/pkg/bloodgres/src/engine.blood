@@ -79,6 +79,20 @@ fn cancel_registry_signal(reg: view std.sync.Shared<std.sync.Mutex<CancelRegistr
     }
 }
 
+/// Signal cancellation on every active session in the registry; NEVER touches EngineState mutex.
+fn cancel_registry_signal_all(reg: view std.sync.Shared<std.sync.Mutex<CancelRegistry>>) {
+    std.sync.Shared.with_mutex(reg) { mut r =>
+        let items = std.Vec.view_linear(r.slots)
+        let i: u64 = 0u64
+        while i < items.len() {
+            std.sync.Shared.with(items[i].flag) { a =>
+                a.store(1u64, std.sync.Ordering.Release)
+            }
+            i = i + 1u64
+        }
+    }
+}
+
 @overflow(wrap)
 fn session_pid_from_sid(sid: u64) -> i32 {
     let p = (sid & 2147483647u64).to_u32().to_i32()
@@ -147,6 +161,83 @@ fn drop_session_box(move sb: SessionBox) needs { std.sys.Clock } {
     release_queue(move queue)
 }
 
+/// Nanosecond-lease helpers for EngineBox: NEVER hold a hot-box lease across any mutex lock!
+/// Retries on `.Busy` (held for ~10ns by another handle lookup) and returns `.None` immediately
+/// on `.Invalid` (closed or bad handle), eliminating spurious NOT_FOUND under concurrent access.
+fn share_engine_state(raw: u64) -> Option<std.sync.Shared<std.sync.Mutex<EngineState>>> {
+    let key = std.hot.box_key<EngineBox>()
+    while true {
+        match move std.hot.try_box_lease<EngineBox>(raw, key) {
+            .Claimed { value } => {
+                let (lease, eb) = move value
+                let state = std.sync.Shared.share(eb.state)
+                std.hot.box_restore(move lease, move eb)
+                return .Some(move state)
+            },
+            .Invalid => return .None,
+            .Busy => {},
+        }
+    }
+    .None
+}
+
+fn share_cancel_reg(raw: u64) -> Option<std.sync.Shared<std.sync.Mutex<CancelRegistry>>> {
+    let key = std.hot.box_key<EngineBox>()
+    while true {
+        match move std.hot.try_box_lease<EngineBox>(raw, key) {
+            .Claimed { value } => {
+                let (lease, eb) = move value
+                let reg = std.sync.Shared.share(eb.cancel_reg)
+                std.hot.box_restore(move lease, move eb)
+                return .Some(move reg)
+            },
+            .Invalid => return .None,
+            .Busy => {},
+        }
+    }
+    .None
+}
+
+fn share_engine_box(raw: u64) -> Option<EngineBox> {
+    let key = std.hot.box_key<EngineBox>()
+    while true {
+        match move std.hot.try_box_lease<EngineBox>(raw, key) {
+            .Claimed { value } => {
+                let (lease, eb) = move value
+                let copy = EngineBox {
+                    state: std.sync.Shared.share(eb.state),
+                    wal: std.sync.Shared.share(eb.wal),
+                    queue: std.sync.Shared.share(eb.queue),
+                    next_session_id: std.sync.Shared.share(eb.next_session_id),
+                    cancel_reg: std.sync.Shared.share(eb.cancel_reg),
+                    secret_seed: eb.secret_seed,
+                }
+                std.hot.box_restore(move lease, move eb)
+                return .Some(move copy)
+            },
+            .Invalid => return .None,
+            .Busy => {},
+        }
+    }
+    .None
+}
+
+fn take_engine_box(raw: u64) -> Option<EngineBox> {
+    let key = std.hot.box_key<EngineBox>()
+    while true {
+        match move std.hot.try_box_lease<EngineBox>(raw, key) {
+            .Claimed { value } => {
+                let (lease, eb) = move value
+                std.hot.box_retire(move lease)
+                return .Some(move eb)
+            },
+            .Invalid => return .None,
+            .Busy => {},
+        }
+    }
+    .None
+}
+
 /// The handle of a new engine with state `st`, or 0 if there is no room for one.
 fn engine_publish(move st: EngineState) -> u64 {
     st.group_commit = is_durable(st)
@@ -160,7 +251,7 @@ fn engine_publish(move st: EngineState) -> u64 {
         cancel_reg: std.sync.Shared.new_mutex(cancel_registry_new()),
         secret_seed: seed,
     }
-    let res = std.hot.try_box_new_shared(move box_val)
+    let res = std.hot.try_box_new_shared_with_key(move box_val, std.hot.box_key<EngineBox>())
     match move res {
         .Ok(raw) => raw,
         .Err(leftover) => {
@@ -190,7 +281,7 @@ pub fn engine_open_handle(path: [u8]) -> u64 needs { std.sys.Fs, std.sys.Random,
 /// Close an engine, leaving everything in db.bg. If that cannot be done, because a session is busy
 /// or the disk is full, nothing is lost: the log still has every commit.
 pub fn engine_close_handle(raw: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let opt = std.hot.try_box_into_inner<EngineBox>(raw)
+    let opt = take_engine_box(raw)
     match move opt {
         .Some(eb) => {
             std.sync.Shared.with_mutex(eb.wal) { mut w =>
@@ -208,11 +299,12 @@ pub fn engine_close_handle(raw: u64) -> bool needs { std.sys.Fs, std.sys.Clock }
 
 /// Run a checkpoint now. .None if there is no such engine, false if the checkpoint failed.
 pub fn engine_checkpoint_handle(raw: u64) -> Option<bool> needs { std.sys.Fs, std.sys.Clock } {
-    std.hot.try_with_box<EngineBox, bool>(raw) { eb =>
-        std.sync.Shared.with_mutex(eb.wal) { mut w =>
-            std.sync.Shared.with_mutex(eb.state) { mut st => checkpoint_alone(mut w, eb.queue, mut st) }
-        }
+    let .Some(eb) = share_engine_box(raw) else { return .None }
+    let ok = std.sync.Shared.with_mutex(eb.wal) { mut w =>
+        std.sync.Shared.with_mutex(eb.state) { mut st => checkpoint_alone(mut w, eb.queue, mut st) }
     }
+    drop_engine_box(move eb)
+    .Some(ok)
 }
 
 fn checkpoint_alone(mut w: WalWriter, queue: view std.sync.Shared<std.sync.Mutex<WalQueue>>, mut st: EngineState) -> bool needs { std.sys.Fs, std.sys.Clock } {
@@ -225,36 +317,34 @@ fn checkpoint_alone(mut w: WalWriter, queue: view std.sync.Shared<std.sync.Mutex
 }
 
 pub fn engine_snapshot_handle(raw: u64) -> Option<u64> {
-    std.hot.try_with_box<EngineBox, u64>(raw) { eb =>
-        std.sync.Shared.with_mutex(eb.state) { mut st =>
-            engine_create_db_snapshot(mut st)
-        }
-    }
+    let .Some(state) = share_engine_state(raw) else { return .None }
+    let id = std.sync.Shared.with_mutex(state) { mut st => engine_create_db_snapshot(mut st) }
+    std.sync.Shared.release_mutex(move state)
+    .Some(id)
 }
 
 pub fn engine_branch_handle(raw: u64, snap_id: u64) -> u64 needs { std.sys.Clock } {
+    let .Some(state) = share_engine_state(raw) else { return 0u64 }
     let tok = cancel_token_none()
     let branched_opt = provide { QueryWatch.Active(false, tok) } {
-        std.hot.try_with_box<EngineBox, Option<EngineState>>(raw) { eb =>
-            std.sync.Shared.with_mutex(eb.state) { mut st =>
-                engine_state_from_snapshot_watched(st, snap_id)
-            }
+        std.sync.Shared.with_mutex(state) { mut st =>
+            engine_state_from_snapshot_watched(st, snap_id)
         }
     }
     release_cancel_token(move tok)
+    std.sync.Shared.release_mutex(move state)
     match move branched_opt {
-        .Some(.Some(st)) => engine_publish(move st),
-        _ => 0u64,
+        .Some(st) => engine_publish(move st),
+        .None => 0u64,
     }
 }
 
 /// Copy an image of everything committed (see engine_image) into `out` and set `needed` to its length.
 /// Returns 1=OK, 3=BUF_SMALL (nothing is copied; `needed` is the room the image takes), -2=NOT_FOUND.
 pub fn engine_dump_image(raw: u64, mut out: [u8], mut needed: u64) -> i32 {
-    let made = std.hot.try_with_box<EngineBox, std.bytes.Bytes>(raw) { eb =>
-        std.sync.Shared.with_mutex(eb.state) { mut st => engine_image(st) }
-    }
-    let .Some(image) = move made else { return -2i32 }
+    let .Some(state) = share_engine_state(raw) else { return -2i32 }
+    let image = std.sync.Shared.with_mutex(state) { mut st => engine_image(st) }
+    std.sync.Shared.release_mutex(move state)
     needed = image.len()
     if image.len() > out.len() { return 3i32 }
     let _ = std.slice.copy_bytes(mut out, image.view_of())
@@ -277,57 +367,59 @@ pub fn engine_load_image(img: [u8]) -> u64 needs { std.sys.Clock } {
 /// Constant-time secret check. Returns 1=OK (matched & signaled), -2=ERR_NOT_FOUND.
 pub fn engine_cancel_query(raw: u64, pid: i32, secret_key: i32) -> i32 {
     if pid == 0i32 || secret_key == 0i32 { return -2i32 }
-    let opt = std.hot.try_with_box<EngineBox, bool>(raw) { eb =>
-        cancel_registry_signal(eb.cancel_reg, pid, secret_key)
-    }
-    match opt {
-        .Some(true) => 1i32,
-        _ => -2i32,
-    }
+    let .Some(reg) = share_cancel_reg(raw) else { return -2i32 }
+    let hit = cancel_registry_signal(reg, pid, secret_key)
+    release_cancel_registry(move reg)
+    if hit { 1i32 } else { -2i32 }
+}
+
+/// Signal cancellation for every active session on `raw` without locking EngineState.
+/// Used for fast graceful shutdown (SIGTERM / Server::drop). Returns 1=OK, -2=ERR_NOT_FOUND.
+pub fn engine_cancel_all(raw: u64) -> i32 {
+    let .Some(reg) = share_cancel_reg(raw) else { return -2i32 }
+    cancel_registry_signal_all(reg)
+    release_cancel_registry(move reg)
+    1i32
 }
 
 pub fn engine_read_wal_bytes(raw: u64) -> u64 {
-    let opt = std.hot.try_with_box<EngineBox, u64>(raw) { eb =>
-        std.sync.Shared.with_mutex(eb.state) { mut st => st.wal_bytes_written }
-    }
-    opt ?? 0u64
+    let .Some(state) = share_engine_state(raw) else { return 0u64 }
+    let n = std.sync.Shared.with_mutex(state) { mut st => st.wal_bytes_written }
+    std.sync.Shared.release_mutex(move state)
+    n
 }
 
 pub fn session_open_handle(engine_raw: u64) -> u64 needs { std.sys.Random, std.sys.Clock } {
     let raw_rand = std.sys.Random.bytes(4u64) catch { _ => [] }
     let rand_u32: u32 = if raw_rand.len() == 4u64 { read_u32_be(raw_rand.view_of(), 0u64) } else { 0u32 }
-    let created = std.hot.try_with_box<EngineBox, SessionBox>(engine_raw) { eb =>
-        let sid = std.sync.Shared.with(eb.next_session_id) { a =>
-            a.fetch_add(1u64, std.sync.Ordering.Relaxed)
-        }
-        let pid = session_pid_from_sid(sid)
-        let secret = mix_secret_key(rand_u32, sid, eb.secret_seed)
-        let flag = std.sync.Shared.new_atomic(0u64)
-        let reg_flag = std.sync.Shared.share(flag)
-        std.sync.Shared.with_mutex(eb.cancel_reg) { mut reg =>
-            std.Vec.push_linear(mut reg.slots, CancelSlot { pid, secret, flag: move reg_flag })
-        }
-        SessionBox {
-            engine: std.sync.Shared.share(eb.state),
-            wal: std.sync.Shared.share(eb.wal),
-            queue: std.sync.Shared.share(eb.queue),
-            cancel_reg: std.sync.Shared.share(eb.cancel_reg),
-            cancel_token: CancelToken { flag: .Some(move flag) },
-            session: session_new_with_secret(pid.to_u32(), secret),
-        }
+    let .Some(eb) = share_engine_box(engine_raw) else { return 0u64 }
+    let EngineBox { state, wal, queue, next_session_id, cancel_reg, secret_seed } = move eb
+    let sid = std.sync.Shared.with(next_session_id) { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Relaxed)
     }
-    match move created {
-        .Some(sb) => {
-            let res = std.hot.try_box_new_shared(move sb)
-            match move res {
-                .Ok(h) => h,
-                .Err(leftover) => {
-                    drop_session_box(move leftover)
-                    0u64
-                },
-            }
+    std.sync.Shared.release_atomic(move next_session_id)
+    let pid = session_pid_from_sid(sid)
+    let secret = mix_secret_key(rand_u32, sid, secret_seed)
+    let flag = std.sync.Shared.new_atomic(0u64)
+    let reg_flag = std.sync.Shared.share(flag)
+    std.sync.Shared.with_mutex(cancel_reg) { mut reg =>
+        std.Vec.push_linear(mut reg.slots, CancelSlot { pid, secret, flag: move reg_flag })
+    }
+    let sb = SessionBox {
+        engine: move state,
+        wal: move wal,
+        queue: move queue,
+        cancel_reg: move cancel_reg,
+        cancel_token: CancelToken { flag: .Some(move flag) },
+        session: session_new_with_secret(pid.to_u32(), secret),
+    }
+    let res = std.hot.try_box_new_shared(move sb)
+    match move res {
+        .Ok(h) => h,
+        .Err(leftover) => {
+            drop_session_box(move leftover)
+            0u64
         },
-        .None => 0u64,
     }
 }
 
@@ -443,40 +535,76 @@ fn session_alone(mut sb: SessionBox, now: i64) -> Turn needs { std.sys.Clock, st
 fn session_turn(session_raw: u64, input: [u8], cancel: bool, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.wall().ns / 1000i64 - PG_EPOCH_UNIX_US
     let res = std.hot.try_with_box_mut<SessionBox, (i32, u64)>(session_raw) { mut sb =>
-        // Direct wire CancelRequest on a fresh session (including split TCP packets) signals the
-        // cancel registry without ever acquiring EngineState mutex.
+        // Pre-startup loop: enforce the 64 KiB frame limit immediately once 4 bytes arrive, and
+        // handle SSLRequest and CancelRequest (including split or combined feeds) without ever
+        // locking EngineState.
         let feed_in = input
+        let need_run = true
         if !cancel && !sb.session.started && !sb.session.terminated {
-            let total = sb.session.rx_buf.len() + input.len()
-            if sb.session.rx_buf.len() == 0u64 && total == 16u64
-                && read_u32_be(input, 0u64) == 16u32 && read_u32_be(input, 4u64) == 80877102u32
-            {
-                let _ = cancel_registry_signal(sb.cancel_reg, read_i32_be(input, 8u64), read_i32_be(input, 12u64))
-                sb.session.terminated = true
-                return (FEED_TERMINATED, 0u64)
+            if feed_in.len() > 0u64 {
+                sb.session.rx_buf.push_bytes(feed_in)
+                feed_in = []
             }
-            if sb.session.rx_buf.len() > 0u64 || total < 8u64 || (total < 16u64 && read_u32_be(input, 0u64) == 16u32) {
-                if input.len() > 0u64 {
-                    sb.session.rx_buf.push_bytes(input)
-                    feed_in = []
-                }
-                let buf = sb.session.rx_buf.view_of()
-                if buf.len() < 4u64 {
+            while true {
+                let avail = sb.session.rx_buf.len()
+                if avail < 4u64 {
+                    if sb.session.tx_buf.len() > 0u64 {
+                        need_run = false
+                        break
+                    }
                     return (FEED_NEED_MORE, 0u64)
                 }
-                let pkt_len = read_u32_be(buf, 0u64).to_u64()
-                if pkt_len >= 8u64 && buf.len() < pkt_len {
+                let pkt_len = read_u32_be(sb.session.rx_buf.view_of(), 0u64).to_u64()
+                if pkt_len < 8u64 || pkt_len > 65536u64 {
+                    sb.session.rx_buf.clear()
+                    write_error_response(mut sb.session.tx_buf, SqlState.SyntaxError, "invalid startup packet length")
+                    sb.session.terminated = true
+                    need_run = false
+                    break
+                }
+                if avail < pkt_len {
+                    if sb.session.tx_buf.len() > 0u64 {
+                        need_run = false
+                        break
+                    }
                     return (FEED_NEED_MORE, 0u64)
                 }
-                if pkt_len == 16u64 && buf.len() >= 16u64 && read_u32_be(buf, 4u64) == 80877102u32 {
-                    let _ = cancel_registry_signal(sb.cancel_reg, read_i32_be(buf, 8u64), read_i32_be(buf, 12u64))
+                let code = read_u32_be(sb.session.rx_buf.view_of(), 4u64)
+                if code == 80877103u32 && pkt_len == 8u64 {
+                    sb.session.rx_buf.consume(8u64)
+                    sb.session.tx_buf.push_byte(78u8)
+                    continue
+                }
+                if code == 80877102u32 {
+                    if pkt_len == 16u64 {
+                        let cpid = read_i32_be(sb.session.rx_buf.view_of(), 8u64)
+                        let csec = read_i32_be(sb.session.rx_buf.view_of(), 12u64)
+                        let _ = cancel_registry_signal(sb.cancel_reg, cpid, csec)
+                    }
                     sb.session.rx_buf.clear()
                     sb.session.terminated = true
-                    return (FEED_TERMINATED, 0u64)
+                    need_run = false
+                    break
                 }
+                break
             }
         }
-        let status = if cancel || sb.session.tx_buf.len() == 0u64 || feed_in.len() > 0u64 || sb.session.rx_buf.len() > 0u64 {
+        let status = if sb.session.terminated {
+            FEED_TERMINATED
+        } else if !need_run {
+            FEED_OK
+        } else if cancel || sb.session.tx_buf.len() == 0u64 || feed_in.len() > 0u64 || sb.session.rx_buf.len() > 0u64 {
+            // H1 + M1: When new frontend input arrives on an idle (non-waiting) session, clear
+            // any stale idle cancel flag and capture the statement start monotonic timestamp
+            // BEFORE acquiring the EngineState mutex. Valid cancels arriving while queued on
+            // the mutex still fire, and statement_timeout counts mutex queue wait time!
+            if !cancel && sb.session.started && !sb.session.waiting && feed_in.len() > 0u64 {
+                if sb.cancel_token.flag is .Some(f) {
+                    std.sync.Shared.with(f) { a => a.store(0u64, std.sync.Ordering.Release) }
+                }
+                sb.session.stmt_start_ns = std.sys.Clock.now()
+                sb.session.has_stmt_start = true
+            }
             session_run(mut sb, now, feed_in, cancel)
         } else {
             FEED_OK
