@@ -49,6 +49,10 @@ pub const OP_JSON_GET: u8 = 86u8          // aux 1 = ->> (text), 0 = -> (json)
 pub const OP_JSON_CONTAINS: u8 = 87u8     // aux 1 = <@ (operands swapped)
 pub const OP_JSON_HAS_KEY: u8 = 88u8
 pub const OP_TS_MATCH: u8 = 89u8          // aux 1 = tsquery @@ tsvector
+pub const OP_REGEX: u8 = 90u8             // aux: LIKE_NEGATE | LIKE_CASELESS
+pub const OP_AT_TZ: u8 = 91u8             // aux 1 = the left side is local time in the zone
+pub const OP_SUBSCRIPT: u8 = 92u8         // array[index]
+pub const OP_JSON_DEL: u8 = 93u8          // jsonb - key, - keys[], - index
 
 /// Values an instruction pops before pushing its single result, or .None for instructions that
 /// do not work that way (jumps, stack shuffles).
@@ -61,7 +65,7 @@ pub fn op_operands(ins: Instr) -> Option<u64> {
     if op == OP_IN_LIST { return .Some(1u64 + ins.arg.to_u64()) }
     if op == OP_MAKE_ARRAY { return .Some(ins.arg.to_u64()) }
     if op == OP_CALL_FN { return .Some(ins.aux.to_u64()) }
-    if (op >= OP_EQ && op <= OP_OR) || (op >= OP_ADD && op <= OP_L2_DIST) || op == OP_MOD || op == OP_DISTINCT || op == OP_ANY_ARRAY || (op >= OP_JSON_GET && op <= OP_TS_MATCH) { return .Some(2u64) }
+    if (op >= OP_EQ && op <= OP_OR) || (op >= OP_ADD && op <= OP_L2_DIST) || op == OP_MOD || op == OP_DISTINCT || op == OP_ANY_ARRAY || (op >= OP_JSON_GET && op <= OP_JSON_DEL) { return .Some(2u64) }
     .None
 }
 
@@ -168,10 +172,13 @@ pub struct ExecCx {
     pub outer: Vec<Vec<Val>>
     pub ctes: Vec<Vec<Vec<Val>>>
     pub steps: u64
+    pub rng: u64        // draws of gen_random_uuid so far
+    pub rx_key: str     // the pattern and flags `rx` was compiled from
+    pub rx: Regex
 }
 
 pub fn exec_cx_new() -> ExecCx {
-    ExecCx { outer: Vec.new(), ctes: Vec.new(), steps: 0u64 }
+    ExecCx { outer: Vec.new(), ctes: Vec.new(), steps: 0u64, rng: 0u64, rx_key: "", rx: regex_empty() }
 }
 
 /// Upper bound on rows visited by one statement (runs under the engine mutex).
@@ -229,11 +236,12 @@ pub fn resolve_builtin_fn(name: str) -> u32 {
     if text_is(lo, "jsonb_array_length") { return FN_JSONB_ARRAY_LENGTH }
     if text_is(lo, "to_jsonb") { return FN_TO_JSONB }
     if text_is(lo, "jsonb_set") { return FN_JSONB_SET }
-    0u32
+    fn5c_resolve(lo)
 }
 
 /// Accepted argument count range for a built-in.
 pub fn builtin_arity(fn_id: u32) -> (u64, u64) {
+    if fn_id >= FN5C_FIRST { return fn5c_arity(fn_id) }
     if fn_id == FN_VERSION || fn_id == FN_CURRENT_DB || fn_id == FN_CURRENT_SCHEMA || fn_id == FN_NOW || fn_id == FN_CURRENT_USER { return (0u64, 0u64) }
     if fn_id == FN_LOWER || fn_id == FN_UPPER || fn_id == FN_QUOTE_IDENT || fn_id == FN_LENGTH { return (1u64, 1u64) }
     if fn_id == FN_CURRENT_SCHEMAS || fn_id == FN_IDENTITY_ARGS || fn_id == FN_TO_REGCLASS || fn_id == FN_REGCLASS { return (1u64, 1u64) }
@@ -252,6 +260,7 @@ pub fn builtin_arity(fn_id: u32) -> (u64, u64) {
 /// Result type for functions whose type does not depend on their arguments.
 /// Argument-typed ones (coalesce, greatest, abs, ...) return OID_UNSPECIFIED.
 pub fn builtin_return_oid(fn_id: u32) -> u32 {
+    if fn_id >= FN5C_FIRST { return fn5c_result_oid(fn_id, []) }
     if fn_id == FN_NOW { return OID_TIMESTAMPTZ }
     if fn_id == FN_LENGTH || fn_id == FN_STRPOS { return OID_INT8 }
     if fn_id == FN_TO_REGCLASS || fn_id == FN_REGCLASS { return OID_OID }
@@ -370,10 +379,15 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
         } else if ins.op == OP_CONCAT {
             let b = pop_val(mut stack)?
             let a = pop_val(mut stack)?
-            if val_is_null(a) || val_is_null(b) {
+            if ins.aux == 2u8 || ins.aux >= 4u8 {
+                // An array on either side; NULL is an element, or an array that adds nothing.
+                stack.push(array_concat(a, b, ins.aux)?)
+            } else if val_is_null(a) || val_is_null(b) {
                 stack.push(Val.Null)
             } else if ins.aux == 1u8 {
                 stack.push(Val.Text(tsvector_concat(val_to_str(a), val_to_str(b))))
+            } else if ins.aux == 3u8 {
+                stack.push(Val.Jsonb(jsonb_concat(json_operand(a)?, json_operand(b)?)?))
             } else {
                 let buf = std.bytes.Bytes.new()
                 encode_val_text(a, mut buf)
@@ -400,6 +414,20 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
             let b = pop_val(mut stack)?
             let a = pop_val(mut stack)?
             stack.push(if val_is_null(a) || val_is_null(b) { Val.Null } else { eval_document_op(ins, a, b)? })
+        } else if ins.op >= OP_REGEX && ins.op <= OP_JSON_DEL {
+            let b = pop_val(mut stack)?
+            let a = pop_val(mut stack)?
+            if val_is_null(a) || val_is_null(b) {
+                stack.push(Val.Null)
+            } else if ins.op == OP_REGEX {
+                stack.push(regex_match_op(mut cx, a, b, ins.aux)?)
+            } else if ins.op == OP_AT_TZ {
+                stack.push(eval_at_time_zone(a, b, ins.aux == 1u8)?)
+            } else if ins.op == OP_SUBSCRIPT {
+                stack.push(array_subscript(a, b)?)
+            } else {
+                stack.push(eval_json_delete(a, b)?)
+            }
         } else if ins.op == OP_LIKE {
             let esc: str = "\\"
             if ins.arg == 1u32 {
@@ -424,7 +452,8 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
         } else if ins.op == OP_MAKE_ARRAY {
             let items = pop_n(mut stack, ins.arg.to_u64())?
             items.reverse()
-            stack.push(Val.Text(array_text(items)))
+            // No element type yet: the compiler follows this with a cast to the array type.
+            stack.push(Val.Array(0u32, move items))
         } else if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB {
             let lhs = if ins.op == OP_ANY_SUB { pop_val(mut stack)? } else { Val.Null }
             cx.outer.push(row.clone())
@@ -452,7 +481,7 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
         } else if ins.op == OP_CALL_FN {
             let args = pop_n(mut stack, ins.aux.to_u64())?
             args.reverse()
-            stack.push(eval_builtin(ins.arg, args, st, env)?)
+            stack.push(eval_builtin(ins.arg, args, st, env, mut cx)?)
         } else {
             fail pg_err(SqlState.InternalError, "vm: unknown opcode")
         }
@@ -583,6 +612,20 @@ fn eval_document_op(ins: Instr, a: Val, b: Val) -> Val fails { PgError } {
     match b {
         Val.Int(n) => jsonb_extract_index(doc, n, ins.aux == 1u8),
         _ => jsonb_field(doc, val_to_str(b), ins.aux == 1u8),
+    }
+}
+
+/// `doc - key`, `doc - keys[]` and `doc - index` on non-NULL operands.
+fn eval_json_delete(a: Val, b: Val) -> Val fails { PgError } {
+    let doc = json_operand(a)?
+    match b {
+        Val.Int(n) => Val.Jsonb(jsonb_delete_index(doc, n)?),
+        Val.Array(_, items) => {
+            let keys: Vec<str> = []
+            for it in items { if !val_is_null(it) { keys.push(val_to_str(it)) } }
+            Val.Jsonb(jsonb_delete_keys(doc, keys)?)
+        },
+        _ => Val.Jsonb(jsonb_delete_keys(doc, [val_to_str(b)])?),
     }
 }
 
@@ -801,6 +844,7 @@ fn eval_neg(v: Val) -> Val fails { PgError } {
     if val_is_null(v) { return Val.Null }
     match v {
         Val.Numeric(s) => return Val.Numeric(sub_numeric_str("0", s)?),
+        Val.Interval(_, _, _) => return interval_negate(v)?,
         _ => {},
     }
     if is_int_operand(v) { return Val.Int(checked_i64_sub(0i64, val_as_i64(v))?) }
@@ -819,6 +863,8 @@ fn check_int4(v: Val) fails { PgError } {
 /// Without a compile-time `mode`, a NUMERIC operand makes the result exact unless the other one
 /// is a float, which wins as in PostgreSQL.
 fn eval_arith(op: u8, a: Val, b: Val, mode: u8) -> Val fails { PgError } {
+    // Dates, timestamps and intervals have an arithmetic of their own.
+    if temporal_arith(op, a, b)? is .Some(t) { return move t }
     let has_float = a is Val.Float(_) || b is Val.Float(_)
     let has_numeric = a is Val.Numeric(_) || b is Val.Numeric(_)
     if mode == ARITH_NUMERIC || (mode != ARITH_FLOAT && has_numeric && !has_float) {
@@ -903,8 +949,8 @@ fn eval_like(subject: Val, pat: Val, esc: str, flags: u8) -> Val fails { PgError
     let s = val_to_str(subject)
     let p = val_to_str(pat)
     if (flags & LIKE_CASELESS) != 0u8 {
-        s = ascii_lower(s)
-        p = ascii_lower(p)
+        s = unicode_lower(s)
+        p = unicode_lower(p)
     }
     let hit = like_match(s, p, esc)
     Val.Bool(if (flags & LIKE_NEGATE) != 0u8 { !hit } else { hit })
@@ -1123,6 +1169,7 @@ pub fn pg_type_display_name(oid: u32) -> str {
     if oid == OID_TIMESTAMPTZ { return "timestamp with time zone" }
     if oid == OID_DATE { return "date" }
     if oid == OID_TIME { return "time without time zone" }
+    if oid == OID_INTERVAL { return "interval" }
     if oid == OID_NUMERIC { return "numeric" }
     if oid == OID_UUID { return "uuid" }
     if oid == OID_JSON { return "json" }
@@ -1176,7 +1223,8 @@ fn split_qualified_text(s: str) -> Vec<str> {
     move out
 }
 
-fn eval_builtin(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv) -> Val fails { PgError } {
+fn eval_builtin(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val fails { PgError } {
+    if fn_id >= FN5C_FIRST { return eval_fn5c(fn_id, args, st, env, mut cx)? }
     if fn_id == FN_VERSION {
         return Val.Text("PostgreSQL 16.0 (Bloodgres 0.1.0)")
     }
@@ -1262,8 +1310,8 @@ fn eval_builtin(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv) -> V
         if val_is_null(a) { return Val.Null }
     }
     if fn_id >= FN_TO_TSVECTOR && fn_id <= FN_JSONB_SET { return eval_document_fn(fn_id, args)? }
-    if fn_id == FN_LOWER { return Val.Text(ascii_lower(val_to_str(args[0u64]))) }
-    if fn_id == FN_UPPER { return Val.Text(ascii_upper(val_to_str(args[0u64]))) }
+    if fn_id == FN_LOWER { return Val.Text(unicode_case(val_to_str(args[0u64]), false)) }
+    if fn_id == FN_UPPER { return Val.Text(unicode_case(val_to_str(args[0u64]), true)) }
     if fn_id == FN_LENGTH {
         return Val.Int((char_offsets(val_to_str(args[0u64])).len() - 1u64).to_i64())
     }
