@@ -14,7 +14,8 @@ namespace bloodgres
 //   INSERT        index_check_unique, insert the row, index_insert_row
 //   UPDATE        index_check_unique with the row's own position, change the row, index_insert_row
 //   DELETE        index_delete_row
-//   SELECT        index_find + index_lookup_eq / index_search_knn; .None means "scan the table"
+//   SELECT        index_lookup_eq / _range / _in, or an IndexWalk in key order, or index_search_knn;
+//                 .None means "scan the table"
 //   ALTER TABLE   index_build again after changing an indexed column's type; drop the indexes of
 //                 a dropped column
 
@@ -62,34 +63,34 @@ priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
     0i32
 }
 
-priv fn sidx_entry_less(e: SecIndexEntry, key: Vec<Val>, row_id: i64) -> bool {
+priv fn sidx_entry_less(e: SecIndexEntry, key: Vec<Val>, row_id: i64, after: bool) -> bool {
     let c = sidx_prefix_cmp(e.key, key)
-    c < 0i32 || (c == 0i32 && e.row_id < row_id)
+    c < 0i32 || (c == 0i32 && (after || e.row_id < row_id))
 }
 
-/// Leaf and slot of the first entry not less than (key, row_id). The leaf may equal the leaf
-/// count when every entry is less.
-priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64) -> (u64, u64) {
+/// Leaf and slot of the first entry not less than (key, row_id) or, with `after`, of the first one
+/// whose key is greater. The leaf may equal the leaf count when every entry is less.
+priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64, after: bool) -> (u64, u64) {
     let lo: u64 = 0u64
     let hi: u64 = si.leaves.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         let last = si.leaves[mid].entries.len() - 1u64
-        if sidx_entry_less(si.leaves[mid].entries[last], key, row_id) { lo = mid + 1u64 } else { hi = mid }
+        if sidx_entry_less(si.leaves[mid].entries[last], key, row_id, after) { lo = mid + 1u64 } else { hi = mid }
     }
     if lo == si.leaves.len() { return (lo, 0u64) }
     let a: u64 = 0u64
     let b: u64 = si.leaves[lo].entries.len()
     while a < b {
         let mid = a + (b - a) / 2u64
-        if sidx_entry_less(si.leaves[lo].entries[mid], key, row_id) { a = mid + 1u64 } else { b = mid }
+        if sidx_entry_less(si.leaves[lo].entries[mid], key, row_id, after) { a = mid + 1u64 } else { b = mid }
     }
     (lo, a)
 }
 
 /// Add (key, row_id) unless that exact entry is already present.
 priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) {
-    let (leaf, slot) = sidx_seek(si, key, row_id)
+    let (leaf, slot) = sidx_seek(si, key, row_id, false)
     if leaf == si.leaves.len() {
         // Past the end: extend the last leaf, which keeps monotonic keys cheap.
         si.entries += 1u64
@@ -116,7 +117,7 @@ priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) {
 /// Row ids of entries whose leading columns equal `key`, ascending and unique.
 priv fn sidx_lookup(si: SecondaryIndex, key: Vec<Val>) -> Vec<i64> {
     let out: Vec<i64> = []
-    let (leaf, slot) = sidx_seek(si, key, std.i64.MIN)
+    let (leaf, slot) = sidx_seek(si, key, std.i64.MIN, false)
     while leaf < si.leaves.len() {
         while slot < si.leaves[leaf].entries.len() {
             if sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) != 0i32 {
@@ -504,10 +505,167 @@ pub fn index_lookup_eq(ix: IndexDef, key: Vec<Val>) -> Option<Vec<i64>> {
     let i: u64 = 0u64
     while i < key.len() {
         if val_is_null(key[i]) { return .Some([]) }
-        want.push(val_coerce(key[i], si.key_oids[i]) catch { PgError { .. } => return .None })
+        let .Some(v) = sidx_want(si.key_oids[i], key[i]) else { return .None }
+        want.push(move v)
         i += 1u64
     }
     .Some(sidx_lookup(si, want))
+}
+
+/// A value as a key of type `oid`. An integer too large for the column still has its place among
+/// the keys; anything else that does not fit makes the caller scan.
+priv fn sidx_want(oid: u32, v: Val) -> Option<Val> {
+    if v is Val.Int(_) && is_int_oid(oid) { return .Some(v.clone()) }
+    .Some(val_coerce(v, oid) catch { PgError { .. } => return .None })
+}
+
+/// What a scan asks of an index: the leading columns equal `eq` and, if there are bounds, the next
+/// one lies within them. A NULL in any of them matches nothing.
+pub struct KeyRange {
+    pub eq: Vec<Val> = []
+    pub lo: Option<Val> = .None
+    pub lo_inclusive: bool = false
+    pub hi: Option<Val> = .None
+    pub hi_inclusive: bool = false
+}
+
+/// A run of entries still to be visited: the first one and the one behind the last.
+@derive(Copy)
+pub struct IndexWalk {
+    pub leaf: u64
+    pub slot: u64
+    pub end_leaf: u64
+    pub end_slot: u64
+}
+
+/// The entries in `range`, or .None when the index cannot answer. Bounds leave out the NULLs, which
+/// sort last; without bounds they are part of the run.
+pub fn index_walk(ix: IndexDef, range: KeyRange) -> Option<IndexWalk> {
+    let si: view SecondaryIndex = ix.sec_index
+    let bounded = range.lo is .Some(_) || range.hi is .Some(_)
+    if !si.built || !sidx_is_tree(ix.method) || range.eq.len() + (if bounded { 1u64 } else { 0u64 }) > si.key_oids.len() { return .None }
+    let nothing = IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
+    let from: Vec<Val> = []
+    for i in 0u64..range.eq.len() {
+        if val_is_null(range.eq[i]) { return .Some(nothing) }
+        let .Some(v) = sidx_want(si.key_oids[i], range.eq[i]) else { return .None }
+        from.push(move v)
+    }
+    let to = from.clone()
+    let from_after = false
+    let to_after = true
+    let next = range.eq.len()
+    if range.lo is .Some(bound) {
+        if val_is_null(bound) { return .Some(nothing) }
+        let .Some(v) = sidx_want(si.key_oids[next], bound) else { return .None }
+        from.push(move v)
+        from_after = !range.lo_inclusive
+    }
+    if range.hi is .Some(bound) {
+        if val_is_null(bound) { return .Some(nothing) }
+        let .Some(v) = sidx_want(si.key_oids[next], bound) else { return .None }
+        to.push(move v)
+        to_after = range.hi_inclusive
+    } else if bounded {
+        to.push(Val.Null)
+        to_after = false
+    }
+    let (leaf, slot) = sidx_seek(si, from, std.i64.MIN, from_after)
+    let (end_leaf, end_slot) = sidx_seek(si, to, std.i64.MIN, to_after)
+    if end_leaf < leaf || (end_leaf == leaf && end_slot < slot) { return .Some(nothing) }
+    .Some(IndexWalk { leaf, slot, end_leaf, end_slot })
+}
+
+/// Split off the next entries to visit: all of them or, with `desc`, those at the end which share their
+/// first `width` key columns. Reading each such run forwards keeps equal keys in the order of row ids.
+pub fn index_next_run(si: SecondaryIndex, mut w: IndexWalk, width: u64, desc: bool) -> Option<IndexWalk> {
+    if w.leaf == w.end_leaf && w.slot == w.end_slot { return .None }
+    let run = w
+    if desc {
+        let leaf = w.end_leaf
+        let slot = w.end_slot
+        if slot == 0u64 {
+            leaf -= 1u64
+            slot = si.leaves[leaf].entries.len()
+        }
+        let key = si.leaves[leaf].entries[slot - 1u64].key.clone()
+        key.truncate(width)
+        let start = sidx_seek(si, key, std.i64.MIN, false)
+        // The walk itself may begin within the run.
+        if start.0 > w.leaf || (start.0 == w.leaf && start.1 > w.slot) {
+            run.leaf = start.0
+            run.slot = start.1
+        }
+    }
+    w.end_leaf = run.leaf
+    w.end_slot = run.slot
+    .Some(run)
+}
+
+/// Leaf and slot of the next entry in key order.
+pub fn index_step(si: SecondaryIndex, mut w: IndexWalk) -> Option<(u64, u64)> {
+    if w.leaf == w.end_leaf && w.slot == w.end_slot { return .None }
+    let at = (w.leaf, w.slot)
+    w.slot += 1u64
+    if w.slot == si.leaves[w.leaf].entries.len() {
+        w.leaf += 1u64
+        w.slot = 0u64
+    }
+    .Some(at)
+}
+
+/// About how many entries a walk has. Exact unless it spans many leaves, so that asking is cheap.
+pub fn index_walk_len(si: SecondaryIndex, w: IndexWalk) -> u64 {
+    if w.leaf == w.end_leaf { return w.end_slot - w.slot }
+    let n = si.leaves[w.leaf].entries.len() - w.slot + w.end_slot
+    let between = w.end_leaf - w.leaf - 1u64
+    if between > 32u64 { return n + between * (si.entries / si.leaves.len()) }
+    for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].entries.len() }
+    n
+}
+
+/// Row ids of the entries in `range` by ascending key (NULLs last) or descending key, at most `limit`
+/// entries. These are candidates: a row whose key has changed is there under each of its keys, so a
+/// limit is no substitute for judging the rows, and who needs them in order must compare each
+/// entry's key with the row (see ordered_scan).
+pub fn index_scan_ordered(ix: IndexDef, range: KeyRange, desc: bool, limit: Option<u64>, deadline_ns: u64) -> Option<Vec<i64>> needs { QueryWatch } fails { PgError } {
+    let .Some(walk) = index_walk(ix, range) else { return .None }
+    let most = limit ?? std.u64.MAX
+    let out: Vec<i64> = []
+    let ticks: u64 = 0u64
+    while index_next_run(ix.sec_index, mut walk, ix.sec_index.key_oids.len(), desc) is .Some(next) {
+        let run = next
+        while index_step(ix.sec_index, mut run) is .Some(at) {
+            if out.len() >= most { return .Some(move out) }
+            tick_interrupt(mut ticks, deadline_ns)?
+            out.push(ix.sec_index.leaves[at.0].entries[at.1].row_id)
+        }
+    }
+    .Some(move out)
+}
+
+/// Candidate row ids in `range`, ascending and unique, as for index_lookup_eq.
+pub fn index_lookup_range(ix: IndexDef, range: KeyRange, deadline_ns: u64) -> Option<Vec<i64>> needs { QueryWatch } fails { PgError } {
+    let .Some(ids) = index_scan_ordered(ix, range, false, .None, deadline_ns)? else { return .None }
+    .Some(sidx_unique_ids(move ids))
+}
+
+/// Candidate row ids whose leading columns equal `eq` and whose next one equals any of `vals`,
+/// ascending and unique.
+pub fn index_lookup_in(ix: IndexDef, eq: Vec<Val>, vals: Vec<Val>, deadline_ns: u64) -> Option<Vec<i64>> needs { QueryWatch } fails { PgError } {
+    let out: Vec<i64> = []
+    let ticks: u64 = 0u64
+    for v in vals {
+        let key = eq.clone()
+        key.push(v.clone())
+        let .Some(ids) = index_lookup_eq(ix, key) else { return .None }
+        for id in ids {
+            tick_interrupt(mut ticks, deadline_ns)?
+            out.push(id)
+        }
+        tick_interrupt(mut ticks, deadline_ns)?
+    }
+    .Some(sidx_unique_ids(move out))
 }
 
 /// Approximate nearest rows as (row_id, distance), or .None when this is not a built HNSW index
