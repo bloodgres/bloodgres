@@ -472,6 +472,10 @@ pub struct EngineState {
     pub guarded: bool = false                   // it has a savepoint of its own (guard_statement)
     pub guard_allowed: bool = false             // or may have one: it runs in a transaction block
     pub tables_in_use: Vec<u32> = []            // tables of the statements that wait for a trigger
+    pub stmt_deadline_ns: u64 = 0u64            // monotonic ns deadline of running statement (0 = none)
+    pub stmt_start_hint_set: bool = false       // when resuming a wait, preserve original statement start
+    pub stmt_start_hint_ns: u64 = 0u64
+    pub suppress_interrupt: bool = false        // suppress timeout/cancel checks during commit/rollback/recovery
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -792,7 +796,7 @@ pub fn release_xid_locks(mut st: EngineState, xid: u64) {
     st.locks.retain { l => l.owner_xid != xid }
 }
 
-fn remove_active_xid(mut st: EngineState, xid: u64) {
+fn remove_active_xid_watched(mut st: EngineState, xid: u64) needs { QueryWatch } {
     st.active_xids.retain { x => x != xid }
     st.ddl_xids.retain { x => x != xid }
     if st.committing.len() > 0u64 { st.committing.retain { x => x != xid } }
@@ -800,7 +804,7 @@ fn remove_active_xid(mut st: EngineState, xid: u64) {
     prune_aborted(mut st)
     prune_dead_tables(mut st)
     forget_waits(mut st, xid)
-    index_vacuum(mut st)
+    index_vacuum_watched(mut st)
 }
 
 /// Remove tables, views, sequences, indexes, types, extensions, functions and triggers
@@ -874,19 +878,27 @@ fn prune_dropped(mut st: EngineState, xid: u64) {
 /// Commit a transaction: make its redo frame durable, mark the XID committed, release its locks.
 /// If the frame cannot be written nothing has happened yet, and the caller must roll back.
 pub fn engine_commit_txn(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xid: u64) needs { std.sys.Fs } fails { PgError } {
+    provide { QueryWatch.None } { engine_commit_txn_watched(mut st, pending_wal, xid)? }
+}
+
+pub fn engine_commit_txn_watched(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xid: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     log_commit(mut st, pending_wal, xid)?
     if has_catalog_change(pending_wal) {
         prune_dropped(mut st, xid)
         // Statements other sessions prepared against the old catalog are stale from now on.
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
-    finish_commit(mut st, xid)
+    finish_commit_watched(mut st, xid)
     checkpoint_if_due(mut st)
 }
 
 /// Make `xid`, whose changes are durable, a committed transaction.
 pub fn finish_commit(mut st: EngineState, xid: u64) {
-    remove_active_xid(mut st, xid)
+    provide { QueryWatch.None } { finish_commit_watched(mut st, xid) }
+}
+
+pub fn finish_commit_watched(mut st: EngineState, xid: u64) needs { QueryWatch } {
+    remove_active_xid_watched(mut st, xid)
     release_xid_locks(mut st, xid)
     release_xact_advisory(mut st, xid)
 }
@@ -916,17 +928,21 @@ pub fn release_session_advisory(mut st: EngineState, session_id: u32) {
 /// Roll back a transaction: undo uncommitted row versions & transactional DDL cleanly.
 /// The cost follows what it wrote: a transaction that only read touches no table.
 pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
+    provide { QueryWatch.None } { engine_rollback_txn_watched(mut st, move txn) }
+}
+
+pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) needs { QueryWatch } {
     let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, database_undo, touched_tables, .. } = move txn
     if move database_undo is .Some(undo) { undo_database_change(mut st, move undo) }
     // Scoped to the transaction's own database so other databases are never rewound.
     let had_ddl = ddl_backup is .Some(_)
     if move ddl_backup is .Some(tables) {
-        restore_db_catalog(mut st, snapshot.db_name, xid, touched_tables, tables, ddl_types_backup ?? [], ddl_indexes_backup ?? [], ddl_ext_backup ?? [])
+        restore_db_catalog_watched(mut st, snapshot.db_name, xid, touched_tables, tables, ddl_types_backup ?? [], ddl_indexes_backup ?? [], ddl_ext_backup ?? [])
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
     for t in mut st.tables { if touched_tables.contains(t.oid) { undo_rows_of(mut t.rows, xid) } }
     if had_ddl { undo_routines(mut st, xid, 0u64) }
-    remove_active_xid(mut st, xid)
+    remove_active_xid_watched(mut st, xid)
     if had_ddl || touched_tables.len() > 0u64 { note_aborted(mut st, xid) }
     release_xid_locks(mut st, xid)
     release_xact_advisory(mut st, xid)
@@ -1001,7 +1017,7 @@ fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
 /// backup is kept: rows, relations, indexes, types, extensions, and ALTERs and DROPs of any of them.
 /// Others can only mark an object dropped while `xid` is open, so one that is missing now went with its
 /// database (see remove_database). It must not come back: the log knows nothing of it any more.
-fn restore_db_catalog(
+fn restore_db_catalog_watched(
     mut st: EngineState,
     db: str,
     xid: u64,
@@ -1010,7 +1026,7 @@ fn restore_db_catalog(
     types: Vec<PgTypeEntry>,
     indexes: Vec<IndexDef>,
     exts: Vec<ExtensionEntry>,
-) {
+) needs { QueryWatch } {
     // Tables `xid` holds exclusively: the definitions of their indexes are its own to rewind.
     let held: Vec<u32> = []
     for t in st.tables { if t.altered_xid == xid { held.push(t.oid) } }
@@ -1034,16 +1050,16 @@ fn restore_db_catalog(
         }
     }
     st.tables = move restored
-    restore_indexes(mut st, xid, held, indexes)
+    restore_indexes_watched(mut st, xid, held, indexes)
     restore_types(mut st, db, xid, types)
     restore_extensions(mut st, db, xid, exts)
 }
 
 /// Undo what `tx` did since its savepoint `idx`.
-pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) {
+pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs { QueryWatch } {
     let sp: view SavepointState = tx.savepoints[idx]
     if tx.ddl_backup is .Some(_) {
-        restore_db_catalog(mut st, tx.snapshot.db_name, tx.xid, tx.touched_tables, sp.tables_snap, sp.types_snap, sp.indexes_snap, sp.exts_snap)
+        restore_db_catalog_watched(mut st, tx.snapshot.db_name, tx.xid, tx.touched_tables, sp.tables_snap, sp.types_snap, sp.indexes_snap, sp.exts_snap)
         st.catalog_epoch = st.catalog_epoch + 1u64
         return
     }
@@ -1068,7 +1084,7 @@ fn dropped_before(cur: u64, back: u64, xid: u64) -> u64 {
 /// Undo what `xid` did to indexes since `back` was taken. The tables are already restored.
 /// Index entries are candidates and only accumulate, so contents that were not refilled since the
 /// backup still cover every row; anything else is filled again.
-fn restore_indexes(mut st: EngineState, xid: u64, held: Vec<u32>, back: Vec<IndexDef>) {
+fn restore_indexes_watched(mut st: EngineState, xid: u64, held: Vec<u32>, back: Vec<IndexDef>) needs { QueryWatch } {
     let refill: Vec<u64> = []
     let kept: Vec<IndexDef> = []
     for ix in move std.mem.take(mut st.indexes) {
@@ -1089,7 +1105,7 @@ fn restore_indexes(mut st: EngineState, xid: u64, held: Vec<u32>, back: Vec<Inde
         }
     }
     st.indexes = move kept
-    for i in refill { index_refill(mut st, i) }
+    for i in refill { index_refill_watched(mut st, i) }
 }
 
 fn restore_types(mut st: EngineState, db: str, xid: u64, back: Vec<PgTypeEntry>) {
@@ -1443,12 +1459,16 @@ fn committed_index_def(st: EngineState, ix: IndexDef) -> IndexDef {
 }
 
 pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<EngineState> {
+    provide { QueryWatch.None } { engine_state_from_snapshot_watched(st, snap_id) }
+}
+
+pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Option<EngineState> needs { QueryWatch } {
     if snap_id >= st.snapshots.len() { return .None }
     let out = state_of_copy(st, st.snapshots[snap_id].clone())
     // Rebuild any indexes that were reset during open-tx snapshot scrubbing.
     for idx in 0u64..out.indexes.len() {
         if !out.indexes[idx].sec_index.built && out.indexes[idx].method != "gin" {
-            index_refill(mut out, idx)
+            index_refill_watched(mut out, idx)
         }
     }
     .Some(move out)

@@ -46,9 +46,26 @@ pub struct Session {
     pub commit_in_query: bool = false   // that is one of a simple query, still at the front of rx_buf,
     pub commit_ends_query: bool = false // and the last one
     pub gucs: Vec<(str, str)> = []  // SET; lent to EngineState.session_gucs while a statement runs
+    pub secret_key: i32 = 0i32      // BackendKeyData ('K') secret key (non-zero)
+    pub waiting: bool = false       // front message in rx_buf is parked in FEED_WOULD_BLOCK
+    pub has_stmt_start: bool = false
+    pub stmt_start_ns: u64 = 0u64   // monotonic ns when current statement began
+    pub lock_wait_start_ns: u64 = 0u64  // monotonic ns when current lock wait began
+    pub wait_has_lock_mark: bool = false
+    pub wait_lock_mark: u64 = 0u64  // EngineState.lock_seq before the parked statement began
 }
 
-pub fn session_new(id: u32) -> Session {
+@overflow(wrap)
+fn fallback_secret_key(id: u32) -> i32 {
+    let x: u64 = id.to_u64() ^ 11400714819323198485u64
+    x = (x ^ (x >> 30u64)) * 13787848793156543929u64
+    x = (x ^ (x >> 27u64)) * 10723151780598845931u64
+    let v = ((x ^ (x >> 31u64)) & 4294967295u64).to_u32().to_i32()
+    if v == 0i32 { 1i32 } else { v }
+}
+
+pub fn session_new_with_secret(id: u32, secret_key: i32) -> Session {
+    let sec = if secret_key == 0i32 { fallback_secret_key(id) } else { secret_key }
     Session {
         id,
         started: false,
@@ -63,12 +80,40 @@ pub fn session_new(id: u32) -> Session {
         skip_until_sync: false,
         batch_pos: 0u64,
         implicit_block: false,
+        secret_key: sec,
     }
+}
+
+pub fn session_new(id: u32) -> Session {
+    session_new_with_secret(id, fallback_secret_key(id))
+}
+
+fn clear_wait_timing(mut sess: Session) {
+    sess.waiting = false
+    sess.has_stmt_start = false
+    sess.stmt_start_ns = 0u64
+    sess.lock_wait_start_ns = 0u64
+    sess.wait_has_lock_mark = false
+    sess.wait_lock_mark = 0u64
+}
+
+fn session_timeout_ns(sess: Session, name: str) -> u64 {
+    if sess.active_txn is .Some(tx) {
+        return session_guc_timeout_ns(sess.gucs, tx.local_gucs, name)
+    }
+    let none: Vec<TxnGuc> = []
+    session_guc_timeout_ns(sess.gucs, none, name)
 }
 
 /// Process any newly arrived bytes in `input` against `st`, appending PostgreSQL v3.0
 /// backend frames into `sess.tx_buf`.
 pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 needs { std.sys.Fs } {
+    provide { QueryWatch.None } {
+        session_step_watched(mut sess, mut st, input)
+    }
+}
+
+pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 needs { std.sys.Fs, QueryWatch } {
     if input.len() > 0u64 {
         sess.rx_buf.push_bytes(input)
     }
@@ -117,7 +162,8 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
                 sess.user = move startup_user
                 // Every database a client names gets its own namespace.
                 register_database(mut st, sess.database)
-                write_startup_handshake(mut sess.tx_buf, sess.id)
+                write_startup_handshake(mut sess.tx_buf, sess.id, sess.secret_key)
+                QueryWatch.clear_cancel()
                 continue
             }
             write_error_response(mut sess.tx_buf, SqlState.FeatureNotSupported, "unsupported startup protocol version")
@@ -155,7 +201,7 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
             // 'X' Terminate
             sess.rx_buf.consume(total)
             match std.mem.take(mut sess.active_txn) {
-                .Some(tx) => engine_rollback_txn(mut st, move tx),
+                .Some(tx) => engine_rollback_txn_watched(mut st, move tx),
                 .None => {},
             }
             end_session(mut st, sess.id)
@@ -168,13 +214,54 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
             continue
         }
 
+        // If re-entering a parked lock wait, enforce external cancellation, lock_timeout, and
+        // statement_timeout before retrying the blocked statement.
+        if sess.waiting {
+            if QueryWatch.is_canceled() {
+                QueryWatch.clear_cancel()
+                return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, "canceling statement due to user request")
+            }
+            if QueryWatch.has_clock() {
+                let now_ns = QueryWatch.now_ns()
+                let stmt_ns = session_timeout_ns(sess, "statement_timeout")
+                let lock_ns = session_timeout_ns(sess, "lock_timeout")
+                let stmt_dl = if stmt_ns > 0u64 { sat_add_u64(sess.stmt_start_ns, stmt_ns) } else { 0u64 }
+                let lock_dl = if lock_ns > 0u64 { sat_add_u64(sess.lock_wait_start_ns, lock_ns) } else { 0u64 }
+                let stmt_hit = stmt_dl != 0u64 && now_ns >= stmt_dl
+                let lock_hit = lock_dl != 0u64 && now_ns >= lock_dl
+                if stmt_hit || lock_hit {
+                    if lock_hit && (!stmt_hit || lock_dl < stmt_dl) {
+                        return abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
+                    }
+                    return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, "canceling statement due to statement timeout")
+                }
+            }
+        }
+
+        let pre_lock_seq = st.lock_seq
+        if !sess.has_stmt_start && QueryWatch.has_clock() {
+            sess.stmt_start_ns = QueryWatch.now_ns()
+            sess.has_stmt_start = true
+        }
+
         let wb = handle_frontend_msg(mut sess, mut st, tag, body.view_of())
         if wb {
             // Leave the blocking message in rx_buf so caller can retry cleanly once lock releases!
             if std.mem.replace(mut st.wants_exclusive, false) { return FEED_EXCLUSIVE }
-            return if st.staged is .Some(_) { FEED_COMMIT_SYNC } else { FEED_WOULD_BLOCK }
+            if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
+            if !sess.waiting {
+                sess.waiting = true
+                sess.lock_wait_start_ns = if QueryWatch.has_clock() { QueryWatch.now_ns() } else { 0u64 }
+                if !sess.wait_has_lock_mark {
+                    sess.wait_lock_mark = pre_lock_seq
+                    sess.wait_has_lock_mark = true
+                }
+            }
+            return FEED_WOULD_BLOCK
         }
+        clear_wait_timing(mut sess)
         sess.rx_buf.consume(total)
+        if tag == 81u8 || tag == 83u8 { QueryWatch.clear_cancel() }
         if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
     }
     FEED_OK
@@ -183,6 +270,16 @@ pub fn session_step(mut sess: Session, mut st: EngineState, input: [u8]) -> i32 
 /// Give up the statement that waits for a lock, as if lock_timeout had passed: it fails with 55P03,
 /// its transaction is aborted, and the messages behind it are handled. Does nothing if none waits.
 pub fn session_cancel_wait(mut sess: Session, mut st: EngineState) -> i32 needs { std.sys.Fs } {
+    provide { QueryWatch.None } {
+        session_cancel_wait_watched(mut sess, mut st)
+    }
+}
+
+pub fn session_cancel_wait_watched(mut sess: Session, mut st: EngineState) -> i32 needs { std.sys.Fs, QueryWatch } {
+    abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
+}
+
+fn abort_waiting_msg(mut sess: Session, mut st: EngineState, state: SqlState, message: str) -> i32 needs { std.sys.Fs, QueryWatch } {
     // session_step only ever leaves a whole message behind when that has to wait.
     let waiting = sess.rx_buf.view_of()
     if !sess.started || sess.terminated || waiting.len() < 5u64 { return FEED_OK }
@@ -190,17 +287,23 @@ pub fn session_cancel_wait(mut sess: Session, mut st: EngineState) -> i32 needs 
     let total = 1u64 + read_u32_be(waiting, 1u64).to_u64()
     if waiting.len() < total { return FEED_OK }
     sess.rx_buf.consume(total)
-    end_wait(mut st, if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 }, sess.id)
+    let xid = if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 }
+    end_wait(mut st, xid, sess.id)
+    if sess.wait_has_lock_mark && xid != 0u64 {
+        release_locks_since(mut st, xid, sess.wait_lock_mark)
+    }
+    clear_wait_timing(mut sess)
     sess.batch_pos = 0u64
-    let message = "canceling statement due to lock timeout"
     if tag == 81u8 {
         mark_aborted_if_in_tx(mut sess)
-        end_failed_query(mut sess, mut st, SqlState.LockNotAvailable, message)
+        end_failed_query(mut sess, mut st, state, message)
         finish_simple_query(mut sess)
+        QueryWatch.clear_cancel()
     } else {
-        extended_error(mut sess, SqlState.LockNotAvailable, message)
+        extended_error(mut sess, state, message)
+        if state == SqlState.QueryCanceled { QueryWatch.clear_cancel() }
     }
-    session_step(mut sess, mut st, [])
+    session_step_watched(mut sess, mut st, [])
 }
 
 /// Go on after FEED_COMMIT_SYNC: the commit is durable, or `failed` and rolled back. The response in
@@ -232,11 +335,12 @@ pub fn session_commit_done(mut sess: Session, move failed: Option<PgError>) {
 }
 
 fn sync_message(mut sess: Session) {
+    clear_wait_timing(mut sess)
     sess.skip_until_sync = false
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
 }
 
-fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u8]) -> bool needs { std.sys.Fs } {
+fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } {
     // 'Q' Simple Query
     if tag == 81u8 {
         return run_simple_query(mut sess, mut st, read_cstr(body, 0u64).0)
@@ -454,8 +558,8 @@ fn read_formats(body: [u8], mut at: u64) -> Vec<u16> fails { PgError } {
 }
 
 /// Run portal `at`, whose plan and parameters are `meta` and `params`. Returns true to wait.
-fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs } {
-    if execute_point(mut sess, mut st, at, meta, params) { return false }
+fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } {
+    if !QueryWatch.is_canceled() && execute_point(mut sess, mut st, at, meta, params) { return false }
     match run_prepared(mut sess, mut st, mut meta, params) {
         .Ok(out) => {
             if out.would_block { return true }
@@ -523,7 +627,7 @@ fn write_point_row(mut out: std.bytes.Bytes, picked: Vec<u64>, cols: Vec<ColDesc
 ///
 /// Several statements outside a transaction block run as one transaction, as in PostgreSQL, so an
 /// error undoes them all. BEGIN turns it into an ordinary block, COMMIT and ROLLBACK end it early.
-fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool needs { std.sys.Fs } {
+fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool needs { std.sys.Fs, QueryWatch } {
     let stmts = split_sql_statements(sql.trim())
     if stmts.len() == 0u64 {
         write_empty_query(mut sess.tx_buf)
@@ -533,6 +637,10 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
     let i = std.mem.replace(mut sess.batch_pos, 0u64)
     let as_one = runs_as_one(stmts)
     while i < stmts.len() {
+        if !sess.waiting && QueryWatch.has_clock() {
+            sess.stmt_start_ns = QueryWatch.now_ns()
+            sess.has_stmt_start = true
+        }
         if as_one && sess.active_txn is .None {
             sess.active_txn = .Some(new_txn(mut st, session_isolation(st, sess.id), sess.database))
             sess.implicit_block = true
@@ -544,6 +652,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                     sess.batch_pos = i
                     return true
                 }
+                clear_wait_timing(mut sess)
                 sess.commit_mark = sess.tx_buf.len()
                 if out.has_rows {
                     let fmts: Vec<u16> = Vec.new() // Simple query always uses text (0)
@@ -555,6 +664,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                 if st.staged is .Some(_) { return stop_for_commit(mut sess, i + 1u64, i + 1u64 == stmts.len()) }
             },
             .Err(PgError { state, message }) => {
+                clear_wait_timing(mut sess)
                 end_failed_query(mut sess, mut st, state, message)
                 break
             },
@@ -588,12 +698,13 @@ fn stop_for_commit(mut sess: Session, next: u64, last: bool) -> bool {
 }
 
 /// Report the error that ends a simple query, and undo the statements that ran as one with it.
-fn end_failed_query(mut sess: Session, mut st: EngineState, state: SqlState, message: str) needs { std.sys.Fs } {
+fn end_failed_query(mut sess: Session, mut st: EngineState, state: SqlState, message: str) needs { std.sys.Fs, QueryWatch } {
     write_error_response(mut sess.tx_buf, state, message)
     if sess.implicit_block { let _ = run_statement(mut sess, mut st, "ROLLBACK", Vec.new()) }
 }
 
 fn finish_simple_query(mut sess: Session) {
+    clear_wait_timing(mut sess)
     sess.implicit_block = false
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
 }
@@ -665,19 +776,33 @@ fn current_session_snapshot(sess: Session, st: EngineState) -> Snapshot {
     }
 }
 
-fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs } {
+fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
+    if !sess.waiting {
+        sess.wait_lock_mark = st.lock_seq
+        sess.wait_has_lock_mark = true
+    }
     st.session_gucs = std.mem.take(mut sess.gucs)
-    let res = try execute_sql_for_session(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
+    st.stmt_start_hint_set = sess.has_stmt_start
+    st.stmt_start_hint_ns = sess.stmt_start_ns
+    let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
+    st.stmt_start_hint_set = false
     sess.gucs = std.mem.take(mut st.session_gucs)
     if res is .Err(_) { mark_aborted_if_in_tx(mut sess) }
     move res
 }
 
 /// Run a prepared statement from its tokens.
-fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs } {
+fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
+    if !sess.waiting {
+        sess.wait_lock_mark = st.lock_seq
+        sess.wait_has_lock_mark = true
+    }
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
     st.session_gucs = std.mem.take(mut sess.gucs)
-    let res = try execute_tokens(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
+    st.stmt_start_hint_set = sess.has_stmt_start
+    st.stmt_start_hint_ns = sess.stmt_start_ns
+    let res = try execute_tokens_watched(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
+    st.stmt_start_hint_set = false
     sess.gucs = std.mem.take(mut st.session_gucs)
     if res is .Err(_) { mark_aborted_if_in_tx(mut sess) }
     move res
@@ -842,7 +967,7 @@ fn split_sql_statements(sql: str) -> Vec<str> {
     move out
 }
 
-fn write_startup_handshake(mut out: std.bytes.Bytes, pid: u32) {
+fn write_startup_handshake(mut out: std.bytes.Bytes, pid: u32, secret_key: i32) {
     // AuthenticationOk ('R', len=8, 0)
     out.push_byte(82u8)
     out.push_u32_be(8u32)
@@ -859,7 +984,7 @@ fn write_startup_handshake(mut out: std.bytes.Bytes, pid: u32) {
     out.push_byte(75u8)
     out.push_u32_be(12u32)
     out.push_u32_be(pid)
-    out.push_u32_be(1234567u32 ^ pid)
+    out.push_u32_be(secret_key.to_u32())
     write_ready_for_query(mut out, 73u8)
 }
 
