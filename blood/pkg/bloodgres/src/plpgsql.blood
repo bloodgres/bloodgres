@@ -2678,11 +2678,12 @@ fn too_many_steps() -> PgError { pg_err_of(SqlState.ProgramLimitExceeded, "funct
 /// Run a function to its end without changing the engine.
 fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
     let nest = cx.nest
+    let step_ticks: u64 = 0u64
+    let lt_used = false
     while true {
         cx.nest = nest
         cx.pl_steps = cx.pl_steps + 1u64
         if st.pl_steps + cx.pl_steps > MAX_PL_STEPS { fail too_many_steps() }
-        if (cx.pl_steps & 255u64) == 0u64 { check_interrupt(cx.deadline_ns)? }
         let kind = f.prog.ops[fr.pc].kind
         if kind == PL_TRY {
             fr.tries.push(PlTry { op: fr.pc, gucs: cx.gucs.len(), locks: cx.locks.len() })
@@ -2695,18 +2696,31 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
             fr.pc = f.prog.ops[fr.pc].a
             continue
         }
-        let res = try pl_step(st, f.prog, mut fr, mut cx)
+        let res: Result<u8, PgError> = try {
+            tick_interrupt(mut step_ticks, cx.deadline_ns)?
+            Result.Ok(pl_step(st, f.prog, mut fr, mut cx)?)
+        } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
         match move res {
             .Ok(r) => {
                 if r == PL_DONE { return }
                 if r == PL_NEEDS_WRITE { fail pg_err_of(SqlState.FeatureNotSupported, "function \"%\" changes data, so its call must be a whole column of a SELECT of its own", f.name) }
             },
             .Err(PgError { state, message }) => {
+                if state is SqlState.WouldBlock(_) && st.lock_timeout_fired && !lt_used {
+                    lt_used = true
+                    state = SqlState.LockNotAvailable
+                    message = "canceling statement due to lock timeout"
+                }
                 let to: Option<u64> = .None
                 while to is .None && fr.tries.len() > 0u64 && !(state is SqlState.WouldBlock(_)) {
                     let t = fr.tries.pop() catch { NotFound => break }
                     to = pl_handler(f.prog, t.op, state)
-                    if to is .Some(_) { cx.gucs.truncate(t.gucs); cx.locks.truncate(t.locks); pl_enter_handler(mut fr, to ?? 0u64, f.prog.ops[t.op].a, state, message.clone()) }
+                    if to is .Some(_) {
+                        if state == SqlState.QueryCanceled { cx.deadline_ns = 0u64 }
+                        cx.gucs.truncate(t.gucs)
+                        cx.locks.truncate(t.locks)
+                        pl_enter_handler(mut fr, to ?? 0u64, f.prog.ops[t.op].a, state, message.clone())
+                    }
                 }
                 if to is .None { fail PgError { state, message: move message } }
             },
@@ -2749,10 +2763,10 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
     let oid = st.functions[at].oid
     let seq = st.functions[at].created_seq
     let cx = exec_cx_for(st)
+    let step_ticks: u64 = 0u64
     while true {
         st.pl_steps = st.pl_steps + 1u64
         if st.pl_steps > MAX_PL_STEPS { fail too_many_steps() }
-        if (st.pl_steps & 255u64) == 0u64 { check_interrupt(st.stmt_deadline_ns)? }
         at = function_version(st, at, oid, seq)?
         let kind = st.functions[at].prog.ops[fr.pc].kind
         if kind == PL_TRY {
@@ -2772,6 +2786,7 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
         }
         cx.steps = 0u64
         let res: Result<u8, PgError> = try {
+            tick_interrupt(mut step_ticks, st.stmt_deadline_ns)?
             let r = pl_step(st, st.functions[at].prog, mut fr, mut cx)?
             flush_gucs(mut st, mut cx)
             if r == PL_NEEDS_WRITE { r = pl_write(mut st, mut tx, at, mut fr, mut cx)? }
@@ -2781,7 +2796,16 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
             .Ok(r) => { if r == PL_DONE { return } },
             .Err(PgError { state, message }) => {
                 // Settings and locks of the failed step count for nothing, except when it will run again.
-                if state is SqlState.WouldBlock(_) { flush_gucs(mut st, mut cx); fail PgError { state, message: move message } }
+                if state is SqlState.WouldBlock(_) {
+                    if st.lock_timeout_fired {
+                        st.lock_timeout_fired = false
+                        state = SqlState.LockNotAvailable
+                        message = "canceling statement due to lock timeout"
+                    } else {
+                        flush_gucs(mut st, mut cx)
+                        fail PgError { state, message: move message }
+                    }
+                }
                 cx = exec_cx_for(st)
                 at = function_version(st, at, oid, seq)?
                 let to: Option<u64> = .None
@@ -2789,6 +2813,10 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
                     let t = fr.tries.pop() catch { NotFound => break }
                     to = pl_handler(st.functions[at].prog, t.op, state)
                     if to is .Some(h) {
+                        if state == SqlState.QueryCanceled {
+                            st.stmt_deadline_ns = 0u64
+                            cx.deadline_ns = 0u64
+                        }
                         let depth = st.functions[at].prog.ops[t.op].a
                         drop_savepoints_from(mut tx, t.locks + 1u64)
                         rollback_to_savepoint(mut st, mut tx, PL_SAVEPOINT)?
@@ -3395,7 +3423,9 @@ pub fn may_fire(st: EngineState, ti: u64, xid: u64, s: TriggerSet) -> bool { has
 fn trigger_frame(st: EngineState, tx: TxnState, i: u64, f: u64, call: DeferredTrigger) -> PlFrame fails { PgError } {
     let t: view TriggerDef = st.triggers[i]
     let .Some(ti) = visible_table_at(st, tx.snapshot, t.table_oid) else { fail pg_err(SqlState.UndefinedTable, "the table of trigger \"${t.name}\" does not exist") }
+    if st.functions[f].ret_oid != OID_TRIGGER { fail pg_err(SqlState.InvalidObjectDefinition, "function of trigger \"${t.name}\" must return type trigger") }
     let fr = pl_frame(st, tx.snapshot, st.functions[f].prog)?
+    if fr.slots.len() <= SLOT_TG_RELID { fail pg_err(SqlState.InvalidObjectDefinition, "trigger function \"${st.functions[f].name}\" is missing trigger frame slots") }
     let blank = empty_record(st.tables[ti].cols)
     fr.slots[SLOT_OLD].rec = blank.clone()
     fr.slots[SLOT_NEW].rec = move blank
@@ -3615,6 +3645,7 @@ fn fire_deferred(mut st: EngineState, mut tx: TxnState, all: bool) -> bool needs
     let any = false
     let k: u64 = 0u64
     while k < tx.deferred_triggers.len() {
+        check_interrupt(st.stmt_deadline_ns)?
         let at = k
         k = k + 1u64
         if at < fired.len() && fired[at] { continue }
@@ -3671,13 +3702,19 @@ pub fn run_deferred(mut st: EngineState, mut tx: TxnState, session_id: u32, all:
     st.pl_steps = 0u64
     st.guarded = false
     st.guard_allowed = true
+    let prev_deadline = arm_stmt_deadline(mut st)
     let res: Result<u64, PgError> = try {
+        check_interrupt(st.stmt_deadline_ns)?
         if tx.deferred_triggers.len() > 0u64 { guard_statement(mut st, mut tx)? }
         let xid = finish_deferred(mut st, mut tx, all)?
         end_guard(mut st, mut tx, xid != 0u64)?
         if xid != 0u64 { undo_sequence_moves(mut st); st.running_gucs.truncate(gucs) } else { wal_sequences(st, mut tx) }
         Result.Ok(xid)
     } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
+    st.stmt_deadline_ns = prev_deadline
+    if res is .Err(_) && st.guarded {
+        let _ = try end_guard(mut st, mut tx, true)
+    }
     st.now_pg_us = wall
     st.running_xid = 0u64
     st.running_session = 0u32
