@@ -79,7 +79,10 @@ export declare class Bloodgres {
     constructor(instance: unknown, engine: bigint, database: string);
     /** Load the engine and create a database, empty or from an image. */
     static create(options?: BloodgresOptions): Promise<Bloodgres>;
-    /** Create a database from an image made by {@link dumpImage}. Fails with `XX001` if it is damaged. */
+    /**
+     * Create a database from an image made by {@link dumpImage}. Fails with `XX001` if it is
+     * damaged, or `0A000` if its format version is newer than supported.
+     */
     static fromImage(image: Uint8Array, options?: Omit<BloodgresOptions, "image">): Promise<Bloodgres>;
     /** The database that queries go to. */
     get database(): string;

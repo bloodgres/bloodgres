@@ -310,12 +310,21 @@ export function cases({ Bloodgres, BloodgresError }, readFile) {
       again.close();
 
       const refused = { name: "BloodgresError", code: "XX001" };
-      for (const at of [0, 9, 20, image.length >> 1, image.length - 1]) {
+      for (const at of [0, 12, 20, image.length >> 1, image.length - 1]) {
         const damaged = image.slice();
         damaged[at] ^= 1;
         await assert.rejects(Bloodgres.fromImage(damaged), refused);
       }
       for (const cut of [0, 7, image.length - 1]) await assert.rejects(Bloodgres.fromImage(image.slice(0, cut)), refused);
+
+      // Newer snapshot image format versions must reject with 0A000 (FeatureNotSupported), not XX001.
+      const unsupported = { name: "BloodgresError", code: "0A000" };
+      const v2 = image.slice();
+      new DataView(v2.buffer, v2.byteOffset, v2.byteLength).setUint32(8, 2, true);
+      await assert.rejects(Bloodgres.fromImage(v2), unsupported);
+      const magicV2 = image.slice();
+      magicV2[7] = "2".charCodeAt(0); // "BGDB0002"
+      await assert.rejects(Bloodgres.fromImage(magicV2), unsupported);
     }),
 
     "the raw wire protocol": withDb((db) => {

@@ -31,8 +31,9 @@ const again = await Bloodgres.fromImage(image);
 Use `openOpfs` (also exported from `@bloodgres/bloodgres/opfs`) to persist snapshots in the
 browser's Origin Private File System. It automatically selects the fastest available backend:
 
-- **Dedicated Workers:** `FileSystemSyncAccessHandle` (`truncate(0)` -> `write` -> `flush()` -> `close()`, using `<name>.tmp` + atomic `move()` where supported).
+- **Dedicated Workers:** `FileSystemSyncAccessHandle` (private temp file `.bloodgres-tmp-<random>-<name>` + atomic `move()` where supported; otherwise dual-slot A/B checksummed envelopes so a mid-write failure or `QuotaExceededError` never destroys the last committed database).
 - **Main thread:** `FileSystemFileHandle.createWritable()` (spec-atomic swap on `close()`).
+- **Cross-tab serialization:** Uses Web Locks (`navigator.locks.request(...)`) when available to serialize multi-tab / multi-instance access to the same OPFS file.
 
 ```ts
 import { openOpfs } from "@bloodgres/bloodgres";
@@ -48,10 +49,13 @@ const bytesWritten = await opfs.save();
 await opfs.close({ save: true });
 ```
 
-- Missing or 0-byte files start a fresh database (`opfs.restored === false`).
-- Corrupt images reject with `BloodgresError` (`code === "XX001"`) without modifying the file; pass
-  `{ resetOnCorrupt: true }` to replace a corrupt file with a fresh database.
+- Missing (brand-new) files start a fresh database (`opfs.restored === false`).
+- Existing 0-byte truncated files or corrupt images reject with `BloodgresError` (`code === "XX001"`)
+  without modifying the file; pass `{ resetOnCorrupt: true }` to replace a corrupt file with a fresh
+  database. Images written by a newer Bloodgres format version reject with SQLSTATE `0A000` and are
+  never wiped by `resetOnCorrupt: true`.
 - Pass `{ directory }` to store under a subdirectory or inject a custom `OpfsDirectoryLike` in tests.
+  Filenames starting with `.bloodgres-tmp-` or `.bloodgres-slot-` are reserved.
 - All OPFS interfaces (`OpfsDirectoryLike`, `OpfsFileHandleLike`, `OpfsSyncAccessHandleLike`,
   `OpfsWritableStreamLike`) are narrow structural types with no DOM lib globals required.
 
@@ -67,6 +71,11 @@ await opfs.close({ save: true });
 - **Types.** `int8` is a `number`, or a `bigint` beyond 2^53; `numeric` is a `string`; `json` and
   `jsonb` are parsed; `bytea` is a `Uint8Array`, `vector` a `Float32Array`; dates and timestamps are
   `Date`s, which hold whole milliseconds. As a `jsonb` parameter, a string is taken to be JSON text.
+- **Timeouts & Clock (`statement_timeout`).** Because the WebAssembly module is freestanding with
+  zero host imports, it receives wall-clock time via a host-pushed `HostClock`
+  (`bloodgres_wasm_set_time_ns`) at the start of each call rather than reading a monotonic OS clock
+  mid-execution. Wall-clock `statement_timeout` therefore enforces elapsed wall time in native
+  builds, while WASM builds rely on execution step limits rather than mid-query wall-clock checks.
 - **Bundlers.** If yours does not copy `dist/bloodgres.oz.wasm`, pass `wasmUrl` or `wasmBytes`.
 
 ## Working on it

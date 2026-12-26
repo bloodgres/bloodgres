@@ -85,8 +85,9 @@ export interface OpfsOptions extends Omit<BloodgresOptions, "image">, OpfsPersis
     /** Shorthand for WebAssembly loading options (merged with `wasmUrl`, `wasmBytes`, `wasmModule`). */
     wasm?: OpfsWasmOption;
     /**
-     * If `true`, a corrupt database image (`BloodgresError` with SQLSTATE `XX001`) is replaced with
-     * a fresh empty database instead of rejecting. Defaults to `false`.
+     * If `true`, a corrupt database image (`BloodgresError` with SQLSTATE `XX001`, including an
+     * existing 0-byte truncated file) is replaced with a fresh empty database instead of rejecting.
+     * Newer format versions (`0A000`) are never reset. Defaults to `false`.
      */
     resetOnCorrupt?: boolean;
 }
@@ -98,9 +99,11 @@ export interface OpfsCloseOptions {
 /**
  * Low-level OPFS persistence adapter for a single snapshot file.
  *
- * Serializes concurrent reads and writes so overlapping calls never interleave or corrupt the
- * stored file, and uses atomic swap (`<name>.tmp` + `move()` when available on Worker sync
- * handles, or spec-atomic `createWritable()` on the main thread).
+ * Serializes concurrent reads and writes (within this instance and across tabs/instances via Web
+ * Locks when `navigator.locks` is available) so overlapping calls never interleave or corrupt the
+ * stored file, and uses atomic swap (private temp file + `move()` when available on Worker sync
+ * handles, dual-slot A/B checksummed envelopes when `move()` is unavailable, or spec-atomic
+ * `createWritable()` on the main thread).
  */
 export declare class OpfsPersistence {
     #private;
@@ -109,17 +112,18 @@ export declare class OpfsPersistence {
     /** Active OPFS I/O backend (`"sync"` or `"writable"`). */
     readonly mode: OpfsResolvedMode;
     /** @internal Use {@link OpfsPersistence.open}. */
-    constructor(directory: OpfsDirectoryLike, handle: OpfsFileHandleLike, filename: string, mode: OpfsResolvedMode);
+    constructor(directory: OpfsDirectoryLike, handle: OpfsFileHandleLike, filename: string, mode: OpfsResolvedMode, primaryMayHaveLegacyData?: boolean, slotsMayExist?: boolean);
     /** Open (or create) an OPFS file and detect its supported I/O mode. */
     static open(filename: string, options?: OpfsPersistenceOptions): Promise<OpfsPersistence>;
     /** Read the entire file as a `Uint8Array` (empty if 0 bytes). */
     read(): Promise<Uint8Array>;
     /**
      * Persist `bytes` atomically and return the number of bytes written.
-     * Concurrent calls are serialized in FIFO order.
+     * The input buffer is copied synchronously before queueing, and concurrent calls are serialized
+     * in FIFO order (and across tabs/instances via Web Locks when available).
      */
     write(bytes: Uint8Array): Promise<number>;
-    /** Remove the underlying file from the OPFS directory if `removeEntry` is supported. */
+    /** Remove the underlying file (and any companion slot files) from the OPFS directory if `removeEntry` is supported. */
     remove(): Promise<void>;
 }
 /**
@@ -147,10 +151,12 @@ export declare class OpfsBloodgres {
     /**
      * Open a Bloodgres database backed by an OPFS file.
      *
+     * - If the file did not previously exist, creates a fresh database with {@link Bloodgres.create}.
      * - If the file exists and is non-empty, loads it with {@link Bloodgres.fromImage}.
-     * - If the file is missing or empty, creates a fresh database with {@link Bloodgres.create}.
-     * - If the file is corrupt (SQLSTATE `XX001`), rejects with {@link BloodgresError} without
-     *   modifying the file unless `options.resetOnCorrupt` is `true`.
+     * - If the file already exists and is 0 bytes or corrupt (SQLSTATE `XX001`), rejects with
+     *   {@link BloodgresError} without modifying the file unless `options.resetOnCorrupt` is `true`.
+     * - If the file was written by a newer format version (SQLSTATE `0A000`), always rejects without
+     *   modifying the file, even when `options.resetOnCorrupt` is `true`.
      */
     static open(filename: string, options?: OpfsOptions): Promise<OpfsBloodgres>;
     /** Whether {@link close} has completed. */
@@ -185,6 +191,11 @@ export declare class OpfsBloodgres {
     /**
      * Wait for any in-flight saves (optionally performing a final {@link save} when
      * `options.save` is `true`) and close the underlying {@link Bloodgres} database.
+     *
+     * If `options.save` is `true` and the save fails, the database remains open so the caller can
+     * retry `save()`, call `dumpImage()`, or call `close({ save: false })`. Calling
+     * `close({ save: true })` after an earlier `close()` rejects instead of silently skipping the
+     * save.
      */
     close(options?: OpfsCloseOptions): Promise<void>;
 }

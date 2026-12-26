@@ -28,6 +28,33 @@ const WOULD_BLOCK = 4;
 const TERMINATED = 5;
 const EMPTY = new Uint8Array(0);
 const MAX_WASM_ALLOC = 0x7fff_ffff;
+const DB_MAGIC_PREFIX = [0x42, 0x47, 0x44, 0x42]; // "BGDB"
+const SUPPORTED_IMAGE_VERSION = 1;
+function unsupportedImageFormatError(image) {
+    if (image.byteLength < 8)
+        return undefined;
+    for (let i = 0; i < 4; i++) {
+        if (image[i] !== DB_MAGIC_PREFIX[i])
+            return undefined;
+    }
+    let magicRev = 0;
+    for (let i = 4; i < 8; i++) {
+        const b = image[i];
+        if (b < 0x30 || b > 0x39)
+            return undefined;
+        magicRev = magicRev * 10 + (b - 0x30);
+    }
+    if (magicRev > 1) {
+        return new BloodgresError(`unsupported snapshot image format version (magic BGDB${String(magicRev).padStart(4, "0")})`, "0A000");
+    }
+    if (magicRev === 1 && image.byteLength >= 12) {
+        const version = new DataView(image.buffer, image.byteOffset, image.byteLength).getUint32(8, true);
+        if (version > SUPPORTED_IMAGE_VERSION) {
+            return new BloodgresError(`unsupported snapshot image format version ${version}`, "0A000");
+        }
+    }
+    return undefined;
+}
 /** Buffers begin with this size, and are given back after use if they have grown beyond the other. */
 const FIRST_BYTES = 1 << 16;
 const KEEP_BYTES = 1 << 20;
@@ -119,11 +146,14 @@ class Instance {
         return engine;
     }
     loadEngine(image) {
+        const unsupported = unsupportedImageFormatError(image);
+        if (unsupported)
+            throw unsupported;
         this.#put(image);
         const engine = this.#fetch((w, out) => w.bloodgres_engine_load_image(this.#input.ptr, image.length, out));
         this.#shrink();
         if (engine === undefined)
-            throw new BloodgresError("the database image is damaged or of an unsupported version", "XX001");
+            throw new BloodgresError("the database image is damaged", "XX001");
         return engine;
     }
     closeEngine(engine) {
@@ -455,7 +485,10 @@ export class Bloodgres {
         const engine = options.image ? instance.loadEngine(options.image) : instance.openEngine();
         return new Bloodgres(instance, engine, options.database ?? "postgres");
     }
-    /** Create a database from an image made by {@link dumpImage}. Fails with `XX001` if it is damaged. */
+    /**
+     * Create a database from an image made by {@link dumpImage}. Fails with `XX001` if it is
+     * damaged, or `0A000` if its format version is newer than supported.
+     */
     static fromImage(image, options = {}) {
         if (!(image instanceof Uint8Array))
             return Promise.reject(new TypeError("image must be a Uint8Array"));
