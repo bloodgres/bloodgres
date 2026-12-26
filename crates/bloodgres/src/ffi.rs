@@ -3,12 +3,20 @@
 
 use std::cell::Cell;
 use std::ffi::CStr;
-use std::io;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use bloodgres_sys as sys;
+
+use crate::server::random_hex;
+#[cfg(unix)]
+use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -29,6 +37,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Largest buffered response [`Session::feed`] will allocate for.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Largest database snapshot image [`Engine::dump_image`] will allocate for.
+const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+/// Initial buffer allocated by [`Engine::dump_image`] before retrying on `BUF_SMALL`.
+const INITIAL_IMAGE_BUFFER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedStatus {
@@ -280,6 +292,133 @@ impl Engine {
         unsafe { sys::bloodgres_engine_wal_bytes(self.inner.handle) }
     }
 
+    /// Serialize a consistent image of all committed state across every database (in the exact
+    /// on-disk `db.bg` format with CRC32C checksum). Open uncommitted transactions are excluded.
+    pub fn dump_image(&self) -> Result<Vec<u8>> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+
+        let mut buf = vec![0u8; INITIAL_IMAGE_BUFFER_BYTES];
+        for attempt in 0..16u32 {
+            let mut needed: u64 = 0;
+            let status = unsafe {
+                sys::bloodgres_engine_dump_image(
+                    self.inner.handle,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut needed,
+                )
+            };
+            match status {
+                sys::BLOODGRES_TRAP => {
+                    self.inner.poisoned.store(true, Ordering::Release);
+                    return Err(read_thread_trap());
+                }
+                sys::BLOODGRES_OK => {
+                    let written = usize::try_from(needed)
+                        .ok()
+                        .filter(|&n| n <= buf.len())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "engine reported more image bytes than the buffer holds",
+                            )
+                        })?;
+                    buf.truncate(written);
+                    buf.shrink_to_fit();
+                    return Ok(buf);
+                }
+                sys::BLOODGRES_BUF_SMALL => {
+                    let req = usize::try_from(needed)
+                        .ok()
+                        .filter(|&n| n > buf.len() && n <= MAX_IMAGE_BYTES)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("database image of {needed} bytes exceeds the 256 MiB limit"),
+                            )
+                        })?;
+                    // After the first resize, add headroom so concurrent writers don't starve dump.
+                    let target = if attempt == 0 {
+                        req
+                    } else {
+                        req.saturating_add((req / 8).max(4096)).min(MAX_IMAGE_BYTES)
+                    };
+                    buf.try_reserve_exact(target.saturating_sub(buf.len()))
+                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                    buf.resize(target, 0);
+                }
+                other => return Err(Error::Abi(other)),
+            }
+        }
+        Err(io::Error::other("database grew continuously while dumping image").into())
+    }
+
+    /// Open a fresh in-memory engine populated from a snapshot image produced by
+    /// [`Engine::dump_image`] (or a `db.bg` file). Returns an error if the image is damaged or
+    /// fails CRC32C validation.
+    pub fn from_image(image: &[u8]) -> Result<Self> {
+        ensure_blood_thread();
+        let mut handle: u64 = 0;
+        let status = unsafe {
+            sys::bloodgres_engine_load_image(image.as_ptr(), image.len(), &mut handle)
+        };
+        if status == sys::BLOODGRES_TRAP {
+            return Err(read_thread_trap());
+        }
+        if status != sys::BLOODGRES_OK {
+            return Err(Error::Abi(status));
+        }
+        if handle == 0 {
+            return Err(Error::Abi(sys::BLOODGRES_ERR_INVALID));
+        }
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                handle,
+                poisoned: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    /// Request cancellation of an in-flight or lock-waiting query identified by its PostgreSQL
+    /// `BackendKeyData` `(pid, secret_key)`.
+    ///
+    /// Returns `Ok(true)` if an active session matched both `pid` and `secret_key` and was
+    /// signaled, or `Ok(false)` if no matching session exists.
+    pub fn cancel_query(&self, pid: i32, secret_key: i32) -> Result<bool> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+        let status =
+            unsafe { sys::bloodgres_engine_cancel_query(self.inner.handle, pid, secret_key) };
+        match status {
+            sys::BLOODGRES_TRAP => {
+                self.inner.poisoned.store(true, Ordering::Release);
+                Err(read_thread_trap())
+            }
+            sys::BLOODGRES_OK => Ok(true),
+            sys::BLOODGRES_ERR_NOT_FOUND => Ok(false),
+            other => Err(Error::Abi(other)),
+        }
+    }
+
+    /// Validate `image` and write it atomically as `db.bg` inside `dir`, creating `dir` (mode
+    /// `0700` on Unix) if needed.
+    ///
+    /// Refuses symlinked destination directories and refuses to overwrite a non-empty directory.
+    /// Use [`Engine::restore_image_to_dir_force`] to replace an existing database directory.
+    pub fn restore_image_to_dir(image: &[u8], dir: impl AsRef<Path>) -> Result<()> {
+        restore_image_to_dir_inner(image, dir.as_ref(), false)
+    }
+
+    /// Validate `image` and write it atomically as `db.bg` inside `dir`, removing any stale
+    /// `wal.bg` (and temporary checkpoint files) so the directory reopens cleanly at `image`.
+    ///
+    /// Refuses symlinked destination directories and refuses directories currently locked by a
+    /// live [`shared`](crate::shared()) owner.
+    pub fn restore_image_to_dir_force(image: &[u8], dir: impl AsRef<Path>) -> Result<()> {
+        restore_image_to_dir_inner(image, dir.as_ref(), true)
+    }
+
     /// Open a new PostgreSQL v3.0 session against this engine.
     pub fn open_session(&self) -> Result<Session> {
         self.check_not_poisoned()?;
@@ -383,6 +522,156 @@ fn grow_response(out: &mut Vec<u8>, needed: u64) -> io::Result<()> {
     out.try_reserve_exact(needed.saturating_sub(out.len()))
         .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
     out.resize(needed, 0);
+    Ok(())
+}
+
+fn restore_image_to_dir_inner(image: &[u8], dir: &Path, force: bool) -> Result<()> {
+    // Validate CRC32C, schema, and recovery before creating or modifying anything on disk.
+    let validated = Engine::from_image(image)?;
+    drop(validated);
+
+    let dir = prepare_db_dir(dir)?;
+    if !force && fs::read_dir(&dir)?.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "destination directory {} is not empty (pass --force or use restore_image_to_dir_force to overwrite)",
+                dir.display()
+            ),
+        )
+        .into());
+    }
+
+    // Never overwrite files underneath a running `bloodgres::shared` owner.
+    let _owner_lock = try_lock_existing_owner_lock(&dir)?;
+
+    let db_path = dir.join("db.bg");
+    if let Ok(meta) = fs::symlink_metadata(&db_path)
+        && meta.is_dir()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a directory", db_path.display()),
+        )
+        .into());
+    }
+
+    // Stage the full image into an unpredictable 0600 temp file and fsync it first.
+    let tmp_path = write_staged_file(&dir, ".db.bg.restore", image)?;
+    let finish = (|| -> io::Result<()> {
+        // Remove stale WAL and checkpoint temp files before swapping db.bg so a crash can never
+        // pair the restored db.bg with an older database's wal.bg.
+        let mut removed_stale = false;
+        for stale in ["wal.bg", "wal.bg.tmp", "db.bg.tmp"] {
+            let stale_path = dir.join(stale);
+            match fs::symlink_metadata(&stale_path) {
+                Ok(meta) if meta.is_dir() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{} is a directory", stale_path.display()),
+                    ));
+                }
+                Ok(_) => {
+                    fs::remove_file(&stale_path)?;
+                    removed_stale = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if removed_stale {
+            sync_dir(&dir)?;
+        }
+        fs::rename(&tmp_path, &db_path)?;
+        sync_dir(&dir)?;
+        Ok(())
+    })();
+
+    if finish.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    finish?;
+    Ok(())
+}
+
+/// Acquire an exclusive non-blocking lock on `dir/owner.lock` only if it already exists.
+fn try_lock_existing_owner_lock(dir: &Path) -> io::Result<Option<File>> {
+    let lock_path = dir.join("owner.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", lock_path.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(unix)]
+    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = options.open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", lock_path.display()),
+        ));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "{} is locked by a running Bloodgres server; stop it before restoring",
+                dir.display()
+            ),
+        )),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Write `payload` to a new unpredictable `0600` temp file in `dir` and fsync it.
+fn write_staged_file(dir: &Path, prefix: &str, payload: &[u8]) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+
+    for _ in 0..32 {
+        let tmp = dir.join(format!("{prefix}-{pid}-{}.tmp", random_hex(16)?));
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let res = file.write_all(payload).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(err) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary file",
+    ))
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
     Ok(())
 }
 

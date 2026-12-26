@@ -24,8 +24,10 @@ use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot};
 /// Concurrent sessions per listener. Each listener counts its own, so that a flood of TCP
 /// connections cannot lock out the Unix socket.
 const MAX_SESSIONS: usize = 512;
-/// How long a TCP client has to authenticate.
+/// How long a client has to complete its startup / authentication handshake.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait for the 8-byte `(pid, secret)` body of a 16-byte `CancelRequest`.
+const CANCEL_BODY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Largest startup packet read from a client that has not authenticated.
 const MAX_STARTUP_BYTES: usize = 64 * 1024;
 /// Largest password message read from a client that has not authenticated.
@@ -235,21 +237,39 @@ impl Drop for Server {
     }
 }
 
-/// A client connection the server can cut off from another thread.
-trait HangUp: Send + Sync + 'static {
+/// A client connection the server can configure and cut off from another thread.
+trait ClientStream: Send + Sync + 'static {
     fn hang_up(&self);
+    fn shutdown_write(&self);
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
 }
 
-impl HangUp for TcpStream {
+impl ClientStream for TcpStream {
     fn hang_up(&self) {
         let _ = self.shutdown(Shutdown::Both);
+    }
+
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
     }
 }
 
 #[cfg(unix)]
-impl HangUp for UnixStream {
+impl ClientStream for UnixStream {
     fn hang_up(&self) {
         let _ = self.shutdown(Shutdown::Both);
+    }
+
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_read_timeout(self, timeout)
     }
 }
 
@@ -259,7 +279,7 @@ struct Sessions<S> {
     live: Vec<(Weak<S>, thread::JoinHandle<()>)>,
 }
 
-impl<S: HangUp> Sessions<S>
+impl<S: ClientStream> Sessions<S>
 where
     for<'a> &'a S: Read + Write,
 {
@@ -268,10 +288,11 @@ where
     }
 
     /// Serve `stream` on its own thread. `admit` runs there first, before any Blood session
-    /// exists: it returns the bytes to open the session with, or `None` to hang up.
+    /// exists: it handles `CancelRequest` or returns the bytes to open the session with, or
+    /// `None` to hang up.
     fn spawn<A>(&mut self, stream: S, engine: Engine, shutdown: Arc<AtomicBool>, admit: A)
     where
-        A: FnOnce(&S) -> Option<Vec<u8>> + Send + 'static,
+        A: FnOnce(&S, &Engine, &AtomicBool) -> Option<Vec<u8>> + Send + 'static,
     {
         self.live.retain(|(_, handle)| !handle.is_finished());
         if self.live.len() >= MAX_SESSIONS {
@@ -285,7 +306,7 @@ where
             .name("bloodgres-session".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                if let Some(startup) = admit(&stream) {
+                if let Some(startup) = admit(&stream, &engine, &shutdown) {
                     run_session(&*stream, engine, &shutdown, &startup);
                 }
             });
@@ -319,9 +340,12 @@ fn accept_tcp_loop(listener: TcpListener, engine: Engine, shutdown: Arc<AtomicBo
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_nonblocking(false);
                 let token = Arc::clone(&token);
-                sessions.spawn(stream, engine.clone(), Arc::clone(&shutdown), move |stream| {
-                    authenticate(stream, &token)
-                });
+                sessions.spawn(
+                    stream,
+                    engine.clone(),
+                    Arc::clone(&shutdown),
+                    move |stream, engine, shutdown| authenticate(stream, engine, shutdown, &token),
+                );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_micros(250));
@@ -346,8 +370,10 @@ fn accept_unix_loop(listener: UnixListener, engine: Engine, shutdown: Arc<Atomic
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                // Only this user can reach the socket, so there is nothing to ask.
-                sessions.spawn(stream, engine.clone(), Arc::clone(&shutdown), |_| Some(Vec::new()));
+                // Only this user can reach the socket, so no password is requested, but we still
+                // intercept `CancelRequest` before opening a Blood session so cancellation never
+                // blocks behind an executing query's engine lock.
+                sessions.spawn(stream, engine.clone(), Arc::clone(&shutdown), admit_unix);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_micros(250));
@@ -373,12 +399,56 @@ fn worth_logging(first: bool, cause: Option<&Error>) -> bool {
     first || matches!(cause, Some(Error::Trap { .. }))
 }
 
-/// Ask a TCP client for the server's password (`AuthenticationCleartextPassword`; the
-/// connection never leaves the loopback interface). Returns the client's `StartupMessage` once
-/// it has proved it knows `token`.
-fn authenticate(stream: &TcpStream, token: &str) -> Option<Vec<u8>> {
+enum InitialFrame {
+    Startup(Vec<u8>),
+    Cancel { pid: i32, secret: i32 },
+}
+
+fn handle_cancel(engine: &Engine, shutdown: &AtomicBool, pid: i32, secret: i32) {
+    match engine.cancel_query(pid, secret) {
+        Ok(_) => {}
+        Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+            shut_down_poisoned(shutdown, Some(&e));
+        }
+        Err(e) => {
+            eprintln!("bloodgres: cancel request failed: {e}");
+        }
+    }
+}
+
+#[cfg(unix)]
+fn admit_unix(stream: &UnixStream, engine: &Engine, shutdown: &AtomicBool) -> Option<Vec<u8>> {
     let deadline = Instant::now() + AUTH_TIMEOUT;
-    let startup = read_startup(stream, deadline)?;
+    match read_initial_frame(stream, deadline)? {
+        InitialFrame::Cancel { pid, secret } => {
+            handle_cancel(engine, shutdown, pid, secret);
+            None
+        }
+        InitialFrame::Startup(startup) => {
+            stream.set_read_timeout(None).ok()?;
+            Some(startup)
+        }
+    }
+}
+
+/// Ask a TCP client for the server's password (`AuthenticationCleartextPassword`; the
+/// connection never leaves the loopback interface), except for PostgreSQL `CancelRequest`
+/// connections which authenticate solely via the 32-bit `secret_key` and close immediately.
+/// Returns the client's `StartupMessage` once it has proved it knows `token`.
+fn authenticate(
+    stream: &TcpStream,
+    engine: &Engine,
+    shutdown: &AtomicBool,
+    token: &str,
+) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + AUTH_TIMEOUT;
+    let startup = match read_initial_frame(stream, deadline)? {
+        InitialFrame::Cancel { pid, secret } => {
+            handle_cancel(engine, shutdown, pid, secret);
+            return None;
+        }
+        InitialFrame::Startup(startup) => startup,
+    };
     let mut writer = stream;
     writer.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).ok()?;
     if !read_password(stream, deadline).is_some_and(|p| ct_eq(&p, token.as_bytes())) {
@@ -390,13 +460,17 @@ fn authenticate(stream: &TcpStream, token: &str) -> Option<Vec<u8>> {
     Some(startup)
 }
 
-/// The protocol 3.0 `StartupMessage`, after turning down any offer of encryption.
-fn read_startup(stream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
+/// Read the initial untagged PostgreSQL frame (`StartupMessage` or `CancelRequest`), after turning
+/// down any offer of SSL or GSSAPI encryption.
+fn read_initial_frame<S: ClientStream>(stream: &S, deadline: Instant) -> Option<InitialFrame>
+where
+    for<'a> &'a S: Read + Write,
+{
     const PROTOCOL_3_0: u32 = 196_608;
     const CANCEL_REQUEST: u32 = 80_877_102;
     const SSL_REQUEST: u32 = 80_877_103;
     const GSSENC_REQUEST: u32 = 80_877_104;
-    // At most one `SSLRequest` and one `GSSENCRequest` precede the startup message.
+    // At most one `SSLRequest` and one `GSSENCRequest` precede the startup or cancel message.
     for _ in 0..3 {
         let mut frame = vec![0u8; 8];
         read_exact_by(stream, &mut frame, deadline)?;
@@ -412,9 +486,19 @@ fn read_startup(stream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
             PROTOCOL_3_0 => {
                 frame.resize(len, 0);
                 read_exact_by(stream, &mut frame[8..], deadline)?;
-                return Some(frame);
+                return Some(InitialFrame::Startup(frame));
             }
-            CANCEL_REQUEST => return None,
+            CANCEL_REQUEST => {
+                if len != 16 {
+                    return None;
+                }
+                let mut payload = [0u8; 8];
+                let cancel_deadline = deadline.min(Instant::now() + CANCEL_BODY_TIMEOUT);
+                read_exact_by(stream, &mut payload, cancel_deadline)?;
+                let pid = i32::from_be_bytes(payload[..4].try_into().ok()?);
+                let secret = i32::from_be_bytes(payload[4..8].try_into().ok()?);
+                return Some(InitialFrame::Cancel { pid, secret });
+            }
             _ => {
                 reject(stream, "0A000", "unsupported frontend protocol", deadline);
                 return None;
@@ -438,7 +522,10 @@ fn read_password(stream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
 }
 
 /// `read_exact` that gives up at `deadline`, however slowly the bytes arrive.
-fn read_exact_by(mut stream: &TcpStream, mut buf: &mut [u8], deadline: Instant) -> Option<()> {
+fn read_exact_by<S: ClientStream>(mut stream: &S, mut buf: &mut [u8], deadline: Instant) -> Option<()>
+where
+    for<'a> &'a S: Read,
+{
     while !buf.is_empty() {
         let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
         stream.set_read_timeout(Some(left)).ok()?;
@@ -453,15 +540,18 @@ fn read_exact_by(mut stream: &TcpStream, mut buf: &mut [u8], deadline: Instant) 
 }
 
 /// Send a fatal error and close the connection.
-fn reject(mut stream: &TcpStream, code: &str, message: &str, deadline: Instant) {
+fn reject<S: ClientStream>(mut stream: &S, code: &str, message: &str, deadline: Instant)
+where
+    for<'a> &'a S: Read + Write,
+{
     let _ = stream.write_all(&fatal_error(code, message));
-    let _ = stream.shutdown(Shutdown::Write);
+    stream.shutdown_write();
     // Closing with unread input would reset the connection and could lose the error.
     let deadline = deadline.min(Instant::now() + Duration::from_millis(250));
     let mut discard = [0u8; 1024];
     // Ends when the client closes, or at the deadline.
     while read_exact_by(stream, &mut discard, deadline).is_some() {}
-    let _ = stream.shutdown(Shutdown::Both);
+    stream.hang_up();
 }
 
 /// A PostgreSQL `ErrorResponse` of severity `FATAL`.

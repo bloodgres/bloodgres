@@ -49,7 +49,7 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
         target_arch = "m68k"
     )
 ))]
-const O_NOFOLLOW: i32 = 0x8000;
+pub(crate) const O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(any(
@@ -60,7 +60,7 @@ const O_NOFOLLOW: i32 = 0x8000;
         target_arch = "m68k"
     ))
 ))]
-const O_NOFOLLOW: i32 = 0x2_0000;
+pub(crate) const O_NOFOLLOW: i32 = 0x2_0000;
 #[cfg(any(
     target_vendor = "apple",
     target_os = "freebsd",
@@ -68,7 +68,7 @@ const O_NOFOLLOW: i32 = 0x2_0000;
     target_os = "netbsd",
     target_os = "dragonfly"
 ))]
-const O_NOFOLLOW: i32 = 0x100;
+pub(crate) const O_NOFOLLOW: i32 = 0x100;
 #[cfg(all(
     unix,
     not(any(
@@ -81,13 +81,13 @@ const O_NOFOLLOW: i32 = 0x100;
         target_os = "dragonfly"
     ))
 ))]
-const O_NOFOLLOW: i32 = 0;
+pub(crate) const O_NOFOLLOW: i32 = 0;
 
 #[cfg(all(
     any(target_os = "linux", target_os = "android"),
     not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc64"))
 ))]
-const O_NONBLOCK: i32 = 0x800;
+pub(crate) const O_NONBLOCK: i32 = 0x800;
 #[cfg(any(
     target_vendor = "apple",
     target_os = "freebsd",
@@ -95,7 +95,7 @@ const O_NONBLOCK: i32 = 0x800;
     target_os = "netbsd",
     target_os = "dragonfly"
 ))]
-const O_NONBLOCK: i32 = 0x4;
+pub(crate) const O_NONBLOCK: i32 = 0x4;
 #[cfg(all(
     unix,
     not(any(
@@ -110,7 +110,7 @@ const O_NONBLOCK: i32 = 0x4;
         target_os = "dragonfly"
     ))
 ))]
-const O_NONBLOCK: i32 = 0;
+pub(crate) const O_NONBLOCK: i32 = 0;
 
 /// Join the database in `dir`, creating the directory (mode `0700` on Unix) if needed.
 ///
@@ -252,6 +252,33 @@ impl SharedHandle {
     /// The server, if this handle is the owner.
     pub fn server(&self) -> Option<&Server> {
         self.owner.as_ref().and_then(|owner| owner.server.as_ref())
+    }
+
+    /// Gracefully shut down the owned server (closing all client sessions), flush a durable
+    /// checkpoint while still holding `owner.lock`, and release the directory lock.
+    ///
+    /// For client handles (not the owner), this is a no-op and returns `Ok(())`.
+    pub fn close(mut self) -> Result<()> {
+        let Some(mut owner) = self.owner.take() else {
+            return Ok(());
+        };
+        let _ = fs::remove_file(&owner.meta_path);
+        let result = if let Some(server) = owner.server.take() {
+            let engine = server.engine().clone();
+            // Stop listeners and join every active session thread before checkpointing.
+            drop(server);
+            let res = if engine.is_poisoned() {
+                Err(crate::ffi::Error::Poisoned)
+            } else {
+                engine.checkpoint()
+            };
+            drop(engine);
+            res
+        } else {
+            Ok(())
+        };
+        let _ = owner.lock.unlock();
+        result
     }
 }
 
