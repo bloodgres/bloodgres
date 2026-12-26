@@ -1,0 +1,384 @@
+namespace bloodgres
+
+// Declaring, changing and removing foreign keys, and the names of table constraints.
+
+/// A foreign key as written.
+struct FkSpec {
+    name: str               // "" = generated
+    cols: Vec<str>
+    ref_table: str
+    ref_cols: Vec<str>      // empty = the referenced table's primary key
+    on_delete: u8 = 0u8
+    set_null_cols: Vec<str> = []
+    on_update: u8 = 0u8
+    opts: KeyOpts = KeyOpts {}
+    not_valid: bool = false
+}
+
+/// What follows ON DELETE or ON UPDATE.
+fn parse_fk_action(mut p: Parser, mut set_cols: Vec<str>) -> u8 fails { PgError } {
+    if p_eat_kw(mut p, "cascade") { return FK_CASCADE }
+    if p_eat_kw(mut p, "restrict") { return FK_RESTRICT }
+    if p_eat_kw(mut p, "no") {
+        p_require_kw(mut p, "action")?
+        return FK_NO_ACTION
+    }
+    p_require_kw(mut p, "set")?
+    let action = if p_eat_kw(mut p, "null") { FK_SET_NULL } else { p_require_kw(mut p, "default")?; FK_SET_DEFAULT }
+    if p_is_sym(p, "(") {
+        for c in parse_name_list(mut p)? { set_cols.push(c.clone()) }
+    }
+    action
+}
+
+/// Everything after REFERENCES.
+fn parse_references(mut p: Parser, move name: str, move cols: Vec<str>) -> FkSpec fails { PgError } {
+    let ref_table = strip_schema(p_parse_qualified_name(mut p)?)
+    let spec = FkSpec { name: move name, cols: move cols, ref_table: move ref_table, ref_cols: Vec.new() }
+    if p_is_sym(p, "(") { spec.ref_cols = parse_name_list(mut p)? }
+    while true {
+        if eat_deferral(mut p, mut spec.opts)? { continue }
+        if p_eat_kw(mut p, "match") {
+            if !p_eat_kw(mut p, "simple") { fail pg_err(SqlState.FeatureNotSupported, "only MATCH SIMPLE foreign keys are supported") }
+        } else if p_eat_kw(mut p, "on") {
+            if p_eat_kw(mut p, "delete") {
+                spec.on_delete = parse_fk_action(mut p, mut spec.set_null_cols)?
+            } else {
+                p_require_kw(mut p, "update")?
+                let none: Vec<str> = []
+                spec.on_update = parse_fk_action(mut p, mut none)?
+                if none.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "a column list is only supported for ON DELETE actions") }
+            }
+        } else if p_kw_at(p, p.pos, "not") && p_kw_at(p, p.pos + 1u64, "valid") {
+            p.pos = p.pos + 2u64
+            spec.not_valid = true
+        } else {
+            break
+        }
+    }
+    move spec
+}
+
+// --- Constraint names ---
+
+/// The name of CHECK number `i` of a table.
+pub fn check_name(t: TableDef, i: u64) -> str {
+    if i < t.check_names.len() && t.check_names[i].len() > 0u64 { return t.check_names[i].clone() }
+    "${t.name}_check${i}"
+}
+
+/// Is a constraint of table `ti` (other than an index) called `name`?
+fn constraint_name_used(st: EngineState, ti: u64, name: str) -> bool {
+    for i in 0u64..st.tables[ti].checks.len() { if check_name(st.tables[ti], i) == name { return true } }
+    for fk in st.tables[ti].fks { if fk_live(fk) && fk.name == name { return true } }
+    false
+}
+
+/// `base`, or `base1`, `base2`, ... whichever is free.
+fn free_constraint_name(st: EngineState, ti: u64, move base: str) -> str {
+    if !constraint_name_used(st, ti, base) { return move base }
+    let n: u64 = 1u64
+    while constraint_name_used(st, ti, "${base}${n}") { n = n + 1u64 }
+    "${base}${n}"
+}
+
+/// Add a CHECK to table `ti`; `name` "" generates one from `column` ("" for a table constraint).
+fn push_check(mut st: EngineState, ti: u64, check: Vec<Token>, name: str, column: str) fails { PgError } {
+    let given = name.clone()
+    if given.len() == 0u64 {
+        let table = st.tables[ti].name.clone()
+        given = free_constraint_name(st, ti, if column.len() > 0u64 { "${table}_${column}_check" } else { "${table}_check" })
+    } else if constraint_name_used(st, ti, given) {
+        fail pg_err_of(SqlState.DuplicateObject, "constraint \"%\" already exists", given)
+    }
+    while st.tables[ti].check_names.len() < st.tables[ti].checks.len() { st.tables[ti].check_names.push("") }
+    st.tables[ti].check_names.push(move given)
+    st.tables[ti].checks.push(check.clone())
+}
+
+fn drop_check(mut st: EngineState, ti: u64, at: u64) {
+    let checks: Vec<Vec<Token>> = []
+    let names: Vec<str> = []
+    for i in 0u64..st.tables[ti].checks.len() {
+        if i == at { continue }
+        checks.push(st.tables[ti].checks[i].clone())
+        names.push(check_name(st.tables[ti], i))
+    }
+    st.tables[ti].checks = move checks
+    st.tables[ti].check_names = move names
+}
+
+// --- Creating ---
+
+/// The columns of the primary key of table `ti`, in key order.
+fn primary_key_columns(st: EngineState, ti: u64, xid: u64) -> Vec<str> {
+    for ix in st.indexes {
+        if ix.table_oid == st.tables[ti].oid && is_primary_index(ix) && !index_dropped_by(ix, xid) { return ix.col_names.clone() }
+    }
+    let out: Vec<str> = []
+    for c in st.tables[ti].cols { if c.is_pk { out.push(c.name.clone()) } }
+    move out
+}
+
+/// Positions, sorted, of the plain columns a unique index is on, or .None when it cannot be
+/// referenced: partial, on expressions, or deferrable.
+fn referable_key(st: EngineState, ti: u64, at: u64) -> Option<Vec<u64>> {
+    let ix: view IndexDef = st.indexes[at]
+    if ix.table_oid != st.tables[ti].oid || !ix.unique || ix.deferrable || ix.where_toks.len() > 0u64 || ix.expr_toks.len() > 0u64 { return .None }
+    let .Some(cols) = fk_positions(st, ti, ix.col_names) else { return .None }
+    .Some(sorted_positions(cols))
+}
+
+fn sorted_positions(cols: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in (merge_order(cols.len()) { a, b => cols[a] < cols[b] }) { out.push(cols[i]) }
+    move out
+}
+
+/// May a column of type `a` refer to one of type `b`?
+fn comparable_types(a: u32, b: u32) -> bool {
+    a == b || (is_int_type(a) && is_int_type(b)) || (is_text_type(a) && is_text_type(b))
+}
+
+fn is_int_type(oid: u32) -> bool { oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID }
+
+fn is_text_type(oid: u32) -> bool { oid == OID_TEXT || oid == OID_VARCHAR }
+
+/// Create a foreign key on table `ti`, verifying its rows when `validate`.
+fn add_foreign_key(mut st: EngineState, tx: TxnState, ti: u64, spec: FkSpec, validate: bool) fails { PgError } {
+    let found = find_table_idx(st, tx.snapshot, spec.ref_table)
+    if found < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", spec.ref_table) }
+    let p = found.to_u64()
+    if st.tables[p].relkind != REL_TABLE { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", spec.ref_table) }
+    let child_at = column_positions(st.tables[ti].cols, spec.cols)?
+    let ref_cols = spec.ref_cols.clone()
+    if ref_cols.len() == 0u64 {
+        ref_cols = primary_key_columns(st, p, tx.xid)
+        if ref_cols.len() == 0u64 { fail pg_err_of(SqlState.UndefinedObject, "there is no primary key for referenced table \"%\"", spec.ref_table) }
+    }
+    let ref_at = column_positions(st.tables[p].cols, ref_cols)?
+    if child_at.len() != ref_at.len() { fail pg_err(SqlState.InvalidForeignKey, "number of referencing and referenced columns for foreign key disagree") }
+    let want = sorted_positions(ref_at)
+    let unique = false
+    for i in 0u64..st.indexes.len() {
+        if index_dropped_by(st.indexes[i], tx.xid) { continue }
+        if referable_key(st, p, i) is .Some(have) && have.len() == want.len() {
+            let same = true
+            for k in 0u64..want.len() { if have[k] != want[k] { same = false } }
+            if same { unique = true }
+        }
+    }
+    if !unique { fail pg_err_of(SqlState.InvalidForeignKey, "there is no unique constraint matching given keys for referenced table \"%\"", spec.ref_table) }
+    for k in 0u64..child_at.len() {
+        if !comparable_types(st.tables[ti].cols[child_at[k]].oid, st.tables[p].cols[ref_at[k]].oid) {
+            fail pg_err_of(SqlState.DatatypeMismatch, "foreign key constraint \"%\" cannot be implemented: column types differ", spec.cols[k])
+        }
+    }
+    for c in spec.set_null_cols {
+        if !spec.cols.contains(c) { fail pg_err_of(SqlState.InvalidForeignKey, "column \"%\" referenced in ON DELETE SET action is not part of the foreign key", c) }
+    }
+    let table = st.tables[ti].name.clone()
+    let name = spec.name.clone()
+    if name.len() == 0u64 {
+        let base = table.clone()
+        for c in spec.cols { base.push("_"); base.push(c) }
+        base.push("_fkey")
+        name = free_constraint_name(st, ti, move base)
+    } else if constraint_name_used(st, ti, name) {
+        fail pg_err_of(SqlState.DuplicateObject, "constraint \"%\" already exists", name)
+    }
+    let oid = allocate_oid(mut st)?
+    st.tables[ti].fks.push(ForeignKeyDef {
+        oid,
+        name: move name,
+        cols: spec.cols.clone(),
+        ref_table: spec.ref_table.clone(),
+        ref_oid: st.tables[p].oid,
+        ref_cols: move ref_cols,
+        on_delete: spec.on_delete,
+        set_null_cols: spec.set_null_cols.clone(),
+        on_update: spec.on_update,
+        deferrable: spec.opts.deferrable,
+        initially_deferred: spec.opts.initially_deferred,
+        validated: validate,
+        created_xid: tx.xid,
+        dropped_xid: 0u64,
+    })
+    if !validate { return }
+    for r in 0u64..st.tables[ti].rows.len() {
+        if row_visible_cols(st, tx.snapshot, st.tables[ti].rows[r]) is .Some(values) {
+            let key: Vec<Val> = []
+            for k in 0u64..child_at.len() {
+                if val_is_null(values[child_at[k]]) { break }
+                key.push(val_coerce(values[child_at[k]], st.tables[p].cols[ref_at[k]].oid)?)
+            }
+            if key.len() < child_at.len() { continue }
+            let (live, _) = table_rows_holding(st, p, ref_at, key, tx.xid)
+            if live.len() == 0u64 { fail fk_violation(table, st.tables[ti].fks[st.tables[ti].fks.len() - 1u64].name) }
+        }
+    }
+}
+
+/// The transaction with uncommitted rows in a table some REFERENCES of the statement names, or 0:
+/// adding a foreign key waits for it before changing anything.
+fn referenced_writer(st: EngineState, snap: Snapshot, toks: Vec<Token>, xid: u64) -> u64 {
+    for i in 0u64..toks.len() {
+        if toks[i].kind != TOK_IDENT || toks[i].num != 0i64 || ascii_lower(toks[i].text) != "references" { continue }
+        let at = i + 1u64
+        if at + 2u64 < toks.len() && toks[at + 1u64].kind == TOK_SYM && text_is(toks[at + 1u64].text, ".") { at = at + 2u64 }
+        if at >= toks.len() || toks[at].kind != TOK_IDENT { continue }
+        let found = find_table_idx(st, snap, toks[at].text)
+        if found < 0i64 { continue }
+        let holder = foreign_writer(st, found.to_u64(), xid)
+        if holder != 0u64 { return holder }
+    }
+    0u64
+}
+
+// --- Removing and changing ---
+
+/// A foreign key: the position of its table and its OID.
+@derive(Copy)
+struct FkRef {
+    ti: u64
+    oid: u32
+}
+
+/// The foreign keys that reference table `oid`.
+fn keys_referencing(st: EngineState, oid: u32, xid: u64) -> Vec<FkRef> {
+    let out: Vec<FkRef> = []
+    for c in 0u64..st.tables.len() {
+        if st.tables[c].relkind != REL_TABLE || st.tables[c].dropped_xid == xid { continue }
+        for fk in st.tables[c].fks { if fk_live(fk) && fk.ref_oid == oid { out.push(FkRef { ti: c, oid: fk.oid }) } }
+    }
+    move out
+}
+
+/// Remove a foreign key of any table, holding that table as ALTER TABLE does.
+fn remove_foreign_key(mut st: EngineState, mut tx: TxnState, key: FkRef) fails { PgError } {
+    if foreign_writer(st, key.ti, tx.xid) != 0u64 { fail pg_err(SqlState.ObjectInUse, "a referencing table is being changed by another transaction") }
+    begin_alter(mut st, mut tx, key.ti)
+    for fk in mut st.tables[key.ti].fks { if fk.oid == key.oid { fk.dropped_xid = tx.xid } }
+}
+
+/// The foreign keys that would lose their referenced key with unique index number `at`.
+fn keys_depending_on(st: EngineState, at: u64, xid: u64) -> Vec<FkRef> {
+    let ti = table_with_oid(st, st.indexes[at].table_oid)
+    if ti >= st.tables.len() { return Vec.new() }
+    let .Some(mine) = referable_key(st, ti, at) else { return Vec.new() }
+    // Another index on the same columns serves as well.
+    for i in 0u64..st.indexes.len() {
+        if i == at || index_dropped_by(st.indexes[i], xid) { continue }
+        if referable_key(st, ti, i) is .Some(other) && same_positions(other, mine) { return Vec.new() }
+    }
+    let out: Vec<FkRef> = []
+    for key in keys_referencing(st, st.tables[ti].oid, xid) {
+        for fk in st.tables[key.ti].fks {
+            if fk.oid != key.oid { continue }
+            if fk_positions(st, ti, fk.ref_cols) is .Some(refs) && same_positions(sorted_positions(refs), mine) { out.push(key) }
+        }
+    }
+    move out
+}
+
+fn same_positions(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// DROP CONSTRAINT or DROP INDEX of unique index `at`: refuse or CASCADE to what references it.
+fn release_referenced_key(mut st: EngineState, mut tx: TxnState, at: u64, cascade: bool) fails { PgError } {
+    let keys = keys_depending_on(st, at, tx.xid)
+    if keys.len() == 0u64 { return }
+    if !cascade { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop constraint \"%\" because a foreign key depends on it", st.indexes[at].name) }
+    for key in keys { remove_foreign_key(mut st, mut tx, key)? }
+}
+
+/// `ALTER TABLE ... DROP CONSTRAINT [IF EXISTS] name [CASCADE]`.
+fn drop_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, mut p: Parser) fails { PgError } {
+    let if_exists = parse_if_exists(mut p)
+    let cname = p_expect_ident(mut p)?
+    let cascade = parse_drop_behavior(mut p)
+    let idx = find_index(st, tx.snapshot, cname)
+    if idx >= 0i64 && st.indexes[idx.to_u64()].table_oid == st.tables[ti].oid {
+        release_referenced_key(mut st, mut tx, idx.to_u64(), cascade)?
+        st.indexes[idx.to_u64()].dropped_xid = tx.xid
+        if is_primary_index(st.indexes[idx.to_u64()]) { uncluster(mut st, ti) }
+        return
+    }
+    for fk in mut st.tables[ti].fks {
+        if fk_live(fk) && fk.name == cname {
+            fk.dropped_xid = tx.xid
+            return
+        }
+    }
+    for i in 0u64..st.tables[ti].checks.len() {
+        if check_name(st.tables[ti], i) == cname {
+            drop_check(mut st, ti, i)
+            return
+        }
+    }
+    if !if_exists { fail pg_err_of(SqlState.UndefinedObject, "constraint '%' does not exist", cname) }
+}
+
+/// `ALTER TABLE ... ALTER CONSTRAINT name [NOT] DEFERRABLE [INITIALLY ...]`.
+fn alter_constraint(mut st: EngineState, ti: u64, mut p: Parser) fails { PgError } {
+    let cname = p_expect_ident(mut p)?
+    let opts = KeyOpts {}
+    let given = false
+    while eat_deferral(mut p, mut opts)? { given = true }
+    if !given { fail pg_err(SqlState.SyntaxError, "expected [NOT] DEFERRABLE or INITIALLY") }
+    for fk in mut st.tables[ti].fks {
+        if fk_live(fk) && fk.name == cname {
+            fk.deferrable = opts.deferrable
+            fk.initially_deferred = opts.initially_deferred
+            return
+        }
+    }
+    if constraint_name_used(st, ti, cname) { fail pg_err_of(SqlState.WrongObjectType, "constraint \"%\" is not a foreign key constraint", cname) }
+    fail pg_err_of(SqlState.UndefinedObject, "constraint '%' does not exist", cname)
+}
+
+/// Column `old` of table `ti` is renamed: the foreign keys on it or referring to it follow.
+fn rename_key_column(mut st: EngineState, mut tx: TxnState, ti: u64, ci: i64, new_name: str) fails { PgError } {
+    let cols = st.tables[ti].cols.clone()
+    for fk in mut st.tables[ti].fks {
+        for k in 0u64..fk.cols.len() { if resolve_col(cols, fk.cols[k]) == ci { fk.cols[k] = new_name.clone() } }
+        for k in 0u64..fk.set_null_cols.len() { if resolve_col(cols, fk.set_null_cols[k]) == ci { fk.set_null_cols[k] = new_name.clone() } }
+    }
+    for key in keys_referencing(st, st.tables[ti].oid, tx.xid) {
+        if key.ti != ti {
+            if foreign_writer(st, key.ti, tx.xid) != 0u64 { fail pg_err(SqlState.ObjectInUse, "a referencing table is being changed by another transaction") }
+            begin_alter(mut st, mut tx, key.ti)
+        }
+        for fk in mut st.tables[key.ti].fks {
+            if fk.oid != key.oid { continue }
+            for k in 0u64..fk.ref_cols.len() { if resolve_col(cols, fk.ref_cols[k]) == ci { fk.ref_cols[k] = new_name.clone() } }
+        }
+    }
+}
+
+/// DROP COLUMN: a key on it goes with it; a key referring to it needs CASCADE.
+fn drop_key_column(mut st: EngineState, mut tx: TxnState, ti: u64, ci: u64, cascade: bool) fails { PgError } {
+    for key in keys_referencing(st, st.tables[ti].oid, tx.xid) {
+        let uses = false
+        for fk in st.tables[key.ti].fks {
+            if fk.oid != key.oid { continue }
+            for name in fk.ref_cols { if resolve_col(st.tables[ti].cols, name) == ci.to_i64() { uses = true } }
+        }
+        if !uses { continue }
+        if !cascade { fail pg_err(SqlState.DependentObjectsStillExist, "cannot drop column because a foreign key depends on it") }
+        if key.ti == ti {
+            for fk in mut st.tables[ti].fks { if fk.oid == key.oid { fk.dropped_xid = tx.xid } }
+        } else {
+            remove_foreign_key(mut st, mut tx, key)?
+        }
+    }
+    let cols = st.tables[ti].cols.clone()
+    for i in 0u64..st.tables[ti].fks.len() {
+        let uses = false
+        for name in st.tables[ti].fks[i].cols.clone() { if resolve_col(cols, name) == ci.to_i64() { uses = true } }
+        if uses { st.tables[ti].fks[i].dropped_xid = tx.xid }
+    }
+}
