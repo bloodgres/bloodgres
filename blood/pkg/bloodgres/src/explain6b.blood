@@ -1,0 +1,269 @@
+namespace bloodgres
+
+// Phase 6B: EXPLAIN. The nodes are what the executor does: a single table is read through the
+// index candidate_rows or the vector search picks, joined tables are scanned. There are no cost
+// estimates; ANALYZE counts the rows of the statement and of its scan.
+
+struct ExplainOptions {
+    analyze: bool
+    json: bool
+}
+
+struct PlanNode {
+    kind: str                   // "Index Scan", "Sort", ...
+    relation: str = ""
+    index: str = ""
+    cond: str = ""              // the index condition
+    operation: str = ""         // of a ModifyTable
+    rows: i64 = -1i64           // actual rows, when counted
+    kids: Vec<PlanNode> = []
+}
+
+fn plan_node(move kind: str) -> PlanNode {
+    PlanNode { kind: move kind }
+}
+
+fn over(move kind: str, move child: PlanNode) -> PlanNode {
+    let n = plan_node(move kind)
+    n.kids.push(move child)
+    move n
+}
+
+fn explain_bool(mut p: Parser) -> bool {
+    if p_eat_kw(mut p, "false") || p_eat_kw(mut p, "off") { return false }
+    if p.toks[p.pos].kind == TOK_INT {
+        let on = p.toks[p.pos].num != 0i64
+        p.pos = p.pos + 1u64
+        return on
+    }
+    let _ = p_eat_kw(mut p, "true") || p_eat_kw(mut p, "on")
+    true
+}
+
+/// The options after EXPLAIN, leaving the cursor at the statement.
+fn parse_explain_options(mut p: Parser) -> ExplainOptions fails { PgError } {
+    let o = ExplainOptions { analyze: false, json: false }
+    if !(p_is_sym(p, "(") && !p_sym_at(p, p.pos + 1u64, "(") && !p_kw_at(p, p.pos + 1u64, "select") && !p_kw_at(p, p.pos + 1u64, "with")) {
+        o.analyze = p_eat_kw(mut p, "analyze") || p_eat_kw(mut p, "analyse")
+        let _ = p_eat_kw(mut p, "verbose")
+        return move o
+    }
+    p.pos = p.pos + 1u64
+    while true {
+        let name = ascii_lower(p_expect_ident(mut p)?)
+        if text_is(name, "analyze") || text_is(name, "analyse") {
+            o.analyze = explain_bool(mut p)
+        } else if text_is(name, "format") {
+            let format = ascii_lower(p_expect_ident(mut p)?)
+            if text_is(format, "json") { o.json = true }
+            else if !text_is(format, "text") { fail pg_err_of(SqlState.FeatureNotSupported, "EXPLAIN format % is not supported", format) }
+        } else if text_is(name, "verbose") || text_is(name, "costs") || text_is(name, "buffers") || text_is(name, "timing") || text_is(name, "summary") || text_is(name, "settings") || text_is(name, "wal") {
+            let _ = explain_bool(mut p)
+        } else {
+            fail pg_err_of(SqlState.SyntaxError, "unrecognized EXPLAIN option '%'", name)
+        }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    p_require_sym(mut p, ")")?
+    move o
+}
+
+/// The statement an EXPLAIN is about.
+fn explained_tokens(toks: Vec<Token>) -> Vec<Token> fails { PgError } {
+    let p = Parser { toks: toks.clone(), pos: 1u64 }
+    let _ = parse_explain_options(mut p)?
+    let out: Vec<Token> = Vec.new()
+    for i in p.pos..toks.len() { out.push(toks[i].clone()) }
+    move out
+}
+
+fn explain_output_col(json: bool) -> ColDesc {
+    col_desc_new("QUERY PLAN", if json { OID_JSON } else { OID_TEXT })
+}
+
+fn cond_literal(v: Val) -> str {
+    match v {
+        Val.Null => "NULL",
+        Val.Int(_) => val_to_str(v),
+        Val.Bool(b) => if b { "true" } else { "false" },
+        Val.Text(s) => "'${s}'::text",
+        _ => "'${val_to_str(v)}'",
+    }
+}
+
+fn index_cond(st: EngineState, ti: u64, choice: IndexChoice) -> str {
+    let out = ""
+    for i in 0u64..choice.cols.len() {
+        if i > 0u64 { out.push(" AND ") }
+        out.push("(${st.tables[ti].cols[choice.cols[i]].name} = ${cond_literal(choice.key[i])})")
+    }
+    if choice.cols.len() > 1u64 { return "(${out})" }
+    move out
+}
+
+fn pkey_name(st: EngineState, ti: u64) -> str {
+    for ix in st.indexes {
+        if ix.table_oid == st.tables[ti].oid && ix.name.ends_with("_pkey") && ix.dropped_xid == 0u64 { return ix.name.clone() }
+    }
+    "${st.tables[ti].name}_pkey"
+}
+
+/// How a statement reads the one table `ti` through `filter`.
+fn table_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> PlanNode {
+    let n = plan_node("Seq Scan")
+    n.relation = st.tables[ti].name.clone()
+    if pinned_columns(st, env, mut cx, ti, filter) is .Some(pinned) {
+        if choose_index(st, ti, pinned) is .Some(choice) {
+            n.kind = "Index Scan"
+            n.index = if choice.pk { pkey_name(st, ti) } else { st.indexes[choice.at].name.clone() }
+            n.cond = index_cond(st, ti, choice)
+        }
+    }
+    move n
+}
+
+fn source_node(st: EngineState, item: FromItem) -> PlanNode {
+    if item.src == SRC_TABLE {
+        let n = plan_node("Seq Scan")
+        n.relation = st.tables[item.index].name.clone()
+        return move n
+    }
+    plan_node(if item.src == SRC_FUNC { "Function Scan" } else if item.src == SRC_CTE { "CTE Scan" } else if item.src == SRC_SUB { "Subquery Scan" } else { "Seq Scan" })
+}
+
+fn query_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, plan: QueryPlan) -> PlanNode fails { PgError } {
+    let node = plan_node("Result")
+    if plan.body.op != SET_LEAF || plan.body.core.len() == 0u64 {
+        node = plan_node(if plan.body.op == SET_LEAF { "Subquery Scan" } else { "Append" })
+    } else {
+        let core: view CorePlan = plan.body.core[0u64]
+        if core.const_rows.len() > 0u64 {
+            node = plan_node("Values Scan")
+        } else if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
+            let ti = core.from[0u64].index
+            let knn = knn_index(plan, st)
+            if knn >= 0i64 {
+                node = source_node(st, core.from[0u64])
+                node.kind = "Index Scan"
+                node.index = st.indexes[knn.to_u64()].name.clone()
+            } else {
+                node = table_scan(st, env, mut cx, ti, core.where_prog)
+            }
+        } else if core.from.len() == 1u64 {
+            node = source_node(st, core.from[0u64])
+        } else if core.from.len() > 1u64 {
+            node = plan_node("Nested Loop")
+            for item in core.from { node.kids.push(source_node(st, item)) }
+        }
+        if core.has_agg { node = over("Aggregate", move node) }
+        if core.post.len() > 0u64 { node = over("WindowAgg", move node) }
+        if core.distinct != DISTINCT_NONE { node = over("Unique", move node) }
+    }
+    if plan.order.len() > 0u64 && knn_index(plan, st) < 0i64 { node = over("Sort", move node) }
+    if plan.for_update { node = over("LockRows", move node) }
+    if plan.limit.code.len() > 0u64 || plan.offset.code.len() > 0u64 { node = over("Limit", move node) }
+    move node
+}
+
+fn json_field(mut out: str, name: str, value: str) {
+    if value.len() == 0u64 { return }
+    out.push(", ")
+    out.push(json_quote(name))
+    out.push(": ")
+    out.push(json_quote(value))
+}
+
+fn node_json(n: PlanNode) -> str {
+    let out = "{\"Node Type\": "
+    out.push(json_quote(n.kind))
+    json_field(mut out, "Operation", n.operation)
+    json_field(mut out, "Index Name", n.index)
+    json_field(mut out, "Relation Name", n.relation)
+    json_field(mut out, "Alias", n.relation)
+    json_field(mut out, "Index Cond", n.cond)
+    if n.rows >= 0i64 { out.push(", \"Actual Rows\": ${n.rows}, \"Actual Loops\": 1") }
+    if n.kids.len() > 0u64 {
+        out.push(", \"Plans\": [")
+        for i in 0u64..n.kids.len() {
+            if i > 0u64 { out.push(", ") }
+            out.push(node_json(n.kids[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    move out
+}
+
+/// The lines of FORMAT TEXT, indented as PostgreSQL indents them.
+fn node_text(n: PlanNode, depth: u64, mut out: Vec<Vec<Val>>) {
+    let line = ""
+    let indent: u64 = 0u64
+    if depth > 0u64 {
+        for _ in 0u64..depth * 6u64 - 4u64 { line.push(" ") }
+        line.push("->  ")
+        indent = depth * 6u64 + 2u64
+    } else {
+        indent = 2u64
+    }
+    if n.operation.len() > 0u64 {
+        line.push("${n.operation} on ${n.relation}")
+    } else {
+        line.push(n.kind)
+        if n.index.len() > 0u64 { line.push(" using ${n.index}") }
+        if n.relation.len() > 0u64 { line.push(" on ${n.relation}") }
+    }
+    if n.rows >= 0i64 { line.push(" (actual rows=${n.rows} loops=1)") }
+    out.push([Val.Text(move line)])
+    if n.cond.len() > 0u64 {
+        let cond = ""
+        for _ in 0u64..indent { cond.push(" ") }
+        cond.push("Index Cond: ${n.cond}")
+        out.push([Val.Text(move cond)])
+    }
+    for k in n.kids { node_text(k, depth + 1u64, mut out) }
+}
+
+fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params: Vec<Val>) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: toks.clone(), pos: 1u64 }
+    let options = parse_explain_options(mut p)?
+    let pl = planner_new(st, tx.snapshot, params, false)
+    let cx = exec_cx_new()
+    let root = plan_node("Result")
+    let head = main_head(explained_tokens(toks)?)
+    if is_dml_head(head) {
+        if options.analyze { fail pg_err(SqlState.FeatureNotSupported, "EXPLAIN ANALYZE of a data-modifying statement is not supported") }
+        let _ = parse_with_list(mut p, mut pl, st)?
+        let plan = plan_dml(mut p, mut pl, st)?
+        expect_statement_end(p)?
+        let ti = dml_table(plan)
+        let child = plan_node("Result")
+        if plan.kind == DML_UPDATE { child = table_scan(st, pl.env, mut cx, ti, plan.update[0u64].where_prog) }
+        if plan.kind == DML_DELETE { child = table_scan(st, pl.env, mut cx, ti, plan.delete[0u64].where_prog) }
+        root = over("ModifyTable", move child)
+        root.operation = if plan.kind == DML_INSERT { "Insert" } else if plan.kind == DML_UPDATE { "Update" } else { "Delete" }
+        root.relation = st.tables[ti].name.clone()
+    } else if is_query_head(head) {
+        let plan = parse_query(mut p, mut pl, st)?
+        expect_statement_end(p)?
+        let rows: i64 = -1i64
+        if options.analyze {
+            if plan.for_update || pl.hoisted.len() > 0u64 || needs_driver(plan.ctes) {
+                fail pg_err(SqlState.FeatureNotSupported, "EXPLAIN ANALYZE of a statement that locks or changes rows is not supported")
+            }
+            rows = run_query(plan, st, pl.env, mut cx, 0u64)?.len().to_i64()
+        }
+        root = query_node(st, pl.env, mut cx, plan)?
+        root.rows = rows
+        flush_gucs(mut st, mut cx)
+    } else {
+        fail pg_err(SqlState.SyntaxError, "EXPLAIN needs a SELECT, INSERT, UPDATE or DELETE statement")
+    }
+
+    let lines: Vec<Vec<Val>> = Vec.new()
+    if options.json {
+        lines.push([Val.Text("[{\"Plan\": ${node_json(root)}}]")])
+    } else {
+        node_text(root, 0u64, mut lines)
+    }
+    ExecOutput { tag: "EXPLAIN", cols: [explain_output_col(options.json)], rows: move lines, has_rows: true, would_block: false }
+}
