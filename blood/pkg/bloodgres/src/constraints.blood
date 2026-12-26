@@ -1,0 +1,259 @@
+namespace bloodgres
+
+// When constraints are checked (DEFERRABLE, SET CONSTRAINTS) and the matching of
+// ON CONFLICT arbiters against unique indexes.
+
+pub const CHECK_UNIQUE: u8 = 1u8
+pub const CHECK_FK: u8 = 2u8
+
+/// A constraint to verify at the end of the statement, or of the transaction while deferred.
+pub struct PendingCheck {
+    pub kind: u8            // CHECK_UNIQUE or CHECK_FK
+    pub object: u32         // index or foreign key OID
+    pub table_oid: u32      // table the constraint is on
+    pub key: Vec<Val>
+}
+
+/// One `SET CONSTRAINTS`; the newest that names a constraint (or all of them) wins.
+pub struct ConstraintMode {
+    pub name: str           // "" = ALL
+    pub deferred: bool
+}
+
+pub fn is_deferred(tx: TxnState, name: str, deferrable: bool, initially_deferred: bool) -> bool {
+    if !deferrable { return false }
+    let i = tx.constraint_modes.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let m: view ConstraintMode = tx.constraint_modes[i]
+        if m.name.len() == 0u64 || m.name == name { return m.deferred }
+    }
+    initially_deferred
+}
+
+/// Note a row written to table `ti` for the deferrable unique constraints it takes part in.
+pub fn note_unique_checks(st: EngineState, mut tx: TxnState, ti: u64, vals: Vec<Val>) fails { PgError } {
+    let table_oid = st.tables[ti].oid
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != table_oid || !st.indexes[i].unique || !st.indexes[i].deferrable || index_dropped_by(st.indexes[i], tx.xid) { continue }
+        if index_row_key(st, i, vals)? is .Some(key) {
+            tx.pending_checks.push(PendingCheck { kind: CHECK_UNIQUE, object: st.indexes[i].oid, table_oid, key: move key })
+        }
+    }
+}
+
+/// Verify one pending check: 0 when it holds, else the transaction whose outcome decides it.
+/// Fails when it is violated.
+fn verify_check(mut st: EngineState, tx: TxnState, check: PendingCheck, at_statement_end: bool) -> u64 fails { PgError } {
+    if check.kind == CHECK_FK { return verify_fk_check(mut st, tx, check)? }
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].oid != check.object || index_dropped_by(st.indexes[i], tx.xid) { continue }
+        let (live, wait) = index_key_holders(st, i, check.key, tx.xid)
+        if live > 1u64 { fail unique_violation(st.indexes[i]) }
+        if live == 1u64 && wait != 0u64 { return wait }
+    }
+    0u64
+}
+
+/// Is the constraint behind a pending check deferred now?
+fn check_is_deferred(st: EngineState, tx: TxnState, check: PendingCheck) -> bool {
+    if check.kind == CHECK_FK { return fk_is_deferred(st, tx, check) }
+    for ix in st.indexes {
+        if ix.oid == check.object { return is_deferred(tx, ix.name, ix.deferrable, ix.initially_deferred) }
+    }
+    false
+}
+
+/// Verify the pending checks from number `from` on: those not deferred, or `all` of them.
+/// `consume` drops the verified ones, which only the statement that noted them may do (a
+/// savepoint remembers the list by its length). Returns 0, or the transaction to wait for.
+pub fn run_pending_checks(mut st: EngineState, mut tx: TxnState, from: u64, all: bool, consume: bool) -> u64 fails { PgError } {
+    let kept: Vec<PendingCheck> = []
+    let total = tx.pending_checks.len()
+    let deferred: Vec<bool> = []
+    for i in from..total {
+        let later = !all && check_is_deferred(st, tx, tx.pending_checks[i])
+        deferred.push(later)
+        if later { continue }
+        let check = copy_check(tx.pending_checks[i])
+        let wait = verify_check(mut st, tx, check, consume)?
+        if wait != 0u64 { return wait }
+    }
+    if consume {
+        for i in from..total {
+            if deferred[i - from] { kept.push(copy_check(tx.pending_checks[i])) }
+        }
+        tx.pending_checks.truncate(from)
+        for check in kept { tx.pending_checks.push(copy_check(check)) }
+    }
+    0u64
+}
+
+fn copy_check(c: PendingCheck) -> PendingCheck {
+    PendingCheck { kind: c.kind, object: c.object, table_oid: c.table_oid, key: c.key.clone() }
+}
+
+/// `SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }`, after the second word.
+pub fn exec_set_constraints(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token>) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: move toks, pos: 2u64 }
+    let names: Vec<str> = []
+    if p_eat_kw(mut p, "all") {
+        names.push("")
+    } else {
+        while true {
+            names.push(strip_schema(p_parse_qualified_name(mut p)?))
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    let deferred = p_eat_kw(mut p, "deferred")
+    if !deferred { p_require_kw(mut p, "immediate")? }
+    expect_statement_end(p)?
+    for name in names {
+        if name.len() == 0u64 { continue }
+        match deferrable_constraint(st, name) {
+            .Some(true) => {},
+            .Some(false) => fail pg_err_of(SqlState.WrongObjectType, "constraint \"%\" is not deferrable", name),
+            .None => fail pg_err_of(SqlState.UndefinedObject, "constraint \"%\" does not exist", name),
+        }
+    }
+    // Outside a transaction block there is nothing for it to act on.
+    match std.mem.take(mut txn) {
+        .Some(tx) => {
+            let mark = tx.constraint_modes.len()
+            for name in names { tx.constraint_modes.push(ConstraintMode { name: name.clone(), deferred }) }
+            let res: Result<u64, PgError> = try {
+                let wait = if deferred { 0u64 } else { run_pending_checks(mut st, mut tx, 0u64, false, false)? }
+                Result.Ok(wait)
+            } catch {
+                PgError { state, message } => Result.Err(PgError { state, message: move message }),
+            }
+            match move res {
+                .Ok(wait) => {
+                    if wait != 0u64 { tx.constraint_modes.truncate(mark) }
+                    txn = .Some(move tx)
+                    if wait != 0u64 { return exec_would_block(wait) }
+                },
+                .Err(PgError { state, message }) => {
+                    tx.aborted = true
+                    txn = .Some(move tx)
+                    fail PgError { state, message: move message }
+                },
+            }
+        },
+        .None => {},
+    }
+    exec_tag_only("SET CONSTRAINTS")
+}
+
+/// Whether a constraint of that name exists, and if so whether it is deferrable.
+fn deferrable_constraint(st: EngineState, name: str) -> Option<bool> {
+    let found: Option<bool> = .None
+    for ix in st.indexes {
+        if ix.name == name && ix.unique {
+            if ix.deferrable { return .Some(true) }
+            found = .Some(false)
+        }
+    }
+    for t in st.tables {
+        for fk in t.fks {
+            if fk.name == name && fk_live(fk) {
+                if fk.deferrable { return .Some(true) }
+                found = .Some(false)
+            }
+        }
+    }
+    move found
+}
+
+// --- ON CONFLICT arbiters ---
+
+/// An expression's tokens without the end mark, the parentheses around all of it, and the
+/// qualification of column names.
+fn bare_tokens(toks: Vec<Token>) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0u64
+    while i < toks.len() && toks[i].kind != TOK_EOF {
+        if toks[i].kind == TOK_IDENT && i + 2u64 < toks.len() && toks[i + 1u64].kind == TOK_SYM && text_is(toks[i + 1u64].text, ".") && toks[i + 2u64].kind == TOK_IDENT {
+            i = i + 2u64
+            continue
+        }
+        out.push(toks[i].clone())
+        i = i + 1u64
+    }
+    while wrapped(out) {
+        let inner: Vec<Token> = []
+        for k in 1u64..(out.len() - 1u64) { inner.push(out[k].clone()) }
+        out = move inner
+    }
+    move out
+}
+
+fn is_sym_token(t: Token, sym: [u8]) -> bool { t.kind == TOK_SYM && text_is(t.text, sym) }
+
+/// Is all of it inside one pair of parentheses?
+fn wrapped(toks: Vec<Token>) -> bool {
+    if toks.len() < 2u64 || !is_sym_token(toks[0u64], "(") || !is_sym_token(toks[toks.len() - 1u64], ")") { return false }
+    let depth: u64 = 0u64
+    for i in 0u64..(toks.len() - 1u64) {
+        if is_sym_token(toks[i], "(") { depth = depth + 1u64 }
+        if is_sym_token(toks[i], ")") { depth = depth - 1u64 }
+        if depth == 0u64 { return false }
+    }
+    true
+}
+
+fn same_tokens(a: Vec<Token>, b: Vec<Token>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].kind != b[i].kind { return false }
+        if a[i].kind == TOK_IDENT && a[i].num == 0i64 {
+            if ascii_lower(a[i].text) != ascii_lower(b[i].text) { return false }
+        } else if a[i].text != b[i].text || a[i].num != b[i].num {
+            return false
+        }
+    }
+    true
+}
+
+/// Are two expressions written the same, apart from case, outer parentheses and qualification?
+pub fn same_expression(a: Vec<Token>, b: Vec<Token>) -> bool { same_tokens(bare_tokens(a), bare_tokens(b)) }
+
+/// The conditions a predicate joins with AND at its top level.
+fn conjuncts(toks: Vec<Token>) -> Vec<Vec<Token>> {
+    let bare = bare_tokens(toks)
+    let out: Vec<Vec<Token>> = []
+    let part: Vec<Token> = []
+    let depth: u64 = 0u64
+    let between = false
+    for i in 0u64..bare.len() {
+        if is_sym_token(bare[i], "(") { depth = depth + 1u64 }
+        if is_sym_token(bare[i], ")") && depth > 0u64 { depth = depth - 1u64 }
+        let word = bare[i].kind == TOK_IDENT && bare[i].num == 0i64
+        if word && depth == 0u64 && ascii_lower(bare[i].text) == "between" { between = true }
+        if word && depth == 0u64 && ascii_lower(bare[i].text) == "and" {
+            if between {
+                between = false
+            } else {
+                out.push(bare_tokens(part))
+                part = Vec.new()
+                continue
+            }
+        }
+        part.push(bare[i].clone())
+    }
+    out.push(bare_tokens(part))
+    move out
+}
+
+/// Does a row that satisfies `given` satisfy the index predicate, as far as their wording shows?
+pub fn predicate_implied(index_where: Vec<Token>, given: Vec<Token>) -> bool {
+    if index_where.len() == 0u64 { return true }
+    if given.len() == 0u64 { return false }
+    let have = conjuncts(given)
+    for want in conjuncts(index_where) {
+        let found = false
+        for h in have { if same_tokens(want, h) { found = true } }
+        if !found { return false }
+    }
+    true
+}

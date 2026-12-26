@@ -1,0 +1,276 @@
+namespace bloodgres
+
+// Foreign keys: what a change of rows asks of the tables that reference or are referenced.
+//
+// A statement applies its rows first and notes each change. The referential actions then run over
+// that list, which they extend (cascades), and every check is left in `tx.pending_checks`, to be
+// verified when the statement ends or, for a deferred constraint, when the transaction does.
+// Rows are judged by their newest state, not a snapshot, as for uniqueness. MATCH SIMPLE: a key
+// with a NULL in it refers to nothing.
+
+pub const FK_NO_ACTION: u8 = 0u8
+pub const FK_RESTRICT: u8 = 1u8
+pub const FK_CASCADE: u8 = 2u8
+pub const FK_SET_NULL: u8 = 3u8
+pub const FK_SET_DEFAULT: u8 = 4u8
+
+/// How far one change may cascade: enough for any tree, and an end to an update that cycles.
+const FK_MAX_DEPTH: u64 = 1000u64
+
+/// A row change of the running statement.
+pub struct RowChange {
+    pub ti: u64
+    pub old: Option<Vec<Val>>   // .None: inserted
+    pub new: Option<Vec<Val>>   // .None: deleted
+    pub depth: u64 = 0u64       // referential actions that led to it
+}
+
+pub fn fk_live(fk: ForeignKeyDef) -> bool { fk.dropped_xid == 0u64 }
+
+/// Does table `ti` still exist for transaction `xid`'s writes?
+fn fk_table_counts(st: EngineState, ti: u64, xid: u64) -> bool {
+    let t: view TableDef = st.tables[ti]
+    t.relkind == REL_TABLE && (t.dropped_xid == 0u64 || (t.dropped_xid != xid && st.active_xids.contains(t.dropped_xid)))
+}
+
+/// Do changes to table `ti` involve any foreign key?
+pub fn fk_involved(st: EngineState, ti: u64, xid: u64) -> bool {
+    for fk in st.tables[ti].fks { if fk_live(fk) { return true } }
+    let oid = st.tables[ti].oid
+    for c in 0u64..st.tables.len() {
+        if !fk_table_counts(st, c, xid) { continue }
+        for fk in st.tables[c].fks { if fk_live(fk) && fk.ref_oid == oid { return true } }
+    }
+    false
+}
+
+/// Column positions of `names` in table `ti`, or .None if one is gone.
+pub fn fk_positions(st: EngineState, ti: u64, names: Vec<str>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for name in names {
+        let at = find_col_idx(st.tables[ti].cols, name)
+        if at < 0i64 { return .None }
+        out.push(at.to_u64())
+    }
+    .Some(move out)
+}
+
+/// The key a row holds in the columns `at`, or .None if part of it is NULL.
+fn fk_key(row: Vec<Val>, at: Vec<u64>) -> Option<Vec<Val>> {
+    let key: Vec<Val> = []
+    for c in at {
+        if c >= row.len() || val_is_null(row[c]) { return .None }
+        key.push(row[c].clone())
+    }
+    .Some(move key)
+}
+
+/// `key` as the columns `at` of table `ti` store it, or .None if one cannot hold its value.
+fn fk_coerce(st: EngineState, ti: u64, at: Vec<u64>, key: Vec<Val>) -> Option<Vec<Val>> {
+    let out: Vec<Val> = []
+    for k in 0u64..at.len() {
+        let value = val_coerce(key[k], st.tables[ti].cols[at[k]].oid) catch { PgError { .. } => return .None }
+        out.push(move value)
+    }
+    .Some(move out)
+}
+
+fn fk_same_key(a: Option<Vec<Val>>, b: Vec<Val>) -> bool {
+    if a is .Some(key) { return index_keys_equal(key, b) }
+    false
+}
+
+fn fk_table_at(st: EngineState, oid: u32, xid: u64) -> Option<u64> {
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].oid == oid && fk_table_counts(st, i, xid) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn fk_violation(table: str, name: str) -> PgError {
+    pg_err(SqlState.ForeignKeyViolation, "insert, update or delete on table \"${table}\" violates foreign key constraint \"${name}\"")
+}
+
+fn copy_row(row: Option<Vec<Val>>) -> Option<Vec<Val>> {
+    if row is .Some(r) { return .Some(r.clone()) }
+    .None
+}
+
+/// Run the referential actions that follow from `changes` and note the checks they call for.
+/// Returns 0, or a transaction to wait for; the caller then undoes `done`.
+pub fn apply_referential(mut st: EngineState, mut tx: TxnState, mut changes: Vec<RowChange>, env: QueryEnv, mut cx: ExecCx, mut done: Vec<RowUndo>) -> u64 fails { PgError } {
+    let i: u64 = 0u64
+    while i < changes.len() {
+        let ti = changes[i].ti
+        let old = copy_row(changes[i].old)
+        let new = copy_row(changes[i].new)
+        let depth = changes[i].depth
+        i = i + 1u64
+        charge_steps(mut cx, 1u64)?
+        if new is .Some(row) { note_child_checks(st, mut tx, ti, old, row) }
+        if old is .Some(before) {
+            let oid = st.tables[ti].oid
+            for c in 0u64..st.tables.len() {
+                if !fk_table_counts(st, c, tx.xid) { continue }
+                for f in 0u64..st.tables[c].fks.len() {
+                    if !fk_live(st.tables[c].fks[f]) || st.tables[c].fks[f].ref_oid != oid { continue }
+                    let fk = st.tables[c].fks[f].clone()
+                    // A constraint another transaction is still adding is not there to act yet.
+                    if fk.created_xid != tx.xid && st.active_xids.contains(fk.created_xid) { return fk.created_xid }
+                    let .Some(ref_at) = fk_positions(st, ti, fk.ref_cols) else { continue }
+                    let .Some(key) = fk_key(before, ref_at) else { continue }
+                    let now: Option<Vec<Val>> = .None
+                    if new is .Some(row) {
+                        now = fk_key(row, ref_at)
+                        if fk_same_key(now, key) { continue }
+                    }
+                    let action = if new is .None { fk.on_delete } else { fk.on_update }
+                    if action == FK_NO_ACTION {
+                        tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: fk.oid, table_oid: st.tables[c].oid, key: move key })
+                        continue
+                    }
+                    let holder = table_altered_by_other(st, c, tx.xid)
+                    if holder != 0u64 { return holder }
+                    let .Some(child_at) = fk_positions(st, c, fk.cols) else { continue }
+                    let .Some(wanted) = fk_coerce(st, c, child_at, key) else { continue }
+                    let (live, wait) = table_rows_holding(st, c, child_at, wanted, tx.xid)
+                    if action == FK_RESTRICT && live.len() > 0u64 { fail fk_violation(st.tables[c].name, fk.name) }
+                    if wait != 0u64 { return wait }
+                    if action == FK_RESTRICT || live.len() == 0u64 { continue }
+                    if depth >= FK_MAX_DEPTH { fail pg_err_of(SqlState.ProgramLimitExceeded, "referential actions of constraint \"%\" go too deep", fk.name) }
+                    let ids: Vec<i64> = []
+                    for r in live { ids.push(st.tables[c].rows[r].row_id) }
+                    let deleted = new is .None
+                    let blocked = act_on_children(mut st, mut tx, c, fk, action, deleted, now, ids, depth + 1u64, env, mut cx, mut changes, mut done)?
+                    if blocked != 0u64 { return blocked }
+                }
+            }
+        }
+    }
+    0u64
+}
+
+/// The referencing side of a new row: a key it now holds must exist in the referenced table.
+fn note_child_checks(st: EngineState, mut tx: TxnState, ti: u64, old: Option<Vec<Val>>, row: Vec<Val>) {
+    for f in 0u64..st.tables[ti].fks.len() {
+        if !fk_live(st.tables[ti].fks[f]) { continue }
+        let .Some(at) = fk_positions(st, ti, st.tables[ti].fks[f].cols) else { continue }
+        let .Some(key) = fk_key(row, at) else { continue }
+        if old is .Some(before) && fk_same_key(fk_key(before, at), key) { continue }
+        tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: st.tables[ti].fks[f].oid, table_oid: st.tables[ti].oid, key: move key })
+    }
+}
+
+/// CASCADE, SET NULL or SET DEFAULT on the rows `ids` of table `c`.
+fn act_on_children(
+    mut st: EngineState,
+    mut tx: TxnState,
+    c: u64,
+    fk: ForeignKeyDef,
+    action: u8,
+    deleted: bool,
+    new_key: Option<Vec<Val>>,
+    ids: Vec<i64>,
+    depth: u64,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut changes: Vec<RowChange>,
+    mut done: Vec<RowUndo>,
+) -> u64 fails { PgError } {
+    let checks: Vec<ExprProg> = []
+    if !(action == FK_CASCADE && deleted) {
+        let pl = planner_new(st, tx.snapshot, Vec.new(), false)
+        pl.scopes.push(scope_of_columns(st.tables[c].name, st.tables[c].cols))
+        checks = compile_checks(mut pl, st, c)?
+    }
+    let changed: Vec<u64> = []
+    let set_names = if action == FK_SET_NULL && deleted && fk.set_null_cols.len() > 0u64 { fk.set_null_cols.clone() } else { fk.cols.clone() }
+    let .Some(set_at) = fk_positions(st, c, set_names) else { return 0u64 }
+    for at in set_at { changed.push(at) }
+    for id in ids {
+        charge_steps(mut cx, 1u64)?
+        let ri = own_row_live(st, c, id, tx.xid)
+        if ri >= st.tables[c].rows.len() { continue }
+        let holder = acquire_row_lock(mut st, st.tables[c].oid, id, tx.xid)
+        if holder != 0u64 { return holder }
+        let before = st.tables[c].rows[ri].cols.clone()
+        if action == FK_CASCADE && deleted {
+            journaled_delete(mut st, mut tx, c, ri, mut done)
+            changes.push(RowChange { ti: c, old: .Some(move before), new: .None, depth })
+            continue
+        }
+        let next = before.clone()
+        for k in 0u64..set_at.len() {
+            let col = set_at[k]
+            let value = if action == FK_SET_DEFAULT {
+                column_default(mut st, c, col)?
+            } else if action == FK_SET_NULL {
+                Val.Null
+            } else {
+                match new_key {
+                    .Some(key) => coerce_to_column(st, key[k], st.tables[c].cols[col])?,
+                    .None => Val.Null,
+                }
+            }
+            next[col] = move value
+        }
+        enforce_not_null(st, c, next)?
+        enforce_checks(checks, next, st, env, mut cx)?
+        let rival = index_check_unique(st, c, next, .Some(ri), tx.xid)?
+        if rival != 0u64 { return rival }
+        journaled_rewrite(mut st, mut tx, c, ri, next.clone(), changed, mut done)?
+        // Unlike an ordinary update, a default equal to the lost key must still be looked for.
+        if action == FK_SET_DEFAULT && fk_key(next, set_at) is .Some(key) {
+            tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: fk.oid, table_oid: st.tables[c].oid, key: move key })
+        }
+        changes.push(RowChange { ti: c, old: .Some(move before), new: .Some(move next), depth })
+    }
+    0u64
+}
+
+/// Position of the version of row `id` that is current for the writing transaction `xid`.
+fn own_row_live(st: EngineState, ti: u64, id: i64, xid: u64) -> u64 {
+    let at = lower_bound_row_id(st.tables[ti].rows, id)
+    while at < st.tables[ti].rows.len() && st.tables[ti].rows[at].row_id == id {
+        let xmax = st.tables[ti].rows[at].xmax
+        if xmax == 0u64 || (xmax != xid && !st.active_xids.contains(xmax) && !is_xid_committed(st, xmax)) { return at }
+        at = at + 1u64
+    }
+    st.tables[ti].rows.len()
+}
+
+/// A pending foreign key check: 0 when it holds, else the transaction whose outcome decides it.
+pub fn verify_fk_check(mut st: EngineState, tx: TxnState, check: PendingCheck) -> u64 fails { PgError } {
+    let .Some(c) = fk_table_at(st, check.table_oid, tx.xid) else { return 0u64 }
+    for f in 0u64..st.tables[c].fks.len() {
+        if st.tables[c].fks[f].oid != check.object || !fk_live(st.tables[c].fks[f]) { continue }
+        let fk = st.tables[c].fks[f].clone()
+        let .Some(p) = fk_table_at(st, fk.ref_oid, tx.xid) else { return 0u64 }
+        let .Some(ref_at) = fk_positions(st, p, fk.ref_cols) else { return 0u64 }
+        let .Some(child_at) = fk_positions(st, c, fk.cols) else { return 0u64 }
+        let parent_wait: u64 = 0u64
+        if fk_coerce(st, p, ref_at, check.key) is .Some(wanted) {
+            let (live, wait) = table_rows_holding(st, p, ref_at, wanted, tx.xid)
+            if live.len() > 0u64 { return 0u64 }
+            parent_wait = wait
+        }
+        // No such parent: that only matters while some row still refers to it.
+        let .Some(key) = fk_coerce(st, c, child_at, check.key) else { return 0u64 }
+        let (live, wait) = table_rows_holding(st, c, child_at, key, tx.xid)
+        if live.len() == 0u64 && wait == 0u64 { return 0u64 }
+        if parent_wait != 0u64 { return parent_wait }
+        if live.len() > 0u64 { fail fk_violation(st.tables[c].name, fk.name) }
+        return wait
+    }
+    0u64
+}
+
+pub fn fk_is_deferred(st: EngineState, tx: TxnState, check: PendingCheck) -> bool {
+    for t in st.tables {
+        if t.oid != check.table_oid { continue }
+        for fk in t.fks {
+            if fk.oid == check.object && fk_live(fk) { return is_deferred(tx, fk.name, fk.deferrable, fk.initially_deferred) }
+        }
+    }
+    false
+}

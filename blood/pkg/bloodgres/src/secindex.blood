@@ -163,12 +163,97 @@ pub fn index_leads_with(ix: IndexDef, t: TableDef, col: u64) -> bool {
     sidx_columns(ix, t.cols) is .Some(at) && at[0u64] == col
 }
 
-/// Extract a row's key, coerced to the column types so entries always compare consistently.
-/// Columns missing from an older, shorter row version read as NULL.
-priv fn sidx_key(cols: Vec<ColumnDef>, at: Vec<u64>, vals: Vec<Val>) -> Vec<Val> fails { PgError } {
-    let key: Vec<Val> = Vec.with_capacity(at.len())
-    for c in at { key.push(if c < vals.len() { val_coerce(vals[c], cols[c].oid)? } else { Val.Null }) }
+/// How the key of a row is made, and which rows count: the column positions and compiled
+/// expressions of an index's items, and its WHERE clause.
+struct KeyPlan {
+    cols: Vec<i64>              // column of each item, -1 for an expression
+    progs: Vec<ExprProg>        // the expressions, in item order
+    filter: Vec<ExprProg>       // the WHERE clause, at most one
+    oids: Vec<u32>              // type of each item
+    env: Vec<QueryEnv>          // what the programs run in, at most one
+}
+
+/// .None when the index has no structure here (gin, gist, ...) or names something that is not a
+/// column of the table.
+priv fn sidx_plan(st: EngineState, ix: IndexDef, t: TableDef) -> Option<KeyPlan> {
+    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") { return .None }
+    let cols: Vec<i64> = Vec.with_capacity(ix.col_names.len())
+    let oids: Vec<u32> = Vec.with_capacity(ix.col_names.len())
+    let progs: Vec<ExprProg> = []
+    let filter: Vec<ExprProg> = []
+    let env: Vec<QueryEnv> = []
+    if ix.expr_toks.len() > 0u64 || ix.where_toks.len() > 0u64 {
+        let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, t.db_name), Vec.new(), false)
+        pl.scopes.push(scope_of_columns(t.name, t.cols))
+        for i in 0u64..ix.expr_toks.len() {
+            if ix.expr_toks[i].len() > 0u64 { progs.push(sidx_compile(st, mut pl, ix.expr_toks[i])?) }
+        }
+        if ix.where_toks.len() > 0u64 { filter.push(sidx_compile(st, mut pl, ix.where_toks)?) }
+        env.push(QueryEnv { snap: pl.env.snap.clone(), now_pg_us: st.now_pg_us, params: Vec.new(), param_oids: Vec.new(), vrels: Vec.new() })
+    }
+    let next_prog: u64 = 0u64
+    for i in 0u64..ix.col_names.len() {
+        if i < ix.expr_toks.len() && ix.expr_toks[i].len() > 0u64 {
+            cols.push(-1i64)
+            oids.push(progs[next_prog].result_oid)
+            next_prog += 1u64
+            continue
+        }
+        let found = resolve_col(t.cols, ix.col_names[i])
+        if found < 0i64 { return .None }
+        cols.push(found)
+        oids.push(t.cols[found.to_u64()].oid)
+    }
+    if cols.len() == 0u64 || (text_is(ix.method, "hnsw") && (cols.len() != 1u64 || cols[0u64] < 0i64 || oids[0u64] != OID_VECTOR)) { return .None }
+    .Some(KeyPlan { cols: move cols, progs: move progs, filter: move filter, oids: move oids, env: move env })
+}
+
+priv fn sidx_compile(st: EngineState, mut pl: Planner, toks: Vec<Token>) -> Option<ExprProg> {
+    let p = Parser { toks: toks.clone(), pos: 0u64 }
+    let prog = compile_expr(mut p, mut pl, st) catch { PgError { .. } => return .None }
+    .Some(move prog)
+}
+
+/// Is the row one the index is about (its WHERE clause holds)?
+priv fn sidx_passes(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> bool fails { PgError } {
+    if plan.filter.len() == 0u64 { return true }
+    let cx = exec_cx_new()
+    let v = eval_prog(plan.filter[0u64], vals, st, plan.env[0u64], mut cx)?
+    !val_is_null(v) && val_is_true(v)
+}
+
+/// Extract a row's key, coerced to the item types so entries always compare consistently.
+/// Columns missing from an older, shorter row version read as NULL, as does an expression that
+/// fails on a row the index is not about.
+priv fn sidx_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> Vec<Val> fails { PgError } {
+    let key: Vec<Val> = Vec.with_capacity(plan.cols.len())
+    let next_prog: u64 = 0u64
+    for i in 0u64..plan.cols.len() {
+        let c = plan.cols[i]
+        if c >= 0i64 {
+            key.push(if c.to_u64() < vals.len() { val_coerce(vals[c.to_u64()], plan.oids[i])? } else { Val.Null })
+            continue
+        }
+        key.push(sidx_eval_item(st, plan, next_prog, vals)?)
+        next_prog += 1u64
+    }
     move key
+}
+
+priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) -> Val fails { PgError } {
+    let res: Result<Val, PgError> = try {
+        let cx = exec_cx_new()
+        Result.Ok(eval_prog(plan.progs[at], vals, st, plan.env[0u64], mut cx)?)
+    } catch {
+        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+    }
+    match move res {
+        .Ok(v) => return move v,
+        .Err(PgError { state, message }) => {
+            if !sidx_passes(st, plan, vals)? { return Val.Null }
+            fail PgError { state, message: move message }
+        },
+    }
 }
 
 /// Add one row version to a built index.
@@ -219,17 +304,20 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { 
     let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
     if ti < 0i64 { return }
     let t = ti.to_u64()
-    let .Some(at) = sidx_columns(st.indexes[index_idx], st.tables[t].cols) else { return }
-    if sidx_is_clustered(st.indexes[index_idx], st.tables[t], at) { return }
+    let .Some(plan) = sidx_plan(st, st.indexes[index_idx], st.tables[t]) else { return }
+    // An expression index only serves to enforce uniqueness; queries scan instead.
+    if (plan.progs.len() > 0u64 && !st.indexes[index_idx].unique) || sidx_is_clustered(st.indexes[index_idx], st.tables[t], plan.cols) { return }
     st.index_builds += 1u64
     st.indexes[index_idx].build_id = st.index_builds
-    for c in at { st.indexes[index_idx].sec_index.key_oids.push(st.tables[t].cols[c].oid) }
+    for oid in plan.oids { st.indexes[index_idx].sec_index.key_oids.push(oid) }
     let l2 = st.indexes[index_idx].metric_l2
-    st.indexes[index_idx].sec_index.hnsw = hnsw_new(sidx_declared_dim(st.tables[t].cols[at[0u64]]), l2)
+    let dim = if text_is(st.indexes[index_idx].method, "hnsw") { sidx_declared_dim(st.tables[t].cols[plan.cols[0u64].to_u64()]) } else { 0u64 }
+    st.indexes[index_idx].sec_index.hnsw = hnsw_new(dim, l2)
     let r: u64 = 0u64
     while r < st.tables[t].rows.len() {
         if st.tables[t].rows[r].xmax == 0u64 {
-            sidx_add_version(mut st.indexes[index_idx], st.tables[t].cols, at, st.tables[t].rows[r].row_id, st.tables[t].rows[r].cols)?
+            let key = sidx_key(st, plan, st.tables[t].rows[r].cols)?
+            sidx_add(mut st.indexes[index_idx], move key, st.tables[t].rows[r].row_id)?
         }
         r += 1u64
     }
@@ -240,14 +328,14 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { 
         if live_only && !is_xid_active(st, st.tables[t].rows[r].xmin) && !is_xid_active(st, st.tables[t].rows[r].xmax) { r += 1u64; continue }
         let row_id = st.tables[t].rows[r].row_id
         if st.tables[t].rows[r].xmax != 0u64 {
-            let _ = try sidx_add_version(mut st.indexes[index_idx], st.tables[t].cols, at, row_id, st.tables[t].rows[r].cols)
+            sidx_add_old(mut st, index_idx, plan, row_id, t, r, -1i64)
         }
         // From the newest on.
         let open = is_xid_active(st, st.tables[t].rows[r].xmin)
         let u = st.tables[t].rows[r].undo.len()
         while u > 0u64 && (!live_only || open) {
             u -= 1u64
-            let _ = try sidx_add_version(mut st.indexes[index_idx], st.tables[t].cols, at, row_id, st.tables[t].rows[r].undo[u].cols)
+            sidx_add_old(mut st, index_idx, plan, row_id, t, r, u.to_i64())
             open = is_xid_active(st, st.tables[t].rows[r].undo[u].xmin)
         }
         r += 1u64
@@ -255,19 +343,24 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { 
     st.indexes[index_idx].sec_index.built = true
 }
 
-priv fn sidx_add_version(mut ix: IndexDef, cols: Vec<ColumnDef>, at: Vec<u64>, row_id: i64, vals: Vec<Val>) fails { PgError } {
-    sidx_add(mut ix, sidx_key(cols, at, vals)?, row_id)?
+/// Index a superseded version (undo[u], or the deleted row itself for u < 0) if it still fits.
+priv fn sidx_add_old(mut st: EngineState, index_idx: u64, plan: KeyPlan, row_id: i64, t: u64, r: u64, u: i64) {
+    let key = sidx_key(st, plan, if u < 0i64 { st.tables[t].rows[r].cols } else { st.tables[t].rows[r].undo[u.to_u64()].cols }) catch { PgError { .. } => return }
+    let _ = try sidx_add(mut st.indexes[index_idx], move key, row_id)
 }
 
 /// Rows are already stored in this index's order, so it needs no copy of its keys.
-priv fn sidx_is_clustered(ix: IndexDef, t: TableDef, at: Vec<u64>) -> bool {
-    sidx_is_tree(ix.method) && at.len() == 1u64 && t.pk_col == at[0u64].to_i32()
+priv fn sidx_is_clustered(ix: IndexDef, t: TableDef, cols: Vec<i64>) -> bool {
+    sidx_is_tree(ix.method) && cols.len() == 1u64 && cols[0u64] >= 0i64 && t.pk_col.to_i64() == cols[0u64]
 }
 
-/// Does a row version hold `key`? One that no longer coerces to the column types cannot.
-priv fn sidx_same_key(cols: Vec<ColumnDef>, at: Vec<u64>, vals: Vec<Val>, key: Vec<Val>) -> bool {
-    let have = sidx_key(cols, at, vals) catch { PgError { .. } => return false }
-    sidx_prefix_cmp(have, key) == 0i32
+/// Does a row version hold `key` in the index? One that no longer coerces to the types cannot.
+priv fn sidx_same_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool {
+    sidx_holds(st, plan, vals, key) catch { PgError { .. } => false }
+}
+
+priv fn sidx_holds(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool fails { PgError } {
+    sidx_passes(st, plan, vals)? && sidx_prefix_cmp(sidx_key(st, plan, vals)?, key) == 0i32
 }
 
 /// Position of the first row whose id is not below `row_id`. Ids repeat after delete + insert.
@@ -288,10 +381,11 @@ priv fn is_xid_active(st: EngineState, xid: u64) -> bool {
 
 // --- Public API -------------------------------------------------------------------------------
 
-/// Can a unique index be enforced? It must be a sorted one on columns its table has.
+/// Can a unique index be enforced? It must be a sorted one on columns (or expressions of them)
+/// that its table has.
 pub fn index_enforceable(st: EngineState, index_idx: u64) -> bool {
     let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
-    ti >= 0i64 && sidx_is_tree(st.indexes[index_idx].method) && sidx_columns(st.indexes[index_idx], st.tables[ti.to_u64()].cols) is .Some(_)
+    ti >= 0i64 && sidx_is_tree(st.indexes[index_idx].method) && sidx_plan(st, st.indexes[index_idx], st.tables[ti.to_u64()]) is .Some(_)
 }
 
 /// Build (or rebuild) `st.indexes[index_idx]` from its table on behalf of transaction `self_xid`.
@@ -308,7 +402,7 @@ pub fn index_build(mut st: EngineState, index_idx: u64, self_xid: u64) -> u64 fa
     let t = ti.to_u64()
     let unique = st.indexes[index_idx].unique
     if unique && !index_enforceable(st, index_idx) {
-        fail pg_err_of(SqlState.FeatureNotSupported, "unique index \"%\" must be a btree on plain columns", st.indexes[index_idx].name)
+        fail pg_err_of(SqlState.FeatureNotSupported, "unique index \"%\" must be a btree on the table's columns", st.indexes[index_idx].name)
     }
     for row in st.tables[t].rows {
         if row.xmin != self_xid && is_xid_active(st, row.xmin) { return row.xmin }
@@ -341,14 +435,14 @@ pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: 
         // Only the transaction dropping an index can write to its table, and a rollback that brings
         // the index back takes these rows away again.
         if st.indexes[i].dropped_xid != 0u64 { continue }
-        let .Some(at) = sidx_columns(st.indexes[i], st.tables[table_idx].cols) else {
+        let .Some(plan) = sidx_plan(st, st.indexes[i], st.tables[table_idx]) else {
             // An indexed column was dropped: stop answering from this index.
             st.indexes[i].sec_index = SecondaryIndex {}
             continue
         }
-        let key = sidx_key(st.tables[table_idx].cols, at, vals)?
+        let key = sidx_key(st, plan, vals)?
         if key[0u64] is Val.Vector(vs) && !hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) && text_is(st.indexes[i].method, "hnsw") {
-            if !sidx_can_readopt_dim(st, st.tables[table_idx], at[0u64]) { fail sidx_bad_dim(st.indexes[i], vs.len()) }
+            if !sidx_can_readopt_dim(st, st.tables[table_idx], plan.cols[0u64].to_u64()) { fail sidx_bad_dim(st.indexes[i], vs.len()) }
             let l2 = st.indexes[i].metric_l2
             st.indexes[i].sec_index.hnsw = hnsw_new(0u64, l2)
         }
@@ -412,20 +506,26 @@ pub fn index_find(st: EngineState, table_oid: u32, col_name: str, method: str) -
     -1i64
 }
 
-/// First row that makes `vals` a duplicate in unique index `index_idx`. For an UPDATE, `self_row`
-/// is the position in `rows` of the row being changed (not its row id, which may repeat).
-/// Rows are judged by their newest state, not a snapshot, as uniqueness requires. An unbuilt
-/// unique index is checked by scanning the table.
-pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self_row: Option<u64>, self_xid: u64) -> Option<IndexConflict> fails { PgError } {
-    let ix: view IndexDef = st.indexes[index_idx]
-    let ti = sidx_table_of(st, ix.table_oid)
-    if !ix.unique || ti < 0i64 { return .None }
-    let t: view TableDef = st.tables[ti.to_u64()]
-    let .Some(at) = sidx_columns(ix, t.cols) else {
-        fail pg_err_of(SqlState.FeatureNotSupported, "unique index \"%\" is not on plain columns", ix.name)
+/// The key under which a row with these values counts for uniqueness, or .None when it cannot
+/// collide: the index's WHERE clause excludes it, or it holds a NULL and NULLs are distinct.
+pub fn index_row_key(st: EngineState, index_idx: u64, vals: Vec<Val>) -> Option<Vec<Val>> fails { PgError } {
+    let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
+    if ti < 0i64 { return .None }
+    let .Some(plan) = sidx_plan(st, st.indexes[index_idx], st.tables[ti.to_u64()]) else { return .None }
+    if !sidx_passes(st, plan, vals)? { return .None }
+    let key = sidx_key(st, plan, vals)?
+    if !st.indexes[index_idx].nulls_not_distinct {
+        for v in key { if val_is_null(v) { return .None } }
     }
-    let key = sidx_key(t.cols, at, vals)?
-    for v in key { if val_is_null(v) { return .None } }
+    .Some(move key)
+}
+
+pub fn index_keys_equal(a: Vec<Val>, b: Vec<Val>) -> bool {
+    a.len() == b.len() && sidx_prefix_cmp(a, b) == 0i32
+}
+
+/// Positions of the rows that may hold `key` in any version.
+priv fn sidx_candidates(t: TableDef, ix: IndexDef, plan: KeyPlan, key: Vec<Val>) -> Vec<u64> {
     let spots: Vec<u64> = []
     if ix.sec_index.built && sidx_is_tree(ix.method) {
         for id in sidx_lookup(ix.sec_index, key) {
@@ -437,53 +537,157 @@ pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self
         }
     } else {
         // The clustered primary key is looked up in the rows themselves.
-        let probe = sidx_is_clustered(ix, t, at)
-        let id = val_as_i64(key[0u64])
+        let probe = sidx_is_clustered(ix, t, plan.cols)
+        let id = if probe { val_as_i64(key[0u64]) } else { 0i64 }
         let r: u64 = if probe { sidx_row_start(t.rows, id) } else { 0u64 }
         while r < t.rows.len() && (!probe || t.rows[r].row_id == id) {
             spots.push(r)
             r += 1u64
         }
     }
-    let waiting: Option<IndexConflict> = .None
-    for r in spots {
-        if self_row is .Some(own) && own == r { continue }
-        let row: view RowRecord = t.rows[r]
-        let same = sidx_same_key(t.cols, at, row.cols, key)
-        if row.xmin != self_xid && is_xid_active(st, row.xmin) {
-            // Either version may survive: the new one on commit, the previous one on rollback.
-            let u = row.undo.len()
-            if same || (u > 0u64 && sidx_same_key(t.cols, at, row.undo[u - 1u64].cols, key)) {
-                waiting = .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: row.xmin })
-            }
-        } else if row.xmin == self_xid || is_xid_committed(st, row.xmin) {
-            if same {
-                let live_xmax = row.xmax == 0u64 || (row.xmax != self_xid && !is_xid_active(st, row.xmax) && !is_xid_committed(st, row.xmax))
-                if live_xmax { return .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: 0u64 }) }
-                if row.xmax != self_xid && is_xid_active(st, row.xmax) {
-                    waiting = .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: row.xmax })
+    move spots
+}
+
+/// What a row's newest state says about `key`: nothing (.None), that a live version holds it (0),
+/// or that another transaction's outcome decides.
+priv fn sidx_judge(st: EngineState, plan: KeyPlan, row: RowRecord, key: Vec<Val>, self_xid: u64) -> Option<u64> {
+    let same = sidx_same_key(st, plan, row.cols, key)
+    if row.xmin != self_xid && is_xid_active(st, row.xmin) {
+        // Either version may survive: the new one on commit, the previous one on rollback.
+        let u = row.undo.len()
+        if same || (u > 0u64 && sidx_same_key(st, plan, row.undo[u - 1u64].cols, key)) { return .Some(row.xmin) }
+    } else if row.xmin == self_xid || is_xid_committed(st, row.xmin) {
+        if same {
+            let live_xmax = row.xmax == 0u64 || (row.xmax != self_xid && !is_xid_active(st, row.xmax) && !is_xid_committed(st, row.xmax))
+            if live_xmax { return .Some(0u64) }
+            if row.xmax != self_xid && is_xid_active(st, row.xmax) { return .Some(row.xmax) }
+        }
+    } else {
+        // `row.xmin` aborted; check whether an older committed version on the undo chain is still live.
+        let idx = row.undo.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let u: view UndoVersion = row.undo[idx]
+            if u.xmin == self_xid || is_xid_committed(st, u.xmin) {
+                if sidx_same_key(st, plan, u.cols, key) {
+                    let live_xmax = u.xmax == 0u64 || (u.xmax != self_xid && !is_xid_active(st, u.xmax) && !is_xid_committed(st, u.xmax))
+                    if live_xmax { return .Some(0u64) }
+                    if u.xmax != self_xid && is_xid_active(st, u.xmax) { return .Some(u.xmax) }
                 }
-            }
-        } else {
-            // `row.xmin` aborted; check whether an older committed version on the undo chain is still live.
-            let idx = row.undo.len()
-            while idx > 0u64 {
-                idx -= 1u64
-                let u: view UndoVersion = row.undo[idx]
-                if u.xmin == self_xid || is_xid_committed(st, u.xmin) {
-                    if sidx_same_key(t.cols, at, u.cols, key) {
-                        let live_xmax = u.xmax == 0u64 || (u.xmax != self_xid && !is_xid_active(st, u.xmax) && !is_xid_committed(st, u.xmax))
-                        if live_xmax { return .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: 0u64 }) }
-                        if u.xmax != self_xid && is_xid_active(st, u.xmax) {
-                            waiting = .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: u.xmax })
-                        }
-                    }
-                    break
-                }
+                break
             }
         }
     }
+    .None
+}
+
+/// The rows of table `ti` that hold `key` in the columns `cols` now, as positions, and a
+/// transaction whose outcome could change that answer (or 0): what a foreign key asks of the
+/// referenced and of the referencing table. `key` must have the columns' types and no NULL.
+pub fn table_rows_holding(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64) -> (Vec<u64>, u64) {
+    let t: view TableDef = st.tables[ti]
+    let at: Vec<i64> = []
+    let oids: Vec<u32> = []
+    for c in cols {
+        at.push(c.to_i64())
+        oids.push(t.cols[c].oid)
+    }
+    let plan = KeyPlan { cols: move at, progs: Vec.new(), filter: Vec.new(), oids: move oids, env: Vec.new() }
+    let spots = sidx_spots_for(st, t, cols, key)
+    let live: Vec<u64> = []
+    let wait: u64 = 0u64
+    for r in spots {
+        let row: view RowRecord = t.rows[r]
+        if sidx_judge(st, plan, row, key, self_xid) is .Some(holder) {
+            if holder == 0u64 { live.push(r) } else { wait = holder }
+        }
+    }
+    (move live, wait)
+}
+
+/// Positions that may hold `key`: from an index that leads with these columns, else all of them.
+priv fn sidx_spots_for(st: EngineState, t: TableDef, cols: Vec<u64>, key: Vec<Val>) -> Vec<u64> {
+    let spots: Vec<u64> = []
+    if cols.len() == 1u64 && t.pk_col == cols[0u64].to_i32() {
+        let id = val_as_i64(key[0u64])
+        let r = sidx_row_start(t.rows, id)
+        while r < t.rows.len() && t.rows[r].row_id == id {
+            spots.push(r)
+            r += 1u64
+        }
+        return move spots
+    }
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != t.oid || !st.indexes[i].sec_index.built || !sidx_is_tree(st.indexes[i].method) || st.indexes[i].expr_toks.len() > 0u64 { continue }
+        if st.indexes[i].col_names.len() < cols.len() { continue }
+        // The index's leading columns must be exactly these, in any order.
+        let ordered: Vec<Val> = []
+        for k in 0u64..cols.len() {
+            let found = resolve_col(t.cols, st.indexes[i].col_names[k])
+            for c in 0u64..cols.len() {
+                if found == cols[c].to_i64() && ordered.len() == k { ordered.push(key[c].clone()) }
+            }
+        }
+        if ordered.len() != cols.len() { continue }
+        for id in sidx_lookup(st.indexes[i].sec_index, ordered) {
+            let r = sidx_row_start(t.rows, id)
+            while r < t.rows.len() && t.rows[r].row_id == id {
+                spots.push(r)
+                r += 1u64
+            }
+        }
+        return move spots
+    }
+    for r in 0u64..t.rows.len() { spots.push(r) }
+    move spots
+}
+
+/// First row that makes `vals` a duplicate in unique index `index_idx`. For an UPDATE, `self_row`
+/// is the position in `rows` of the row being changed (not its row id, which may repeat).
+/// Rows are judged by their newest state, not a snapshot, as uniqueness requires. An unbuilt
+/// unique index is checked by scanning the table.
+pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self_row: Option<u64>, self_xid: u64) -> Option<IndexConflict> fails { PgError } {
+    let ix: view IndexDef = st.indexes[index_idx]
+    let ti = sidx_table_of(st, ix.table_oid)
+    if !ix.unique || ti < 0i64 { return .None }
+    let t: view TableDef = st.tables[ti.to_u64()]
+    let .Some(plan) = sidx_plan(st, ix, t) else {
+        fail pg_err_of(SqlState.FeatureNotSupported, "unique index \"%\" is not on columns of its table", ix.name)
+    }
+    if !sidx_passes(st, plan, vals)? { return .None }
+    let key = sidx_key(st, plan, vals)?
+    if !ix.nulls_not_distinct {
+        for v in key { if val_is_null(v) { return .None } }
+    }
+    let waiting: Option<IndexConflict> = .None
+    for r in sidx_candidates(t, ix, plan, key) {
+        if self_row is .Some(own) && own == r { continue }
+        let row: view RowRecord = t.rows[r]
+        if sidx_judge(st, plan, row, key, self_xid) is .Some(holder) {
+            if holder == 0u64 { return .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: 0u64 }) }
+            waiting = .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: holder })
+        }
+    }
     waiting
+}
+
+/// How many rows hold `key` in a unique index now, and a transaction whose outcome could add one
+/// (or 0): what a deferred constraint asks.
+pub fn index_key_holders(st: EngineState, index_idx: u64, key: Vec<Val>, self_xid: u64) -> (u64, u64) {
+    let ix: view IndexDef = st.indexes[index_idx]
+    let ti = sidx_table_of(st, ix.table_oid)
+    if ti < 0i64 { return (0u64, 0u64) }
+    let t: view TableDef = st.tables[ti.to_u64()]
+    let .Some(plan) = sidx_plan(st, ix, t) else { return (0u64, 0u64) }
+    let live: u64 = 0u64
+    let wait: u64 = 0u64
+    for r in sidx_candidates(t, ix, plan, key) {
+        let row: view RowRecord = t.rows[r]
+        if sidx_judge(st, plan, row, key, self_xid) is .Some(holder) {
+            if holder == 0u64 { live += 1u64 } else { wait = holder }
+        }
+    }
+    (live, wait)
 }
 
 /// Did transaction `xid` drop the index itself? For everybody else it stays in force until that
@@ -502,7 +706,8 @@ pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_
     let wait: u64 = 0u64
     let i: u64 = 0u64
     while i < st.indexes.len() {
-        if st.indexes[i].unique && st.indexes[i].table_oid == st.tables[table_idx].oid && !index_dropped_by(st.indexes[i], self_xid) {
+        // Deferrable constraints are checked when the statement or the transaction ends.
+        if st.indexes[i].unique && !st.indexes[i].deferrable && st.indexes[i].table_oid == st.tables[table_idx].oid && !index_dropped_by(st.indexes[i], self_xid) {
             if index_find_conflict(st, i, vals, self_row, self_xid)? is .Some(c) {
                 if c.wait_xid == 0u64 {
                     fail unique_violation(st.indexes[i])
