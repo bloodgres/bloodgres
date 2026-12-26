@@ -5,15 +5,109 @@
 //!       [--db actaz] [--ready-file /tmp/bloodgres.env]
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::io::Read as _;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bloodgres::Server;
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Percent-encode a single URI path segment per RFC 3986 (leaving unreserved bytes intact).
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn random_hex(bytes: usize, attempt: u32) -> io::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    #[cfg(unix)]
+    {
+        let _ = attempt;
+        fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for (i, chunk) in buf.chunks_mut(8).enumerate() {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_u32(std::process::id());
+            hasher.write_u128(nanos);
+            hasher.write_u32(attempt);
+            hasher.write_usize(i);
+            let word = hasher.finish().to_le_bytes();
+            chunk.copy_from_slice(&word[..chunk.len()]);
+        }
+    }
+    let mut hex = String::with_capacity(bytes * 2);
+    for byte in buf {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+/// Atomically publish `payload` to `path` via an unpredictable `0600` temp file in `path`'s
+/// parent directory, so `TCP_URL`'s password is never exposed and symlink attacks are prevented.
+fn write_ready_file(path: &Path, payload: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let pid = std::process::id();
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    for attempt in 0..32u32 {
+        let suffix = random_hex(16, attempt)?;
+        let tmp = parent.join(format!(".bloodgres-ready-{pid}-{suffix}.tmp"));
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let result = (|| -> io::Result<()> {
+                    file.write_all(payload)?;
+                    file.sync_all()?;
+                    drop(file);
+                    fs::rename(&tmp, path)
+                })();
+                if result.is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+                return result;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique temporary ready file",
+    ))
 }
 
 #[tokio::main]
@@ -42,6 +136,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--db" => {
                 let name = args.next().ok_or("--db requires a database name")?;
+                if name.is_empty() || name.contains('\0') {
+                    return Err("--db name must be non-empty and must not contain NUL".into());
+                }
                 dbs.push(name);
             }
             "--ready-file" => {
@@ -57,6 +154,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             other => return Err(format!("unknown argument: {other}").into()),
         }
     }
+
+    // Install signal handlers before publishing readiness so an immediate SIGTERM is never missed.
+    let mut shutdown_signals = ShutdownSignals::install()?;
 
     let server = match &data_dir {
         Some(dir) => Server::open(dir)?,
@@ -86,43 +186,73 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let primary_db = dbs.first().map(String::as_str).unwrap_or("postgres");
-    let uds_url = server.url(primary_db);
-    let tcp_url = server.tcp_url(primary_db);
+    let encoded_primary_db = percent_encode_path_segment(primary_db);
+    let uds_url = server.url(&encoded_primary_db);
+    let tcp_url = server.tcp_url(&encoded_primary_db);
     let port = server.port();
 
     let payload = format!(
         "UDS_URL={uds_url}\nTCP_URL={tcp_url}\nDATABASE_URL={uds_url}\nPORT={port}\n"
     );
     if let Some(path) = &ready_file {
-        let tmp = path.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(payload.as_bytes())?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
+        write_ready_file(path, payload.as_bytes())?;
     }
     print!("{payload}");
-    std::io::stdout().flush()?;
+    io::stdout().flush()?;
 
-    wait_for_shutdown().await;
+    let shutdown_res = shutdown_signals.wait().await;
 
-    if data_dir.is_some() {
-        let _ = server.checkpoint();
-    }
+    // Close listeners and join every active session thread before checkpointing so no live
+    // session can race the checkpoint, while retaining an `Engine` handle to surface any error
+    // instead of letting `Engine::drop` silently discard it.
+    let engine = server.engine().clone();
     drop(server);
+    let checkpoint_res = if data_dir.is_some() {
+        engine
+            .checkpoint()
+            .map_err(|e| format!("checkpoint on shutdown failed: {e}"))
+    } else {
+        Ok(())
+    };
+    drop(engine);
+
+    shutdown_res?;
+    checkpoint_res?;
     Ok(())
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = sigterm.recv() => {}
+struct ShutdownSignals {
+    sigterm: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn install() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            sigterm: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn wait(&mut self) -> io::Result<()> {
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = self.sigterm.recv() => Ok(()),
+        }
     }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+struct ShutdownSignals;
+
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn install() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn wait(&mut self) -> io::Result<()> {
+        tokio::signal::ctrl_c().await
+    }
 }
