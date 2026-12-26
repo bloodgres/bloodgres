@@ -14,7 +14,7 @@ pub const SRC_TABLE: u8 = 1u8
 pub const SRC_VIRTUAL: u8 = 2u8
 pub const SRC_CTE: u8 = 3u8
 pub const SRC_SUB: u8 = 4u8
-pub const SRC_UNNEST: u8 = 5u8
+pub const SRC_FUNC: u8 = 5u8
 
 pub const SET_LEAF: u8 = 0u8
 pub const SET_UNION: u8 = 1u8
@@ -43,7 +43,9 @@ pub struct FromItem {
     pub sub: Vec<QueryPlan>      // derived table or view (SRC_SUB)
     pub width: u64
     pub offset: u64
-    pub array: ExprProg          // SRC_UNNEST: the argument, which may use columns to its left
+    pub call: Vec<SrfCall>       // SRC_FUNC: the function, which may use columns to its left
+    pub ordinality: bool = false
+    pub lateral: bool = false    // a subquery that may use columns to its left
 }
 
 pub struct GroupKey {
@@ -735,19 +737,24 @@ fn parse_target(mut p: Parser, mut pl: Planner, st: EngineState, mut targets: Ve
         if pl.scopes.len() == 0u64 { fail pg_err(SqlState.SyntaxError, "SELECT * with no tables specified is not valid") }
         let level = pl.scopes.len() - 1u64
         let matched: u64 = 0u64
-        let i: u64 = 0u64
-        while i < pl.scopes[level].cols.len() {
+        // `*` shows the columns joined by USING first.
+        let order: Vec<u64> = Vec.new()
+        if star_rel.len() == 0u64 { for i in pl.scopes[level].first { order.push(i) } }
+        let leading = order.len()
+        for i in 0u64..pl.scopes[level].cols.len() {
+            if leading == 0u64 || !pl.scopes[level].first.contains(i) { order.push(i) }
+        }
+        for i in order {
             let c = pl.scopes[level].cols[i]
             let wanted = if star_rel.len() == 0u64 { !c.qualified_only } else { c.rel == star_rel }
             if wanted {
                 let prog = empty_prog()
-                emit_op(mut prog, OP_LOAD_COL, 0u8, i.to_u32())
+                emit_column(mut prog, 0u64, i, if star_rel.len() == 0u64 { c.also } else { -1i64 })?
                 prog.result_oid = c.oid
                 targets.push(move prog)
                 cols.push(col_desc_new(c.label.clone(), c.oid))
                 matched = matched + 1u64
             }
-            i = i + 1u64
         }
         if matched == 0u64 {
             if star_rel.len() > 0u64 { fail pg_err_of(SqlState.UndefinedTable, "missing FROM-clause entry for table '%'", star_rel) }
@@ -839,7 +846,11 @@ fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: 
         }
         parse_from_item(mut p, mut pl, st, mut from, join)?
         if needs_on {
-            if p_is_kw(p, "using") { fail pg_err(SqlState.FeatureNotSupported, "JOIN ... USING is not supported") }
+            if p_eat_kw(mut p, "using") {
+                let cond = parse_using(mut p, mut pl, from[from.len() - 1u64])?
+                from[from.len() - 1u64].on = move cond
+                continue
+            }
             if !p_eat_kw(mut p, "on") { fail pg_err(SqlState.SyntaxError, "expected ON after JOIN") }
             let cond = compile_expr(mut p, mut pl, st)?
             from[from.len() - 1u64].on = move cond
@@ -847,29 +858,76 @@ fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: 
     }
 }
 
+/// `USING (col, ...)` of the join that added `item`: its condition. The two columns of a name become
+/// one, which `*` shows first and an unqualified name means.
+fn parse_using(mut p: Parser, mut pl: Planner, item: FromItem) -> ExprProg fails { PgError } {
+    let cond = empty_prog()
+    let level = pl.scopes.len() - 1u64
+    let merged: Vec<u64> = Vec.new()
+    p_require_sym(mut p, "(")?
+    while true {
+        let name = ascii_lower(p_expect_ident(mut p)?)
+        let left: i64 = -1i64
+        for i in 0u64..item.offset {
+            if pl.scopes[level].cols[i].name != name || pl.scopes[level].cols[i].qualified_only { continue }
+            if left >= 0i64 { fail pg_err_of(SqlState.AmbiguousColumn, "common column name '%' appears more than once in left table", name) }
+            left = i.to_i64()
+        }
+        let right: i64 = -1i64
+        for i in item.offset..item.offset + item.width {
+            if pl.scopes[level].cols[i].name == name && right < 0i64 { right = i.to_i64() }
+        }
+        if left < 0i64 || right < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' specified in USING clause does not exist", name) }
+        let l = left.to_u64()
+        let r = right.to_u64()
+        let first = cond.code.len() == 0u64
+        emit_column(mut cond, 0u64, l, pl.scopes[level].cols[l].also)?
+        emit_op(mut cond, OP_LOAD_COL, 0u8, r.to_u32())
+        emit_op(mut cond, OP_EQ, 0u8, 0u32)
+        if !first { emit_op(mut cond, OP_AND, 0u8, 0u32) }
+        pl.scopes[level].cols[r].qualified_only = true
+        // The unmatched rows of the right side have only its value.
+        if item.join == JOIN_RIGHT || item.join == JOIN_FULL { pl.scopes[level].cols[l].also = right }
+        merged.push(l)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    p_require_sym(mut p, ")")?
+    for c in pl.scopes[level].first { if !merged.contains(c) { merged.push(c) } }
+    pl.scopes[level].first = move merged
+    cond.result_oid = OID_BOOL
+    move cond
+}
+
 fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Vec<FromItem>, join: u8) fails { PgError } {
     if from.len() >= 32u64 { fail pg_err(SqlState.ProgramLimitExceeded, "too many relations in FROM") }
     // Functions are LATERAL with or without the keyword.
-    if p_eat_kw(mut p, "lateral") && p_is_sym(p, "(") { fail pg_err(SqlState.FeatureNotSupported, "LATERAL subqueries are not supported") }
+    let lateral = p_eat_kw(mut p, "lateral") && p_is_sym(p, "(")
     let _ = p_eat_kw(mut p, "only")
     let src = SRC_SUB
     let index: u64 = 0u64
     let sub: Vec<QueryPlan> = Vec.new()
     let rel = ""
     let defs: Vec<ColumnDef> = Vec.new()
-    let array = empty_prog()
+    let call: Vec<SrfCall> = Vec.new()
+    let ordinality = false
 
     if p_is_sym(p, "(") {
         if !(p_kw_at(p, p.pos + 1u64, "select") || p_kw_at(p, p.pos + 1u64, "with") || p_kw_at(p, p.pos + 1u64, "values") || p_sym_at(p, p.pos + 1u64, "(")) {
             fail pg_err(SqlState.FeatureNotSupported, "parenthesized join trees are not supported")
         }
         p.pos = p.pos + 1u64
+        if lateral && (join == JOIN_RIGHT || join == JOIN_FULL) { fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN LATERAL is not supported") }
         // Not LATERAL: hide sibling FROM columns while keeping the scope depth.
-        let siblings = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
-        pl.scopes.push(scope_new())
+        let siblings = scope_new()
+        if !lateral {
+            siblings = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+            pl.scopes.push(scope_new())
+        }
         let plan = plan_nested(mut p, mut pl, st)?
-        let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
-        pl.scopes.push(move siblings)
+        if !lateral {
+            let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+            pl.scopes.push(move siblings)
+        }
         if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing subquery in FROM") }
         defs = column_defs_of(plan.cols)
         sub.push(move plan)
@@ -882,7 +940,8 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         }
         name = ascii_lower(name)
         let is_call = p_is_sym(p, "(")
-        if is_call && (!text_is(name, "unnest") || !(schema.len() == 0u64 || text_is(schema, "pg_catalog"))) {
+        let fn_kind = if is_call { srf_kind(name) } else { 0u8 }
+        if is_call && (fn_kind == 0u8 || !(schema.len() == 0u64 || text_is(schema, "pg_catalog"))) {
             fail pg_err_of(SqlState.FeatureNotSupported, "function % in FROM is not supported", name)
         }
         rel = name.clone()
@@ -896,16 +955,15 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
             }
         }
         if is_call {
-            if join == JOIN_RIGHT || join == JOIN_FULL { fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN to unnest is not supported") }
-            src = SRC_UNNEST
+            if join == JOIN_RIGHT || join == JOIN_FULL { fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN to a function is not supported") }
+            src = SRC_FUNC
             p.pos = p.pos + 1u64
-            array = compile_expr(mut p, mut pl, st)?
-            p_require_sym(mut p, ")")?
-            let elem = array_elem_oid(array.result_oid)
-            if elem == 0u32 { fail pg_err(SqlState.UndefinedFunction, "function unnest does not accept this argument") }
-            defs.push(output_column("unnest", elem))
+            let c = compile_srf(mut p, mut pl, st, fn_kind)?
+            for oid in c.cols { defs.push(output_column(srf_column_name(fn_kind), oid)) }
+            call.push(move c)
             if p_kw_at(p, p.pos, "with") && p_kw_at(p, p.pos + 1u64, "ordinality") {
                 p.pos = p.pos + 2u64
+                ordinality = true
                 defs.push(output_column("ordinality", OID_INT8))
             }
         } else if cte >= 0i64 {
@@ -953,7 +1011,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         let aliases = parse_alias_list(mut p)?
         if aliases.len() > defs.len() { fail pg_err(SqlState.SyntaxError, "too many column aliases") }
         // A function's table alias also names its value column.
-        if src == SRC_UNNEST && aliases.len() == 0u64 { defs[0u64].name = rel.clone() }
+        if src == SRC_FUNC && aliases.len() == 0u64 && srf_alias_names_column(call[0u64]) { defs[0u64].name = rel.clone() }
         let i: u64 = 0u64
         while i < aliases.len() {
             defs[i].name = aliases[i].clone()
@@ -964,7 +1022,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     let offset = current_width(pl)
     let level = pl.scopes.len() - 1u64
     for d in defs { scope_push_col(mut pl.scopes[level], rel, d.name, d.oid, false) }
-    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width: defs.len(), offset, array: move array })
+    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width: defs.len(), offset, call: move call, ordinality, lateral })
 }
 
 /// Plan a view body in an isolated name scope.
@@ -1499,24 +1557,23 @@ pub fn scan_table(
     move out
 }
 
-/// `unnest(array) [WITH ORDINALITY]` for one row of the relations to its left.
-fn unnest_rows(item: FromItem, left: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
-    let out: Vec<Vec<Val>> = Vec.new()
-    let v = eval_prog(item.array, left, st, env, mut cx)?
-    if val_is_null(v) { return move out }
-    let elem = array_elem_oid(item.array.result_oid)
-    let items = array_items(v)?
-    charge_steps(mut cx, items.len())?
-    for i in 0u64..items.len() {
-        let row: Vec<Val> = [val_coerce(items[i], elem)?]
-        if item.width > 1u64 { row.push(Val.Int((i + 1u64).to_i64())) }
-        out.push(move row)
+/// The rows of a function or LATERAL subquery for one row of the relations to its left.
+fn dependent_rows(item: FromItem, left: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
+    if item.src != SRC_FUNC {
+        cx.outer.push(left.clone())
+        let rows = run_subquery(item.sub[0u64], st, env, mut cx, 0u64)?
+        let _ = try cx.outer.pop()
+        return move rows
+    }
+    let out = srf_rows(item.call[0u64], left, st, env, mut cx)?
+    if item.ordinality {
+        for i in 0u64..out.len() { out[i].push(Val.Int((i + 1u64).to_i64())) }
     }
     move out
 }
 
 fn scan_source(item: FromItem, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
-    if item.src == SRC_UNNEST { return unnest_rows(item, Vec.new(), st, env, mut cx)? }
+    if item.src == SRC_FUNC || item.lateral { return dependent_rows(item, Vec.new(), st, env, mut cx)? }
     if item.src == SRC_TABLE {
         let ids: Vec<i64> = Vec.new()
         return scan_table(st, env, mut cx, item.index, empty_prog(), 0u64, mut ids)?
@@ -1589,10 +1646,10 @@ fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, ma
         rows = scan_source(core.from[0u64], st, env, mut cx)?
         let width = core.from[0u64].width
         for i in 1u64..core.from.len() {
-            if core.from[i].src == SRC_UNNEST {
+            if core.from[i].src == SRC_FUNC || core.from[i].lateral {
                 let joined: Vec<Vec<Val>> = Vec.new()
                 for l in rows {
-                    let right = unnest_rows(core.from[i], l, st, env, mut cx)?
+                    let right = dependent_rows(core.from[i], l, st, env, mut cx)?
                     let part = join_rows([l.clone()], width, right, core.from[i], st, env, mut cx)?
                     for r in move part { joined.push(move r) }
                     if joined.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
