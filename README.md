@@ -18,19 +18,19 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 
 | Metric | Bloodgres `:memory:` | Bloodgres durable | PG 16.16 + `pgvector` | vs. PG 16 |
 |---|---:|---:|---:|---:|
-| **Cold Boot (new DB → `SELECT 1`)** | **0.93 ms** | **34.36 ms** | 10,670.50 ms (`initdb`+start) | **310× – 11,456× faster** |
-| **Warm Restart (`SELECT 1`)** | — | **60.53 ms** | 334.64 ms | **5.5× faster** |
-| **Test DB Branch (2,000 rows)** | **0.90 ms** | **0.43 ms** (in-mem branch) | 498.80 ms (`CREATE DB TEMPLATE`) | **555× – 1,164× faster** |
-| **50 Concurrent Sessions Memory** | **9.31 MB** RSS / **6.07 MB** PSS | **9.15 MB** RSS / **5.94 MB** PSS | 755.86 MB RSS / 79.96 MB PSS (56 procs) | **82.6× less RSS / 13.5× less PSS** |
-| **PK Lookup Latency (UDS, prepared)** | **24.9 µs** p50 / **44.5 µs** p99 | **48.2 µs** p50 / **77.7 µs** p99 | 68.5 µs p50 / 105.2 µs p99 | **1.4× – 2.75× faster** |
-| **WAL / Indexed 2-Col `UPDATE`** | **27.0 B** (narrow) / **263 B** (200B bio) | **66.0 B** (narrow) / **263 B** (200B bio) | 797 B (narrow) / 684 B (post-ckpt 200B) | **2.6× – 29.5× less WAL** |
-| **HNSW Top-10 (`2,000×64`, beam 128)** | **0.236 ms** p50 (`1.000` recall@10) | **0.248 ms** p50 (`1.000` recall@10) | 0.473 ms p50 (`0.998` recall@10) | **1.9× – 2.0× faster** (+ higher recall) |
-| **HNSW Insert (`2,000×64`)** | **367 ms** | **372 ms** | 1,566 ms | **4.2× faster** |
-| **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,963 jobs/s** | **1,273 jobs/s** *(WAL group commit)* | 1,173 jobs/s *(median of 7)* | **1.09× – 2.35× faster** |
-| **Single Durable `UPDATE` (fsync)** | **0.075 ms** | **3.36 ms** *(prealloc + `fdatasync`)* | 4.33 ms *(median of 7)* | **1.29× faster** |
-| **Staticlib / WASM Artifact** | **5.66 MB** `.a` (`1.06 MB` `.text`) / **441 KiB** gz WASM (0 imports) | **5.66 MB** `.a` | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **~7–8× smaller** |
+| **Cold Boot (new DB → `SELECT 1`)** | **0.95 ms** (in-proc) / **2.05 ms** (proc) | **10.72 ms** | 2,941.36 ms (`initdb`+start) | **274× – 3,111× faster** |
+| **Warm Restart (`SELECT 1`)** | — | **24.11 ms** | 176.07 ms | **7.3× faster** |
+| **Test DB Branch (2,000 rows)** | **0.69 ms** | **0.49 ms** (in-mem branch) | 69.89 ms (`CREATE DB TEMPLATE`) | **101× – 143× faster** |
+| **50 Concurrent Sessions Memory** | **10.65 MB** RSS / **7.08 MB** PSS | **10.66 MB** RSS / **7.09 MB** PSS | 749.39 MB RSS / 79.92 MB PSS (56 procs) | **70.3× less RSS / 11.3× less PSS** |
+| **PK Lookup Latency (UDS, prepared)** | **28.1 µs** p50 / **59.8 µs** p99 | **26.6 µs** p50 / **50.0 µs** p99 | 47.5 µs p50 / 86.4 µs p99 | **1.69× – 1.79× faster** |
+| **WAL / Indexed 2-Col `UPDATE`** | **263.0 B** (200B bio) | **263.0 B** (200B bio) | 392.5 B (steady) / 665.6 B (post-ckpt) | **1.49× – 2.53× less WAL** |
+| **HNSW Top-10 (`2,000×64`, beam 128)** | **0.242 ms** p50 (`1.000` recall@10) | **0.415 ms** p50 (`1.000` recall@10) | 0.907 ms p50 (`0.998` recall@10) | **2.19× – 3.76× faster** (+ higher recall) |
+| **HNSW Insert (`2,000×64`)** | **406 ms** | **463 ms** | 2,667 ms | **5.76× – 6.57× faster** |
+| **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,489 jobs/s** (`200.9 ms`) | **1,185 jobs/s** *(WAL group commit)* | 1,113 jobs/s (`449.3 ms`) | **1.06× – 2.24× faster** |
+| **Single Durable `UPDATE` (fsync)** | **0.051 ms** | **3.217 ms** *(prealloc + `fdatasync`)* | 3.358 ms | **1.04× – 65.4× faster** |
+| **Staticlib / WASM Artifact** | **7.22 MB** `.a` (`1.46 MB` `.text`) / **602 KiB** gz WASM (0 imports) | **7.22 MB** `.a` | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **~5× smaller WASM** |
 
-*Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`): 43/43 AI SDK queries + 6/6 Phase 1 parity tests (`migrations!()`, `drop_all`, `refresh_database()`, `Decimal` binary base-10000, `JSONB` operators & `jsonb_set`, JOIN/GROUP BY/HAVING/`upsert`, `laravel::search` FTS + `ts_rank`, and 2,000×16 HNSW recall@10 = `1.000`), plus **205/205 Blood tests** (incl. `--asan` and **1,290 simulated power-cut crashes**).*
+*Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`), including the full production **ActaZ** Laravel Rust 0.5.0 SaaS suite (**176/176 migrations** in `2.18 s` durable, `db:seed` in `1.80 s`, `513 KB` checkpoint + reopen, `migrate:fresh --seed`, and **3,114/3,114 (100%) database integration tests** across all 6 area suites: `filing` 379, `crm` 435, `agents` 498, `law` 638, `platform` 524, `finance` 640), plus **281/281 Blood tests** (`--asan` clean, **1,290 simulated power-cut crashes**, **0 `unsafe`/FFI** in core), **33/33 Rust tests**, **18/18 Node + 19/19 Deno WASM tests**, and **7/7** Laravel 0.5.0 AI SDK + Phase 1 parity tests.*
 
 ---
 
@@ -86,7 +86,7 @@ let url = handle.url("app");
 ```ts
 import { Bloodgres } from "@bloodgres/bloodgres";
 
-const db = await Bloodgres.create(); // 441 KiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
+const db = await Bloodgres.create(); // 602 KiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
 db.exec(`
   CREATE EXTENSION IF NOT EXISTS vector;
   CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, title TEXT, embedding vector(4));
@@ -138,6 +138,7 @@ bloodgres/
 - [x] **Phase 3:** O(1) MVCC visibility watermark, O(touched-tables) rollback/savepoints, prepared-statement PK fast path (`24.9 µs` UDS p50 / `0.52 µs` in-engine), zero-alloc HNSW layer search, −97 KB `.text` code-density trim, and reproducible live head-to-head duel (`examples/bench_vs_pg16.rs`) vs. PostgreSQL 16.16 + `pgvector 0.6.0`.
 - [x] **Phase 4:** Zero-Blood Cargo prebuilt distribution (`crates/bloodgres-sys/build.rs`, `DOCS_RS` & musl verified), GitHub Actions CI & release workflows, and freestanding zero-import WASM (`@bloodgres/bloodgres` for npm & JSR, verified on Node 18 & Deno).
 - [x] **Phase 5:** Leader/follower WAL group commit & 1 MiB WAL preallocation (durable `SKIP LOCKED` queue `1,273 jobs/s` and single durable commit `3.36 ms` beating PG 16.16; 1,290 simulated power-cut crashes), full foreign-key enforcement (`CASCADE`/`RESTRICT`/`SET NULL [(cols)]`), `DEFERRABLE` + `SET CONSTRAINTS`, partial & expression unique indexes + `NULLS NOT DISTINCT` + partial `ON CONFLICT WHERE`, custom session/tx GUCs, `COMMIT AND CHAIN`, savepoint lock release, `INTERVAL` + 73 IANA time zones + `AT TIME ZONE`/`EXTRACT`/`date_trunc`/`to_char`, POSIX regex (`~`/`regexp_replace`), Unicode case-folding + `unaccent` + `pg_trgm` (`similarity`) + Portuguese FTS, JSONB `-`/`||`/`jsonb_build_object`/`jsonb_path_query_array`, typed arrays, and table-free `DEFAULT` expressions.
+- [x] **Phase 6:** Full `LANGUAGE sql` & `LANGUAGE plpgsql` stored functions (including `RETURNS TABLE` / `RETURNS SETOF` implicitly `LATERAL` SRFs in `FROM`), `DO $$` blocks, `BEFORE`/`AFTER` row & statement & `DEFERRABLE CONSTRAINT` triggers, `GENERATED ALWAYS AS (...) STORED`, `nextval`/`setval`/`txid_current`/`hashtext`/live `clock_timestamp()`/subtransaction `SAVEPOINT` `xmin`, `UPDATE ... FROM`, `DELETE ... USING`, data-modifying `WITH` CTEs, row constructors & tuple comparisons, `LATERAL` & built-in SRFs (`generate_series`, multi-arg `unnest`, `jsonb_array_elements[_text]`, `WITH ORDINALITY`), window functions, 4-mode row locks (`KEY SHARE`/`SHARE`/`NO KEY UPDATE`/`UPDATE`) + multi-table `FOR UPDATE OF` + locking subqueries, `jsonb_agg`/`row_to_json`/`to_jsonb(rel)`/`jsonb_populate_record` + `(expr).*`, `JOIN ... USING`, `EXPLAIN [ANALYZE]`, `query_to_xml`/`xpath`, `COMMENT ON`, PG 16+ numeric literal underscores, seeded hash joins & single-table `WHERE` pushdown, standalone `serve_bloodgres` example, and full **100% ActaZ Laravel Rust 0.5.0 crucible pass** (176/176 migrations, 3,114/3,114 DB integration tests).
 
 ## License
 

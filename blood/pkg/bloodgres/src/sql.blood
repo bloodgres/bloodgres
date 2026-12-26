@@ -939,7 +939,7 @@ pub fn execute_tokens(
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let res: Result<(), PgError> = try {
-                    if text_is(first, "savepoint") { push_savepoint(st, mut tx, sp_name.clone())? }
+                    if text_is(first, "savepoint") { push_savepoint(mut st, mut tx, sp_name.clone())? }
                     else { release_savepoint(mut tx, sp_name)? }
                     Result.Ok(())
                 } catch {
@@ -1143,9 +1143,11 @@ fn exec_checkpoint(mut st: EngineState, txn: Option<TxnState>, toks: Vec<Token>,
 /// Each open savepoint costs a copy of the catalog, so how many a client may nest is limited.
 const MAX_SAVEPOINTS: u64 = 128u64
 
-fn push_savepoint(st: EngineState, mut tx: TxnState, move name: str) fails { PgError } {
+fn push_savepoint(mut st: EngineState, mut tx: TxnState, move name: str) fails { PgError } {
     if tx.savepoints.len() >= MAX_SAVEPOINTS { fail pg_err_of(SqlState.ProgramLimitExceeded, "too many nested savepoints: at most % can be open", "${MAX_SAVEPOINTS}") }
     let db = tx.snapshot.db_name.clone()
+    let is_guard = name == GUARD_SAVEPOINT
+    let prev_sub = tx.sub_xid
     tx.savepoints.push(SavepointState {
         name: move name,
         tables_snap: db_tables_copy(st, tx),
@@ -1159,7 +1161,13 @@ fn push_savepoint(st: EngineState, mut tx: TxnState, move name: str) fails { PgE
         modes_len: tx.constraint_modes.len(),
         deferred_len: tx.deferred_triggers.len(),
         fired_len: tx.fired_triggers.len(),
+        sub_xid: prev_sub,
     })
+    if !is_guard {
+        let fresh = st.next_xid
+        st.next_xid = st.next_xid + 1u64
+        tx.sub_xid = fresh
+    }
 }
 
 fn find_savepoint(tx: TxnState, name: str) -> u64 fails { PgError } {
@@ -1172,6 +1180,9 @@ fn find_savepoint(tx: TxnState, name: str) -> u64 fails { PgError } {
 }
 
 fn drop_savepoints_from(mut tx: TxnState, keep: u64) {
+    if keep < tx.savepoints.len() {
+        tx.sub_xid = tx.savepoints[keep].sub_xid
+    }
     tx.savepoints.truncate(keep)
 }
 
@@ -1188,6 +1199,11 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) fails
     tx.deferred_triggers.truncate(tx.savepoints[idx].deferred_len)
     tx.fired_triggers.truncate(tx.savepoints[idx].fired_len)
     undo_routines(mut st, tx.xid, tx.savepoints[idx].lock_mark)
+    if name != GUARD_SAVEPOINT {
+        let fresh = st.next_xid
+        st.next_xid = st.next_xid + 1u64
+        tx.sub_xid = fresh
+    }
 }
 
 fn release_savepoint(mut tx: TxnState, name: str) fails { PgError } {
@@ -1911,7 +1927,8 @@ struct UniqueSet {
 fn unique_sets(st: EngineState, ti: u64, xid: u64) -> Vec<UniqueSet> {
     let out: Vec<UniqueSet> = Vec.new()
     for i in 0u64..st.indexes.len() {
-        if st.indexes[i].table_oid != st.tables[ti].oid || !st.indexes[i].unique || st.indexes[i].deferrable || index_dropped_by(st.indexes[i], xid) { continue }
+        let committed_drop_on_live = st.indexes[i].dropped_horizon != 0u64 && st.tables[ti].dropped_horizon == 0u64
+        if st.indexes[i].table_oid != st.tables[ti].oid || !st.indexes[i].unique || st.indexes[i].deferrable || index_dropped_by(st.indexes[i], xid) || committed_drop_on_live { continue }
         let cols: Vec<u64> = Vec.new()
         for name in st.indexes[i].col_names {
             let ci = find_col_idx(st.tables[ti].cols, name)
@@ -1974,12 +1991,13 @@ fn enforce_not_null(st: EngineState, ti: u64, row: Vec<Val>) fails { PgError } {
     }
 }
 
-fn enforce_checks(checks: Vec<ExprProg>, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
-    for prog in checks {
-        let v = eval_prog(prog, row, st, env, mut cx)?
+fn enforce_checks(ti: u64, checks: Vec<ExprProg>, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    for i in 0u64..checks.len() {
+        let v = eval_prog(checks[i], row, st, env, mut cx)?
         // NULL passes; only FALSE violates.
         if !val_is_null(v) && !val_is_true(v) {
-            fail pg_err(SqlState.CheckViolation, "new row violates a check constraint")
+            let cname = check_name(st.tables[ti], i)
+            fail pg_err(SqlState.CheckViolation, "new row for relation \"${st.tables[ti].name}\" violates check constraint \"${cname}\"")
         }
     }
 }
@@ -2124,6 +2142,7 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
     insert_clustered_row(mut st.tables[ti].rows, RowRecord {
         row_id,
         xmin: tx.xid,
+        display_xmin: tx_display_xmin(tx),
         xmax: 0u64,
         cols: move row,
         undo: Vec.new(),
@@ -2152,10 +2171,12 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
     // Push the prior version only if another XID wrote it.
     if st.tables[ti].rows[ri].xmin != tx.xid {
         let old_xmin = st.tables[ti].rows[ri].xmin
+        let old_display = st.tables[ti].rows[ri].display_xmin
         let old_cols = st.tables[ti].rows[ri].cols.clone()
-        st.tables[ti].rows[ri].undo.push(UndoVersion { xmin: old_xmin, xmax: tx.xid, cols: move old_cols })
+        st.tables[ti].rows[ri].undo.push(UndoVersion { xmin: old_xmin, display_xmin: old_display, xmax: tx.xid, cols: move old_cols })
     }
     st.tables[ti].rows[ri].xmin = tx.xid
+    st.tables[ti].rows[ri].display_xmin = tx_display_xmin(tx)
     st.tables[ti].rows[ri].xmax = 0u64
     st.tables[ti].rows[ri].cols = move new_cols
     st.tables[ti].page_max_xid = tx.xid
@@ -2278,7 +2299,7 @@ fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<V
     let ti = plan.ti
     for row in rows {
         enforce_not_null(st, ti, row)?
-        enforce_checks(plan.checks, row, st, env, mut cx)?
+        enforce_checks(ti, plan.checks, row, st, env, mut cx)?
         for s in sets {
             let .Some(found) = index_find_conflict(st, s.ix, row, .None, tx.xid)? else { continue }
             if found.wait_xid != 0u64 { return found.wait_xid }
@@ -2373,7 +2394,7 @@ fn apply_insert(
                 ai = ai + 1u64
             }
             let old = st.tables[ti].rows[ri].cols.clone()
-            let old_xmin = st.tables[ti].rows[ri].xmin.to_i64()
+            let old_xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
             let assigned = changed.clone()
             if run.merge.before_row.len() > 0u64 {
                 flush_gucs(mut st, mut cx)
@@ -2385,11 +2406,11 @@ fn apply_insert(
             add_generated(st, ti, mut changed)
             apply_generated(st, ti, mut updated, env, mut cx)?
             enforce_not_null(st, ti, updated)?
-            enforce_checks(plan.checks, updated, st, env, mut cx)?
+            enforce_checks(ti, plan.checks, updated, st, env, mut cx)?
             let rival = index_check_unique(st, ti, updated, .Some(ri), tx.xid)?
             if rival != 0u64 { return rival }
             if plan.returning.len() > 0u64 {
-                run.ret_rows.push(project_row(plan.returning, returned_row(updated, tx.xid.to_i64()), st, env, mut cx)?)
+                run.ret_rows.push(project_row(plan.returning, returned_row(updated, tx_display_xmin(tx).to_i64()), st, env, mut cx)?)
             }
             let pk = st.tables[ti].pk_col
             run.touched.push(if pk >= 0i32 { val_as_i64(updated[pk.to_u64()]) } else { rid })
@@ -2402,7 +2423,7 @@ fn apply_insert(
         let rival = index_check_unique(st, ti, row, .None, tx.xid)?
         if rival != 0u64 { return rival }
         if plan.returning.len() > 0u64 {
-            run.ret_rows.push(project_row(plan.returning, returned_row(row, tx.xid.to_i64()), st, env, mut cx)?)
+            run.ret_rows.push(project_row(plan.returning, returned_row(row, tx_display_xmin(tx).to_i64()), st, env, mut cx)?)
         }
         if run.record { run.changes.push(RowChange { ti, old: .None, new: .Some(row.clone()) }) }
         let id = store_row(mut st, mut tx, ti, row.clone())?
@@ -2541,14 +2562,14 @@ fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched:
             flush_gucs(mut st, mut cx)
             let id = st.tables[ti].rows[ri].row_id
             let old = st.tables[ti].rows[ri].cols.clone()
-            let old_xmin = st.tables[ti].rows[ri].xmin.to_i64()
+            let old_xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
             let .Some(left) = fire_before_row(mut st, mut tx, run.set.before_row, ti, ON_UPDATE, .Some(old.clone()), .Some(move next), old_xmin)? else { continue }
             next = move left
             at = unchanged_row_at(st, ti, id, tx.xid, old)?.to_i64()
         }
         apply_generated(st, ti, mut next, env, mut cx)?
         enforce_not_null(st, ti, next)?
-        enforce_checks(plan.checks, next, st, env, mut cx)?
+        enforce_checks(ti, plan.checks, next, st, env, mut cx)?
         old_ids.push(at)
         new_rows.push(move next)
         if plan.returning.len() > 0u64 { kept_extras.push(extras[m].clone()) }
@@ -2585,7 +2606,7 @@ fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched:
     if plan.returning.len() > 0u64 {
         for i in 0u64..new_rows.len() {
             let shown = new_rows[i].clone()
-            if plan.with_xmin { shown.push(Val.Int(tx.xid.to_i64())) }
+            if plan.with_xmin { shown.push(Val.Int(tx_display_xmin(tx).to_i64())) }
             for v in kept_extras[i] { shown.push(v.clone()) }
             run.ret_rows.push(project_row(plan.returning, shown, st, env, mut cx)?)
         }
@@ -2637,7 +2658,7 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: Quer
     for n in 0u64..total {
         let ri = if hooked { unchanged_row_at(st, ti, targets[n].0, tx.xid, targets[n].1)? } else { matched[n] }
         if hooked {
-            let xmin = st.tables[ti].rows[ri].xmin.to_i64()
+            let xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
             if fire_before_row(mut st, mut tx, run.set.before_row, ti, ON_DELETE, .Some(targets[n].1.clone()), .None, xmin)? is .None { continue }
             ri = unchanged_row_at(st, ti, targets[n].0, tx.xid, targets[n].1)?
         }
