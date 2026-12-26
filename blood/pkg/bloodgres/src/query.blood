@@ -46,6 +46,8 @@ pub struct FromItem {
     pub call: Vec<SrfCall>       // SRC_FUNC: the function, which may use columns to its left
     pub ordinality: bool = false
     pub lateral: bool = false    // a subquery that may use columns to its left
+    pub lock: u8 = 0u8           // rows are locked in this mode; the last column is the row id
+    pub locked_sub: bool = false // a derived table that locked its own rows
 }
 
 pub struct GroupKey {
@@ -91,8 +93,7 @@ pub struct QueryPlan {
     pub limit: ExprProg
     pub offset: ExprProg
     pub cols: Vec<ColDesc>
-    pub for_update: bool
-    pub for_share: bool = false     // with for_update: shared row locks
+    pub for_update: bool             // has a FOR clause; its mode is on the FROM items
     pub skip_locked: bool
     pub nowait: bool
 }
@@ -143,7 +144,6 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
     let limit = empty_prog()
     let offset = empty_prog()
     let for_update = false
-    let for_share = false
     let skip_locked = false
     let nowait = false
     while true {
@@ -153,14 +153,17 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
             offset = parse_row_count(mut p, mut pl, st)?
             let _ = p_eat_kw(mut p, "row") || p_eat_kw(mut p, "rows")
         } else if p_eat_kw(mut p, "for") {
-            let _ = p_eat_kw(mut p, "no")
-            let _ = p_eat_kw(mut p, "key")
-            // Of several clauses the strongest lock wins.
-            let shared = p_eat_kw(mut p, "share")
-            if !shared && !p_eat_kw(mut p, "update") { fail pg_err(SqlState.SyntaxError, "expected UPDATE or SHARE after FOR") }
-            for_share = shared && (for_share || !for_update)
+            // The modes and OF lists were read before FROM was planned (scan_lock_clauses).
+            if p_eat_kw(mut p, "no") { p_require_kw(mut p, "key")?; p_require_kw(mut p, "update")? }
+            else if p_eat_kw(mut p, "key") { p_require_kw(mut p, "share")? }
+            else if !p_eat_kw(mut p, "share") && !p_eat_kw(mut p, "update") { fail pg_err(SqlState.SyntaxError, "expected UPDATE or SHARE after FOR") }
             for_update = true
-            if p_eat_kw(mut p, "of") { let _ = p_parse_qualified_name(mut p)? }
+            if p_eat_kw(mut p, "of") {
+                while true {
+                    let _ = p_parse_qualified_name(mut p)?
+                    if !p_eat_sym(mut p, ",") { break }
+                }
+            }
             if p_eat_kw(mut p, "skip") {
                 if !p_eat_kw(mut p, "locked") { fail pg_err(SqlState.SyntaxError, "expected LOCKED") }
                 skip_locked = true
@@ -181,7 +184,6 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
         offset: move offset,
         cols: move cols,
         for_update,
-        for_share,
         skip_locked,
         nowait,
     }
@@ -476,7 +478,11 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     let after_from = list_end
     if p_kw_at(p, list_end, "from") {
         p.pos = list_end + 1u64
+        let clauses = scan_lock_clauses(p, p.pos)
+        let outer_clauses = std.mem.replace(mut pl.lock_clauses, clauses.clone())
         parse_from_clause(mut p, mut pl, st, mut from)?
+        pl.lock_clauses = move outer_clauses
+        check_lock_targets(clauses, from, pl.scopes[pl.scopes.len() - 1u64])?
         after_from = p.pos
     }
     let width = current_width(pl)
@@ -937,6 +943,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     let defs: Vec<ColumnDef> = Vec.new()
     let call: Vec<SrfCall> = Vec.new()
     let ordinality = false
+    let locked_sub = false
 
     if p_is_sym(p, "(") {
         if !(p_kw_at(p, p.pos + 1u64, "select") || p_kw_at(p, p.pos + 1u64, "with") || p_kw_at(p, p.pos + 1u64, "values") || p_sym_at(p, p.pos + 1u64, "(")) {
@@ -957,7 +964,20 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         }
         if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing subquery in FROM") }
         defs = column_defs_of(plan.cols)
-        sub.push(move plan)
+        if plan.for_update {
+            // Locking changes the engine, so the statement runs this first and reads its rows as
+            // those of a CTE.
+            if lateral || pl.scopes.len() != 1u64 || pl.ctes.len() > 0u64 {
+                fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not supported in this subquery")
+            }
+            src = SRC_CTE
+            index = pl.cte_count
+            locked_sub = true
+            pl.cte_count = pl.cte_count + 1u64
+            pl.hoisted.push(CtePlan { slot: index, base: [move plan], recursive: Vec.new(), union_all: false })
+        } else {
+            sub.push(move plan)
+        }
     } else {
         let schema = ""
         let name = p_expect_ident(mut p)?
@@ -1049,7 +1069,13 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     let offset = current_width(pl)
     let level = pl.scopes.len() - 1u64
     for d in defs { scope_push_col(mut pl.scopes[level], rel, d.name, d.oid, false) }
-    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width: defs.len(), offset, call: move call, ordinality, lateral })
+    let lock = if src == SRC_TABLE { lock_mode_for(pl.lock_clauses, ascii_lower(rel)) } else { 0u8 }
+    let width = defs.len()
+    if lock != 0u8 {
+        scope_push_col(mut pl.scopes[level], "", "", OID_INT8, true)    // the row id
+        width = width + 1u64
+    }
+    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width, offset, call: move call, ordinality, lateral, lock, locked_sub })
 }
 
 /// Plan a view body in an isolated name scope.
@@ -1081,16 +1107,21 @@ fn plan_view(mut pl: Planner, st: EngineState, ti: u64) -> QueryPlan fails { PgE
 
 /// Run a query as a derived table / subquery. `max_rows > 0` allows early exit (EXISTS).
 pub fn run_subquery(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
-    if plan.for_update {
-        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is only supported on a top-level single-table SELECT")
-    }
     run_query(plan, st, env, mut cx, max_rows)?
 }
 
 pub fn run_query(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
+    // Locks are taken by lock_query, which the statement's driver calls; anywhere else a FOR
+    // clause cannot be honored.
+    if plan.for_update { fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not supported in this subquery") }
     for c in plan.ctes {
         run_cte(c, st, env, mut cx)?
     }
+    run_query_body(plan, st, env, mut cx, max_rows)?
+}
+
+/// run_query after the CTEs of the query have run.
+pub fn run_query_body(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> fails { PgError } {
     let limited = plan.limit.code.len() > 0u64 || plan.offset.code.len() > 0u64
     let early = if plan.order.len() == 0u64 && !limited { max_rows } else { 0u64 }
     let rows: Vec<Vec<Val>> = Vec.new()
@@ -1584,6 +1615,10 @@ pub fn scan_table(
     move out
 }
 
+fn append_row_ids(mut rows: Vec<Vec<Val>>, ids: Vec<i64>) {
+    for i in 0u64..rows.len() { rows[i].push(Val.Int(ids[i])) }
+}
+
 /// The rows of a function or LATERAL subquery for one row of the relations to its left.
 fn dependent_rows(item: FromItem, left: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> fails { PgError } {
     if item.src != SRC_FUNC {
@@ -1603,7 +1638,9 @@ fn scan_source(item: FromItem, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
     if item.src == SRC_FUNC || item.lateral { return dependent_rows(item, Vec.new(), st, env, mut cx)? }
     if item.src == SRC_TABLE {
         let ids: Vec<i64> = Vec.new()
-        return scan_table(st, env, mut cx, item.index, empty_prog(), 0u64, mut ids)?
+        let rows = scan_table(st, env, mut cx, item.index, empty_prog(), 0u64, mut ids)?
+        if item.lock != 0u8 { append_row_ids(mut rows, ids) }
+        return move rows
     }
     if item.src == SRC_VIRTUAL {
         charge_steps(mut cx, env.vrels[item.index].rows.len())?
@@ -1664,7 +1701,9 @@ fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, ma
     if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
         let ids: Vec<i64> = Vec.new()
         let early = if core.has_agg || core.distinct != DISTINCT_NONE { 0u64 } else { max_rows }
-        return scan_table(st, env, mut cx, core.from[0u64].index, core.where_prog, early, mut ids)?
+        let found = scan_table(st, env, mut cx, core.from[0u64].index, core.where_prog, early, mut ids)?
+        if core.from[0u64].lock != 0u8 { append_row_ids(mut found, ids) }
+        return move found
     }
     let rows: Vec<Vec<Val>> = Vec.new()
     if core.from.len() == 0u64 {
@@ -1898,10 +1937,19 @@ pub fn exec_select(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, 
     expect_statement_end(p)?
     std.mem.swap(mut toks, mut p.toks)
     let cx = exec_cx_new()
-    if plan.for_update {
-        let out = exec_locking_select(mut st, tx, plan, pl.env, mut cx)?
+    let hoisted = std.mem.take(mut pl.hoisted)
+    if plan.for_update || hoisted.len() > 0u64 || locks_in_ctes(plan.ctes) {
+        let holder = run_statement_ctes(mut st, tx, hoisted, plan.ctes, pl.env, mut cx)?
+        if holder != 0u64 { return exec_would_block(holder) }
+        let rows: Vec<Vec<Val>> = Vec.new()
+        if plan.for_update {
+            holder = lock_query(mut st, tx, plan, pl.env, mut cx, false, mut rows)?
+            if holder != 0u64 { return exec_would_block(holder) }
+        } else {
+            rows = run_query_body(plan, st, pl.env, mut cx, 0u64)?
+        }
         flush_gucs(mut st, mut cx)
-        return move out
+        return select_output(plan.cols.clone(), move rows)
     }
     let rows = run_query(plan, st, pl.env, mut cx, 0u64)?
     flush_gucs(mut st, mut cx)
@@ -1967,60 +2015,6 @@ pub fn point_row(st: EngineState, snap: Snapshot, ti: u64, row_id: i64) -> Optio
 /// Position of the version of row `row_id` that `snap` sees. Ids repeat after delete + insert.
 fn visible_row_at(st: EngineState, snap: Snapshot, ti: u64, row_id: i64) -> Option<u64> {
     if point_row(st, snap, ti, row_id) is .Some(hit) { .Some(hit.0) } else { .None }
-}
-
-fn exec_locking_select(mut st: EngineState, tx: TxnState, plan: QueryPlan, env: QueryEnv, mut cx: ExecCx) -> ExecOutput fails { PgError } {
-    if plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 || plan.ctes.len() > 0u64 {
-        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is only supported on a single-table SELECT")
-    }
-    if plan.body.core[0u64].from.len() != 1u64 || plan.body.core[0u64].from[0u64].src != SRC_TABLE || plan.body.core[0u64].has_agg || plan.body.core[0u64].distinct != DISTINCT_NONE {
-        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is only supported on a single-table SELECT")
-    }
-    let ti = plan.body.core[0u64].from[0u64].index
-    let ids: Vec<i64> = Vec.new()
-    let matched = scan_table(st, env, mut cx, ti, plan.body.core[0u64].where_prog, 0u64, mut ids)?
-
-    // Project, carrying each row_id as a trailing hidden column through the sort.
-    let projected: Vec<Vec<Val>> = Vec.new()
-    for i in 0u64..matched.len() {
-        let row = project_row(plan.body.core[0u64].targets, matched[i], st, env, mut cx)?
-        row.push(Val.Int(ids[i]))
-        projected.push(move row)
-    }
-    if plan.order.len() > 0u64 { sort_rows(mut projected, plan.order) }
-
-    let offset: i64 = 0i64
-    if plan.offset.code.len() > 0u64 { offset = row_count_value(plan.offset, "OFFSET", st, env, mut cx)? }
-    let limit: i64 = -1i64
-    if plan.limit.code.len() > 0u64 { limit = row_count_value(plan.limit, "LIMIT", st, env, mut cx)? }
-
-    let table_oid = st.tables[ti].oid
-    let out: Vec<Vec<Val>> = Vec.new()
-    let skipped: i64 = 0i64
-    let width = plan.cols.len()
-    for i in 0u64..projected.len() {
-        if limit >= 0i64 && out.len() >= limit.to_u64() { break }
-        let rid = val_as_i64(projected[i][projected[i].len() - 1u64])
-        let holder = acquire_row_lock_as(mut st, table_oid, rid, tx.xid, plan.for_share)
-        if holder != 0u64 {
-            if plan.skip_locked { continue }
-            if plan.nowait { fail pg_err(SqlState.LockNotAvailable, "could not obtain lock on row") }
-            // Resumable lock wait: the caller yields and retries under a fresh snapshot.
-            return exec_would_block(holder)
-        }
-        // READ COMMITTED reads what is newest; an older snapshot may not lock a row it sees stale.
-        if tx.iso != IsolationLevel.ReadCommitted && visible_row_at(st, tx.snapshot, ti, rid) is .Some(at) && concurrently_changed(st, tx.snapshot, st.tables[ti].rows[at], tx.xid) {
-            fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update")
-        }
-        if skipped < offset {
-            skipped = skipped + 1i64
-            continue
-        }
-        let row = projected[i].clone()
-        row.truncate(width)
-        out.push(move row)
-    }
-    select_output(plan.cols.clone(), move out)
 }
 
 /// First index whose row_id is >= `row_id` (rows may repeat an id after delete + re-insert).

@@ -1,0 +1,212 @@
+namespace bloodgres
+
+// Phase 6B: row locking by a SELECT. A FOR clause locks the rows its query returns, of the
+// tables it names, in one of PostgreSQL's four modes. The scan of a locked table carries the row
+// id in a hidden trailing column. Locking changes the engine, so it happens only where the
+// statement's driver runs a query: the query itself, its CTEs, and derived tables in its FROM.
+
+/// One `FOR ... [OF names]` clause.
+pub struct LockClause {
+    pub mode: u8
+    pub of: Vec<str>
+}
+
+/// The locking clauses that apply to the query level whose tokens start at `from`.
+pub fn scan_lock_clauses(p: Parser, from: u64) -> Vec<LockClause> {
+    let out: Vec<LockClause> = Vec.new()
+    let depth: u64 = 0u64
+    let i = from
+    while i < p.toks.len() && p.toks[i].kind != TOK_EOF {
+        if p_sym_at(p, i, "(") {
+            depth = depth + 1u64
+        } else if p_sym_at(p, i, ")") {
+            if depth == 0u64 { break }
+            depth = depth - 1u64
+        } else if depth == 0u64 {
+            if p_kw_at(p, i, "union") || p_kw_at(p, i, "intersect") || p_kw_at(p, i, "except") { break }
+            if p_kw_at(p, i, "for") {
+                let at = i + 1u64
+                let mode = LOCK_UPDATE
+                if p_kw_at(p, at, "no") && p_kw_at(p, at + 1u64, "key") && p_kw_at(p, at + 2u64, "update") {
+                    mode = LOCK_NO_KEY_UPDATE
+                    at = at + 3u64
+                } else if p_kw_at(p, at, "key") && p_kw_at(p, at + 1u64, "share") {
+                    mode = LOCK_KEY_SHARE
+                    at = at + 2u64
+                } else if p_kw_at(p, at, "share") {
+                    mode = LOCK_SHARE
+                    at = at + 1u64
+                } else if p_kw_at(p, at, "update") {
+                    at = at + 1u64
+                } else {
+                    i = i + 1u64
+                    continue
+                }
+                let of: Vec<str> = Vec.new()
+                if p_kw_at(p, at, "of") {
+                    at = at + 1u64
+                    while at < p.toks.len() && p.toks[at].kind == TOK_IDENT {
+                        // A qualified name counts by its last part.
+                        while p_sym_at(p, at + 1u64, ".") { at = at + 2u64 }
+                        of.push(ascii_lower(p.toks[at].text))
+                        at = at + 1u64
+                        if !p_sym_at(p, at, ",") { break }
+                        at = at + 1u64
+                    }
+                }
+                out.push(LockClause { mode, of: move of })
+                i = at
+                continue
+            }
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+/// The strongest mode the clauses ask for the relation `rel`, or 0.
+pub fn lock_mode_for(clauses: Vec<LockClause>, rel: str) -> u8 {
+    let mode: u8 = 0u8
+    for c in clauses {
+        if (c.of.len() == 0u64 || c.of.contains(rel)) && c.mode > mode { mode = c.mode }
+    }
+    mode
+}
+
+/// Every name after OF must be a relation of FROM, one that can be locked.
+pub fn check_lock_targets(clauses: Vec<LockClause>, from: Vec<FromItem>, scope: Scope) fails { PgError } {
+    if clauses.len() == 0u64 { return }
+    for c in clauses {
+        for name in c.of {
+            let found = false
+            for item in from {
+                if item.offset >= scope.cols.len() || scope.cols[item.offset].rel != name { continue }
+                if item.src != SRC_TABLE && !item.locked_sub { fail pg_err_of(SqlState.FeatureNotSupported, "FOR UPDATE cannot be applied to '%'", name) }
+                found = true
+            }
+            if !found { fail pg_err_of(SqlState.UndefinedTable, "relation '%' in FOR UPDATE clause not found in FROM clause", name) }
+        }
+    }
+    for i in 0u64..from.len() {
+        if from[i].src == SRC_SUB && lock_mode_for(clauses, scope.cols[from[i].offset].rel) != 0u8 {
+            fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE cannot be applied to a subquery or view that does not lock its own rows")
+        }
+        let outer_left = from[i].join == JOIN_LEFT || from[i].join == JOIN_FULL
+        if from[i].lock != 0u8 && outer_left { fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE cannot be applied to the nullable side of an outer join") }
+        if from[i].join == JOIN_RIGHT || from[i].join == JOIN_FULL {
+            for j in 0u64..i {
+                if from[j].lock != 0u8 { fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE cannot be applied to the nullable side of an outer join") }
+            }
+        }
+    }
+}
+
+/// Run a locking SELECT, whose own CTEs have run unless `run_ctes`. Its rows go to `out`. Returns
+/// 0, or the transaction to wait for.
+pub fn lock_query(mut st: EngineState, tx: TxnState, plan: QueryPlan, env: QueryEnv, mut cx: ExecCx, run_ctes: bool, mut out: Vec<Vec<Val>>) -> u64 fails { PgError } {
+    if plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 {
+        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not allowed with UNION/INTERSECT/EXCEPT")
+    }
+    let core: view CorePlan = plan.body.core[0u64]
+    if core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 || core.const_rows.len() > 0u64 {
+        fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not allowed with aggregates, DISTINCT, window or set-returning functions")
+    }
+    if run_ctes {
+        for c in plan.ctes { run_cte(c, st, env, mut cx)? }
+    }
+
+    // Where the row id of each locked table is in an input row.
+    let tables: Vec<u64> = Vec.new()
+    let at: Vec<u64> = Vec.new()
+    let modes: Vec<u8> = Vec.new()
+    for item in core.from {
+        if item.lock == 0u8 { continue }
+        tables.push(item.index)
+        at.push(item.offset + item.width - 1u64)
+        modes.push(item.lock)
+    }
+    let matched = input_rows(core, st, env, mut cx, 0u64)?
+
+    // Project, carrying the row ids through the sort as trailing hidden columns.
+    let projected: Vec<Vec<Val>> = Vec.with_capacity(matched.len())
+    for m in matched {
+        charge_steps(mut cx, 1u64)?
+        let row = project_row(core.targets, m, st, env, mut cx)?
+        for k in at { row.push(m[k].clone()) }
+        projected.push(move row)
+    }
+    if plan.order.len() > 0u64 { sort_rows(mut projected, plan.order) }
+
+    let offset: i64 = 0i64
+    if plan.offset.code.len() > 0u64 { offset = row_count_value(plan.offset, "OFFSET", st, env, mut cx)? }
+    let limit: i64 = -1i64
+    if plan.limit.code.len() > 0u64 { limit = row_count_value(plan.limit, "LIMIT", st, env, mut cx)? }
+
+    let skipped: i64 = 0i64
+    let width = plan.cols.len()
+    for i in 0u64..projected.len() {
+        if limit >= 0i64 && out.len() >= limit.to_u64() { break }
+        let ids_at = projected[i].len() - tables.len()
+        // All of a row's locks are free before any of them is taken.
+        let holder: u64 = 0u64
+        for k in 0u64..tables.len() {
+            if val_is_null(projected[i][ids_at + k]) { continue }
+            let h = conflicting_lock(st, st.tables[tables[k]].oid, val_as_i64(projected[i][ids_at + k]), tx.xid, modes[k])
+            if h != 0u64 { holder = h }
+        }
+        if holder != 0u64 {
+            if plan.skip_locked { continue }
+            if plan.nowait { fail pg_err(SqlState.LockNotAvailable, "could not obtain lock on row") }
+            // Resumable lock wait: the caller yields and retries under a fresh snapshot.
+            return holder
+        }
+        for k in 0u64..tables.len() {
+            if val_is_null(projected[i][ids_at + k]) { continue }
+            let ti = tables[k]
+            let rid = val_as_i64(projected[i][ids_at + k])
+            let _ = acquire_row_lock_as(mut st, st.tables[ti].oid, rid, tx.xid, modes[k])
+            // READ COMMITTED reads what is newest; an older snapshot may not lock a row it sees stale.
+            if tx.iso != IsolationLevel.ReadCommitted && visible_row_at(st, tx.snapshot, ti, rid) is .Some(found) && concurrently_changed(st, tx.snapshot, st.tables[ti].rows[found], tx.xid) {
+                fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update")
+            }
+        }
+        if skipped < offset {
+            skipped = skipped + 1i64
+            continue
+        }
+        let row = projected[i].clone()
+        row.truncate(width)
+        out.push(move row)
+    }
+    0u64
+}
+
+/// Run the locking derived tables of a statement and then its CTEs, in order, into their slots.
+/// Returns 0, or the transaction to wait for.
+pub fn run_statement_ctes(mut st: EngineState, tx: TxnState, hoisted: Vec<CtePlan>, ctes: Vec<CtePlan>, env: QueryEnv, mut cx: ExecCx) -> u64 fails { PgError } {
+    for c in hoisted {
+        let rows: Vec<Vec<Val>> = Vec.new()
+        let holder = lock_query(mut st, tx, c.base[0u64], env, mut cx, true, mut rows)?
+        if holder != 0u64 { return holder }
+        set_cte_rows(mut cx, c.slot, move rows)
+    }
+    for c in ctes {
+        if c.base[0u64].for_update && c.recursive.len() == 0u64 {
+            let rows: Vec<Vec<Val>> = Vec.new()
+            let holder = lock_query(mut st, tx, c.base[0u64], env, mut cx, true, mut rows)?
+            if holder != 0u64 { return holder }
+            set_cte_rows(mut cx, c.slot, move rows)
+        } else {
+            run_cte(c, st, env, mut cx)?
+        }
+    }
+    0u64
+}
+
+/// Does running `plan` take row locks outside its main query?
+pub fn locks_in_ctes(ctes: Vec<CtePlan>) -> bool {
+    for c in ctes {
+        if c.base[0u64].for_update { return true }
+    }
+    false
+}
