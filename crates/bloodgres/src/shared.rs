@@ -277,7 +277,9 @@ impl SharedHandle {
         } else {
             Ok(())
         };
-        let _ = owner.lock.unlock();
+        // Dropping `owner` finishes cleanup and releases `owner.lock` strictly after
+        // `endpoint.meta` removal and checkpointing.
+        drop(owner);
         result
     }
 }
@@ -310,7 +312,7 @@ impl Drop for Owner {
 
 /// Open the lock file, creating it (mode `0600`) if needed. Symlinks and special files are
 /// refused.
-fn open_lock_file(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
     match fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() => return Err(not_a_regular_file(path)),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),

@@ -768,3 +768,84 @@ fn test_symlinked_lock_and_database_directory_rejected() {
     // Symlinks above the database directory are fine.
     assert!(join(&link.join("db")).expect("symlinked parent"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_shared_close_handoff_preserves_new_owner_endpoint_meta() {
+    let scratch = Scratch::new("close-handoff");
+    let dir = scratch.db();
+
+    let first = bloodgres::shared(&dir).expect("first owner");
+    assert!(first.is_owner());
+    let client = connect(&first.url("app")).await;
+    client
+        .batch_execute(
+            "CREATE TABLE handoff_items (id BIGSERIAL PRIMARY KEY, round INT NOT NULL);
+             INSERT INTO handoff_items (round) VALUES (0);",
+        )
+        .await
+        .expect("seed table");
+    drop(client);
+
+    // Repeat close -> immediate concurrent takeover several times to verify `SharedHandle::close`
+    // never unlinks `endpoint.meta` after releasing `owner.lock`.
+    let mut current = first;
+    for round in 1..=8 {
+        let dir_next = dir.clone();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let waiter_barrier = std::sync::Arc::clone(&barrier);
+        let waiter = thread::spawn(move || {
+            waiter_barrier.wait();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match bloodgres::shared(&dir_next) {
+                    Ok(handle) if handle.is_owner() => return handle,
+                    Ok(client_handle) => {
+                        // Attached right before the outgoing owner removed `endpoint.meta`; retry.
+                        drop(client_handle);
+                    }
+                    Err(e) => panic!("round {round}: shared() failed during close handoff: {e}"),
+                }
+                assert!(Instant::now() < deadline, "round {round}: timed out waiting for takeover");
+                thread::yield_now();
+            }
+        });
+        barrier.wait();
+        current.close().expect("graceful close");
+
+        let next = waiter.join().expect("waiter join");
+        assert!(next.is_owner(), "round {round}: waiter must become owner");
+
+        let meta_path = dir.join("endpoint.meta");
+        assert!(
+            meta_path.is_file(),
+            "round {round}: endpoint.meta must remain intact after previous owner close"
+        );
+        let meta = fs::read_to_string(&meta_path).expect("read endpoint.meta");
+        assert!(
+            meta.contains(&format!("port={}\n", next.port())),
+            "round {round}: endpoint.meta must publish new owner's port: {meta}"
+        );
+
+        let attached = bloodgres::shared(&dir).expect("attach to new owner");
+        assert!(!attached.is_owner());
+        assert_eq!(attached.port(), next.port());
+
+        let c = connect(&attached.url("app")).await;
+        c.execute("INSERT INTO handoff_items (round) VALUES ($1)", &[&round])
+            .await
+            .expect("write via attached client");
+        let count: i64 = c
+            .query_one("SELECT count(*) FROM handoff_items", &[])
+            .await
+            .expect("count rows")
+            .get(0);
+        assert_eq!(count, i64::from(round) + 1);
+        drop(c);
+        drop(attached);
+
+        current = next;
+    }
+
+    current.close().expect("final close");
+    assert!(!dir.join("endpoint.meta").exists());
+}

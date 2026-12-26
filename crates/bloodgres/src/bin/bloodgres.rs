@@ -5,8 +5,9 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,7 +16,9 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 use bloodgres::{Engine, FeedStatus, Server, Session, SharedHandle};
 
@@ -101,40 +104,49 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("bloodgres: {err}");
+            let _ = writeln!(io::stderr(), "bloodgres: {err}");
             ExitCode::FAILURE
         }
     }
 }
 
+fn write_stdout(text: &str) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args_os().skip(1);
     let Some(cmd) = args.next() else {
-        print_main_help();
+        let _ = print_main_help();
         return Err("missing subcommand (expected serve, snapshot, restore, or verify)".into());
     };
-    match cmd.as_str() {
-        "serve" => cmd_serve(args),
-        "snapshot" => cmd_snapshot(args),
-        "restore" => cmd_restore(args),
-        "verify" => cmd_verify(args),
-        "-h" | "--help" | "help" => {
-            print_main_help();
+    match cmd.to_str() {
+        Some("serve") => cmd_serve(args),
+        Some("snapshot") => cmd_snapshot(args),
+        Some("restore") => cmd_restore(args),
+        Some("verify") => cmd_verify(args),
+        Some("-h" | "--help" | "help") => {
+            print_main_help()?;
             Ok(())
         }
-        "-V" | "--version" => {
-            println!("bloodgres {}", env!("CARGO_PKG_VERSION"));
+        Some("-V" | "--version") => {
+            write_stdout(&format!("bloodgres {}\n", env!("CARGO_PKG_VERSION")))?;
             Ok(())
         }
-        other => {
-            print_main_help();
-            Err(format!("unknown subcommand: {other}").into())
+        _ => {
+            let _ = print_main_help();
+            Err(format!("unknown subcommand: {}", cmd.to_string_lossy()).into())
         }
     }
 }
 
-fn print_main_help() {
-    println!(
+fn print_main_help() -> io::Result<()> {
+    write_stdout(&format!(
         "bloodgres {} — embeddable PostgreSQL-dialect database CLI\n\
          \n\
          Usage:\n\
@@ -145,14 +157,22 @@ fn print_main_help() {
          \n\
          Options:\n\
          \x20 -h, --help     Show help\n\
-         \x20 -V, --version  Show version",
+         \x20 -V, --version  Show version\n",
         env!("CARGO_PKG_VERSION")
-    );
+    ))
+}
+
+struct ReadyFileGuard(PathBuf);
+
+impl Drop for ReadyFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 // --- `bloodgres serve` ---
 
-fn cmd_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let mut use_memory = false;
     let mut data_dir: Option<PathBuf> = None;
     let mut dbs: Vec<String> = Vec::new();
@@ -161,22 +181,25 @@ fn cmd_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::
     while let Some(arg) = args.next() {
         if arg == "--memory" {
             use_memory = true;
-        } else if let Some(val) = take_opt(&arg, "--dir", &mut args)? {
+        } else if let Some(val) = take_opt_os(&arg, "--dir", &mut args)? {
             data_dir = Some(PathBuf::from(val));
-        } else if let Some(name) = take_opt(&arg, "--db", &mut args)? {
+        } else if let Some(val) = take_opt_os(&arg, "--db", &mut args)? {
+            let name = val
+                .into_string()
+                .map_err(|_| "--db name must be valid UTF-8")?;
             if name.is_empty() || name.contains('\0') {
                 return Err("--db name must be non-empty and must not contain NUL".into());
             }
             dbs.push(name);
-        } else if let Some(val) = take_opt(&arg, "--ready-file", &mut args)? {
+        } else if let Some(val) = take_opt_os(&arg, "--ready-file", &mut args)? {
             ready_file = Some(PathBuf::from(val));
         } else if arg == "-h" || arg == "--help" {
-            println!(
-                "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]"
-            );
+            write_stdout(
+                "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n",
+            )?;
             return Ok(());
         } else {
-            return Err(format!("serve: unknown argument: {arg}").into());
+            return Err(format!("serve: unknown argument: {}", arg.to_string_lossy()).into());
         }
     }
 
@@ -233,15 +256,21 @@ fn cmd_serve(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::
 
     let payload =
         format!("UDS_URL={uds_url}\nTCP_URL={tcp_url}\nDATABASE_URL={uds_url}\nPORT={port}\n");
-    if let Some(path) = &ready_file {
-        write_file_atomic_0600(path, payload.as_bytes(), ".bloodgres-ready")?;
-    }
-    print!("{payload}");
-    io::stdout().flush()?;
+    let ready_guard = if let Some(path) = &ready_file {
+        let norm: PathBuf = path.components().collect();
+        write_file_atomic_0600(&norm, payload.as_bytes(), ".bloodgres-ready")?;
+        Some(ReadyFileGuard(norm))
+    } else {
+        None
+    };
+    write_stdout(&payload)?;
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) && !handle.server().engine().is_poisoned() {
         thread::sleep(Duration::from_millis(25));
     }
+
+    // Remove `--ready-file` as soon as graceful shutdown starts so clients stop probing it.
+    drop(ready_guard);
 
     match handle {
         ServeHandle::Memory(server) => {
@@ -410,20 +439,20 @@ fn find_pg_error(bytes: &[u8]) -> Result<Option<(String, String)>, Box<dyn std::
 
 // --- `bloodgres snapshot` ---
 
-fn cmd_snapshot(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_snapshot(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let mut dir: Option<PathBuf> = None;
     let mut out: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
-        if let Some(val) = take_opt(&arg, "--dir", &mut args)? {
+        if let Some(val) = take_opt_os(&arg, "--dir", &mut args)? {
             dir = Some(PathBuf::from(val));
-        } else if let Some(val) = take_opt(&arg, "--out", &mut args)? {
+        } else if let Some(val) = take_opt_os(&arg, "--out", &mut args)? {
             out = Some(PathBuf::from(val));
         } else if arg == "-h" || arg == "--help" {
-            println!("Usage: bloodgres snapshot --dir PATH --out FILE");
+            write_stdout("Usage: bloodgres snapshot --dir PATH --out FILE\n")?;
             return Ok(());
         } else {
-            return Err(format!("snapshot: unknown argument: {arg}").into());
+            return Err(format!("snapshot: unknown argument: {}", arg.to_string_lossy()).into());
         }
     }
 
@@ -450,36 +479,85 @@ fn cmd_snapshot(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn st
         .into());
     }
 
-    let _owner_lock = try_lock_existing_owner_lock(&norm_dir)?;
+    let db_path = norm_dir.join("db.bg");
+    let wal_path = norm_dir.join("wal.bg");
+    let lock_path = norm_dir.join("owner.lock");
 
-    let engine = Engine::open_dir(&norm_dir)?;
+    // If `owner.lock` does not yet exist, verify `db.bg` or `wal.bg` is present BEFORE creating
+    // `owner.lock` so snapshotting an empty or non-database directory leaves zero files behind.
+    let lock_exists = match fs::symlink_metadata(&lock_path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if !lock_exists && !path_exists_nofollow(&db_path)? && !path_exists_nofollow(&wal_path)? {
+        return Err(format!(
+            "snapshot: {} is not a Bloodgres database directory (neither db.bg nor wal.bg exists)",
+            norm_dir.display()
+        )
+        .into());
+    }
+
+    // Acquire and hold `owner.lock` for the entire snapshot so we cannot race a live `shared()`
+    // owner, `serve`, or `restore`.
+    let _owner_lock = open_and_lock_owner_lock(&norm_dir)?;
+
+    // Open `db.bg` and `wal.bg` read-only (`O_NOFOLLOW | O_NONBLOCK`) and copy them into a
+    // private `0700` scratch directory so `--dir`'s database files are never mutated, truncated,
+    // or checkpointed (keeping any un-locked `Server::open` write generation intact).
+    let mut db_file = open_optional_regular_file(&db_path)?;
+    let mut wal_file = open_optional_regular_file(&wal_path)?;
+    if db_file.is_none() && wal_file.is_none() {
+        return Err(format!(
+            "snapshot: {} is not a Bloodgres database directory (neither db.bg nor wal.bg exists)",
+            norm_dir.display()
+        )
+        .into());
+    }
+
+    let scratch = TempDirGuard::create(".bloodgres-snap-work")?;
+    if let Some(src) = db_file.as_mut() {
+        copy_to_private_file(src, &scratch.path().join("db.bg"))?;
+    }
+    if let Some(src) = wal_file.as_mut() {
+        copy_to_private_file(src, &scratch.path().join("wal.bg"))?;
+    }
+    drop(db_file);
+    drop(wal_file);
+
+    let engine = Engine::open_dir(scratch.path())?;
     let image = engine.dump_image()?;
     drop(engine);
+    drop(scratch);
 
     write_file_atomic_0600(&out, &image, ".bloodgres-snap")?;
-    println!("Snapshot written: {} ({} bytes)", out.display(), image.len());
+    write_stdout(&format!(
+        "Snapshot written: {} ({} bytes)\n",
+        out.display(),
+        image.len()
+    ))?;
     Ok(())
 }
 
 // --- `bloodgres restore` ---
 
-fn cmd_restore(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let mut input: Option<PathBuf> = None;
     let mut dir: Option<PathBuf> = None;
     let mut force = false;
 
     while let Some(arg) = args.next() {
-        if let Some(val) = take_opt(&arg, "--in", &mut args)? {
+        if let Some(val) = take_opt_os(&arg, "--in", &mut args)? {
             input = Some(PathBuf::from(val));
-        } else if let Some(val) = take_opt(&arg, "--dir", &mut args)? {
+        } else if let Some(val) = take_opt_os(&arg, "--dir", &mut args)? {
             dir = Some(PathBuf::from(val));
         } else if arg == "--force" {
             force = true;
         } else if arg == "-h" || arg == "--help" {
-            println!("Usage: bloodgres restore --in FILE --dir PATH [--force]");
+            write_stdout("Usage: bloodgres restore --in FILE --dir PATH [--force]\n")?;
             return Ok(());
         } else {
-            return Err(format!("restore: unknown argument: {arg}").into());
+            return Err(format!("restore: unknown argument: {}", arg.to_string_lossy()).into());
         }
     }
 
@@ -494,35 +572,35 @@ fn cmd_restore(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std
     }
 
     let (version, next_xid) = parse_image_header(&image);
-    println!(
-        "Restored {} bytes from {} to {} (format v{}, next_xid={}, CRC32C and schema verified)",
+    write_stdout(&format!(
+        "Restored {} bytes from {} to {} (format v{}, next_xid={}, CRC32C and schema verified)\n",
         image.len(),
         input.display(),
         dir.join("db.bg").display(),
         version,
         next_xid
-    );
+    ))?;
     Ok(())
 }
 
 // --- `bloodgres verify` ---
 
-fn cmd_verify(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std::error::Error>> {
+fn cmd_verify(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::error::Error>> {
     let mut file: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         if arg == "-h" || arg == "--help" {
-            println!("Usage: bloodgres verify FILE");
+            write_stdout("Usage: bloodgres verify FILE\n")?;
             return Ok(());
-        } else if let Some(val) = take_opt(&arg, "--in", &mut args)? {
+        } else if let Some(val) = take_opt_os(&arg, "--in", &mut args)? {
             if file.is_some() {
                 return Err("verify: multiple input files specified".into());
             }
             file = Some(PathBuf::from(val));
-        } else if arg.starts_with('-') {
-            return Err(format!("verify: unknown argument: {arg}").into());
+        } else if starts_with_dash(&arg) {
+            return Err(format!("verify: unknown argument: {}", arg.to_string_lossy()).into());
         } else if file.is_some() {
-            return Err(format!("verify: unexpected argument: {arg}").into());
+            return Err(format!("verify: unexpected argument: {}", arg.to_string_lossy()).into());
         } else {
             file = Some(PathBuf::from(arg));
         }
@@ -535,35 +613,150 @@ fn cmd_verify(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     drop(engine);
 
     let (version, next_xid) = parse_image_header(&image);
-    println!(
-        "OK: {} ({} bytes, format v{}, next_xid={})",
+    write_stdout(&format!(
+        "OK: {} ({} bytes, format v{}, next_xid={})\n",
         file.display(),
         image.len(),
         version,
         next_xid
-    );
+    ))?;
     Ok(())
 }
 
 // --- Helpers ---
 
-fn take_opt(
-    arg: &str,
+fn take_opt_os(
+    arg: &OsStr,
     flag: &str,
-    rest: &mut impl Iterator<Item = String>,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    rest: &mut impl Iterator<Item = OsString>,
+) -> Result<Option<OsString>, Box<dyn std::error::Error>> {
     if arg == flag {
         let val = rest
             .next()
             .ok_or_else(|| format!("{flag} requires a value"))?;
         return Ok(Some(val));
     }
-    if let Some(prefix) = arg.strip_prefix(flag)
-        && let Some(val) = prefix.strip_prefix('=')
-    {
-        return Ok(Some(val.to_owned()));
+    if let Some(val) = strip_flag_eq(arg, flag) {
+        return Ok(Some(val));
     }
     Ok(None)
+}
+
+fn strip_flag_eq(arg: &OsStr, flag: &str) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        let bytes = arg.as_bytes();
+        let flag_bytes = flag.as_bytes();
+        if bytes.len() > flag_bytes.len()
+            && bytes.starts_with(flag_bytes)
+            && bytes[flag_bytes.len()] == b'='
+        {
+            return Some(OsStr::from_bytes(&bytes[flag_bytes.len() + 1..]).to_os_string());
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str()
+            .and_then(|s| s.strip_prefix(flag))
+            .and_then(|s| s.strip_prefix('='))
+            .map(OsString::from)
+    }
+}
+
+fn starts_with_dash(arg: &OsStr) -> bool {
+    #[cfg(unix)]
+    {
+        arg.as_bytes().starts_with(b"-")
+    }
+    #[cfg(not(unix))]
+    {
+        arg.to_str().is_some_and(|s| s.starts_with('-'))
+    }
+}
+
+fn path_exists_nofollow(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn open_optional_regular_file(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(Some(file))
+}
+
+fn copy_to_private_file(src: &mut File, dst: &Path) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut out = opts.open(dst)?;
+    io::copy(src, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn create(prefix: &str) -> io::Result<Self> {
+        let base = env::temp_dir();
+        let pid = std::process::id();
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        for attempt in 0..32u32 {
+            let dir = base.join(format!("{prefix}-{pid}-{}", random_hex(16, attempt)?));
+            match builder.create(&dir) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                    return Ok(Self(dir));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary scratch directory",
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn quote_ident(name: &str) -> String {
@@ -637,9 +830,9 @@ fn read_image_file(path: &Path) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Acquire an exclusive non-blocking lock on `dir/owner.lock` if it exists, preventing a snapshot
-/// from racing an active `bloodgres::shared` owner process.
-fn try_lock_existing_owner_lock(dir: &Path) -> io::Result<Option<File>> {
+/// Create/open and acquire an exclusive non-blocking lock on `dir/owner.lock`, preventing a
+/// snapshot from racing an active `bloodgres::shared` owner, `serve`, or `restore`.
+fn open_and_lock_owner_lock(dir: &Path) -> io::Result<File> {
     let lock_path = dir.join("owner.lock");
     match fs::symlink_metadata(&lock_path) {
         Ok(meta) if !meta.is_file() => {
@@ -648,15 +841,14 @@ fn try_lock_existing_owner_lock(dir: &Path) -> io::Result<Option<File>> {
                 format!("{} is not a regular file", lock_path.display()),
             ));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(_) => {}
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
     }
 
     let mut options = OpenOptions::new();
-    options.read(true).write(true);
+    options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
-    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    options.mode(0o600).custom_flags(O_NOFOLLOW | O_NONBLOCK);
     let file = options.open(&lock_path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -665,7 +857,7 @@ fn try_lock_existing_owner_lock(dir: &Path) -> io::Result<Option<File>> {
         ));
     }
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             format!(

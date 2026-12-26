@@ -9,7 +9,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -24,6 +24,12 @@ use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot};
 /// Concurrent sessions per listener. Each listener counts its own, so that a flood of TCP
 /// connections cannot lock out the Unix socket.
 const MAX_SESSIONS: usize = 512;
+/// Extra concurrent handler threads reserved above [`MAX_SESSIONS`] to read the initial frame so
+/// `CancelRequest` succeeds even when all session slots are busy.
+const CANCEL_HEADROOM: usize = 16;
+/// Initial-frame deadline when a connection enters through [`CANCEL_HEADROOM`] while all session
+/// slots are full.
+const CANCEL_HEADROOM_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a client has to complete its startup / authentication handshake.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for the 8-byte `(pid, secret)` body of a 16-byte `CancelRequest`.
@@ -68,6 +74,10 @@ impl Server {
 
     /// Start a Bloodgres server backed by an existing [`Engine`] (e.g. a COW [`Engine::branch`]).
     pub fn from_engine(engine: Engine) -> Result<Self> {
+        Self::from_engine_with_max_sessions(engine, MAX_SESSIONS)
+    }
+
+    fn from_engine_with_max_sessions(engine: Engine, max_sessions: usize) -> Result<Self> {
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
         let tcp_listener = TcpListener::bind("127.0.0.1:0")?;
         let tcp_port = tcp_listener.local_addr()?.port();
@@ -91,7 +101,7 @@ impl Server {
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-tcp-accept".into())
-                    .spawn(move || accept_tcp_loop(tcp_listener, eng, stop, token))?,
+                    .spawn(move || accept_tcp_loop(tcp_listener, eng, stop, token, max_sessions))?,
             );
         }
 
@@ -114,7 +124,7 @@ impl Server {
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-uds-accept".into())
-                    .spawn(move || accept_unix_loop(unix_listener, eng, stop))?,
+                    .spawn(move || accept_unix_loop(unix_listener, eng, stop, max_sessions))?,
             );
         }
 
@@ -223,10 +233,13 @@ pub(crate) fn format_unix_url(port: u16, socket_dir: &Path, database: &str) -> S
 }
 
 impl Drop for Server {
-    /// Closes every client connection and waits for the session threads, so the server holds no
-    /// reference to the engine once this returns.
+    /// Cancels active queries, closes every client connection, and waits for the session threads,
+    /// so the server holds no reference to the engine once this returns.
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        if !self.engine.is_poisoned() {
+            let _ = self.engine.cancel_all();
+        }
         for handle in self.accept_handles.drain(..) {
             let _ = handle.join();
         }
@@ -273,63 +286,127 @@ impl ClientStream for UnixStream {
     }
 }
 
+/// RAII reservation of one active session slot up to `max_sessions`.
+struct SessionSlotGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl SessionSlotGuard {
+    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        let mut cur = active.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return None;
+            }
+            match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        active: Arc::clone(active),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for SessionSlotGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// The session threads of one accept loop.
 struct Sessions<S> {
     // Weak: a finished session thread must close its socket so the client sees EOF.
     live: Vec<(Weak<S>, thread::JoinHandle<()>)>,
+    active: Arc<AtomicUsize>,
+    max_sessions: usize,
 }
 
 impl<S: ClientStream> Sessions<S>
 where
     for<'a> &'a S: Read + Write,
 {
-    fn new() -> Self {
-        Self { live: Vec::new() }
+    fn new(max_sessions: usize) -> Self {
+        Self {
+            live: Vec::new(),
+            active: Arc::new(AtomicUsize::new(0)),
+            max_sessions,
+        }
     }
 
     /// Serve `stream` on its own thread. `admit` runs there first, before any Blood session
-    /// exists: it handles `CancelRequest` or returns the bytes to open the session with, or
-    /// `None` to hang up.
+    /// exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy) or
+    /// acquires a session slot and returns the bytes to open the session with, or `None` to hang
+    /// up.
     fn spawn<A>(&mut self, stream: S, engine: Engine, shutdown: Arc<AtomicBool>, admit: A)
     where
-        A: FnOnce(&S, &Engine, &AtomicBool) -> Option<Vec<u8>> + Send + 'static,
+        A: FnOnce(&S, &Engine, &AtomicBool, &Arc<AtomicUsize>, usize) -> Option<(Vec<u8>, SessionSlotGuard)>
+            + Send
+            + 'static,
     {
         self.live.retain(|(_, handle)| !handle.is_finished());
-        if self.live.len() >= MAX_SESSIONS {
+        if self.live.len() >= self.max_sessions.saturating_add(CANCEL_HEADROOM) {
             let refusal = fatal_error("53300", "sorry, too many clients already");
             let _ = (&stream).write_all(&refusal);
             return;
         }
         let stream = Arc::new(stream);
         let weak = Arc::downgrade(&stream);
+        let active = Arc::clone(&self.active);
+        let max_sessions = self.max_sessions;
         let spawned = thread::Builder::new()
             .name("bloodgres-session".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                if let Some(startup) = admit(&stream, &engine, &shutdown) {
+                if let Some((startup, slot)) =
+                    admit(&stream, &engine, &shutdown, &active, max_sessions)
+                {
                     run_session(&*stream, engine, &shutdown, &startup);
+                    drop(slot);
                 }
             });
-        if let Ok(handle) = spawned {
-            self.live.push((weak, handle));
+        match spawned {
+            Ok(handle) => self.live.push((weak, handle)),
+            Err(e) => eprintln!("bloodgres: failed to spawn session thread: {e}"),
         }
     }
 
-    /// Unblock every session's socket I/O, then join its thread.
-    fn close(self) {
+    /// Unblock every session's socket I/O, re-signal query cancellation, and join every thread.
+    fn close(self, engine: &Engine) {
         for (stream, _) in &self.live {
             if let Some(stream) = stream.upgrade() {
                 stream.hang_up();
             }
         }
+        if !engine.is_poisoned() {
+            let _ = engine.cancel_all();
+        }
         for (_, handle) in self.live {
+            let mut re_signals = 0u32;
+            while !handle.is_finished() && re_signals < 100 && !engine.is_poisoned() {
+                if re_signals < 3 {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                let _ = engine.cancel_all();
+                re_signals += 1;
+            }
             let _ = handle.join();
         }
     }
 }
 
-fn accept_tcp_loop(listener: TcpListener, engine: Engine, shutdown: Arc<AtomicBool>, token: Arc<str>) {
-    let mut sessions = Sessions::new();
+fn accept_tcp_loop(
+    listener: TcpListener,
+    engine: Engine,
+    shutdown: Arc<AtomicBool>,
+    token: Arc<str>,
+    max_sessions: usize,
+) {
+    let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
         if engine.is_poisoned() {
             shut_down_poisoned(&shutdown, None);
@@ -344,7 +421,9 @@ fn accept_tcp_loop(listener: TcpListener, engine: Engine, shutdown: Arc<AtomicBo
                     stream,
                     engine.clone(),
                     Arc::clone(&shutdown),
-                    move |stream, engine, shutdown| authenticate(stream, engine, shutdown, &token),
+                    move |stream, engine, shutdown, active, max_sessions| {
+                        authenticate(stream, engine, shutdown, &token, active, max_sessions)
+                    },
                 );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -356,12 +435,17 @@ fn accept_tcp_loop(listener: TcpListener, engine: Engine, shutdown: Arc<AtomicBo
     }
     // Refuse new connections while the sessions are still winding down.
     drop(listener);
-    sessions.close();
+    sessions.close(&engine);
 }
 
 #[cfg(unix)]
-fn accept_unix_loop(listener: UnixListener, engine: Engine, shutdown: Arc<AtomicBool>) {
-    let mut sessions = Sessions::new();
+fn accept_unix_loop(
+    listener: UnixListener,
+    engine: Engine,
+    shutdown: Arc<AtomicBool>,
+    max_sessions: usize,
+) {
+    let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
         if engine.is_poisoned() {
             shut_down_poisoned(&shutdown, None);
@@ -382,7 +466,7 @@ fn accept_unix_loop(listener: UnixListener, engine: Engine, shutdown: Arc<Atomic
         }
     }
     drop(listener);
-    sessions.close();
+    sessions.close(&engine);
 }
 
 /// Stop the whole server after a trap, and log why.
@@ -416,17 +500,35 @@ fn handle_cancel(engine: &Engine, shutdown: &AtomicBool, pid: i32, secret: i32) 
     }
 }
 
+fn initial_frame_deadline(active: &AtomicUsize, max_sessions: usize) -> Instant {
+    if active.load(Ordering::Acquire) >= max_sessions {
+        Instant::now() + CANCEL_HEADROOM_TIMEOUT
+    } else {
+        Instant::now() + AUTH_TIMEOUT
+    }
+}
+
 #[cfg(unix)]
-fn admit_unix(stream: &UnixStream, engine: &Engine, shutdown: &AtomicBool) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + AUTH_TIMEOUT;
+fn admit_unix(
+    stream: &UnixStream,
+    engine: &Engine,
+    shutdown: &AtomicBool,
+    active: &Arc<AtomicUsize>,
+    max_sessions: usize,
+) -> Option<(Vec<u8>, SessionSlotGuard)> {
+    let deadline = initial_frame_deadline(active, max_sessions);
     match read_initial_frame(stream, deadline)? {
         InitialFrame::Cancel { pid, secret } => {
             handle_cancel(engine, shutdown, pid, secret);
             None
         }
         InitialFrame::Startup(startup) => {
+            let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
+                reject(stream, "53300", "sorry, too many clients already", deadline);
+                return None;
+            };
             stream.set_read_timeout(None).ok()?;
-            Some(startup)
+            Some((startup, slot))
         }
     }
 }
@@ -434,30 +536,37 @@ fn admit_unix(stream: &UnixStream, engine: &Engine, shutdown: &AtomicBool) -> Op
 /// Ask a TCP client for the server's password (`AuthenticationCleartextPassword`; the
 /// connection never leaves the loopback interface), except for PostgreSQL `CancelRequest`
 /// connections which authenticate solely via the 32-bit `secret_key` and close immediately.
-/// Returns the client's `StartupMessage` once it has proved it knows `token`.
+/// Returns the client's `StartupMessage` and reserved session slot once authenticated.
 fn authenticate(
     stream: &TcpStream,
     engine: &Engine,
     shutdown: &AtomicBool,
     token: &str,
-) -> Option<Vec<u8>> {
-    let deadline = Instant::now() + AUTH_TIMEOUT;
-    let startup = match read_initial_frame(stream, deadline)? {
+    active: &Arc<AtomicUsize>,
+    max_sessions: usize,
+) -> Option<(Vec<u8>, SessionSlotGuard)> {
+    let auth_deadline = Instant::now() + AUTH_TIMEOUT;
+    let initial_deadline = initial_frame_deadline(active, max_sessions);
+    let startup = match read_initial_frame(stream, initial_deadline)? {
         InitialFrame::Cancel { pid, secret } => {
             handle_cancel(engine, shutdown, pid, secret);
             return None;
         }
         InitialFrame::Startup(startup) => startup,
     };
+    let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
+        reject(stream, "53300", "sorry, too many clients already", initial_deadline);
+        return None;
+    };
     let mut writer = stream;
     writer.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).ok()?;
-    if !read_password(stream, deadline).is_some_and(|p| ct_eq(&p, token.as_bytes())) {
-        reject(stream, "28P01", "password authentication failed", deadline);
+    if !read_password(stream, auth_deadline).is_some_and(|p| ct_eq(&p, token.as_bytes())) {
+        reject(stream, "28P01", "password authentication failed", auth_deadline);
         return None;
     }
     // An authenticated session may idle for as long as it likes.
     stream.set_read_timeout(None).ok()?;
-    Some(startup)
+    Some((startup, slot))
 }
 
 /// Read the initial untagged PostgreSQL frame (`StartupMessage` or `CancelRequest`), after turning
@@ -581,11 +690,17 @@ fn run_session<S>(mut stream: &S, engine: Engine, shutdown: &AtomicBool, startup
 where
     for<'a> &'a S: Read + Write,
 {
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
     let mut session = match engine.open_session() {
         Ok(session) => session,
         Err(e) => {
             if engine.is_poisoned() {
                 shut_down_poisoned(shutdown, Some(&e));
+            } else if !shutdown.load(Ordering::Acquire) {
+                eprintln!("bloodgres: failed to open session: {e}");
+                let _ = stream.write_all(&fatal_error("XX000", "failed to open database session"));
             }
             return;
         }
@@ -605,6 +720,9 @@ where
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         if !pump(&mut session, stream, &rx[..n], &mut tx, shutdown) {
             break;
         }
@@ -697,5 +815,202 @@ mod tests {
         assert!(checkpointed("healthy", false), "closing a healthy engine checkpoints");
         assert!(!checkpointed("poisoned", true), "a poisoned engine was written out");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn read_pg_frame(stream: &mut impl Read) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).expect("read frame header");
+        let len = u32::from_be_bytes(hdr[1..].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).expect("read frame body");
+        (hdr[0], body)
+    }
+
+    fn pg_startup_packet() -> Vec<u8> {
+        let body = b"\0\x03\0\0user\0postgres\0database\0app\0\0";
+        let mut pkt = Vec::with_capacity(4 + body.len());
+        pkt.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+        pkt.extend_from_slice(body);
+        pkt
+    }
+
+    fn pg_password_packet(token: &str) -> Vec<u8> {
+        let len = (token.len() + 1 + 4) as u32;
+        let mut pkt = Vec::with_capacity(1 + len as usize);
+        pkt.push(b'p');
+        pkt.extend_from_slice(&len.to_be_bytes());
+        pkt.extend_from_slice(token.as_bytes());
+        pkt.push(0);
+        pkt
+    }
+
+    fn pg_query_packet(sql: &str) -> Vec<u8> {
+        let len = (sql.len() + 1 + 4) as u32;
+        let mut pkt = Vec::with_capacity(1 + len as usize);
+        pkt.push(b'Q');
+        pkt.extend_from_slice(&len.to_be_bytes());
+        pkt.extend_from_slice(sql.as_bytes());
+        pkt.push(0);
+        pkt
+    }
+
+    fn pg_cancel_packet(pid: i32, secret: i32) -> [u8; 16] {
+        let mut pkt = [0u8; 16];
+        pkt[0..4].copy_from_slice(&16u32.to_be_bytes());
+        pkt[4..8].copy_from_slice(&80_877_102u32.to_be_bytes());
+        pkt[8..12].copy_from_slice(&pid.to_be_bytes());
+        pkt[12..16].copy_from_slice(&secret.to_be_bytes());
+        pkt
+    }
+
+    fn start_tcp_session(port: u16, token: &str) -> (TcpStream, i32, i32) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect tcp");
+        s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        s.write_all(&pg_startup_packet()).expect("startup");
+        assert_eq!(read_pg_frame(&mut s), (b'R', vec![0, 0, 0, 3]));
+        s.write_all(&pg_password_packet(token)).expect("password");
+        let mut pid = 0i32;
+        let mut secret = 0i32;
+        loop {
+            let (tag, body) = read_pg_frame(&mut s);
+            if tag == b'K' && body.len() == 8 {
+                pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
+                secret = i32::from_be_bytes(body[4..8].try_into().unwrap());
+            } else if tag == b'Z' {
+                break;
+            }
+        }
+        assert_ne!(pid, 0);
+        assert_ne!(secret, 0);
+        (s, pid, secret)
+    }
+
+    #[test]
+    fn cancel_request_succeeds_when_session_slots_are_full() {
+        let srv = Server::from_engine_with_max_sessions(Engine::in_memory().expect("engine"), 2)
+            .expect("server");
+        let port = srv.port();
+        let token = srv.tcp_token().to_owned();
+
+        // Fill both TCP session slots.
+        let (mut s1, pid1, secret1) = start_tcp_session(port, &token);
+        let (s2, _, _) = start_tcp_session(port, &token);
+
+        // Start a slow CPU query on slot 1.
+        s1.write_all(&pg_query_packet(
+            "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
+        ))
+        .expect("send slow query");
+        thread::sleep(Duration::from_millis(25));
+
+        // A 3rd StartupMessage must receive FATAL 53300 (`too_many_connections`).
+        let mut s3 = TcpStream::connect(("127.0.0.1", port)).expect("connect 3rd");
+        s3.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        s3.write_all(&pg_startup_packet()).expect("startup 3rd");
+        let (tag, body) = read_pg_frame(&mut s3);
+        assert_eq!(tag, b'E', "expected ErrorResponse when full");
+        assert!(
+            body.split(|&b| b == 0).any(|f| f == b"C53300"),
+            "expected SQLSTATE 53300, got {body:?}"
+        );
+
+        // A CancelRequest MUST still succeed via CANCEL_HEADROOM even while all slots are full.
+        let mut cancel = TcpStream::connect(("127.0.0.1", port)).expect("connect cancel");
+        cancel.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        cancel.write_all(&pg_cancel_packet(pid1, secret1)).expect("send cancel");
+        let mut reply = Vec::new();
+        cancel.read_to_end(&mut reply).expect("cancel closes silently");
+        assert!(reply.is_empty());
+
+        // Slot 1 receives SQLSTATE 57014 promptly.
+        let mut saw_57014 = false;
+        loop {
+            let (tag, body) = read_pg_frame(&mut s1);
+            if tag == b'E' && body.split(|&b| b == 0).any(|f| f == b"C57014") {
+                saw_57014 = true;
+            }
+            if tag == b'Z' {
+                break;
+            }
+        }
+        assert!(saw_57014, "canceled query must fail with 57014");
+
+        // Releasing slot 2 lets a new connection succeed.
+        drop(s2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut s4 = TcpStream::connect(("127.0.0.1", port)).expect("connect s4");
+            s4.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            s4.write_all(&pg_startup_packet()).expect("startup s4");
+            let (tag, _) = read_pg_frame(&mut s4);
+            if tag == b'R' {
+                break;
+            }
+            assert!(Instant::now() < deadline, "freed slot never became available");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(s1);
+
+        // On Unix, verify the exact same `CANCEL_HEADROOM` + `53300` path on the UDS listener.
+        #[cfg(unix)]
+        {
+            let sock_path = srv.socket_dir().join(format!(".s.PGSQL.{port}"));
+            let start_uds = || -> (UnixStream, i32, i32) {
+                let mut u = UnixStream::connect(&sock_path).expect("connect uds");
+                u.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+                u.write_all(&pg_startup_packet()).expect("uds startup");
+                let mut pid = 0i32;
+                let mut secret = 0i32;
+                loop {
+                    let (tag, body) = read_pg_frame(&mut u);
+                    if tag == b'K' && body.len() == 8 {
+                        pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
+                        secret = i32::from_be_bytes(body[4..8].try_into().unwrap());
+                    } else if tag == b'Z' {
+                        break;
+                    }
+                }
+                (u, pid, secret)
+            };
+
+            let (mut u1, upid1, usecret1) = start_uds();
+            let (u2, _, _) = start_uds();
+            u1.write_all(&pg_query_packet(
+                "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
+            ))
+            .expect("uds slow query");
+            thread::sleep(Duration::from_millis(25));
+
+            let mut u3 = UnixStream::connect(&sock_path).expect("connect uds 3rd");
+            u3.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            u3.write_all(&pg_startup_packet()).expect("uds startup 3rd");
+            let (tag, body) = read_pg_frame(&mut u3);
+            assert_eq!(tag, b'E');
+            assert!(body.split(|&b| b == 0).any(|f| f == b"C53300"));
+
+            let mut ucancel = UnixStream::connect(&sock_path).expect("connect uds cancel");
+            ucancel.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            ucancel.write_all(&pg_cancel_packet(upid1, usecret1)).expect("send uds cancel");
+            let mut ureply = Vec::new();
+            ucancel.read_to_end(&mut ureply).expect("uds cancel closes silently");
+            assert!(ureply.is_empty());
+
+            let mut saw_57014 = false;
+            loop {
+                let (tag, body) = read_pg_frame(&mut u1);
+                if tag == b'E' && body.split(|&b| b == 0).any(|f| f == b"C57014") {
+                    saw_57014 = true;
+                }
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            assert!(saw_57014, "canceled UDS query must fail with 57014");
+            drop(u2);
+            drop(u1);
+        }
+
+        drop(srv);
     }
 }

@@ -8,6 +8,8 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,8 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use bloodgres_sys as sys;
 
 use crate::server::random_hex;
-#[cfg(unix)]
-use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
+use crate::shared::open_lock_file;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -177,6 +178,23 @@ pub struct Snapshot {
     pub(crate) id: u64,
 }
 
+/// Retry briefly if an active engine handle sees transient `BLOODGRES_ERR_NOT_FOUND` contention.
+fn retry_transient_not_found(max_attempts: u32, mut call: impl FnMut() -> i32) -> i32 {
+    let mut status = call();
+    for attempt in 1..max_attempts {
+        if status != sys::BLOODGRES_ERR_NOT_FOUND {
+            break;
+        }
+        if attempt <= 3 {
+            thread::yield_now();
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
+        status = call();
+    }
+    status
+}
+
 impl Engine {
     /// Open an in-memory Bloodgres engine (sub-millisecond startup, zero `initdb`).
     pub fn in_memory() -> Result<Self> {
@@ -239,7 +257,9 @@ impl Engine {
         self.check_not_poisoned()?;
         ensure_blood_thread();
         let mut snap_id: u64 = 0;
-        let status = unsafe { sys::bloodgres_engine_snapshot(self.inner.handle, &mut snap_id) };
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_snapshot(self.inner.handle, &mut snap_id)
+        });
         if status == sys::BLOODGRES_TRAP {
             self.inner.poisoned.store(true, Ordering::Release);
             return Err(read_thread_trap());
@@ -255,7 +275,9 @@ impl Engine {
         self.check_not_poisoned()?;
         ensure_blood_thread();
         let mut child_handle: u64 = 0;
-        let status = unsafe { sys::bloodgres_engine_branch(self.inner.handle, snap.id, &mut child_handle) };
+        let status = retry_transient_not_found(4, || unsafe {
+            sys::bloodgres_engine_branch(self.inner.handle, snap.id, &mut child_handle)
+        });
         if status == sys::BLOODGRES_TRAP {
             self.inner.poisoned.store(true, Ordering::Release);
             return Err(read_thread_trap());
@@ -275,7 +297,9 @@ impl Engine {
     pub fn checkpoint(&self) -> Result<()> {
         self.check_not_poisoned()?;
         ensure_blood_thread();
-        let status = unsafe { sys::bloodgres_engine_checkpoint(self.inner.handle) };
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_checkpoint(self.inner.handle)
+        });
         if status == sys::BLOODGRES_TRAP {
             self.inner.poisoned.store(true, Ordering::Release);
             return Err(read_thread_trap());
@@ -301,14 +325,14 @@ impl Engine {
         let mut buf = vec![0u8; INITIAL_IMAGE_BUFFER_BYTES];
         for attempt in 0..16u32 {
             let mut needed: u64 = 0;
-            let status = unsafe {
+            let status = retry_transient_not_found(16, || unsafe {
                 sys::bloodgres_engine_dump_image(
                     self.inner.handle,
                     buf.as_mut_ptr(),
                     buf.len(),
                     &mut needed,
                 )
-            };
+            });
             match status {
                 sys::BLOODGRES_TRAP => {
                     self.inner.poisoned.store(true, Ordering::Release);
@@ -388,8 +412,9 @@ impl Engine {
     pub fn cancel_query(&self, pid: i32, secret_key: i32) -> Result<bool> {
         self.check_not_poisoned()?;
         ensure_blood_thread();
-        let status =
-            unsafe { sys::bloodgres_engine_cancel_query(self.inner.handle, pid, secret_key) };
+        let status = retry_transient_not_found(4, || unsafe {
+            sys::bloodgres_engine_cancel_query(self.inner.handle, pid, secret_key)
+        });
         match status {
             sys::BLOODGRES_TRAP => {
                 self.inner.poisoned.store(true, Ordering::Release);
@@ -397,6 +422,24 @@ impl Engine {
             }
             sys::BLOODGRES_OK => Ok(true),
             sys::BLOODGRES_ERR_NOT_FOUND => Ok(false),
+            other => Err(Error::Abi(other)),
+        }
+    }
+
+    /// Signal cancellation to every active session on this engine without blocking on the engine
+    /// state lock.
+    pub fn cancel_all(&self) -> Result<()> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_cancel_all(self.inner.handle)
+        });
+        match status {
+            sys::BLOODGRES_TRAP => {
+                self.inner.poisoned.store(true, Ordering::Release);
+                Err(read_thread_trap())
+            }
+            sys::BLOODGRES_OK => Ok(()),
             other => Err(Error::Abi(other)),
         }
     }
@@ -424,7 +467,9 @@ impl Engine {
         self.check_not_poisoned()?;
         ensure_blood_thread();
         let mut sess_handle: u64 = 0;
-        let status = unsafe { sys::bloodgres_session_open(self.inner.handle, &mut sess_handle) };
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_session_open(self.inner.handle, &mut sess_handle)
+        });
         if status == sys::BLOODGRES_TRAP {
             self.inner.poisoned.store(true, Ordering::Release);
             return Err(read_thread_trap());
@@ -531,7 +576,12 @@ fn restore_image_to_dir_inner(image: &[u8], dir: &Path, force: bool) -> Result<(
     drop(validated);
 
     let dir = prepare_db_dir(dir)?;
-    if !force && fs::read_dir(&dir)?.next().is_some() {
+
+    // Acquire and hold `owner.lock` FIRST (before checking directory emptiness or touching any
+    // files) so concurrent `shared()`, `snapshot`, or `restore` operations cannot race.
+    let _owner_lock = acquire_owner_lock(&dir)?;
+
+    if !force && dir_has_non_lock_entries(&dir)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
@@ -542,86 +592,149 @@ fn restore_image_to_dir_inner(image: &[u8], dir: &Path, force: bool) -> Result<(
         .into());
     }
 
-    // Never overwrite files underneath a running `bloodgres::shared` owner.
-    let _owner_lock = try_lock_existing_owner_lock(&dir)?;
-
+    // Pre-validate `db.bg` and all stale paths BEFORE staging or modifying anything on disk.
     let db_path = dir.join("db.bg");
-    if let Ok(meta) = fs::symlink_metadata(&db_path)
-        && meta.is_dir()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is a directory", db_path.display()),
-        )
-        .into());
+    validate_not_dir(&db_path)?;
+
+    let wal_path = dir.join("wal.bg");
+    let wal_exists = validate_stale_path(&wal_path)?;
+    for stale in ["wal.bg.tmp", "db.bg.tmp"] {
+        let _ = validate_stale_path(&dir.join(stale))?;
     }
 
     // Stage the full image into an unpredictable 0600 temp file and fsync it first.
     let tmp_path = write_staged_file(&dir, ".db.bg.restore", image)?;
+    swap_restored_db(&dir, &tmp_path, &db_path, &wal_path, wal_exists, |src, dst| {
+        fs::rename(src, dst)
+    })?;
+    Ok(())
+}
+
+/// Swap a staged `db.bg` into place without destroying an existing `wal.bg` if anything fails
+/// before the atomic `db.bg` rename succeeds.
+fn swap_restored_db<F>(
+    dir: &Path,
+    tmp_path: &Path,
+    db_path: &Path,
+    wal_path: &Path,
+    wal_exists: bool,
+    swap_db: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    let mut wal_backup: Option<PathBuf> = None;
+    let mut db_swapped = false;
+
     let finish = (|| -> io::Result<()> {
-        // Remove stale WAL and checkpoint temp files before swapping db.bg so a crash can never
-        // pair the restored db.bg with an older database's wal.bg.
-        let mut removed_stale = false;
-        for stale in ["wal.bg", "wal.bg.tmp", "db.bg.tmp"] {
-            let stale_path = dir.join(stale);
-            match fs::symlink_metadata(&stale_path) {
-                Ok(meta) if meta.is_dir() => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("{} is a directory", stale_path.display()),
-                    ));
-                }
-                Ok(_) => {
-                    fs::remove_file(&stale_path)?;
-                    removed_stale = true;
-                }
+        // Rename existing `wal.bg` aside to an unpredictable backup file BEFORE swapping `db.bg`
+        // so a crash cannot pair the new `db.bg` with the old `wal.bg`, while any pre-swap error
+        // can cleanly restore `wal.bg` intact.
+        if wal_exists {
+            let bak = unique_backup_path(dir, "wal.bg.restore-bak")?;
+            fs::rename(wal_path, &bak)?;
+            wal_backup = Some(bak);
+            sync_dir(dir)?;
+        }
+
+        swap_db(tmp_path, db_path)?;
+        db_swapped = true;
+        sync_dir(dir)?;
+
+        // Only after `db.bg` is safely in place and directory-fsynced, delete the backed-up
+        // `wal.bg` and any stale temp files, then fsync the directory.
+        let mut removed_any = false;
+        if let Some(bak) = wal_backup.take() {
+            match fs::remove_file(&bak) {
+                Ok(()) => removed_any = true,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
-        if removed_stale {
-            sync_dir(&dir)?;
+        for stale in ["wal.bg.tmp", "db.bg.tmp"] {
+            let stale_path = dir.join(stale);
+            match fs::remove_file(&stale_path) {
+                Ok(()) => removed_any = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
         }
-        fs::rename(&tmp_path, &db_path)?;
-        sync_dir(&dir)?;
+        if removed_any {
+            sync_dir(dir)?;
+        }
         Ok(())
     })();
 
-    if finish.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    if finish.is_err() && !db_swapped {
+        if let Some(bak) = wal_backup.take() {
+            let _ = fs::rename(&bak, wal_path);
+            let _ = sync_dir(dir);
+        }
+        let _ = fs::remove_file(tmp_path);
     }
-    finish?;
-    Ok(())
+    finish
 }
 
-/// Acquire an exclusive non-blocking lock on `dir/owner.lock` only if it already exists.
-fn try_lock_existing_owner_lock(dir: &Path) -> io::Result<Option<File>> {
-    let lock_path = dir.join("owner.lock");
-    match fs::symlink_metadata(&lock_path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file", lock_path.display()),
-            ));
+fn dir_has_non_lock_entries(dir: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "owner.lock" {
+            continue;
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(_) => {}
+        if name.to_str().is_some_and(|s| s.starts_with(".bg-restore-")) {
+            continue;
+        }
+        return Ok(true);
     }
+    Ok(false)
+}
 
-    let mut options = OpenOptions::new();
-    options.read(true).write(true);
-    #[cfg(unix)]
-    options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-    let file = options.open(&lock_path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
+fn validate_not_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", lock_path.display()),
-        ));
+            format!("{} is a directory", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
+}
+
+fn validate_stale_path(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is a directory", path.display()),
+        )),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn unique_backup_path(dir: &Path, prefix: &str) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let candidate = dir.join(format!("{prefix}-{pid}-{}", random_hex(16)?));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique backup file path",
+    ))
+}
+
+/// Create/open and acquire an exclusive non-blocking lock on `dir/owner.lock`.
+fn acquire_owner_lock(dir: &Path) -> io::Result<File> {
+    let file = open_lock_file(&dir.join("owner.lock"))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             format!(
@@ -686,5 +799,48 @@ impl Drop for Session {
         if status == sys::BLOODGRES_TRAP {
             self.engine.inner.poisoned.store(true, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_swap_failure_restores_wal_and_cleans_staged_temp() {
+        let dir = std::env::temp_dir().join(format!(
+            "bloodgres-restore-rollback-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+
+        let db_path = dir.join("db.bg");
+        let wal_path = dir.join("wal.bg");
+        let stale_tmp = dir.join("db.bg.tmp");
+        fs::write(&db_path, b"old-db-bytes").expect("write old db");
+        fs::write(&wal_path, b"old-wal-bytes").expect("write old wal");
+        fs::write(&stale_tmp, b"stale-tmp").expect("write stale tmp");
+
+        let staged = write_staged_file(&dir, ".db.bg.restore", b"new-db-bytes").expect("stage");
+        let err = swap_restored_db(&dir, &staged, &db_path, &wal_path, true, |_, _| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected swap failure"))
+        })
+        .expect_err("injected failure must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        assert_eq!(fs::read(&db_path).expect("old db intact"), b"old-db-bytes");
+        assert_eq!(fs::read(&wal_path).expect("old wal restored"), b"old-wal-bytes");
+        assert_eq!(fs::read(&stale_tmp).expect("stale tmp untouched"), b"stale-tmp");
+        assert!(!staged.exists(), "staged temp file must be cleaned up");
+        for entry in fs::read_dir(&dir).expect("read_dir") {
+            let name = entry.expect("entry").file_name();
+            assert!(
+                !name.to_string_lossy().starts_with("wal.bg.restore-bak-"),
+                "backup file should be renamed back to wal.bg: {name:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

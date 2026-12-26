@@ -39,6 +39,7 @@ unsafe extern "C" {
         out_engine: *mut u64,
     ) -> i32;
     pub fn bloodgres_engine_cancel_query(engine: u64, pid: i32, secret_key: i32) -> i32;
+    pub fn bloodgres_engine_cancel_all(engine: u64) -> i32;
 
     pub fn bloodgres_session_open(engine: u64, out_session: *mut u64) -> i32;
     pub fn bloodgres_session_feed(
