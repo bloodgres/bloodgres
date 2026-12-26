@@ -1,0 +1,493 @@
+namespace bloodgres
+
+// Phase 6B: the computed columns of a SELECT, filled after WHERE, GROUP BY and HAVING and before
+// projection: window functions, set-returning functions in the select list, and
+// `(jsonb_populate_record(base, doc)).*`. While a statement is planned they are read with
+// OP_LOAD_SLOT, which relocate_slots turns into ordinary column loads once the number of
+// aggregates, whose columns come first, is known.
+
+pub const POST_WINDOW: u8 = 1u8
+pub const POST_SRF: u8 = 2u8
+pub const POST_RECORD: u8 = 3u8
+
+pub const WIN_ROW_NUMBER: u8 = 1u8
+pub const WIN_RANK: u8 = 2u8
+pub const WIN_DENSE_RANK: u8 = 3u8
+pub const WIN_LAG: u8 = 4u8
+pub const WIN_LEAD: u8 = 5u8
+pub const WIN_FIRST_VALUE: u8 = 6u8
+pub const WIN_LAST_VALUE: u8 = 7u8
+pub const WIN_AGG: u8 = 8u8
+
+pub struct PostOp {
+    pub kind: u8
+    pub slot: u64                    // its first computed column
+    pub width: u64
+    pub win: u8 = 0u8
+    pub args: Vec<ExprProg> = []     // window: the arguments; record: the value of each column in the base
+    pub partition: Vec<ExprProg> = []
+    pub order: Vec<ExprProg> = []
+    pub desc: Vec<bool> = []
+    pub nulls_first: Vec<bool> = []
+    pub agg: Vec<AggSpec> = []       // WIN_AGG
+    pub srf: Vec<SrfCall> = []       // POST_SRF
+    pub doc: Vec<ExprProg> = []      // POST_RECORD: the jsonb document
+    pub names: Vec<str> = []         // and the columns it fills
+    pub oids: Vec<u32> = []
+    pub defs: Vec<ColumnDef> = []    // of the table named by NULL::table, for their type modifiers
+}
+
+fn next_slot(pl: Planner) -> u64 {
+    if pl.post.len() == 0u64 { return 0u64 }
+    let last = pl.post.len() - 1u64
+    pl.post[last].slot + pl.post[last].width
+}
+
+fn require_post_allowed(pl: Planner, what: str) fails { PgError } {
+    if !pl.post_allowed { fail pg_err_of(SqlState.FeatureNotSupported, "% is not allowed here", what) }
+}
+
+/// Turn the slot loads of `prog` into loads of the columns from `base` on.
+pub fn relocate_slots(mut prog: ExprProg, base: u64) {
+    for i in 0u64..prog.code.len() {
+        let ins = prog.code[i]
+        if ins.op == OP_LOAD_SLOT { prog.code[i] = Instr { op: OP_LOAD_COL, aux: 0u8, arg: ins.arg + base.to_u32() } }
+    }
+}
+
+/// Is the call whose '(' is at token `open` followed by OVER (perhaps after FILTER)?
+fn p_call_has_over(p: Parser, open: u64) -> bool {
+    let at = open
+    for _ in 0u64..2u64 {
+        let depth: u64 = 0u64
+        while at < p.toks.len() && p.toks[at].kind != TOK_EOF {
+            if p_sym_at(p, at, "(") { depth = depth + 1u64 }
+            else if p_sym_at(p, at, ")") {
+                depth = depth - 1u64
+                if depth == 0u64 { break }
+            }
+            at = at + 1u64
+        }
+        at = at + 1u64
+        if p_kw_at(p, at, "over") { return true }
+        if !p_kw_at(p, at, "filter") { return false }
+        at = at + 1u64
+    }
+    false
+}
+
+fn window_kind(name: str) -> u8 {
+    if text_is(name, "row_number") { return WIN_ROW_NUMBER }
+    if text_is(name, "rank") { return WIN_RANK }
+    if text_is(name, "dense_rank") { return WIN_DENSE_RANK }
+    if text_is(name, "lag") { return WIN_LAG }
+    if text_is(name, "lead") { return WIN_LEAD }
+    if text_is(name, "first_value") { return WIN_FIRST_VALUE }
+    if text_is(name, "last_value") { return WIN_LAST_VALUE }
+    if agg_kind(name) != 0u8 { return WIN_AGG }
+    0u8
+}
+
+/// `name(args) [FILTER (WHERE ...)] OVER (...)`, after the '(' of the arguments.
+fn compile_window(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, name: str) fails { PgError } {
+    if !pl.post_allowed { fail pg_err(SqlState.WindowingError, "window functions are not allowed here") }
+    let win = window_kind(name)
+    if win == 0u8 { fail pg_err_of(SqlState.FeatureNotSupported, "window function % is not supported", name) }
+    pl.post_allowed = false
+    let op = PostOp { kind: POST_WINDOW, slot: 0u64, width: 1u64, win }
+    let out: u32 = OID_INT8
+    if win == WIN_AGG {
+        let spec = AggSpec { kind: agg_kind(name), distinct: false, args: Vec.new(), filter: empty_prog(), order: Vec.new(), order_desc: Vec.new(), result_oid: OID_INT8 }
+        let arg_oid: u32 = OID_UNSPECIFIED
+        if spec.kind == AGG_COUNT && p_eat_sym(mut p, "*") {
+            spec.kind = AGG_COUNT_STAR
+        } else {
+            if p_is_kw(p, "distinct") { fail pg_err(SqlState.FeatureNotSupported, "DISTINCT is not implemented for window functions") }
+            while !p_is_sym(p, ")") && !p_at_end(p) {
+                let arg = compile_expr(mut p, mut pl, st)?
+                if spec.args.len() == 0u64 { arg_oid = arg.result_oid }
+                spec.args.push(move arg)
+                if !p_eat_sym(mut p, ",") { break }
+            }
+            let want = if spec.kind == AGG_STRING { 2u64 } else { 1u64 }
+            if spec.args.len() != want { fail pg_err(SqlState.UndefinedFunction, "wrong number of arguments to aggregate function") }
+        }
+        p_require_sym(mut p, ")")?
+        if p_eat_kw(mut p, "filter") {
+            p_require_sym(mut p, "(")?
+            p_require_kw(mut p, "where")?
+            spec.filter = compile_expr(mut p, mut pl, st)?
+            p_require_sym(mut p, ")")?
+        }
+        spec.result_oid = agg_result_oid(spec.kind, arg_oid)
+        out = spec.result_oid
+        op.agg.push(move spec)
+    } else {
+        let arg_oid: u32 = OID_UNSPECIFIED
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            let start_oid = arg_oid
+            let arg = compile_expr(mut p, mut pl, st)?
+            if op.args.len() == 0u64 { arg_oid = arg.result_oid }
+            let end = arg.code.len()
+            if op.args.len() == 1u64 { infer_param(mut pl, mut arg, 0u64, end, OID_INT4) }
+            if op.args.len() == 2u64 {
+                infer_param(mut pl, mut arg, 0u64, end, start_oid)
+                coerce_literal(mut arg, 0u64, end, start_oid)?
+            }
+            op.args.push(move arg)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+        let n = op.args.len()
+        let ok = if win <= WIN_DENSE_RANK { n == 0u64 } else if win == WIN_LAG || win == WIN_LEAD { n >= 1u64 && n <= 3u64 } else { n == 1u64 }
+        if !ok { fail pg_err(SqlState.UndefinedFunction, "function ${name} does not accept ${n} arguments") }
+        if win > WIN_DENSE_RANK { out = arg_oid }
+    }
+    p_require_kw(mut p, "over")?
+    if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.FeatureNotSupported, "named windows are not supported") }
+    if p_eat_kw(mut p, "partition") {
+        p_require_kw(mut p, "by")?
+        while true {
+            op.partition.push(compile_expr(mut p, mut pl, st)?)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    if p_eat_kw(mut p, "order") {
+        p_require_kw(mut p, "by")?
+        while true {
+            op.order.push(compile_expr(mut p, mut pl, st)?)
+            let key = parse_sort_direction(mut p, 0u64)
+            op.desc.push(key.desc)
+            op.nulls_first.push(key.nulls_first)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.FeatureNotSupported, "window frame clauses are not supported") }
+    op.slot = next_slot(pl)
+    emit_op(mut prog, OP_LOAD_SLOT, 0u8, op.slot.to_u32())
+    prog.result_oid = out
+    pl.post.push(move op)
+    pl.post_allowed = true
+}
+
+/// A set-returning function in a select list, after its '('.
+fn compile_target_srf(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, kind: u8) fails { PgError } {
+    require_post_allowed(pl, "a set-returning function")?
+    pl.post_allowed = false
+    let call = compile_srf(mut p, mut pl, st, kind)?
+    if call.cols.len() != 1u64 { fail pg_err(SqlState.UndefinedFunction, "unnest of several arrays is only supported in FROM") }
+    let slot = next_slot(pl)
+    emit_op(mut prog, OP_LOAD_SLOT, 0u8, slot.to_u32())
+    prog.result_oid = call.cols[0u64]
+    let op = PostOp { kind: POST_SRF, slot, width: 1u64 }
+    op.srf.push(move call)
+    pl.post.push(move op)
+    pl.post_allowed = true
+}
+
+// --- (jsonb_populate_record(base, doc)).* ---
+
+/// Is the cursor at `(jsonb_populate_record(...)).*`?
+fn p_at_record_star(p: Parser) -> bool {
+    if !p_is_sym(p, "(") { return false }
+    let at = p.pos + 1u64
+    if p_kw_at(p, at, "pg_catalog") && p_sym_at(p, at + 1u64, ".") { at = at + 2u64 }
+    if !(p_kw_at(p, at, "jsonb_populate_record") || p_kw_at(p, at, "json_populate_record")) { return false }
+    let depth: u64 = 0u64
+    let i = p.pos
+    while i < p.toks.len() && p.toks[i].kind != TOK_EOF {
+        if p_sym_at(p, i, "(") { depth = depth + 1u64 }
+        else if p_sym_at(p, i, ")") {
+            depth = depth - 1u64
+            if depth == 0u64 { return p_sym_at(p, i + 1u64, ".") && p_sym_at(p, i + 2u64, "*") }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// The base of jsonb_populate_record: `NULL::table`, or the row of a FROM item.
+fn compile_record_base(mut p: Parser, pl: Planner, st: EngineState, mut op: PostOp) fails { PgError } {
+    if p_eat_kw(mut p, "null") {
+        if !p_eat_sym(mut p, "::") { fail pg_err(SqlState.FeatureNotSupported, "jsonb_populate_record needs a row or NULL::table_name") }
+        let name = p_parse_qualified_name(mut p)?
+        let ti = find_table_idx(st, pl.env.snap, name)
+        if ti < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "type '%' does not exist", name) }
+        for c in st.tables[ti.to_u64()].cols {
+            op.defs.push(c.clone())
+            let prog = empty_prog()
+            emit_const(mut prog, Val.Null)
+            op.args.push(move prog)
+            op.names.push(c.name.clone())
+            op.oids.push(c.oid)
+        }
+        return
+    }
+    let rel = ascii_lower(p_expect_ident(mut p)?)
+    let i = pl.scopes.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let depth = pl.scopes.len() - 1u64 - i
+        for k in 0u64..pl.scopes[i].cols.len() {
+            if pl.scopes[i].cols[k].rel != rel { continue }
+            let prog = empty_prog()
+            emit_column(mut prog, depth, k, -1i64)?
+            op.args.push(move prog)
+            op.names.push(pl.scopes[i].cols[k].label.clone())
+            op.oids.push(pl.scopes[i].cols[k].oid)
+        }
+        if op.args.len() > 0u64 { return }
+    }
+    fail pg_err_of(SqlState.UndefinedTable, "missing FROM-clause entry for table '%'", rel)
+}
+
+/// `(jsonb_populate_record(base, doc)).*` as one target per column of the base.
+fn parse_record_star(mut p: Parser, mut pl: Planner, st: EngineState, mut targets: Vec<ExprProg>, mut cols: Vec<ColDesc>) fails { PgError } {
+    require_post_allowed(pl, "jsonb_populate_record")?
+    pl.post_allowed = false
+    p_require_sym(mut p, "(")?
+    if p_eat_kw(mut p, "pg_catalog") { p_require_sym(mut p, ".")? }
+    p.pos = p.pos + 1u64
+    p_require_sym(mut p, "(")?
+    let op = PostOp { kind: POST_RECORD, slot: next_slot(pl), width: 0u64 }
+    compile_record_base(mut p, pl, st, mut op)?
+    p_require_sym(mut p, ",")?
+    let doc = compile_expr(mut p, mut pl, st)?
+    let end = doc.code.len()
+    infer_param(mut pl, mut doc, 0u64, end, OID_JSONB)
+    coerce_literal(mut doc, 0u64, end, OID_JSONB)?
+    op.doc.push(move doc)
+    p_require_sym(mut p, ")")?
+    p_require_sym(mut p, ")")?
+    p_require_sym(mut p, ".")?
+    p_require_sym(mut p, "*")?
+    op.width = op.names.len()
+    for k in 0u64..op.width {
+        let prog = empty_prog()
+        emit_op(mut prog, OP_LOAD_SLOT, 0u8, (op.slot + k).to_u32())
+        prog.result_oid = op.oids[k]
+        targets.push(move prog)
+        cols.push(col_desc_new(op.names[k].clone(), op.oids[k]))
+    }
+    pl.post.push(move op)
+    pl.post_allowed = true
+}
+
+/// The value of a column of type `oid` given by a member of the document.
+fn record_value(field: JsonField, oid: u32) -> Val fails { PgError } {
+    if oid == OID_JSONB { return Val.Jsonb(field.json.clone()) }
+    if oid == OID_JSON { return Val.Text(field.json.clone()) }
+    if text_is(field.json, "null") { return Val.Null }
+    let elem = array_elem_oid(oid)
+    if elem != 0u32 && field.json.starts_with("[") {
+        let items: Vec<Val> = Vec.new()
+        for x in jsonb_elements(field.json, true)? { items.push(val_coerce(x, elem)?) }
+        return Val.Array(elem, move items)
+    }
+    val_coerce(Val.Text(field.text.clone()), oid)?
+}
+
+/// Fill the columns of a record: a member of the document where it has one, else the base value.
+fn fill_record(op: PostOp, row: Vec<Val>, at: u64, mut out: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    let doc = eval_prog(op.doc[0u64], row, st, env, mut cx)?
+    let fields: Vec<JsonField> = if val_is_null(doc) { Vec.new() } else { jsonb_fields(val_to_str(doc))? }
+    for k in 0u64..op.width {
+        let found = false
+        for f in fields {
+            if f.key == op.names[k] {
+                out[at + k] = record_value(f, op.oids[k])?
+                if k < op.defs.len() && !val_is_null(out[at + k]) { out[at + k] = coerce_to_column(st, out[at + k], op.defs[k])? }
+                found = true
+                break
+            }
+        }
+        if !found { out[at + k] = eval_prog(op.args[k], row, st, env, mut cx)? }
+    }
+}
+
+// --- Execution ---
+
+/// The frames of an aggregate over one partition, growing as rows are added.
+struct Running {
+    n: u64
+    int_sum: i64
+    float_sum: f64
+    exact: str
+    best: Val
+}
+
+fn running_new() -> Running {
+    Running { n: 0u64, int_sum: 0i64, float_sum: 0.0f64, exact: "0", best: Val.Null }
+}
+
+fn running_add(mut acc: Running, spec: AggSpec, v: Val) fails { PgError } {
+    acc.n = acc.n + 1u64
+    if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 {
+        acc.int_sum = checked_i64_add(acc.int_sum, val_as_i64(v))?
+    } else if spec.kind == AGG_SUM || spec.kind == AGG_AVG {
+        if spec.result_oid == OID_NUMERIC { acc.exact = add_numeric_str(acc.exact, val_to_numeric(v)?)? }
+        else { acc.float_sum = acc.float_sum + val_as_f64(v) }
+    } else if spec.kind == AGG_MIN || spec.kind == AGG_MAX {
+        if val_is_null(acc.best) {
+            acc.best = v.clone()
+        } else {
+            let c = val_cmp(v, acc.best)
+            if (spec.kind == AGG_MIN && c < 0i32) || (spec.kind == AGG_MAX && c > 0i32) { acc.best = v.clone() }
+        }
+    }
+}
+
+fn running_value(acc: Running, spec: AggSpec) -> Val fails { PgError } {
+    if spec.kind == AGG_COUNT || spec.kind == AGG_COUNT_STAR { return Val.Int(acc.n.to_i64()) }
+    if acc.n == 0u64 { return Val.Null }
+    if spec.kind == AGG_MIN || spec.kind == AGG_MAX { return acc.best.clone() }
+    if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 { return Val.Int(acc.int_sum) }
+    if spec.result_oid == OID_NUMERIC {
+        return Val.Numeric(if spec.kind == AGG_SUM { acc.exact.clone() } else { div_numeric_str(acc.exact, std.text.show(acc.n))? })
+    }
+    Val.Float(if spec.kind == AGG_SUM { acc.float_sum } else { acc.float_sum / acc.n.to_f64() })
+}
+
+fn agg_runs(kind: u8) -> bool {
+    kind == AGG_COUNT || kind == AGG_COUNT_STAR || kind == AGG_SUM || kind == AGG_AVG || kind == AGG_MIN || kind == AGG_MAX
+}
+
+/// Compute window `op` over `rows`, storing each row's value in its column `at`.
+fn apply_window(op: PostOp, mut rows: Vec<Vec<Val>>, at: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    let np = op.partition.len()
+    let no = op.order.len()
+    let keys: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for i in 0u64..rows.len() {
+        charge_steps(mut cx, 1u64)?
+        let key: Vec<Val> = Vec.with_capacity(np + no)
+        for e in op.partition { key.push(eval_prog(e, rows[i], st, env, mut cx)?) }
+        for e in op.order { key.push(eval_prog(e, rows[i], st, env, mut cx)?) }
+        keys.push(move key)
+    }
+    let by_partition = all_columns_keys(np)
+    let by_order: Vec<SortKey> = Vec.new()
+    for j in 0u64..no { by_order.push(SortKey { col: np + j, desc: op.desc[j], nulls_first: op.nulls_first[j] }) }
+    let both = by_partition.clone()
+    for k in by_order { both.push(k) }
+    let order = sort_indices(keys, both)
+
+    let n = order.len()
+    let out: Vec<Val> = Vec.with_capacity(n)
+    for _ in 0u64..n { out.push(Val.Null) }
+    let start: u64 = 0u64
+    while start < n {
+        let end = start + 1u64
+        while end < n && compare_rows(keys[order[start]], keys[order[end]], by_partition) == 0i32 { end = end + 1u64 }
+        let acc = running_new()
+        let dense: i64 = 0i64
+        let peer = start
+        while peer < end {
+            // Rows equal in ORDER BY are peers; without one the whole partition is.
+            let next = peer + 1u64
+            while next < end && compare_rows(keys[order[peer]], keys[order[next]], by_order) == 0i32 { next = next + 1u64 }
+            dense = dense + 1i64
+            if op.win == WIN_AGG && agg_runs(op.agg[0u64].kind) {
+                for i in peer..next {
+                    let row: view Vec<Val> = rows[order[i]]
+                    charge_steps(mut cx, 1u64)?
+                    if !eval_pred(op.agg[0u64].filter, row, st, env, mut cx)? { continue }
+                    let v = if op.agg[0u64].args.len() > 0u64 { eval_prog(op.agg[0u64].args[0u64], row, st, env, mut cx)? } else { Val.Int(1i64) }
+                    if !val_is_null(v) { running_add(mut acc, op.agg[0u64], v)? }
+                }
+            }
+            let frame: Vec<u64> = Vec.new()
+            if op.win == WIN_AGG && !agg_runs(op.agg[0u64].kind) {
+                for i in start..next { frame.push(order[i]) }
+            }
+            for i in peer..next {
+                let value = if op.win == WIN_ROW_NUMBER {
+                    Val.Int((i - start + 1u64).to_i64())
+                } else if op.win == WIN_RANK {
+                    Val.Int((peer - start + 1u64).to_i64())
+                } else if op.win == WIN_DENSE_RANK {
+                    Val.Int(dense)
+                } else if op.win == WIN_FIRST_VALUE {
+                    eval_prog(op.args[0u64], rows[order[start]], st, env, mut cx)?
+                } else if op.win == WIN_LAST_VALUE {
+                    eval_prog(op.args[0u64], rows[order[next - 1u64]], st, env, mut cx)?
+                } else if op.win == WIN_AGG {
+                    if agg_runs(op.agg[0u64].kind) { running_value(acc, op.agg[0u64])? } else { eval_aggregate(op.agg[0u64], rows, frame, st, env, mut cx)? }
+                } else {
+                    lag_value(op, rows, order, i, start, end, st, env, mut cx)?
+                }
+                out[order[i]] = move value
+            }
+            peer = next
+        }
+        start = end
+    }
+    for i in 0u64..n { rows[i][at] = std.mem.replace(mut out[i], Val.Null) }
+}
+
+fn lag_value(op: PostOp, rows: Vec<Vec<Val>>, order: Vec<u64>, i: u64, start: u64, end: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val fails { PgError } {
+    let row: view Vec<Val> = rows[order[i]]
+    let offset: i64 = 1i64
+    if op.args.len() > 1u64 {
+        let v = eval_prog(op.args[1u64], row, st, env, mut cx)?
+        if val_is_null(v) { return Val.Null }
+        offset = val_as_i64(v)
+    }
+    // No partition is larger than what a join may make, so a bigger offset is just outside.
+    if offset > 4000000i64 || offset < -4000000i64 { offset = 4000000i64 }
+    if op.win == WIN_LAG { offset = 0i64 - offset }
+    let target = i.to_i64() + offset
+    if target >= start.to_i64() && target < end.to_i64() {
+        return eval_prog(op.args[0u64], rows[order[target.to_u64()]], st, env, mut cx)?
+    }
+    if op.args.len() > 2u64 { return eval_prog(op.args[2u64], row, st, env, mut cx)? }
+    Val.Null
+}
+
+/// Append the computed columns of `post` to `rows`, whose first `base` columns are the input.
+/// Set-returning functions then make one row per value they return.
+pub fn apply_post(post: Vec<PostOp>, mut rows: Vec<Vec<Val>>, base: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+    let total: u64 = 0u64
+    for op in post { total = total + op.width }
+    for i in 0u64..rows.len() {
+        rows[i].truncate(base)
+        while rows[i].len() < base + total { rows[i].push(Val.Null) }
+    }
+    for op in post {
+        if op.kind == POST_WINDOW { apply_window(op, mut rows, base + op.slot, st, env, mut cx)? }
+    }
+    let srfs: u64 = 0u64
+    for op in post {
+        if op.kind == POST_SRF { srfs = srfs + 1u64 }
+        if op.kind != POST_RECORD { continue }
+        for i in 0u64..rows.len() {
+            charge_steps(mut cx, 1u64)?
+            let row = rows[i].clone()
+            fill_record(op, row, base + op.slot, mut rows[i], st, env, mut cx)?
+        }
+    }
+    if srfs == 0u64 { return }
+    let out: Vec<Vec<Val>> = Vec.new()
+    for row in rows {
+        // Several functions advance together, the shorter ones giving NULL.
+        let lists: Vec<Vec<Vec<Val>>> = Vec.new()
+        let longest: u64 = 0u64
+        for op in post {
+            if op.kind != POST_SRF { continue }
+            let list = srf_rows(op.srf[0u64], row, st, env, mut cx)?
+            if list.len() > longest { longest = list.len() }
+            lists.push(move list)
+        }
+        for r in 0u64..longest {
+            let copy = row.clone()
+            let k: u64 = 0u64
+            for op in post {
+                if op.kind != POST_SRF { continue }
+                if r < lists[k].len() { copy[base + op.slot] = lists[k][r][0u64].clone() }
+                k = k + 1u64
+            }
+            out.push(move copy)
+            if out.len() > MAX_JOIN_ROWS { fail pg_err(SqlState.ProgramLimitExceeded, "result is too large") }
+        }
+    }
+    rows = move out
+}
