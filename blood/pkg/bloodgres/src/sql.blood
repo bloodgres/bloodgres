@@ -477,7 +477,7 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
         rcols.push(col_desc_new(move advisory_label, advisory_result_oid(advisory)))
     } else if text_is(head, "show") {
         has_rows = true
-        let out = exec_show(p.toks, IsolationLevel.ReadCommitted, IsolationLevel.ReadCommitted)?
+        let out = exec_show(st, p.toks, IsolationLevel.ReadCommitted, IsolationLevel.ReadCommitted, true)?
         rcols = out.cols.clone()
     } else if is_query_head(head) {
         has_rows = true
@@ -618,7 +618,42 @@ fn set_isolation(mut tx: TxnState, iso: Option<IsolationLevel>) fails { PgError 
     tx.iso = level
 }
 
-/// `SET` and `RESET`. Only the isolation level has an effect; other settings are accepted.
+/// The value of `SET name = ...`: .None for DEFAULT.
+fn parse_setting_value(mut p: Parser) -> Option<str> fails { PgError } {
+    if p_eat_kw(mut p, "default") {
+        expect_statement_end(p)?
+        return .None
+    }
+    let value = ""
+    while true {
+        let sign = if p_eat_sym(mut p, "-") { "-" } else { "" }
+        let t = p_peek(p)
+        if t.kind == TOK_EOF || t.kind == TOK_SYM || t.kind == TOK_PARAM { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", t.text) }
+        // An unquoted word is folded to lower case.
+        let item = if t.kind == TOK_IDENT && t.num == 0i64 { ascii_lower(t.text) } else { t.text.clone() }
+        p.pos = p.pos + 1u64
+        value = "${value}${sign}${item}"
+        if !p_eat_sym(mut p, ",") { break }
+        value = "${value}, "
+    }
+    expect_statement_end(p)?
+    .Some(move value)
+}
+
+/// Change a setting for the transaction if one is open, else for the session.
+fn change_setting(mut st: EngineState, mut txn: Option<TxnState>, move name: str, move value: Option<str>, local: bool) {
+    match std.mem.take(mut txn) {
+        .Some(tx) => {
+            tx.local_gucs.push(TxnGuc { name: move name, value: move value, local })
+            txn = .Some(move tx)
+        },
+        // SET LOCAL outside a transaction block changes nothing.
+        .None => { if !local { set_session_guc(mut st, name, value) } },
+    }
+}
+
+/// `SET` and `RESET`. The isolation level acts on transactions; every other setting is kept to be
+/// read back by SHOW and current_setting. Forms such as SET NAMES are accepted and change nothing.
 fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token>, session_id: u32) -> ExecOutput fails { PgError } {
     let reset = text_is(toks[0u64].text, "reset")
     let p = Parser { toks: move toks, pos: 1u64 }
@@ -632,7 +667,27 @@ fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token
         p_require_kw(mut p, "transaction")?
         for_session = parse_transaction_modes(mut p)?
     } else {
-        let _ = p_eat_kw(mut p, "session") || p_eat_kw(mut p, "local")
+        let local = p_eat_kw(mut p, "local")
+        if !local { let _ = p_eat_kw(mut p, "session") }
+        if reset && p_kw_at(p, p.pos, "all") {
+            let none: Vec<TxnGuc> = []
+            let names = if txn is .Some(tx) { set_setting_names(st, tx.local_gucs) } else { set_setting_names(st, none) }
+            for name in names { change_setting(mut st, mut txn, name.clone(), .None, false) }
+        } else if !reset && p_kw_at(p, p.pos, "time") && p_kw_at(p, p.pos + 1u64, "zone") {
+            p.pos = p.pos + 2u64
+            let value: Option<str> = if p_eat_kw(mut p, "local") { .None } else { parse_setting_value(mut p)? }
+            change_setting(mut st, mut txn, "timezone", move value, local)
+        } else if p.pos < p.toks.len() && p.toks[p.pos].kind == TOK_IDENT && !p_is_kw(p, "transaction_isolation") && !p_is_kw(p, "default_transaction_isolation") && !p_is_kw(p, "all") {
+            let q = Parser { toks: p.toks.clone(), pos: p.pos }
+            let name = parse_guc_name(mut q)?
+            if reset {
+                expect_statement_end(q)?
+                change_setting(mut st, mut txn, move name, .None, false)
+            } else if p_eat_sym(mut q, "=") || p_eat_kw(mut q, "to") {
+                let value = parse_setting_value(mut q)?
+                change_setting(mut st, mut txn, move name, move value, local)
+            }
+        }
         let this = p_is_kw(p, "transaction_isolation")
         let default = p_is_kw(p, "default_transaction_isolation")
         if this || default || (reset && p_is_kw(p, "all")) {
@@ -733,22 +788,31 @@ pub fn execute_tokens(
                 .None => return exec_tag_only("ROLLBACK"),
             }
         }
+        let chain = parse_chain(mut p)?
         match std.mem.take(mut txn) {
-            .Some(tx) => engine_rollback_txn(mut st, move tx),
-            .None => {},
+            .Some(tx) => {
+                let iso = tx.iso
+                engine_rollback_txn(mut st, move tx)
+                if chain { txn = .Some(new_txn(mut st, iso, db_name)) }
+            },
+            .None => { if chain { fail pg_err(SqlState.NoActiveSqlTransaction, "ROLLBACK AND CHAIN can only be used in transaction blocks") } },
         }
         return exec_tag_only("ROLLBACK")
     }
     if text_is(first, "commit") || text_is(first, "end") {
+        let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
+        let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
+        let chain = parse_chain(mut p)?
         match std.mem.take(mut txn) {
             .Some(tx) => {
-                if tx.aborted {
-                    engine_rollback_txn(mut st, move tx)
-                    return exec_tag_only("ROLLBACK")
-                }
-                commit_or_roll_back(mut st, move tx)?
+                let iso = tx.iso
+                let tag = if tx.aborted { "ROLLBACK" } else { "COMMIT" }
+                if tx.aborted { engine_rollback_txn(mut st, move tx) }
+                else { commit_or_roll_back(mut st, move tx)? }
+                if chain { txn = .Some(new_txn(mut st, iso, db_name)) }
+                return exec_tag_only(tag)
             },
-            .None => {},
+            .None => { if chain { fail pg_err(SqlState.NoActiveSqlTransaction, "COMMIT AND CHAIN can only be used in transaction blocks") } },
         }
         return exec_tag_only("COMMIT")
     }
@@ -804,7 +868,10 @@ pub fn execute_tokens(
 
     if text_is(first, "set") || text_is(first, "reset") { return exec_set(mut st, mut txn, std.mem.take(mut toks), session_id)? }
     if text_is(first, "checkpoint") { return exec_checkpoint(mut st, txn, toks, session_id)? }
-    if text_is(first, "discard") { return exec_tag_only("DISCARD ALL") }
+    if text_is(first, "discard") {
+        st.session_gucs.truncate(0u64)
+        return exec_tag_only("DISCARD ALL")
+    }
     if text_is(first, "deallocate") { return exec_tag_only("DEALLOCATE") }
 
     if !has_database(st, db_name) { fail pg_err_of(SqlState.InvalidCatalogName, "database \"%\" does not exist", db_name) }
@@ -825,7 +892,12 @@ pub fn execute_tokens(
 
     let wall = std.mem.replace(mut st.now_pg_us, tx.now_us)
     st.running_xid = tx.xid
+    st.running_session = session_id
+    st.running_iso = tx.iso
+    if session_id != 0u32 && !st.xid_sessions.contains((tx.xid, session_id)) { st.xid_sessions.push((tx.xid, session_id)) }
     st.seq_marks.truncate(0u64)
+    st.running_gucs = std.mem.take(mut tx.local_gucs)
+    let guc_mark = st.running_gucs.len()
     let wal_mark = tx.pending_wal.len()
     let res: Result<ExecOutput, PgError> = try {
         let out = dispatch_statement(mut st, mut tx, mut toks, params, implicit, session_id)?
@@ -833,6 +905,7 @@ pub fn execute_tokens(
             // The statement runs again from the start, so nothing of it may remain but its locks.
             undo_sequence_moves(mut st)
             tx.pending_wal.truncate(wal_mark)
+            st.running_gucs.truncate(guc_mark)
             if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) { fail deadlock_error() }
         } else {
             wal_sequences(st, mut tx)
@@ -843,6 +916,8 @@ pub fn execute_tokens(
     }
     st.now_pg_us = wall
     st.running_xid = 0u64
+    st.running_session = 0u32
+    tx.local_gucs = std.mem.take(mut st.running_gucs)
 
     match move res {
         .Ok(out) => {
@@ -867,8 +942,18 @@ pub fn execute_tokens(
     }
 }
 
+/// The `[AND [NO] CHAIN]` that may end COMMIT and ROLLBACK.
+fn parse_chain(mut p: Parser) -> bool fails { PgError } {
+    if !p_eat_kw(mut p, "and") { return false }
+    let no = p_eat_kw(mut p, "no")
+    p_require_kw(mut p, "chain")?
+    expect_statement_end(p)?
+    !no
+}
+
 /// End a transaction. One whose log record cannot be written is rolled back, and the error says so.
 fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.Fs } fails { PgError } {
+    let gucs = std.mem.take(mut tx.local_gucs)
     engine_commit_txn(mut st, tx.pending_wal, tx.xid) catch {
         PgError { state, message } => {
             let reason = message.clone()
@@ -876,6 +961,7 @@ fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.F
             fail pg_err(state, move reason)
         },
     }
+    apply_committed_gucs(mut st, gucs)
 }
 
 /// `CHECKPOINT`. It waits for other transactions that are changing the catalog.
@@ -908,6 +994,8 @@ fn push_savepoint(st: EngineState, mut tx: TxnState, move name: str) fails { PgE
         indexes_snap: db_indexes_copy(st, db),
         exts_snap: db_extensions_copy(st, db),
         wal_len: tx.pending_wal.len(),
+        lock_mark: st.lock_seq,
+        guc_len: tx.local_gucs.len(),
     })
 }
 
@@ -930,6 +1018,8 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) fails
     forget_waits(mut st, tx.xid)
     restore_savepoint(mut st, mut tx, idx)
     tx.pending_wal.truncate(tx.savepoints[idx].wal_len)
+    release_locks_since(mut st, tx.xid, tx.savepoints[idx].lock_mark)
+    tx.local_gucs.truncate(tx.savepoints[idx].guc_len)
 }
 
 fn release_savepoint(mut tx: TxnState, name: str) fails { PgError } {
@@ -955,7 +1045,7 @@ fn dispatch_statement(
         }
         return exec_select(mut st, mut tx, mut toks, params)?
     }
-    if text_is(first, "show") { return exec_show(toks, tx.iso, session_isolation(st, session_id))? }
+    if text_is(first, "show") { return exec_show(st, toks, tx.iso, session_isolation(st, session_id), false)? }
     if text_is(first, "insert") { return exec_insert(mut st, mut tx, mut toks, params)? }
     if text_is(first, "update") { return exec_update(mut st, mut tx, mut toks, params)? }
     if text_is(first, "delete") { return exec_delete(mut st, mut tx, mut toks, params)? }
@@ -967,29 +1057,43 @@ fn dispatch_statement(
     fail pg_err_of(SqlState.FeatureNotSupported, "unsupported SQL statement '%'", what)
 }
 
-/// `SHOW name`: the few settings clients read back.
-fn exec_show(toks: Vec<Token>, txn_iso: IsolationLevel, default_iso: IsolationLevel) -> ExecOutput fails { PgError } {
+/// A setting's name, `a` or `a.b`, in lower case.
+fn parse_guc_name(mut p: Parser) -> str fails { PgError } {
+    let name = ascii_lower(p_expect_ident(mut p)?)
+    while p_eat_sym(mut p, ".") {
+        let part = ascii_lower(p_expect_ident(mut p)?)
+        name = "${name}.${part}"
+    }
+    move name
+}
+
+/// `SHOW name`. Describing a statement must not depend on what is set at that moment.
+fn exec_show(st: EngineState, toks: Vec<Token>, txn_iso: IsolationLevel, default_iso: IsolationLevel, describe: bool) -> ExecOutput fails { PgError } {
     let p = Parser { toks: toks.clone(), pos: 1u64 }
     let iso = txn_iso
-    let name = p_expect_ident(mut p)?
+    let label = if p.pos < p.toks.len() { p.toks[p.pos].text.clone() } else { "" }
+    let name = parse_guc_name(mut p)?
     if text_is(name, "transaction") && p_eat_kw(mut p, "isolation") {
         p_require_kw(mut p, "level")?
         name = "transaction_isolation"
+        label = name.clone()
+    }
+    if text_is(name, "time") && p_eat_kw(mut p, "zone") {
+        name = "timezone"
+        label = "TimeZone"
     }
     if text_is(name, "default_transaction_isolation") { iso = default_iso }
     expect_statement_end(p)?
-    let value = if text_is(name, "transaction_isolation") || text_is(name, "default_transaction_isolation") {
-        match iso {
-            IsolationLevel.ReadCommitted => "read committed",
-            IsolationLevel.RepeatableRead => "repeatable read",
-            IsolationLevel.Serializable => "serializable",
-        }
-    } else if text_is(name, "server_version") { "16.0" }
-    else if text_is(name, "server_encoding") || text_is(name, "client_encoding") { "UTF8" }
-    else if text_is(name, "timezone") { "UTC" }
-    else if text_is(name, "standard_conforming_strings") { "on" }
-    else { fail pg_err_of(SqlState.UndefinedObject, "unrecognized configuration parameter \"%\"", name) }
-    let out = select_output([col_desc_new(move name, OID_TEXT)], [[Val.Text(move value)]])
+    if name.contains(".") { label = name.clone() }
+    let value: str = ""
+    let none: Vec<TxnGuc> = []
+    match read_setting(st, none, name, iso) {
+        .Some(v) => value = move v,
+        .None => {
+            if !(describe && name.contains(".")) { fail pg_err_of(SqlState.UndefinedObject, "unrecognized configuration parameter \"%\"", name) }
+        },
+    }
+    let out = select_output([col_desc_new(move label, OID_TEXT)], [[Val.Text(move value)]])
     out.tag = "SHOW"
     move out
 }
@@ -1108,7 +1212,8 @@ fn exec_advisory(
             value = Val.Bool(false)
         } else {
             let owner = if xact { tx.xid } else { 0u64 }
-            st.advisory.push(AdvisoryLock { db_name: db.clone(), key, session_id, xid: owner })
+            st.lock_seq = st.lock_seq + 1u64
+            st.advisory.push(AdvisoryLock { db_name: db.clone(), key, session_id, xid: owner, seq: st.lock_seq })
             if is_try { value = Val.Bool(true) }
         }
     } else {
@@ -1828,6 +1933,7 @@ fn exec_insert(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
         return exec_would_block(holder)
     }
 
+    flush_gucs(mut st, mut cx)
     ExecOutput {
         tag: "INSERT 0 ${affected}",
         cols: plan.ret_cols.clone(),
@@ -2093,6 +2199,7 @@ fn exec_update(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
         }
     }
 
+    flush_gucs(mut st, mut cx)
     ExecOutput {
         tag: "UPDATE ${updated}",
         cols: plan.ret_cols.clone(),
@@ -2133,6 +2240,7 @@ fn exec_delete(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, para
         deleted = deleted + 1u64
     }
 
+    flush_gucs(mut st, mut cx)
     ExecOutput {
         tag: "DELETE ${deleted}",
         cols: plan.ret_cols.clone(),
