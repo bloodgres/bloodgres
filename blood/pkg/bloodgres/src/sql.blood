@@ -694,7 +694,7 @@ fn parse_setting_value(mut p: Parser) -> Option<str> fails { PgError } {
     }
     let value = ""
     while true {
-        let sign = if p_eat_sym(mut p, "-") { "-" } else { "" }
+        let sign = if p_eat_sym(mut p, "-") { "-" } else if p_eat_sym(mut p, "+") { "+" } else { "" }
         let t = p_peek(p)
         if t.kind == TOK_EOF || t.kind == TOK_SYM || t.kind == TOK_PARAM { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", t.text) }
         // An unquoted word is folded to lower case.
@@ -752,7 +752,8 @@ fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token
                 expect_statement_end(q)?
                 change_setting(mut st, mut txn, move name, .None, false)
             } else if p_eat_sym(mut q, "=") || p_eat_kw(mut q, "to") {
-                let value = parse_setting_value(mut q)?
+                let raw_val = parse_setting_value(mut q)?
+                let value = normalize_guc_value(name, move raw_val)?
                 change_setting(mut st, mut txn, move name, move value, local)
             }
         }
@@ -806,8 +807,21 @@ pub fn execute_sql_for_session(
     db_name: str,
     session_id: u32,
 ) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
+    provide { QueryWatch.None } {
+        execute_sql_for_session_watched(mut st, mut txn, sql, params, db_name, session_id)?
+    }
+}
+
+pub fn execute_sql_for_session_watched(
+    mut st: EngineState,
+    mut txn: Option<TxnState>,
+    sql: str,
+    params: Vec<Val>,
+    db_name: str,
+    session_id: u32,
+) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let toks = lex_sql(sql.trim())?
-    execute_tokens(mut st, mut txn, mut toks, params, db_name, session_id)?
+    execute_tokens_watched(mut st, mut txn, mut toks, params, db_name, session_id)?
 }
 
 /// Execute one statement given as tokens. Queries and data-modifying statements that do not fail give
@@ -820,6 +834,19 @@ pub fn execute_tokens(
     db_name: str,
     session_id: u32,
 ) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
+    provide { QueryWatch.None } {
+        execute_tokens_watched(mut st, mut txn, mut toks, params, db_name, session_id)?
+    }
+}
+
+pub fn execute_tokens_watched(
+    mut st: EngineState,
+    mut txn: Option<TxnState>,
+    mut toks: Vec<Token>,
+    params: Vec<Val>,
+    db_name: str,
+    session_id: u32,
+) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if toks.len() == 0u64 || toks[0u64].kind == TOK_EOF { return exec_tag_only("") }
     next_statement(mut st)
     let first = statement_head(toks)
@@ -861,7 +888,7 @@ pub fn execute_tokens(
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let iso = tx.iso
-                engine_rollback_txn(mut st, move tx)
+                engine_rollback_txn_watched(mut st, move tx)
                 if chain { txn = .Some(new_txn(mut st, iso, db_name)) }
             },
             .None => { if chain { fail pg_err(SqlState.NoActiveSqlTransaction, "ROLLBACK AND CHAIN can only be used in transaction blocks") } },
@@ -878,7 +905,7 @@ pub fn execute_tokens(
                 let iso = tx.iso
                 let tag = if tx.aborted { "ROLLBACK" } else { "COMMIT" }
                 if tx.aborted {
-                    engine_rollback_txn(mut st, move tx)
+                    engine_rollback_txn_watched(mut st, move tx)
                 } else {
                     // Deferred constraints are due. A violation ends the transaction.
                     let due: Result<u64, PgError> = try {
@@ -901,7 +928,7 @@ pub fn execute_tokens(
                             commit_or_roll_back(mut st, move tx)?
                         },
                         .Err(PgError { state, message }) => {
-                            engine_rollback_txn(mut st, move tx)
+                            engine_rollback_txn_watched(mut st, move tx)
                             fail PgError { state, message: move message }
                         },
                     }
@@ -966,7 +993,19 @@ pub fn execute_tokens(
     if text_is(first, "set") && toks.len() > 2u64 && text_is(ascii_lower(toks[1u64].text), "constraints") {
         return exec_set_constraints(mut st, mut txn, std.mem.take(mut toks), session_id)?
     }
-    if text_is(first, "set") || text_is(first, "reset") { return exec_set(mut st, mut txn, std.mem.take(mut toks), session_id)? }
+    if text_is(first, "set") || text_is(first, "reset") {
+        let res = try exec_set(mut st, mut txn, std.mem.take(mut toks), session_id)
+        match move res {
+            .Ok(out) => return move out,
+            .Err(PgError { state, message }) => {
+                match std.mem.take(mut txn) {
+                    .Some(tx) => { tx.aborted = true; txn = .Some(move tx) },
+                    .None => {},
+                }
+                fail PgError { state, message: move message }
+            },
+        }
+    }
     // Its record lists the catalog as committed, so nothing else may be on its way to the log.
     if st.group_commit && (text_is(first, "checkpoint") || (txn is .None && changes_catalog(first))) { return exec_exclusive(mut st) }
     if text_is(first, "checkpoint") { return exec_checkpoint(mut st, txn, toks, session_id)? }
@@ -1010,7 +1049,18 @@ pub fn execute_tokens(
     st.tables_in_use.truncate(0u64)
     let wal_mark = tx.pending_wal.len()
     let checks_mark = tx.pending_checks.len()
+    let prev_deadline = st.stmt_deadline_ns
+    let hint_set = std.mem.replace(mut st.stmt_start_hint_set, false)
+    let hint_ns = st.stmt_start_hint_ns
+    let stmt_timeout_ns = active_timeout_ns(st, [], "statement_timeout")
+    if stmt_timeout_ns > 0u64 && QueryWatch.has_clock() {
+        let start_ns = if hint_set { hint_ns } else { QueryWatch.now_ns() }
+        st.stmt_deadline_ns = sat_add_u64(start_ns, stmt_timeout_ns)
+    } else {
+        st.stmt_deadline_ns = 0u64
+    }
     let res: Result<ExecOutput, PgError> = try {
+        check_interrupt(st.stmt_deadline_ns)?
         let out = waiting_output(try dispatch_statement_at(mut st, mut tx, mut toks, params, implicit, session_id, stmt_clock))?
         // An autocommit statement ends its transaction: deferred constraints are due.
         if implicit && !out.would_block {
@@ -1032,6 +1082,10 @@ pub fn execute_tokens(
     } catch {
         PgError { state, message } => Result.Err(PgError { state, message: move message }),
     }
+    st.stmt_deadline_ns = prev_deadline
+    if res is .Err(_) && st.guarded {
+        let _ = try end_guard(mut st, mut tx, true)
+    }
     st.now_pg_us = wall
     st.running_xid = 0u64
     st.running_session = 0u32
@@ -1040,9 +1094,9 @@ pub fn execute_tokens(
     match move res {
         .Ok(out) => {
             if implicit {
-                if out.would_block { engine_rollback_txn(mut st, move tx) }
+                if out.would_block { engine_rollback_txn_watched(mut st, move tx) }
                 else if must_commit_alone(st, tx, false) {
-                    engine_rollback_txn(mut st, move tx)
+                    engine_rollback_txn_watched(mut st, move tx)
                     return exec_exclusive(mut st)
                 }
                 else { commit_or_roll_back(mut st, move tx)? }
@@ -1053,7 +1107,7 @@ pub fn execute_tokens(
         },
         .Err(PgError { state, message }) => {
             if implicit {
-                engine_rollback_txn(mut st, move tx)
+                engine_rollback_txn_watched(mut st, move tx)
             } else {
                 tx.aborted = true
                 // Keep the aborted txn alive until an explicit ROLLBACK.
@@ -1096,13 +1150,13 @@ fn parse_chain(mut p: Parser) -> bool fails { PgError } {
 
 /// End a transaction. One whose log record cannot be written is rolled back, and the error says so.
 /// In a group, one that has something to log is not at its end yet but in `st.staged`.
-fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.Fs } fails { PgError } {
+fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if st.group_commit {
         let frame = std.bytes.Bytes.new()
         let ops = encode_ops(st, tx.pending_wal, tx.xid, mut frame) catch {
             PgError { state, message } => {
                 let reason = message.clone()
-                engine_rollback_txn(mut st, move tx)
+                engine_rollback_txn_watched(mut st, move tx)
                 fail pg_err(state, move reason)
             },
         }
@@ -1113,10 +1167,10 @@ fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.F
         }
     }
     let gucs = std.mem.take(mut tx.local_gucs)
-    engine_commit_txn(mut st, tx.pending_wal, tx.xid) catch {
+    engine_commit_txn_watched(mut st, tx.pending_wal, tx.xid) catch {
         PgError { state, message } => {
             let reason = message.clone()
-            engine_rollback_txn(mut st, move tx)
+            engine_rollback_txn_watched(mut st, move tx)
             fail pg_err(state, move reason)
         },
     }
@@ -1186,7 +1240,7 @@ fn drop_savepoints_from(mut tx: TxnState, keep: u64) {
     tx.savepoints.truncate(keep)
 }
 
-fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) fails { PgError } {
+fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs { QueryWatch } fails { PgError } {
     let idx = find_savepoint(tx, name)?
     drop_savepoints_from(mut tx, idx + 1u64)
     forget_waits(mut st, tx.xid)
@@ -1218,7 +1272,7 @@ fn dispatch_statement(
     params: Vec<Val>,
     implicit_tx: bool,
     session_id: u32,
-) -> ExecOutput fails { PgError } {
+) -> ExecOutput needs { QueryWatch } fails { PgError } {
     dispatch_statement_at(mut st, mut tx, mut toks, params, implicit_tx, session_id, st.now_pg_us)?
 }
 
@@ -1230,7 +1284,7 @@ fn dispatch_statement_at(
     implicit_tx: bool,
     session_id: u32,
     stmt_clock: i64,
-) -> ExecOutput fails { PgError } {
+) -> ExecOutput needs { QueryWatch } fails { PgError } {
     let first = statement_head(toks)
     let altering = altered_table_holder(st, tx.snapshot, toks, params, Vec.new())
     if altering != 0u64 { return exec_would_block(altering) }
@@ -1351,7 +1405,7 @@ fn exec_advisory(
     params: Vec<Val>,
     name: str,
     session_id: u32,
-) -> ExecOutput fails { PgError } {
+) -> ExecOutput needs { QueryWatch } fails { PgError } {
     exec_advisory_at(mut st, mut tx, move toks, params, name, session_id, st.now_pg_us)?
 }
 
@@ -1363,7 +1417,7 @@ fn exec_advisory_at(
     name: str,
     session_id: u32,
     stmt_clock: i64,
-) -> ExecOutput fails { PgError } {
+) -> ExecOutput needs { QueryWatch } fails { PgError } {
     let label = advisory_column_name(toks, name)
     let p = Parser { toks: move toks, pos: 1u64 }
     while !p_is_sym(p, "(") && !p_at_end(p) { p.pos = p.pos + 1u64 }
@@ -1389,7 +1443,7 @@ fn exec_advisory_at(
     }
 
     let keys: Vec<i64> = Vec.new()
-    let cx = exec_cx_new()
+    let cx = exec_cx_for(st)
     let empty_row: Vec<Val> = Vec.new()
     let eval_res: Result<(), PgError> = try {
         for prog in progs {
@@ -1855,7 +1909,7 @@ fn push_literal(mut toks: Vec<Token>, v: Val) {
 /// Run each `(SELECT ... FOR UPDATE ...)` subquery once, taking its row locks, and splice
 /// the locked keys back into the statement as literals. Returns 0, or whom to wait for. The result
 /// goes to `toks`; `original` moves there if it has no such subquery, and stays as it is if it may.
-fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut original: Vec<Token>, mut toks: Vec<Token>, params: Vec<Val>, stmt_clock: i64) -> u64 fails { PgError } {
+fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut original: Vec<Token>, mut toks: Vec<Token>, params: Vec<Val>, stmt_clock: i64) -> u64 needs { QueryWatch } fails { PgError } {
     if !has_for_update(original, 0u64, original.len()) {
         std.mem.swap(mut original, mut toks)
         return 0u64
@@ -1991,7 +2045,7 @@ fn enforce_not_null(st: EngineState, ti: u64, row: Vec<Val>) fails { PgError } {
     }
 }
 
-fn enforce_checks(ti: u64, checks: Vec<ExprProg>, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) fails { PgError } {
+fn enforce_checks(ti: u64, checks: Vec<ExprProg>, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
     for i in 0u64..checks.len() {
         let v = eval_prog(checks[i], row, st, env, mut cx)?
         // NULL passes; only FALSE violates.
@@ -2047,7 +2101,7 @@ pub struct DefaultProg {
 
 /// Evaluate the DEFAULT expression of column `ci` for one row. A statement compiles it once, and all of
 /// its rows share `cx` and with it one stream of random values.
-fn expression_default(st: EngineState, ti: u64, ci: u64, env: QueryEnv, mut cx: ExecCx) -> Val fails { PgError } {
+fn expression_default(st: EngineState, ti: u64, ci: u64, env: QueryEnv, mut cx: ExecCx) -> Val needs { QueryWatch } fails { PgError } {
     let table_oid = st.tables[ti].oid
     let at: u64 = 0u64
     while at < cx.defaults.len() && !(cx.defaults[at].table_oid == table_oid && cx.defaults[at].ci == ci) { at = at + 1u64 }
@@ -2070,7 +2124,7 @@ fn expression_default(st: EngineState, ti: u64, ci: u64, env: QueryEnv, mut cx: 
 }
 
 /// Value of column `ci` when the statement supplies DEFAULT (serials consume a sequence value).
-fn column_default(mut st: EngineState, ti: u64, ci: u64, env: QueryEnv, mut cx: ExecCx) -> Val fails { PgError } {
+fn column_default(mut st: EngineState, ti: u64, ci: u64, env: QueryEnv, mut cx: ExecCx) -> Val needs { QueryWatch } fails { PgError } {
     flush_sequences(mut st, mut cx)
     if st.tables[ti].cols[ci].auto_inc {
         let next = Val.Int(next_sequence_value(mut st, ti)?)
@@ -2125,7 +2179,7 @@ fn advance_sequence(mut st: EngineState, ti: u64, row: Vec<Val>) fails { PgError
 }
 
 /// Append a new row version. The integer primary key (or a hidden sequence) is its row id.
-fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>) -> i64 fails { PgError } {
+fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>) -> i64 needs { QueryWatch } fails { PgError } {
     let pk = st.tables[ti].pk_col
     let row_id: i64 = 0i64
     if pk >= 0i32 {
@@ -2154,7 +2208,7 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
 /// Overwrite record `ri` with `new_cols`, keeping the prior version on the undo chain.
 /// `changed` lists the assigned columns. A primary key change moves the row: delete the old version
 /// and insert the new one.
-fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed: Vec<u64>) fails { PgError } {
+fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed: Vec<u64>) needs { QueryWatch } fails { PgError } {
     let pk = st.tables[ti].pk_col
     let rid = st.tables[ti].rows[ri].row_id
     let table_oid = st.tables[ti].oid
@@ -2199,7 +2253,7 @@ fn build_insert_row(
     exprs: Vec<ExprProg>,
     source: Vec<Val>,
     from_query: bool,
-) -> Vec<Val> fails { PgError } {
+) -> Vec<Val> needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
     let ncols = st.tables[ti].cols.len()
     let row: Vec<Val> = Vec.with_capacity(ncols)
@@ -2237,7 +2291,7 @@ fn build_insert_row(
 }
 
 /// Insert the rows of one part (see dml6b.blood). Returns 0, or whom to wait for.
-fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 fails { PgError } {
+fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
 
     // Phase 1: build every row, then find anything that would make us wait, before mutating.
@@ -2254,11 +2308,13 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
         flush_sequences(mut st, mut cx)
         let none: Vec<ExprProg> = Vec.new()
         for r in source {
+            tick_cx(mut cx)?
             new_rows.push(build_insert_row(mut st, plan, env, mut cx, none, r, true)?)
         }
     } else {
         let none: Vec<Val> = Vec.new()
         for exprs in plan.values {
+            tick_cx(mut cx)?
             new_rows.push(build_insert_row(mut st, plan, env, mut cx, exprs, none, false)?)
         }
     }
@@ -2273,6 +2329,7 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
     let holder: u64 = 0u64
     if run.set.before_row.len() == 0u64 {
         for row in mut new_rows {
+            tick_cx(mut cx)?
             advance_sequence(mut st, ti, row)?
             apply_generated(st, ti, mut row, env, mut cx)?
         }
@@ -2281,6 +2338,7 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
     } else {
         // Each row is stored before the triggers of the next one run.
         for row in move new_rows {
+            tick_cx(mut cx)?
             flush_gucs(mut st, mut cx)
             let .Some(left) = fire_before_row(mut st, mut tx, run.set.before_row, ti, ON_INSERT, .None, .Some(move row), 0i64)? else { continue }
             advance_sequence(mut st, ti, left)?
@@ -2295,9 +2353,10 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
 }
 
 /// Check rows about to be inserted. Returns 0, or whom to wait for.
-fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<Val>>, sets: Vec<UniqueSet>, env: QueryEnv, mut cx: ExecCx) -> u64 fails { PgError } {
+fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<Val>>, sets: Vec<UniqueSet>, env: QueryEnv, mut cx: ExecCx) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
     for row in rows {
+        tick_cx(mut cx)?
         enforce_not_null(st, ti, row)?
         enforce_checks(ti, plan.checks, row, st, env, mut cx)?
         for s in sets {
@@ -2342,11 +2401,12 @@ fn apply_insert(
     env: QueryEnv,
     mut cx: ExecCx,
     mut run: DmlRun,
-) -> u64 fails { PgError } {
+) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
     // Keep what it takes to undo the rows, if anything can make the statement wait after writing.
     let can_wait = run.journal || (plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update) || checked_at_end(st, ti, tx.xid)
     for row in new_rows {
+        tick_cx(mut cx)?
         let arbiter_hit: Option<u64> = .None
         if plan.conflict.len() > 0u64 {
             for s in sets {
@@ -2444,7 +2504,7 @@ fn checked_at_end(st: EngineState, ti: u64, xid: u64) -> bool {
 }
 
 /// rewrite_row, noting how to undo it.
-fn journaled_rewrite(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed: Vec<u64>, mut done: Vec<RowUndo>) fails { PgError } {
+fn journaled_rewrite(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new_cols: Vec<Val>, changed: Vec<u64>, mut done: Vec<RowUndo>) needs { QueryWatch } fails { PgError } {
     let pk = st.tables[ti].pk_col
     let new_id = if pk >= 0i32 { val_as_i64(new_cols[pk.to_u64()]) } else { st.tables[ti].rows[ri].row_id }
     let prior = st.tables[ti].rows[ri].clone()
@@ -2492,7 +2552,7 @@ fn update_lock_mode(st: EngineState, ti: u64, cols: Vec<u64>) -> u8 {
 }
 
 /// Update the rows of one part. Returns 0, or whom to wait for.
-fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 fails { PgError } {
+fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
     let assigned: Vec<u64> = Vec.new()
     for a in plan.assigns { assigned.push(a.col_idx) }
@@ -2526,7 +2586,7 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
 
 /// Compute and store the new versions of the rows at the positions `matched`, which are locked; no more
 /// than one if there are BEFORE ROW triggers. Returns 0, or whom to wait for.
-fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched: Vec<u64>, extras: Vec<Vec<Val>>, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 fails { PgError } {
+fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched: Vec<u64>, extras: Vec<Vec<Val>>, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
     // Compute all new versions against the pre-statement rows.
     let old_ids: Vec<i64> = Vec.new()
@@ -2538,6 +2598,7 @@ fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched:
     add_generated(st, ti, mut changed)
     if run.set.before_row.len() > 0u64 { changed = all_columns(st, ti) }
     for m in 0u64..matched.len() {
+        tick_cx(mut cx)?
         let ri = matched[m]
         let cur = match row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) {
             .Some(c) => move c,
@@ -2636,7 +2697,7 @@ fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched:
 }
 
 /// Delete the rows of one part. Returns 0, or whom to wait for.
-fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 fails { PgError } {
+fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
     start_dml_part(mut st, mut tx, mut run, ti, ON_DELETE, [], false)?
     let matched: Vec<u64> = Vec.new()
@@ -2656,6 +2717,7 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: Quer
     }
     let total = if hooked { targets.len() } else { matched.len() }
     for n in 0u64..total {
+        tick_cx(mut cx)?
         let ri = if hooked { unchanged_row_at(st, ti, targets[n].0, tx.xid, targets[n].1)? } else { matched[n] }
         if hooked {
             let xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])

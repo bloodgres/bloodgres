@@ -1,11 +1,227 @@
 namespace bloodgres
 
-// Session and transaction settings (GUCs), and the functions that read the running session:
+// Session and transaction settings (GUCs), statement/lock timeout parsing & enforcement,
+// query cancellation watch service, and the functions that read the running session:
 // set_config, current_setting, pg_backend_pid, pg_blocking_pids, pg_sleep.
 //
 // A session's settings are in `Session.gucs` and are lent to `EngineState.session_gucs` while it
 // runs a statement. A transaction's changes lie over them in `TxnState.local_gucs` (lent to
 // `EngineState.running_gucs`): rolling back drops them, committing keeps those not LOCAL.
+
+/// Watch service for wall-clock statement/lock timeouts and lock-free query cancellation.
+pub service QueryWatch {
+    fn now_ns() -> u64
+    fn has_clock() -> bool
+    fn is_canceled() -> bool
+    fn clear_cancel()
+}
+
+/// Optional shared atomic cancel flag passed into the single production QueryWatch layer.
+pub linear struct CancelToken {
+    pub flag: Option<std.sync.Shared<std.sync.Atomic<u64>>>
+}
+
+pub fn cancel_token_none() -> CancelToken {
+    CancelToken { flag: .None }
+}
+
+pub fn release_cancel_token(move tok: CancelToken) {
+    let CancelToken { flag } = move tok
+    if move flag is .Some(f) { std.sync.Shared.release_atomic(move f) }
+}
+
+/// Inactive watch for standalone unit tests (never reachable from C ABI / WASM ABI).
+pub layer QueryWatch.None: QueryWatch {
+    fn now_ns() -> u64 { 0u64 }
+    fn has_clock() -> bool { false }
+    fn is_canceled() -> bool { false }
+    fn clear_cancel() {}
+}
+
+/// Clock-only watch for direct session/statement tests with a Clock layer.
+pub layer QueryWatch.ClockOnly: QueryWatch needs { std.sys.Clock } {
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn has_clock() -> bool { true }
+    fn is_canceled() -> bool { false }
+    fn clear_cancel() {}
+}
+
+/// Sole production QueryWatch layer (single monomorphization across the entire ABI):
+/// when `active` is true, reads monotonic Clock and checks/clears `token.flag`; when false
+/// (recovery, rollback, snapshot branch), acts as a zero-overhead no-op without duplicating codegen.
+pub layer QueryWatch.Active(active: bool, token: view CancelToken): QueryWatch needs { std.sys.Clock } {
+    fn now_ns() -> u64 { if active { std.sys.Clock.now() } else { 0u64 } }
+    fn has_clock() -> bool { active }
+    fn is_canceled() -> bool {
+        if !active { return false }
+        if token.flag is .Some(f) {
+            return std.sync.Shared.with(f) { a => a.load(std.sync.Ordering.Acquire) != 0u64 }
+        }
+        false
+    }
+    fn clear_cancel() {
+        if !active { return }
+        if token.flag is .Some(f) {
+            std.sync.Shared.with(f) { a => a.store(0u64, std.sync.Ordering.Release) }
+        }
+    }
+}
+
+/// Saturating u64 addition (never traps on overflow).
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Immediate interrupt check: user cancellation takes priority, then statement_timeout.
+pub fn check_interrupt(deadline_ns: u64) needs { QueryWatch } fails { PgError } {
+    if QueryWatch.is_canceled() {
+        fail pg_err(SqlState.QueryCanceled, "canceling statement due to user request")
+    }
+    if deadline_ns != 0u64 && QueryWatch.has_clock() && QueryWatch.now_ns() >= deadline_ns {
+        fail pg_err(SqlState.QueryCanceled, "canceling statement due to statement timeout")
+    }
+}
+
+/// Periodic interrupt check for tight loops (checks every 256 ticks).
+@overflow(wrap)
+pub fn tick_interrupt(mut ticks: u64, deadline_ns: u64) needs { QueryWatch } fails { PgError } {
+    ticks = ticks + 1u64
+    if (ticks & 255u64) == 0u64 {
+        check_interrupt(deadline_ns)?
+    }
+}
+
+/// Upper bound for statement_timeout / lock_timeout (~31.7 years in ns), safe from u64 overflow.
+const MAX_TIMEOUT_NS: u64 = 1000000000000000000u64
+
+fn invalid_timeout_err(param_name: str, raw: str) -> PgError {
+    pg_err(SqlState.InvalidArgument, "invalid value for parameter \"${param_name}\": \"${raw}\"")
+}
+
+/// Parse PostgreSQL duration syntax for statement_timeout / lock_timeout into nanoseconds.
+/// Plain integer = ms (0 disables); suffixed us, ms, s, min, h, d (case-insensitive, optional spaces).
+/// Rejects negative, empty, non-numeric, unknown suffixes, and overflow with SQLSTATE 22023.
+pub fn parse_pg_duration_ns(param_name: str, raw: str) -> u64 fails { PgError } {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0u64 { fail invalid_timeout_err(param_name, raw) }
+    let i: u64 = 0u64
+    let b0 = s.byte(0u64)
+    if b0 == 45u8 { fail invalid_timeout_err(param_name, raw) }
+    if b0 == 43u8 { i = 1u64 }
+    if i >= n || !is_digit(s.byte(i)) { fail invalid_timeout_err(param_name, raw) }
+
+    let whole: u64 = 0u64
+    while i < n && is_digit(s.byte(i)) {
+        let d = (s.byte(i) - 48u8).to_u64()
+        if whole > (MAX_TIMEOUT_NS - d) / 10u64 { fail invalid_timeout_err(param_name, raw) }
+        whole = whole * 10u64 + d
+        i = i + 1u64
+    }
+
+    let has_frac = false
+    let frac: u64 = 0u64
+    let frac_scale: u64 = 1u64
+    if i < n && s.byte(i) == 46u8 {
+        has_frac = true
+        i = i + 1u64
+        if i >= n || !is_digit(s.byte(i)) { fail invalid_timeout_err(param_name, raw) }
+        while i < n && is_digit(s.byte(i)) {
+            let d = (s.byte(i) - 48u8).to_u64()
+            if frac_scale < 1000000000u64 {
+                frac = frac * 10u64 + d
+                frac_scale = frac_scale * 10u64
+            } else if d != 0u64 {
+                fail invalid_timeout_err(param_name, raw)
+            }
+            i = i + 1u64
+        }
+        while frac_scale > 1u64 && frac % 10u64 == 0u64 {
+            frac = frac / 10u64
+            frac_scale = frac_scale / 10u64
+        }
+    }
+
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i = i + 1u64 }
+    let unit_str = if i < n { ascii_lower(s[i..n].clone()) } else { "" }
+    if has_frac && unit_str.len() == 0u64 { fail invalid_timeout_err(param_name, raw) }
+
+    let unit_ns: u64 = 0u64
+    if unit_str.len() == 0u64 || text_is(unit_str, "ms") {
+        unit_ns = 1000000u64
+    } else if text_is(unit_str, "us") {
+        unit_ns = 1000u64
+    } else if text_is(unit_str, "s") {
+        unit_ns = 1000000000u64
+    } else if text_is(unit_str, "min") {
+        unit_ns = 60000000000u64
+    } else if text_is(unit_str, "h") {
+        unit_ns = 3600000000000u64
+    } else if text_is(unit_str, "d") {
+        unit_ns = 86400000000000u64
+    } else {
+        fail invalid_timeout_err(param_name, raw)
+    }
+
+    if whole > MAX_TIMEOUT_NS / unit_ns { fail invalid_timeout_err(param_name, raw) }
+    let base_ns = whole * unit_ns
+    let frac_ns: u64 = 0u64
+    if has_frac && frac > 0u64 {
+        let unit_us = unit_ns / 1000u64
+        if frac > std.u64.MAX / unit_us { fail invalid_timeout_err(param_name, raw) }
+        let prod_us = frac * unit_us
+        if prod_us % frac_scale != 0u64 { fail invalid_timeout_err(param_name, raw) }
+        let add_us = prod_us / frac_scale
+        if add_us > MAX_TIMEOUT_NS / 1000u64 { fail invalid_timeout_err(param_name, raw) }
+        frac_ns = add_us * 1000u64
+    }
+    if base_ns > MAX_TIMEOUT_NS - frac_ns { fail invalid_timeout_err(param_name, raw) }
+    base_ns + frac_ns
+}
+
+/// Canonical PostgreSQL display string for a timeout duration in nanoseconds.
+pub fn format_pg_duration_ns(ns: u64) -> str {
+    if ns == 0u64 { return "0" }
+    if ns % 86400000000000u64 == 0u64 { return "${ns / 86400000000000u64}d" }
+    if ns % 3600000000000u64 == 0u64 { return "${ns / 3600000000000u64}h" }
+    if ns % 60000000000u64 == 0u64 { return "${ns / 60000000000u64}min" }
+    if ns % 1000000000u64 == 0u64 { return "${ns / 1000000000u64}s" }
+    if ns % 1000000u64 == 0u64 { return "${ns / 1000000u64}ms" }
+    "${ns / 1000u64}us"
+}
+
+/// Validate and canonicalize GUC values that have typed syntax (statement_timeout, lock_timeout).
+pub fn normalize_guc_value(name: str, move value: Option<str>) -> Option<str> fails { PgError } {
+    if text_is(name, "statement_timeout") || text_is(name, "lock_timeout") {
+        match move value {
+            .None => return .None,
+            .Some(raw) => {
+                let ns = parse_pg_duration_ns(name, raw)?
+                return .Some(format_pg_duration_ns(ns))
+            },
+        }
+    }
+    move value
+}
+
+/// Current value of `statement_timeout` or `lock_timeout` in nanoseconds (0 = disabled).
+pub fn active_timeout_ns(st: EngineState, pending: Vec<TxnGuc>, name: str) -> u64 {
+    let raw = read_setting(st, pending, name, st.running_iso) ?? "0"
+    parse_pg_duration_ns(name, raw) catch { PgError { .. } => 0u64 }
+}
+
+/// Timeout setting in nanoseconds directly from a Session's transaction + session GUCs.
+pub fn session_guc_timeout_ns(session_gucs: Vec<(str, str)>, txn_gucs: Vec<TxnGuc>, name: str) -> u64 {
+    let changed = layer_setting(txn_gucs, name)
+    if changed is .Some(value) {
+        if value is .Some(v) { return parse_pg_duration_ns(name, v) catch { PgError { .. } => 0u64 } }
+        return 0u64
+    }
+    for g in session_gucs {
+        if g.0 == name { return parse_pg_duration_ns(name, g.1) catch { PgError { .. } => 0u64 } }
+    }
+    0u64
+}
 
 pub struct TxnGuc {
     pub name: str              // lower case
@@ -148,7 +364,7 @@ fn text_of(v: Val) -> str {
 
 fn setting_name(v: Val) -> str { ascii_lower(text_of(v)) }
 
-pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val fails { PgError } {
+pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { QueryWatch } fails { PgError } {
     if fn_id >= FN_ROUTINE_BASE { return eval_routine_fn(fn_id, args, st, env, mut cx)? }
     if fn_id >= FN_CONSTRAINTDEF { return eval_catalog_fn(fn_id, args, st, env)? }
     if fn_id == FN_BACKEND_PID { return Val.Int(st.running_session.to_u64().to_i64()) }
@@ -157,7 +373,8 @@ pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEn
     if fn_id == FN_BLOCKING_PIDS { return Val.Array(OID_INT4, blocking_pids(st, val_as_i64(args[0u64]))) }
     let name = setting_name(args[0u64])
     if fn_id == FN_SET_CONFIG {
-        let value: Option<str> = if val_is_null(args[1u64]) { .None } else { .Some(text_of(args[1u64])) }
+        let raw_value: Option<str> = if val_is_null(args[1u64]) { .None } else { .Some(text_of(args[1u64])) }
+        let value = normalize_guc_value(name, move raw_value)?
         let local = !val_is_null(args[2u64]) && text_of(args[2u64]).starts_with("t")
         cx.gucs.push(TxnGuc { name: name.clone(), value: move value, local })
         return Val.Text(read_setting(st, cx.gucs, name, st.running_iso) ?? "")

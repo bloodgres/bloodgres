@@ -215,9 +215,9 @@ priv fn sidx_compile(st: EngineState, mut pl: Planner, toks: Vec<Token>) -> Opti
 }
 
 /// Is the row one the index is about (its WHERE clause holds)?
-priv fn sidx_passes(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> bool fails { PgError } {
+priv fn sidx_passes(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> bool needs { QueryWatch } fails { PgError } {
     if plan.filter.len() == 0u64 { return true }
-    let cx = exec_cx_new()
+    let cx = exec_cx_for(st)
     let v = eval_prog(plan.filter[0u64], vals, st, plan.env[0u64], mut cx)?
     !val_is_null(v) && val_is_true(v)
 }
@@ -225,7 +225,7 @@ priv fn sidx_passes(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> bool fail
 /// Extract a row's key, coerced to the item types so entries always compare consistently.
 /// Columns missing from an older, shorter row version read as NULL, as does an expression that
 /// fails on a row the index is not about.
-priv fn sidx_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> Vec<Val> fails { PgError } {
+priv fn sidx_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> Vec<Val> needs { QueryWatch } fails { PgError } {
     let key: Vec<Val> = Vec.with_capacity(plan.cols.len())
     let next_prog: u64 = 0u64
     for i in 0u64..plan.cols.len() {
@@ -240,9 +240,9 @@ priv fn sidx_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>) -> Vec<Val> fai
     move key
 }
 
-priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) -> Val fails { PgError } {
+priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) -> Val needs { QueryWatch } fails { PgError } {
     let res: Result<Val, PgError> = try {
-        let cx = exec_cx_new()
+        let cx = exec_cx_for(st)
         Result.Ok(eval_prog(plan.progs[at], vals, st, plan.env[0u64], mut cx)?)
     } catch {
         PgError { state, message } => Result.Err(PgError { state, message: move message }),
@@ -250,6 +250,7 @@ priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) 
     match move res {
         .Ok(v) => return move v,
         .Err(PgError { state, message }) => {
+            if state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
             if !sidx_passes(st, plan, vals)? { return Val.Null }
             fail PgError { state, message: move message }
         },
@@ -257,7 +258,7 @@ priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) 
 }
 
 /// Add one row version to a built index.
-priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64) fails { PgError } {
+priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64, deadline_ns: u64, suppress: bool) needs { QueryWatch } fails { PgError } {
     if sidx_is_tree(ix.method) {
         sidx_insert(mut ix.sec_index, move key, row_id)
         return
@@ -268,7 +269,7 @@ priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64) fails { PgEr
                 fail sidx_bad_dim(ix, vs.len())
             }
             // An UPDATE that leaves the vector alone needs no second node.
-            if !hnsw_has(ix.sec_index.hnsw, row_id, vs) { hnsw_add_version(mut ix.sec_index.hnsw, row_id, vs) }
+            if !hnsw_has(ix.sec_index.hnsw, row_id, vs) { hnsw_add_version_checked(mut ix.sec_index.hnsw, row_id, vs, deadline_ns, suppress)? }
         },
         _ => {},    // NULL vectors are not indexed
     }
@@ -299,7 +300,7 @@ priv fn sidx_table_of(st: EngineState, table_oid: u32) -> i64 {
 /// Fill a fresh index from its table. Live rows come first and their errors are reported. Unless
 /// `live_only` (sound only when no transaction that still reads is active), dead rows and superseded versions
 /// follow for older snapshots, skipping any that no longer fit the column type or dimension.
-priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { PgError } {
+priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { QueryWatch } fails { PgError } {
     st.indexes[index_idx].sec_index = SecondaryIndex {}
     let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
     if ti < 0i64 { return }
@@ -313,11 +314,15 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { 
     let l2 = st.indexes[index_idx].metric_l2
     let dim = if text_is(st.indexes[index_idx].method, "hnsw") { sidx_declared_dim(st.tables[t].cols[plan.cols[0u64].to_u64()]) } else { 0u64 }
     st.indexes[index_idx].sec_index.hnsw = hnsw_new(dim, l2)
+    let suppress = st.suppress_interrupt
+    let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
+    let ticks: u64 = 0u64
     let r: u64 = 0u64
     while r < st.tables[t].rows.len() {
+        if !suppress { tick_interrupt(mut ticks, deadline)? }
         if st.tables[t].rows[r].xmax == 0u64 {
             let key = sidx_key(st, plan, st.tables[t].rows[r].cols)?
-            sidx_add(mut st.indexes[index_idx], move key, st.tables[t].rows[r].row_id)?
+            sidx_add(mut st.indexes[index_idx], move key, st.tables[t].rows[r].row_id, deadline, suppress)?
         }
         r += 1u64
     }
@@ -325,17 +330,18 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { 
     // Even with `live_only`, a row that an open transaction has written keeps its last committed version:
     // everybody else still sees that, and it is all there is if the transaction rolls back.
     while (!live_only || st.active_xids.len() > 0u64) && r < st.tables[t].rows.len() {
+        if !suppress { tick_interrupt(mut ticks, deadline)? }
         if live_only && !is_xid_active(st, st.tables[t].rows[r].xmin) && !is_xid_active(st, st.tables[t].rows[r].xmax) { r += 1u64; continue }
         let row_id = st.tables[t].rows[r].row_id
         if st.tables[t].rows[r].xmax != 0u64 {
-            sidx_add_old(mut st, index_idx, plan, row_id, t, r, -1i64)
+            sidx_add_old(mut st, index_idx, plan, row_id, t, r, -1i64)?
         }
         // From the newest on.
         let open = is_xid_active(st, st.tables[t].rows[r].xmin)
         let u = st.tables[t].rows[r].undo.len()
         while u > 0u64 && (!live_only || open) {
             u -= 1u64
-            sidx_add_old(mut st, index_idx, plan, row_id, t, r, u.to_i64())
+            sidx_add_old(mut st, index_idx, plan, row_id, t, r, u.to_i64())?
             open = is_xid_active(st, st.tables[t].rows[r].undo[u].xmin)
         }
         r += 1u64
@@ -344,9 +350,19 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) fails { 
 }
 
 /// Index a superseded version (undo[u], or the deleted row itself for u < 0) if it still fits.
-priv fn sidx_add_old(mut st: EngineState, index_idx: u64, plan: KeyPlan, row_id: i64, t: u64, r: u64, u: i64) {
-    let key = sidx_key(st, plan, if u < 0i64 { st.tables[t].rows[r].cols } else { st.tables[t].rows[r].undo[u.to_u64()].cols }) catch { PgError { .. } => return }
-    let _ = try sidx_add(mut st.indexes[index_idx], move key, row_id)
+priv fn sidx_add_old(mut st: EngineState, index_idx: u64, plan: KeyPlan, row_id: i64, t: u64, r: u64, u: i64) needs { QueryWatch } fails { PgError } {
+    let suppress = st.suppress_interrupt
+    let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
+    let key = sidx_key(st, plan, if u < 0i64 { st.tables[t].rows[r].cols } else { st.tables[t].rows[r].undo[u.to_u64()].cols }) catch {
+        PgError { state, message } => {
+            if !suppress && state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
+            return
+        },
+    }
+    let res = try sidx_add(mut st.indexes[index_idx], move key, row_id, deadline, suppress)
+    if move res is .Err(PgError { state, message }) {
+        if !suppress && state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
+    }
 }
 
 /// Rows are already stored in this index's order, so it needs no copy of its keys.
@@ -355,11 +371,11 @@ priv fn sidx_is_clustered(ix: IndexDef, t: TableDef, cols: Vec<i64>) -> bool {
 }
 
 /// Does a row version hold `key` in the index? One that no longer coerces to the types cannot.
-priv fn sidx_same_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool {
+priv fn sidx_same_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool needs { QueryWatch } {
     sidx_holds(st, plan, vals, key) catch { PgError { .. } => false }
 }
 
-priv fn sidx_holds(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool fails { PgError } {
+priv fn sidx_holds(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool needs { QueryWatch } fails { PgError } {
     sidx_passes(st, plan, vals)? && sidx_prefix_cmp(sidx_key(st, plan, vals)?, key) == 0i32
 }
 
@@ -395,7 +411,7 @@ pub fn index_enforceable(st: EngineState, index_idx: u64) -> bool {
 /// Fails 23505 when live rows collide in a unique index, and 0A000 for a unique index this module
 /// cannot enforce (expressions, gin, hnsw). Other unsupported indexes stay unbuilt, so queries
 /// fall back to scans.
-pub fn index_build(mut st: EngineState, index_idx: u64, self_xid: u64) -> u64 fails { PgError } {
+pub fn index_build(mut st: EngineState, index_idx: u64, self_xid: u64) -> u64 needs { QueryWatch } fails { PgError } {
     st.indexes[index_idx].sec_index = SecondaryIndex {}
     let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
     if ti < 0i64 { return 0u64 }
@@ -409,8 +425,12 @@ pub fn index_build(mut st: EngineState, index_idx: u64, self_xid: u64) -> u64 fa
         if row.xmax != 0u64 && row.xmax != self_xid && is_xid_active(st, row.xmax) { return row.xmax }
     }
     sidx_fill(mut st, index_idx, false)?
+    let suppress = st.suppress_interrupt
+    let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
+    let ticks: u64 = 0u64
     let r: u64 = 0u64
     while unique && r < st.tables[t].rows.len() {
+        if !suppress { tick_interrupt(mut ticks, deadline)? }
         if st.tables[t].rows[r].xmax == 0u64 && index_find_conflict(st, index_idx, st.tables[t].rows[r].cols, .Some(r), self_xid)? is .Some(_) {
             st.indexes[index_idx].sec_index = SecondaryIndex {}
             fail pg_err_of(SqlState.UniqueViolation, "could not create unique index \"%\"", st.indexes[index_idx].name)
@@ -423,12 +443,18 @@ pub fn index_build(mut st: EngineState, index_idx: u64, self_xid: u64) -> u64 fa
 /// Fill an index again after ROLLBACK put back rows it no longer matches. Nothing is judged and
 /// nobody waited for: rows other transactions are still writing are entries like any other.
 pub fn index_refill(mut st: EngineState, index_idx: u64) {
+    provide { QueryWatch.None } { index_refill_watched(mut st, index_idx) }
+}
+
+pub fn index_refill_watched(mut st: EngineState, index_idx: u64) needs { QueryWatch } {
+    let prev = std.mem.replace(mut st.suppress_interrupt, true)
     sidx_fill(mut st, index_idx, false) catch { PgError { .. } => { st.indexes[index_idx].sec_index = SecondaryIndex {} } }
+    st.suppress_interrupt = prev
 }
 
 /// Add a new row version (INSERT, or the new values of an UPDATE) to every built index of the
 /// table. Fails 22P02 on a vector whose dimension differs from the index, before any index changes.
-pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: Vec<Val>) fails { PgError } {
+pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: Vec<Val>) needs { QueryWatch } fails { PgError } {
     let keys: Vec<(u64, Vec<Val>)> = []
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built { continue }
@@ -448,9 +474,11 @@ pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: 
         }
         keys.push((i, move key))
     }
+    let suppress = st.suppress_interrupt
+    let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
     for k in move keys {
         let (i, key) = move k
-        sidx_add(mut st.indexes[i], move key, row_id)?
+        sidx_add(mut st.indexes[i], move key, row_id, deadline, suppress)?
     }
 }
 
@@ -492,6 +520,12 @@ pub fn index_search_knn(ix: IndexDef, query: Vec<f32>, metric_l2: bool, k: u64, 
     .Some(hnsw_search(ix.sec_index.hnsw, query, k, ef))
 }
 
+pub fn index_search_knn_watched(ix: IndexDef, query: Vec<f32>, metric_l2: bool, k: u64, ef: u64, deadline_ns: u64) -> Option<Vec<(i64, f64)>> needs { QueryWatch } fails { PgError } {
+    if !text_is(ix.method, "hnsw") || !ix.sec_index.built || ix.metric_l2 != metric_l2 { return .None }
+    if !hnsw_dim_ok(ix.sec_index.hnsw, query) { return .None }
+    .Some(hnsw_search_checked(ix.sec_index.hnsw, query, k, ef, deadline_ns)?)
+}
+
 /// Position in `st.indexes` of a built index on the table with this method and leading column,
 /// or -1.
 pub fn index_find(st: EngineState, table_oid: u32, col_name: str, method: str) -> i64 {
@@ -508,7 +542,7 @@ pub fn index_find(st: EngineState, table_oid: u32, col_name: str, method: str) -
 
 /// The key under which a row with these values counts for uniqueness, or .None when it cannot
 /// collide: the index's WHERE clause excludes it, or it holds a NULL and NULLs are distinct.
-pub fn index_row_key(st: EngineState, index_idx: u64, vals: Vec<Val>) -> Option<Vec<Val>> fails { PgError } {
+pub fn index_row_key(st: EngineState, index_idx: u64, vals: Vec<Val>) -> Option<Vec<Val>> needs { QueryWatch } fails { PgError } {
     let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
     if ti < 0i64 { return .None }
     let .Some(plan) = sidx_plan(st, st.indexes[index_idx], st.tables[ti.to_u64()]) else { return .None }
@@ -550,7 +584,7 @@ priv fn sidx_candidates(t: TableDef, ix: IndexDef, plan: KeyPlan, key: Vec<Val>)
 
 /// What a row's newest state says about `key`: nothing (.None), that a live version holds it (0),
 /// or that another transaction's outcome decides.
-priv fn sidx_judge(st: EngineState, plan: KeyPlan, row: RowRecord, key: Vec<Val>, self_xid: u64) -> Option<u64> {
+priv fn sidx_judge(st: EngineState, plan: KeyPlan, row: RowRecord, key: Vec<Val>, self_xid: u64) -> Option<u64> needs { QueryWatch } {
     let same = sidx_same_key(st, plan, row.cols, key)
     if row.xmin != self_xid && is_xid_active(st, row.xmin) {
         // Either version may survive: the new one on commit, the previous one on rollback.
@@ -584,7 +618,7 @@ priv fn sidx_judge(st: EngineState, plan: KeyPlan, row: RowRecord, key: Vec<Val>
 /// The rows of table `ti` that hold `key` in the columns `cols` now, as positions, and a
 /// transaction whose outcome could change that answer (or 0): what a foreign key asks of the
 /// referenced and of the referencing table. `key` must have the columns' types and no NULL.
-pub fn table_rows_holding(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64) -> (Vec<u64>, u64) {
+pub fn table_rows_holding(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64) -> (Vec<u64>, u64) needs { QueryWatch } {
     let t: view TableDef = st.tables[ti]
     let at: Vec<i64> = []
     let oids: Vec<u32> = []
@@ -646,7 +680,7 @@ priv fn sidx_spots_for(st: EngineState, t: TableDef, cols: Vec<u64>, key: Vec<Va
 /// is the position in `rows` of the row being changed (not its row id, which may repeat).
 /// Rows are judged by their newest state, not a snapshot, as uniqueness requires. An unbuilt
 /// unique index is checked by scanning the table.
-pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self_row: Option<u64>, self_xid: u64) -> Option<IndexConflict> fails { PgError } {
+pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self_row: Option<u64>, self_xid: u64) -> Option<IndexConflict> needs { QueryWatch } fails { PgError } {
     let ix: view IndexDef = st.indexes[index_idx]
     let ti = sidx_table_of(st, ix.table_oid)
     if !ix.unique || ti < 0i64 { return .None }
@@ -673,7 +707,7 @@ pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self
 
 /// How many rows hold `key` in a unique index now, and a transaction whose outcome could add one
 /// (or 0): what a deferred constraint asks.
-pub fn index_key_holders(st: EngineState, index_idx: u64, key: Vec<Val>, self_xid: u64) -> (u64, u64) {
+pub fn index_key_holders(st: EngineState, index_idx: u64, key: Vec<Val>, self_xid: u64) -> (u64, u64) needs { QueryWatch } {
     let ix: view IndexDef = st.indexes[index_idx]
     let ti = sidx_table_of(st, ix.table_oid)
     if ti < 0i64 { return (0u64, 0u64) }
@@ -702,7 +736,7 @@ pub fn unique_violation(ix: IndexDef) -> PgError {
 
 /// Enforce every unique index of the table for a new or updated row. Fails 23505 on a duplicate.
 /// `self_row` is as in index_find_conflict. Returns 0 when the row is fine, or (like acquire_row_lock) the xid to wait for and retry.
-pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_row: Option<u64>, self_xid: u64) -> u64 fails { PgError } {
+pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_row: Option<u64>, self_xid: u64) -> u64 needs { QueryWatch } fails { PgError } {
     let wait: u64 = 0u64
     let i: u64 = 0u64
     while i < st.indexes.len() {
@@ -726,7 +760,12 @@ pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_
 /// and does nothing while another one (hence any snapshot) is still active. Those that only wait for
 /// the log read nothing more. With many sessions there is nearly always one, so they do not count.
 pub fn index_vacuum(mut st: EngineState) {
+    provide { QueryWatch.None } { index_vacuum_watched(mut st) }
+}
+
+pub fn index_vacuum_watched(mut st: EngineState) needs { QueryWatch } {
     if st.active_xids.len() > st.committing.len() { return }
+    let prev = std.mem.replace(mut st.suppress_interrupt, true)
     let i: u64 = 0u64
     while i < st.indexes.len() {
         let held = st.indexes[i].sec_index.entries + st.indexes[i].sec_index.hnsw.nodes.len()
@@ -741,6 +780,7 @@ pub fn index_vacuum(mut st: EngineState) {
         }
         i += 1u64
     }
+    st.suppress_interrupt = prev
 }
 
 // --- Tests ------------------------------------------------------------------------------------
@@ -773,7 +813,7 @@ priv fn sidx_test_vals(id: i64, move email: str, x: f32) -> Vec<Val> {
 }
 
 /// The steps exec_insert is expected to take.
-priv fn sidx_test_insert(mut st: EngineState, xid: u64, id: i64, move email: str, x: f32) -> u64 fails { PgError } {
+priv fn sidx_test_insert(mut st: EngineState, xid: u64, id: i64, move email: str, x: f32) -> u64 needs { QueryWatch } fails { PgError } {
     let vals = sidx_test_vals(id, move email, x)
     let wait = index_check_unique(st, 0u64, vals, .None, xid)?
     if wait != 0u64 { return wait }
@@ -783,7 +823,7 @@ priv fn sidx_test_insert(mut st: EngineState, xid: u64, id: i64, move email: str
 }
 
 /// The steps exec_update is expected to take.
-priv fn sidx_test_update(mut st: EngineState, xid: u64, id: i64, move email: str, x: f32) -> u64 fails { PgError } {
+priv fn sidx_test_update(mut st: EngineState, xid: u64, id: i64, move email: str, x: f32) -> u64 needs { QueryWatch } fails { PgError } {
     let vals = sidx_test_vals(id, move email, x)
     let ri = find_row_by_id(st.tables[0u64].rows, id).to_u64()
     let wait = index_check_unique(st, 0u64, vals, .Some(ri), xid)?
@@ -860,7 +900,7 @@ test "key tree: random inserts, duplicates, prefixes and NULLs" {
     assert si.leaves[si.leaves.len() - 1u64].entries[last].row_id == 9999i64
 }
 
-test "unique index: duplicates, self updates, deletes, in-progress rows and NULLs" { provide { std.sys.MemFs } {
+test "unique index: duplicates, self updates, deletes, in-progress rows and NULLs" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     let _ = index_build(mut st, 0u64, 0u64)?
     let _ = index_build(mut st, 1u64, 0u64)?
@@ -897,7 +937,7 @@ test "unique index: duplicates, self updates, deletes, in-progress rows and NULL
     assert index_check_unique(st, 0u64, nulls, .None, d.xid)? == 0u64
 } }
 
-test "rollback of an update keeps the old key and vector reachable" { provide { std.sys.MemFs } {
+test "rollback of an update keeps the old key and vector reachable" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     st.indexes[1u64].metric_l2 = true
     let _ = index_build(mut st, 0u64, 0u64)?
@@ -931,12 +971,12 @@ test "rollback of an update keeps the old key and vector reachable" { provide { 
     assert sidx_test_state(try sidx_test_insert_dim(mut st, c.xid)) == "22P02"
 } }
 
-priv fn sidx_test_insert_dim(mut st: EngineState, xid: u64) -> u64 fails { PgError } {
+priv fn sidx_test_insert_dim(mut st: EngineState, xid: u64) -> u64 needs { QueryWatch } fails { PgError } {
     index_insert_row(mut st, 0u64, 400i64, [Val.Int(400i64), Val.Text("d"), Val.Vector([1.0f32, 2.0f32, 3.0f32])])?
     xid
 }
 
-test "backfill, unique build failure, unbuilt fallback and unsupported methods" { provide { std.sys.MemFs } {
+test "backfill, unique build failure, unbuilt fallback and unsupported methods" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     let a = sidx_test_txn(mut st)
     let ids: Vec<i64> = [1i64, 2i64, 3i64]
@@ -971,7 +1011,7 @@ test "backfill, unique build failure, unbuilt fallback and unsupported methods" 
     assert index_lookup_eq(copy, [Val.Text("later")]) is .Some(gone) && gone.len() == 0u64
 } }
 
-test "vacuum bounds index growth under repeated updates and deletes" { provide { std.sys.MemFs } {
+test "vacuum bounds index growth under repeated updates and deletes" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     let _ = index_build(mut st, 0u64, 0u64)?
     let _ = index_build(mut st, 1u64, 0u64)?
@@ -1002,7 +1042,7 @@ test "vacuum bounds index growth under repeated updates and deletes" { provide {
     }
 } }
 
-test "deduplicating and adding a unique index in one transaction" { provide { std.sys.MemFs } {
+test "deduplicating and adding a unique index in one transaction" { provide { std.sys.MemFs, QueryWatch.None } {
     let round: u64 = 0u64
     while round < 2u64 {
         let st = sidx_test_engine()?
@@ -1028,7 +1068,7 @@ test "deduplicating and adding a unique index in one transaction" { provide { st
     }
 } }
 
-test "outdated versions never fail a build or fix its dimension" { provide { std.sys.MemFs } {
+test "outdated versions never fail a build or fix its dimension" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     let a = sidx_test_txn(mut st)
     let b = sidx_test_txn(mut st)
@@ -1044,7 +1084,7 @@ test "outdated versions never fail a build or fix its dimension" { provide { std
     assert sidx_test_state(try index_check_unique(st, 0u64, sidx_test_vals(2i64, "z", 1.0f32), .None, 0u64)) == "23505"
 } }
 
-test "a repeated row id does not hide the live row" { provide { std.sys.MemFs } {
+test "a repeated row id does not hide the live row" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     assert index_build(mut st, 0u64, 0u64)? == 0u64
     // Five dead rows and one live row share id 5; the live one is in each position in turn.
@@ -1065,7 +1105,7 @@ test "a repeated row id does not hide the live row" { provide { std.sys.MemFs } 
     }
 } }
 
-test "unique indexes that cannot be enforced are refused when built" { provide { std.sys.MemFs } {
+test "unique indexes that cannot be enforced are refused when built" { provide { std.sys.MemFs, QueryWatch.None } {
     let st = sidx_test_engine()?
     st.indexes[0u64].col_names = ["lower"]
     assert sidx_test_state(try index_build(mut st, 0u64, 0u64)) == "0A000"

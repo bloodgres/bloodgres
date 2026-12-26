@@ -1,0 +1,624 @@
+namespace bloodgres
+
+// Phase 7A unit & integration tests:
+// - PostgreSQL duration parser & GUC validation (statement_timeout, lock_timeout)
+// - Monotonic wall-clock statement_timeout across ALL execution hot loops & lock waits (57014)
+// - lock_timeout enforcement & precedence vs statement_timeout (55P03 vs 57014)
+// - Transactional rollback, savepoint restoration & 25P02 aborted state after timeout/cancel
+// - Real BackendKeyData ('K'), lock-free CancelRegistry, engine_cancel_query (in-flight + waiting)
+// - engine_dump_image / engine_load_image roundtrip
+
+priv fn p7_feed_raw(session: u64, input: std.bytes.Bytes) -> (i32, Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+    let out = Vec.filled(65536u64, 0u8)
+    let needed: u64 = 0u64
+    let status = session_feed_handle(session, input.view_of(), mut out.items.slice_mut(0u64, 65536u64), mut needed)
+    if status == 3i32 && needed > 0u64 {
+        out = Vec.filled(needed, 0u8)
+        status = session_feed_handle(session, [], mut out.items.slice_mut(0u64, needed), mut needed)
+    }
+    out.truncate(needed)
+    (status, move out)
+}
+
+/// Extract (pid, secret_key) from a StartupMessage handshake containing BackendKeyData ('K').
+priv fn p7_parse_backend_key(wire: [u8]) -> Option<(i32, i32)> {
+    let off: u64 = 0u64
+    while off + 5u64 <= wire.len() {
+        let tag = wire[off]
+        let len = read_u32_be(wire, off + 1u64).to_u64()
+        if len < 4u64 || off + 1u64 + len > wire.len() { return .None }
+        if tag == 75u8 && len == 12u64 {
+            let pid = read_i32_be(wire, off + 5u64)
+            let sec = read_i32_be(wire, off + 9u64)
+            return .Some((pid, sec))
+        }
+        off = off + 1u64 + len
+    }
+    .None
+}
+
+/// Return (sqlstate, message) of the first ErrorResponse ('E') frame in `wire`.
+priv fn p7_first_error(wire: [u8]) -> Option<(str, str)> {
+    let off: u64 = 0u64
+    while off + 5u64 <= wire.len() {
+        let tag = wire[off]
+        let len = read_u32_be(wire, off + 1u64).to_u64()
+        if len < 4u64 || off + 1u64 + len > wire.len() { return .None }
+        if tag == 69u8 {
+            let code = ""
+            let msg = ""
+            let p = off + 5u64
+            let end = off + 1u64 + len
+            while p < end && wire[p] != 0u8 {
+                let ftag = wire[p]
+                p = p + 1u64
+                let start = p
+                while p < end && wire[p] != 0u8 { p = p + 1u64 }
+                let val = std.text.from_utf8_lossy(wire[start..p])
+                if ftag == 67u8 { code = move val }
+                else if ftag == 77u8 { msg = move val }
+                if p < end { p = p + 1u64 }
+            }
+            return .Some((move code, move msg))
+        }
+        off = off + 1u64 + len
+    }
+    .None
+}
+
+/// Return the transaction status byte ('I', 'T', 'E') of the last ReadyForQuery ('Z') frame.
+priv fn p7_ready_status(wire: [u8]) -> u8 {
+    let off: u64 = 0u64
+    let status: u8 = 0u8
+    while off + 5u64 <= wire.len() {
+        let tag = wire[off]
+        let len = read_u32_be(wire, off + 1u64).to_u64()
+        if len < 4u64 || off + 1u64 + len > wire.len() { break }
+        if tag == 90u8 && len == 5u64 { status = wire[off + 5u64] }
+        off = off + 1u64 + len
+    }
+    status
+}
+
+/// Extract text cells of the first DataRow ('D') in `wire`, joined by '|'.
+priv fn p7_first_row(wire: [u8]) -> str {
+    let off: u64 = 0u64
+    while off + 5u64 <= wire.len() {
+        let tag = wire[off]
+        let len = read_u32_be(wire, off + 1u64).to_u64()
+        if len < 4u64 || off + 1u64 + len > wire.len() { break }
+        if tag == 68u8 {
+            let ncols = read_u16_be(wire, off + 5u64).to_u64()
+            let p = off + 7u64
+            let out = ""
+            for c in 0u64..ncols {
+                if c > 0u64 { out.push("|") }
+                let flen = read_i32_be(wire, p)
+                p = p + 4u64
+                if flen < 0i32 {
+                    out.push("NULL")
+                } else {
+                    out.push(std.text.from_utf8_lossy(wire[p..p + flen.to_u64()]))
+                    p = p + flen.to_u64()
+                }
+            }
+            return move out
+        }
+        off = off + 1u64 + len
+    }
+    ""
+}
+
+priv fn p7_cancel_frame(pid: i32, secret: i32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(16u32)
+    b.push_u32_be(80877102u32)
+    b.push_u32_be(pid.to_u32())
+    b.push_u32_be(secret.to_u32())
+    move b
+}
+
+priv fn p7_open_started(engine: u64) -> (u64, i32, i32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = session_open_handle(engine)
+    assert s != 0u64
+    let (st, hello) = p7_feed_raw(s, w_startup("postgres"))
+    assert st == FEED_OK
+    let .Some((pid, sec)) = p7_parse_backend_key(hello.view_of()) else { assert false; return (s, 0i32, 0i32) }
+    assert pid > 0i32 && sec != 0i32
+    assert p7_ready_status(hello.view_of()) == 73u8
+    (s, pid, sec)
+}
+
+priv fn p7_exec_ok(session: u64, sql: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } {
+    let (st, wire) = p7_feed_raw(session, w_query(sql))
+    if st != FEED_OK || p7_first_error(wire.view_of()) is .Some(_) {
+        dbg("p7_exec_ok failed (${sql}): status=${st} wire=${std.text.from_utf8_lossy(wire.view_of())}")
+    }
+    assert st == FEED_OK
+    assert p7_first_error(wire.view_of()) is .None
+    move wire
+}
+
+priv fn p7_expect_err(session: u64, sql: str, want_code: str, want_substr: str) -> u8 needs { std.sys.Fs, std.sys.Clock } {
+    let (st, wire) = p7_feed_raw(session, w_query(sql))
+    assert st == FEED_OK
+    let .Some((code, msg)) = p7_first_error(wire.view_of()) else {
+        dbg("p7_expect_err got no error for: ${sql}")
+        assert false
+        return 0u8
+    }
+    if code != want_code || !msg.contains(want_substr) {
+        dbg("p7_expect_err mismatch for ${sql}: got (${code}, '${msg}'), want (${want_code}, '*${want_substr}*')")
+    }
+    assert code == want_code
+    assert msg.contains(want_substr)
+    p7_ready_status(wire.view_of())
+}
+
+test "phase7: duration parser, canonical display, SET LOCAL, set_config and 22023 rejection" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        // Direct parser cases: (input, expected_ns, expected_canonical_display)
+        let valid: Vec<(str, u64, str)> = [
+            ("0", 0u64, "0"),
+            ("0ms", 0u64, "0"),
+            ("0s", 0u64, "0"),
+            ("0us", 0u64, "0"),
+            ("0.0s", 0u64, "0"),
+            ("50", 50000000u64, "50ms"),
+            ("+50", 50000000u64, "50ms"),
+            ("50ms", 50000000u64, "50ms"),
+            ("  50 MS  ", 50000000u64, "50ms"),
+            ("500us", 500000u64, "500us"),
+            ("500 US", 500000u64, "500us"),
+            ("2000us", 2000000u64, "2ms"),
+            ("1000ms", 1000000000u64, "1s"),
+            ("2000", 2000000000u64, "2s"),
+            ("2s", 2000000000u64, "2s"),
+            ("2 S", 2000000000u64, "2s"),
+            ("1.5s", 1500000000u64, "1500ms"),
+            ("0.5ms", 500000u64, "500us"),
+            ("60s", 60000000000u64, "1min"),
+            ("2min", 120000000000u64, "2min"),
+            ("2 MIN", 120000000000u64, "2min"),
+            ("60min", 3600000000000u64, "1h"),
+            ("3h", 10800000000000u64, "3h"),
+            ("24h", 86400000000000u64, "1d"),
+            ("2d", 172800000000000u64, "2d"),
+            ("2 D", 172800000000000u64, "2d"),
+        ]
+        for c in valid {
+            let ns = parse_pg_duration_ns("statement_timeout", c.0)?
+            assert ns == c.1
+            assert format_pg_duration_ns(ns) == c.2
+        }
+
+        let invalid: Vec<str> = [
+            "", "   ", "-1", "-50ms", "-0", "abc", "50ns", "50sec", "50m",
+            "50ms extra", "1.5", "1.", ".5s", "1.5us", "+ 50",
+            "999999999999999999999999", "999999999d",
+        ]
+        for bad in invalid {
+            let res = try parse_pg_duration_ns("statement_timeout", bad)
+            assert res is .Err(PgError { state: SqlState.InvalidArgument, .. })
+        }
+
+        // Wire-level SET, SET LOCAL, set_config, SHOW, current_setting, RESET, SAVEPOINT & PL/pgSQL
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "0"
+        assert p7_first_row(p7_exec_ok(s, "SHOW lock_timeout").view_of()) == "0"
+
+        let _ = p7_exec_ok(s, "SET statement_timeout = 50")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "50ms"
+        assert p7_first_row(p7_exec_ok(s, "SELECT current_setting('statement_timeout')").view_of()) == "50ms"
+
+        let _ = p7_exec_ok(s, "SET statement_timeout TO '2000 ms'")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "2s"
+
+        let _ = p7_exec_ok(s, "SET lock_timeout = '500 US'")
+        assert p7_first_row(p7_exec_ok(s, "SHOW lock_timeout").view_of()) == "500us"
+
+        assert p7_first_row(p7_exec_ok(s, "SELECT set_config('statement_timeout', '3 min', false)").view_of()) == "3min"
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "3min"
+
+        // SET LOCAL inside BEGIN + SAVEPOINT + COMMIT reverts cleanly
+        let _ = p7_exec_ok(s, "BEGIN")
+        let _ = p7_exec_ok(s, "SET LOCAL statement_timeout = '75ms'")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "75ms"
+        let _ = p7_exec_ok(s, "SAVEPOINT sp1")
+        let _ = p7_exec_ok(s, "SET LOCAL statement_timeout = '15ms'")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "15ms"
+        let _ = p7_exec_ok(s, "ROLLBACK TO SAVEPOINT sp1")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "75ms"
+        let _ = p7_exec_ok(s, "COMMIT")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "3min"
+
+        // Reject invalid values with 22023 across SET, set_config, and PL/pgSQL
+        assert p7_expect_err(s, "SET statement_timeout = -1", "22023", "statement_timeout") == 73u8
+        assert p7_expect_err(s, "SET lock_timeout = 'bogus'", "22023", "lock_timeout") == 73u8
+        assert p7_expect_err(s, "SELECT set_config('statement_timeout', '-5ms', false)", "22023", "statement_timeout") == 73u8
+        assert p7_expect_err(s, "DO $$$$ BEGIN SET LOCAL lock_timeout = '-10ms'; END $$$$", "22023", "lock_timeout") == 73u8
+
+        // Invalid SET inside BEGIN transitions transaction to 'E' (25P02)
+        let _ = p7_exec_ok(s, "BEGIN")
+        assert p7_expect_err(s, "SET statement_timeout = 'nope'", "22023", "statement_timeout") == 69u8
+        assert p7_expect_err(s, "SELECT 1", "25P02", "aborted") == 69u8
+        let _ = p7_exec_ok(s, "ROLLBACK")
+
+        let _ = p7_exec_ok(s, "RESET statement_timeout")
+        let _ = p7_exec_ok(s, "RESET lock_timeout")
+        assert p7_first_row(p7_exec_ok(s, "SHOW statement_timeout").view_of()) == "0"
+        assert p7_first_row(p7_exec_ok(s, "SHOW lock_timeout").view_of()) == "0"
+
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+test "phase7: statement_timeout fires 57014 across recursive CTE, generate_series, joins, aggs, windows, PL/pgSQL, triggers and HNSW" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE EXTENSION IF NOT EXISTS vector")
+        let _ = p7_exec_ok(s, "CREATE TABLE nums (id BIGINT PRIMARY KEY, grp INT, v INT)")
+        let _ = p7_exec_ok(s, "INSERT INTO nums SELECT g, g % 10, g * 2 FROM generate_series(1, 600) AS g")
+
+        // Advance Test clock by 1ms on every Clock.now() call -> deterministic fast timeout testing!
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000000i64 })
+
+        // 1. statement_timeout = 0 disables timeout completely even with clock advancing
+        let _ = p7_exec_ok(s, "SET statement_timeout = 0")
+        assert p7_first_row(p7_exec_ok(s, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 400) SELECT count(*) FROM r").view_of()) == "400"
+
+        // Set tight 3ms timeout (fires after a few 256-step clock checks!)
+        let _ = p7_exec_ok(s, "SET statement_timeout = '3ms'")
+
+        // 2. WITH RECURSIVE
+        assert p7_expect_err(
+            s,
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 50000) SELECT count(*) FROM r",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+
+        // 3. generate_series SRF
+        assert p7_expect_err(
+            s,
+            "SELECT count(*) FROM generate_series(1, 200000)",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+
+        // 4. Nested-loop / cross join & hash join
+        assert p7_expect_err(
+            s,
+            "SELECT count(*) FROM nums a CROSS JOIN nums b WHERE a.v + b.v > 0",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+        assert p7_expect_err(
+            s,
+            "SELECT count(*) FROM nums a JOIN nums b ON a.grp = b.grp",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+
+        // 5. Window functions & aggregates
+        assert p7_expect_err(
+            s,
+            "SELECT count(*) FROM (SELECT id, sum(v) OVER (PARTITION BY grp ORDER BY id) FROM nums) sub",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+
+        // 6. PL/pgSQL WHILE loop + EXCEPTION WHEN OTHERS MUST NOT swallow 57014!
+        assert p7_expect_err(
+            s,
+            "DO $$$$ DECLARE i INT := 0; BEGIN BEGIN WHILE i < 100000 LOOP i := i + 1; END LOOP; EXCEPTION WHEN OTHERS THEN i := -1; END; END $$$$",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+
+        // 7. PL/pgSQL recursion
+        let _ = p7_exec_ok(s, "SET statement_timeout = 0")
+        let _ = p7_exec_ok(s, "CREATE FUNCTION spin_rec(n INT) RETURNS INT LANGUAGE plpgsql AS $$$$ DECLARE k INT := 0; BEGIN WHILE k < 50 LOOP k := k + 1; END LOOP; IF n <= 0 THEN RETURN 0; END IF; RETURN spin_rec(n - 1); END $$$$")
+        let _ = p7_exec_ok(s, "SET statement_timeout = '3ms'")
+        assert p7_expect_err(s, "SELECT spin_rec(50)", "57014", "statement timeout") == 73u8
+
+        // 8. Triggers timing out mid-bulk-insert roll back autocommit cleanly (zero residue!)
+        let _ = p7_exec_ok(s, "SET statement_timeout = 0")
+        let _ = p7_exec_ok(s, "CREATE TABLE trig_t (id BIGINT PRIMARY KEY, val INT)")
+        let _ = p7_exec_ok(s, "CREATE FUNCTION slow_trig() RETURNS trigger LANGUAGE plpgsql AS $$$$ DECLARE i INT := 0; BEGIN WHILE i < 80 LOOP i := i + 1; END LOOP; RETURN NEW; END $$$$")
+        let _ = p7_exec_ok(s, "CREATE TRIGGER tr_slow BEFORE INSERT ON trig_t FOR EACH ROW EXECUTE FUNCTION slow_trig()")
+        let _ = p7_exec_ok(s, "SET statement_timeout = '3ms'")
+        assert p7_expect_err(s, "INSERT INTO trig_t SELECT g, g FROM generate_series(1, 500) AS g", "57014", "statement timeout") == 73u8
+        let _ = p7_exec_ok(s, "SET statement_timeout = 0")
+        assert p7_first_row(p7_exec_ok(s, "SELECT count(*) FROM trig_t").view_of()) == "0"
+
+        // 9. HNSW build & KNN search timeout
+        let _ = p7_exec_ok(s, "CREATE TABLE vecs (id BIGINT PRIMARY KEY, emb vector(4) NOT NULL)")
+        let _ = p7_exec_ok(s, "INSERT INTO vecs SELECT g, ('[' || (g % 7) || ',' || (g % 11) || ',' || (g % 13) || ',1]')::vector FROM generate_series(1, 300) AS g")
+        let _ = p7_exec_ok(s, "SET statement_timeout = '3ms'")
+        assert p7_expect_err(s, "CREATE INDEX vecs_hnsw_idx ON vecs USING hnsw (emb vector_cosine_ops)", "57014", "statement timeout") == 73u8
+        // Build with timeout disabled, then timeout during KNN search
+        let _ = p7_exec_ok(s, "SET statement_timeout = 0")
+        let _ = p7_exec_ok(s, "CREATE INDEX vecs_hnsw_idx ON vecs USING hnsw (emb vector_cosine_ops)")
+        let _ = p7_exec_ok(s, "SET statement_timeout = '1ms'")
+        assert p7_expect_err(s, "SELECT id FROM vecs ORDER BY emb <=> '[1,2,3,1]' LIMIT 5", "57014", "statement timeout") == 73u8
+
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+test "phase7: real wall-clock Clock.Live statement_timeout fires 57014 on slow query" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "SET statement_timeout = '15ms'")
+        let t0 = std.sys.Clock.now()
+        assert p7_expect_err(
+            s,
+            "DO $$$$ DECLARE i INT := 0; BEGIN WHILE i < 5000000 LOOP i := i + 1; END LOOP; END $$$$",
+            "57014",
+            "statement timeout",
+        ) == 73u8
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000u64
+        // Must have waited at least ~15ms and terminated promptly well under 5s
+        assert elapsed_ms >= 14u64 && elapsed_ms < 5000u64
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+test "phase7: lock_timeout (55P03), statement_timeout during lock wait (57014), earliest-deadline precedence and savepoint atomicity" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (a, _, _) = p7_open_started(eng)
+        let (b, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(a, "CREATE TABLE accounts (id BIGINT PRIMARY KEY, bal INT)")
+        let _ = p7_exec_ok(a, "INSERT INTO accounts VALUES (1, 100), (2, 200)")
+
+        // Session A holds FOR UPDATE lock on row 1
+        let _ = p7_exec_ok(a, "BEGIN")
+        let _ = p7_exec_ok(a, "SELECT bal FROM accounts WHERE id = 1 FOR UPDATE")
+
+        // 1. lock_timeout fires 55P03 after advancing past deadline (and stays WOULD_BLOCK before)
+        let _ = p7_exec_ok(b, "SET lock_timeout = '50ms'")
+        let (st1, _) = p7_feed_raw(b, w_query("UPDATE accounts SET bal = 999 WHERE id = 1"))
+        assert st1 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 30000000i64 })
+        let (st2, _) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st2 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25000000i64 })
+        let (st3, wire3) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st3 == FEED_OK
+        let .Some((c3, m3)) = p7_first_error(wire3.view_of()) else { assert false; return }
+        assert c3 == "55P03" && m3.contains("lock timeout")
+        assert p7_ready_status(wire3.view_of()) == 73u8
+
+        // 2. statement_timeout fires 57014 while parked on row lock when lock_timeout = 0
+        let _ = p7_exec_ok(b, "SET lock_timeout = 0")
+        let _ = p7_exec_ok(b, "SET statement_timeout = '40ms'")
+        let (st4, _) = p7_feed_raw(b, w_query("UPDATE accounts SET bal = 888 WHERE id = 1"))
+        assert st4 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 45000000i64 })
+        let (st5, wire5) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st5 == FEED_OK
+        let .Some((c5, m5)) = p7_first_error(wire5.view_of()) else { assert false; return }
+        assert c5 == "57014" && m5.contains("statement timeout")
+
+        // 3. Both set: whichever expires FIRST wins (even if clock jumps past both!)
+        let _ = p7_exec_ok(b, "SET lock_timeout = '30ms'")
+        let _ = p7_exec_ok(b, "SET statement_timeout = '100ms'")
+        let (st6, _) = p7_feed_raw(b, w_query("UPDATE accounts SET bal = 777 WHERE id = 1"))
+        assert st6 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 150000000i64 })
+        let (st7, wire7) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st7 == FEED_OK
+        let .Some((c7, _)) = p7_first_error(wire7.view_of()) else { assert false; return }
+        assert c7 == "55P03"
+
+        let _ = p7_exec_ok(b, "SET lock_timeout = '100ms'")
+        let _ = p7_exec_ok(b, "SET statement_timeout = '30ms'")
+        let (st8, _) = p7_feed_raw(b, w_query("UPDATE accounts SET bal = 666 WHERE id = 1"))
+        assert st8 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 150000000i64 })
+        let (st9, wire9) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st9 == FEED_OK
+        let .Some((c9, _)) = p7_first_error(wire9.view_of()) else { assert false; return }
+        assert c9 == "57014"
+
+        // 4. Transactional savepoint + 25P02 aborted state after lock_timeout (and partial lock release!)
+        let _ = p7_exec_ok(b, "SET statement_timeout = 0")
+        let _ = p7_exec_ok(b, "SET lock_timeout = '25ms'")
+        let _ = p7_exec_ok(b, "BEGIN")
+        let _ = p7_exec_ok(b, "INSERT INTO accounts VALUES (3, 300)")
+        let _ = p7_exec_ok(b, "SAVEPOINT sp1")
+        let _ = p7_exec_ok(b, "INSERT INTO accounts VALUES (4, 400)")
+        // Multi-row UPDATE hits row 2 (free) then parks on row 1 (locked by A)
+        let (st10, _) = p7_feed_raw(b, w_query("UPDATE accounts SET bal = bal + 1 WHERE id IN (2, 1)"))
+        assert st10 == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 30000000i64 })
+        let (st11, wire11) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st11 == FEED_OK
+        let .Some((c11, _)) = p7_first_error(wire11.view_of()) else { assert false; return }
+        assert c11 == "55P03"
+        assert p7_ready_status(wire11.view_of()) == 69u8 // 'E' aborted!
+        // Next statement rejected with 25P02
+        assert p7_expect_err(b, "SELECT 1", "25P02", "aborted") == 69u8
+        // ROLLBACK TO SAVEPOINT restores exact state (row 3 kept, row 4 gone) and clears 'E'
+        let rb_wire = p7_exec_ok(b, "ROLLBACK TO SAVEPOINT sp1")
+        assert p7_ready_status(rb_wire.view_of()) == 84u8 // 'T' active!
+        assert p7_first_row(p7_exec_ok(b, "SELECT count(*) FROM accounts WHERE id IN (3, 4)").view_of()) == "1"
+        let _ = p7_exec_ok(b, "COMMIT")
+        // Verify row 2 is NOT still locked by B (Session A can immediately lock/update row 2!)
+        let _ = p7_exec_ok(a, "UPDATE accounts SET bal = 201 WHERE id = 2")
+        let _ = p7_exec_ok(a, "COMMIT")
+        assert p7_first_row(p7_exec_ok(b, "SELECT bal FROM accounts WHERE id = 2").view_of()) == "201"
+
+        // 5. Advisory lock & DDL lock respect lock_timeout too
+        let _ = p7_exec_ok(a, "SELECT pg_advisory_lock(777)")
+        let (st_adv, _) = p7_feed_raw(b, w_query("SELECT pg_advisory_lock(777)"))
+        assert st_adv == FEED_WOULD_BLOCK
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 30000000i64 })
+        let (st_adv2, w_adv2) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st_adv2 == FEED_OK
+        let .Some((c_adv, _)) = p7_first_error(w_adv2.view_of()) else { assert false; return }
+        assert c_adv == "55P03"
+        let _ = p7_exec_ok(a, "SELECT pg_advisory_unlock(777)")
+
+        assert session_close_handle(a) && session_close_handle(b) && engine_close_handle(eng)
+    }
+}
+
+test "phase7: BackendKeyData, engine_cancel_query (wrong secret, lock-waiting, wire CancelRequest, cleanup)" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (a, pid_a, sec_a) = p7_open_started(eng)
+        let (b, pid_b, sec_b) = p7_open_started(eng)
+        assert pid_a != pid_b
+        assert sec_a != 0i32 && sec_b != 0i32 && sec_a != sec_b
+
+        // pg_backend_pid() matches BackendKeyData pid
+        assert p7_first_row(p7_exec_ok(a, "SELECT pg_backend_pid()").view_of()) == "${pid_a}"
+        assert p7_first_row(p7_exec_ok(b, "SELECT pg_backend_pid()").view_of()) == "${pid_b}"
+
+        // Wrong secret / wrong pid / zero / bad engine handle all return -2 (ERR_NOT_FOUND)
+        assert engine_cancel_query(eng, pid_b, sec_b ^ 1i32) == -2i32
+        assert engine_cancel_query(eng, pid_b + 999i32, sec_b) == -2i32
+        assert engine_cancel_query(eng, 0i32, sec_b) == -2i32
+        assert engine_cancel_query(eng, pid_b, 0i32) == -2i32
+        assert engine_cancel_query(0u64, pid_b, sec_b) == -2i32
+
+        // Lock-waiting statement canceled via engine_cancel_query -> 57014 "canceling statement due to user request"
+        let _ = p7_exec_ok(a, "CREATE TABLE items (id BIGINT PRIMARY KEY, name TEXT)")
+        let _ = p7_exec_ok(a, "INSERT INTO items VALUES (1, 'orig')")
+        let _ = p7_exec_ok(a, "BEGIN")
+        let _ = p7_exec_ok(a, "UPDATE items SET name = 'held' WHERE id = 1")
+
+        let (st1, _) = p7_feed_raw(b, w_query("UPDATE items SET name = 'blocked' WHERE id = 1"))
+        assert st1 == FEED_WOULD_BLOCK
+        // Wrong secret does NOT cancel
+        assert engine_cancel_query(eng, pid_b, sec_a) == -2i32
+        let (st_still, _) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st_still == FEED_WOULD_BLOCK
+        // Right secret cancels cleanly!
+        assert engine_cancel_query(eng, pid_b, sec_b) == 1i32
+        let (st2, w2) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st2 == FEED_OK
+        let .Some((c2, m2)) = p7_first_error(w2.view_of()) else { assert false; return }
+        assert c2 == "57014" && m2.contains("user request")
+        assert p7_ready_status(w2.view_of()) == 73u8
+        // Cancel flag was reset at ReadyForQuery -> next query succeeds!
+        assert p7_first_row(p7_exec_ok(b, "SELECT 42").view_of()) == "42"
+
+        // Direct 16-byte wire CancelRequest (including split across two packets) also cancels lock-waiting B
+        let (st3, _) = p7_feed_raw(b, w_query("UPDATE items SET name = 'blocked2' WHERE id = 1"))
+        assert st3 == FEED_WOULD_BLOCK
+        let cancel_sess = session_open_handle(eng)
+        let cframe = p7_cancel_frame(pid_b, sec_b)
+        let part1 = std.bytes.Bytes.new()
+        part1.push_bytes(cframe.view_of()[0u64..6u64])
+        let part2 = std.bytes.Bytes.new()
+        part2.push_bytes(cframe.view_of()[6u64..16u64])
+        let (st_cf1, _) = p7_feed_raw(cancel_sess, part1)
+        assert st_cf1 == FEED_NEED_MORE
+        let (st_cf2, _) = p7_feed_raw(cancel_sess, part2)
+        assert st_cf2 == FEED_TERMINATED
+        assert session_close_handle(cancel_sess)
+        let (st4, w4) = p7_feed_raw(b, std.bytes.Bytes.new())
+        assert st4 == FEED_OK
+        let .Some((c4, m4)) = p7_first_error(w4.view_of()) else { assert false; return }
+        assert c4 == "57014" && m4.contains("user request")
+
+        let _ = p7_exec_ok(a, "COMMIT")
+
+        // Closing session B removes its CancelSlot so further cancel calls return -2
+        assert session_close_handle(b)
+        assert engine_cancel_query(eng, pid_b, sec_b) == -2i32
+
+        assert session_close_handle(a)
+        assert engine_close_handle(eng)
+        assert engine_cancel_query(eng, pid_a, sec_a) == -2i32
+    }
+}
+
+@timeout(ms: 30000)
+test "phase7: multi-threaded in-flight engine_cancel_query interrupts active query without locking EngineState" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let eng = engine_open_handle([])
+        let (s, pid, sec) = p7_open_started(eng)
+        let started = std.sync.Shared.new_atomic(0u64)
+        let started_w0 = std.sync.Shared.share(started)
+        let started_w1 = std.sync.Shared.share(started)
+
+        // Worker 0 runs a long PL/pgSQL loop (holding EngineState mutex);
+        // Worker 1 waits until Worker 0 starts, sleeps 15ms, then cancels via engine_cancel_query.
+        let results = std.tasks.par_map([0u64, 1u64]) { role =>
+            if role == 0u64 {
+                std.sync.Shared.with(started_w0) { a => a.store(1u64, std.sync.Ordering.Release) }
+                let (st, wire) = p7_feed_raw(s, w_query("DO $$$$ DECLARE i INT := 0; BEGIN WHILE i < 5000000 LOOP i := i + 1; END LOOP; END $$$$"))
+                if st != FEED_OK { return 10i32 }
+                if p7_first_error(wire.view_of()) is .Some((code, msg)) {
+                    if code == "57014" && msg.contains("user request") { return 1i32 }
+                }
+                20i32
+            } else {
+                while (std.sync.Shared.with(started_w1) { a => a.load(std.sync.Ordering.Acquire) == 0u64 }) {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 1000000i64 })
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: 15000000i64 })
+                engine_cancel_query(eng, pid, sec)
+            }
+        }
+        std.sync.Shared.release_atomic(move started_w0)
+        std.sync.Shared.release_atomic(move started_w1)
+        std.sync.Shared.release_atomic(move started)
+
+        assert results[0u64] == 1i32
+        assert results[1u64] == 1i32
+        // Cancel flag reset on ReadyForQuery -> session stays healthy!
+        assert p7_first_row(p7_exec_ok(s, "SELECT 99").view_of()) == "99"
+
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+test "phase7: dump_image and load_image roundtrip preserves data and supports cancel/timeouts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE TABLE kv (k TEXT PRIMARY KEY, v INT)")
+        let _ = p7_exec_ok(s, "INSERT INTO kv VALUES ('alpha', 10), ('beta', 20)")
+
+        // First call with 0-len buffer returns 3 (BUF_SMALL) and sets needed
+        let empty: Vec<u8> = []
+        let needed: u64 = 0u64
+        assert engine_dump_image(eng, mut empty.items.slice_mut(0u64, 0u64), mut needed) == 3i32
+        assert needed > 0u64
+
+        // Dump into exact-size buffer
+        let img = Vec.filled(needed, 0u8)
+        let got: u64 = 0u64
+        assert engine_dump_image(eng, mut img.items.slice_mut(0u64, needed), mut got) == 1i32
+        assert got == needed
+
+        // Corrupt image fails cleanly (returns 0, never traps)
+        let bad = img.clone()
+        bad[needed - 1u64] = bad[needed - 1u64] ^ 255u8
+        assert engine_load_image(bad.view_of()) == 0u64
+        assert engine_load_image([]) == 0u64
+
+        // Load valid image into fresh engine and verify data + BackendKeyData + cancel
+        let eng2 = engine_load_image(img.view_of())
+        assert eng2 != 0u64
+        let (s2, pid2, sec2) = p7_open_started(eng2)
+        assert p7_first_row(p7_exec_ok(s2, "SELECT sum(v) FROM kv").view_of()) == "30"
+        assert engine_cancel_query(eng2, pid2, sec2) == 1i32
+        assert p7_expect_err(s2, "SELECT sum(v) FROM kv", "57014", "user request") == 73u8
+        assert p7_first_row(p7_exec_ok(s2, "SELECT sum(v) FROM kv").view_of()) == "30"
+
+        assert session_close_handle(s2) && engine_close_handle(eng2)
+        assert session_close_handle(s) && engine_close_handle(eng)
+        assert engine_dump_image(eng, mut img.items.slice_mut(0u64, needed), mut got) == -2i32
+    }
+}
