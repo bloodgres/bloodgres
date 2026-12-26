@@ -19,11 +19,22 @@
 #include "bloodgres_client.h"
 
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static void *cross_thread_worker(void *arg) {
+    bg_db_t *moved = (bg_db_t *)arg;
+    bg_result_t *r = bg_query(moved, "SELECT count(*) FROM shared_t");
+    assert(r && bg_result_ok(r));
+    assert(strcmp(bg_result_value(r, 0, 0), "1") == 0);
+    bg_result_free(r);
+    bg_close(moved);
+    return NULL;
+}
 
 static void require_ok(bg_db_t *db, const char *sql, const char *label) {
     bg_result_t *r = bg_query(db, sql);
@@ -225,7 +236,29 @@ int main(void) {
     bg_result_t *e_tbl = bg_query(db, "SELECT * FROM no_such_table_xyz");
     assert(e_tbl && !bg_result_ok(e_tbl));
     assert(strcmp(bg_result_sqlstate(e_tbl), "42P01") == 0);
+    assert(strcmp(bg_last_sqlstate(db), "42P01") == 0);
     bg_result_free(e_tbl);
+
+    /* Regression (#22): successful query clears stale db->last_sqlstate / db->last_error */
+    bg_result_t *cleared = bg_query(db, "SELECT 1");
+    assert(cleared && bg_result_ok(cleared));
+    assert(strcmp(bg_last_sqlstate(db), "") == 0);
+    assert(strcmp(bg_last_error(db), "") == 0);
+    bg_result_free(cleared);
+
+    /* Regression (#1, #5): shared refcounted engine survives parent close + cross-thread move */
+    {
+        bg_db_t *parent = bg_open_memory();
+        assert(parent != NULL);
+        require_ok(parent, "CREATE TABLE shared_t (id INT PRIMARY KEY); INSERT INTO shared_t VALUES (1);", "shared_setup");
+        bg_db_t *child = bg_open_session(parent, "postgres", "postgres");
+        assert(child != NULL);
+        bg_close(parent); /* Engine must stay alive while child holds a ref */
+        assert(bg_checkpoint(child) == BG_OK);
+        pthread_t th;
+        assert(pthread_create(&th, NULL, cross_thread_worker, child) == 0);
+        assert(pthread_join(th, NULL) == 0);
+    }
 
     /* 9. bg_cancel_query() */
     assert(bg_cancel_query(db, bg_backend_pid(db), bg_backend_secret(db) ^ 0x5555) == BG_ERR_NOT_FOUND);

@@ -99,12 +99,60 @@ int main() {
     }
     assert(caught_corrupt);
 
-    // 6. Durable Database::open(path) + checkpoint() + reopen
+    // 6. Regression (#6): failed deferred COMMIT marks Transaction done_ so subsequent tx is safe
+    db.exec(R"SQL(
+        CREATE TABLE parents (id INT PRIMARY KEY);
+        CREATE TABLE children (
+            id INT PRIMARY KEY,
+            parent_id INT REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED
+        );
+    )SQL");
+    {
+        bloodgres::Transaction tx(db);
+        db.exec("INSERT INTO children VALUES (1, 999)");
+        bool caught_fk = false;
+        try {
+            tx.commit();
+        } catch (const bloodgres::Error& e) {
+            caught_fk = true;
+            assert(e.sqlstate() == "23503");
+        }
+        assert(caught_fk);
+        // Start & commit a fresh transaction inside the same scope; ~tx must NOT roll it back!
+        auto sess = db.open_session();
+        bloodgres::Transaction tx2(sess);
+        sess.exec("INSERT INTO parents VALUES (7)");
+        tx2.commit();
+        db.exec("BEGIN; INSERT INTO parents VALUES (8); COMMIT;");
+    }
+    assert(db.query("SELECT count(*) FROM parents WHERE id IN (7, 8)")[0].get<int64_t>(0) == 2);
+
+    // 7. Regression (#16): parse_value<double> throws bloodgres::Error(22P02) & open(":memory:")
+    auto dbl_ok = db.query("SELECT '3.25'::text, 'not-a-float'::text");
+    assert(dbl_ok[0].get<double>(0) == 3.25);
+    bool caught_bad_double = false;
+    try {
+        (void)dbl_ok[0].get<double>(1);
+    } catch (const bloodgres::Error& e) {
+        caught_bad_double = true;
+        assert(e.sqlstate() == "22P02");
+    }
+    assert(caught_bad_double);
+
+    {
+        auto mem2 = bloodgres::Database::open(":memory:");
+        assert(mem2.query("SELECT 1")[0].get<int>(0) == 1);
+        assert(!std::filesystem::exists(":memory:"));
+    }
+
+    // 8. Durable Database::open(path) creates mode 0700 + checkpoint() + reopen
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto tmp_dir = std::filesystem::temp_directory_path() / ("bloodgres-cpp20-" + std::to_string(stamp));
     std::filesystem::remove_all(tmp_dir);
     {
         auto durable = bloodgres::Database::open(tmp_dir);
+        const auto perms = std::filesystem::status(tmp_dir).permissions() & std::filesystem::perms::mask;
+        assert(perms == std::filesystem::perms::owner_all);
         durable.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v NUMERIC(10, 2) NOT NULL)");
         durable.exec("INSERT INTO meta VALUES ('pi', 3.14)");
         durable.checkpoint();
@@ -117,6 +165,6 @@ int main() {
     }
     std::filesystem::remove_all(tmp_dir);
 
-    std::cout << "C++20 Bloodgres connector live verification PASSED (6/6 checks)\n";
+    std::cout << "C++20 Bloodgres connector live verification PASSED (8/8 checks)\n";
     return 0;
 }

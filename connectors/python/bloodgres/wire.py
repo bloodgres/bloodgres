@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import socket
 import struct
+from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterator
 from urllib.parse import parse_qs, unquote, urlparse
@@ -20,6 +21,10 @@ CANCEL_REQUEST_CODE = 80_877_102
 AUTH_OK = 0
 AUTH_CLEARTEXT_PASSWORD = 3
 MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+MAX_STARTUP_BYTES = 64 * 1024
+MAX_PASSWORD_BYTES = 1024
+MAX_RECV_CHUNK = 65_536
+MAX_NOTICES = 256
 
 
 class BloodgresError(Exception):
@@ -129,19 +134,26 @@ def _build_startup_message(user: str, database: str) -> bytes:
         + _encode_cstr(database)
         + b"\x00"
     )
-    return struct.pack("!I", len(body) + 4) + body
+    total_len = len(body) + 4
+    if total_len > MAX_STARTUP_BYTES:
+        raise BloodgresError("54000", "StartupMessage exceeds 64 KiB wire limit")
+    return struct.pack("!I", total_len) + body
 
 
 def _build_password_message(password: str) -> bytes:
     payload = _encode_cstr(password)
-    return b"p" + struct.pack("!I", len(payload) + 4) + payload
+    msg_len = len(payload) + 4
+    if msg_len > MAX_PASSWORD_BYTES:
+        raise BloodgresError("54000", "PasswordMessage exceeds 1 KiB wire limit")
+    return b"p" + struct.pack("!I", msg_len) + payload
 
 
 def _build_query_message(sql: str) -> bytes:
     payload = _encode_cstr(sql)
-    if len(payload) + 4 > MAX_MESSAGE_BYTES:
+    msg_len = len(payload) + 4
+    if msg_len > MAX_MESSAGE_BYTES:
         raise BloodgresError("54000", "SQL query exceeds 64 MiB wire limit")
-    return b"Q" + struct.pack("!I", len(payload) + 4) + payload
+    return b"Q" + struct.pack("!I", msg_len) + payload
 
 
 def _parse_error_response(body: bytes) -> BloodgresError:
@@ -197,8 +209,10 @@ def _parse_data_row(body: bytes) -> tuple[str | None, ...]:
             raise BloodgresError("08P01", "truncated DataRow value length")
         (vlen,) = struct.unpack_from("!i", body, pos)
         pos += 4
-        if vlen < 0:
+        if vlen == -1:
             values.append(None)
+        elif vlen < -1:
+            raise BloodgresError("08P01", f"invalid negative DataRow length: {vlen}")
         else:
             if pos + vlen > len(body):
                 raise BloodgresError("08P01", "truncated DataRow value bytes")
@@ -228,13 +242,14 @@ class Connection:
         self.database = database
         self.backend_pid: int = 0
         self.backend_secret: int = 0
+        self._has_backend_key: bool = False
         self.tx_status: str = "I"
         self.parameters: dict[str, str] = {}
-        self.notices: list[str] = []
+        self.notices: deque[str] = deque(maxlen=MAX_NOTICES)
 
         try:
             self._handshake(password)
-        except Exception:
+        except BaseException:
             self.close(send_terminate=False)
             raise
 
@@ -282,7 +297,7 @@ class Connection:
         sock.settimeout(timeout)
         try:
             sock.connect(sock_path)
-        except Exception:
+        except BaseException:
             sock.close()
             raise
         return cls(
@@ -326,7 +341,8 @@ class Connection:
     def _read_exact(self, n: int) -> bytes:
         sock = self._require_sock()
         while len(self._buf) < n:
-            chunk = sock.recv(max(4096, n - len(self._buf)))
+            want = min(MAX_RECV_CHUNK, max(4096, n - len(self._buf)))
+            chunk = sock.recv(want)
             if not chunk:
                 raise EOFError("PostgreSQL server closed the connection unexpectedly")
             self._buf.extend(chunk)
@@ -364,6 +380,7 @@ class Connection:
             elif tag == "K":
                 if len(body) >= 8:
                     self.backend_pid, self.backend_secret = struct.unpack_from("!ii", body, 0)
+                    self._has_backend_key = True
             elif tag == "S":
                 parts = body.split(b"\x00")
                 if len(parts) >= 2:
@@ -382,49 +399,63 @@ class Connection:
         """Execute a Simple Query and return its `QueryResult`.
 
         Always drains backend messages through `ReadyForQuery` (`Z`) before raising
-        `BloodgresError`, keeping the connection synchronized for subsequent queries.
+        recoverable SQL `BloodgresError`, keeping the connection synchronized. Any
+        `FATAL` error, framing error (`08P01`), socket timeout, EOF, or interrupt
+        invalidates and closes the connection immediately so subsequent calls cannot
+        read stale bytes from a desynchronized stream.
         """
         sock = self._require_sock()
-        sock.sendall(_build_query_message(sql))
+        msg = _build_query_message(sql)
 
         columns: list[Column] = []
         rows: list[tuple[str | None, ...]] = []
         command_tag = ""
         error: BloodgresError | None = None
 
-        while True:
-            try:
-                tag, body = self._read_message()
-            except EOFError:
-                if error is not None:
-                    raise error
-                raise
+        try:
+            sock.sendall(msg)
+            while True:
+                try:
+                    tag, body = self._read_message()
+                except EOFError:
+                    self.close(send_terminate=False)
+                    if error is not None:
+                        raise error
+                    raise
 
-            if tag == "T":
-                columns = _parse_row_description(body)
-                rows = []
-            elif tag == "D":
-                rows.append(_parse_data_row(body))
-            elif tag == "C":
-                command_tag = body.rstrip(b"\x00").decode("utf-8", errors="replace")
-            elif tag == "I":
-                # EmptyQueryResponse
-                continue
-            elif tag == "S":
-                parts = body.split(b"\x00")
-                if len(parts) >= 2:
-                    self.parameters[parts[0].decode("utf-8", errors="replace")] = parts[
-                        1
-                    ].decode("utf-8", errors="replace")
-            elif tag == "N":
-                self.notices.append(_parse_error_response(body).message)
-            elif tag == "E":
-                error = _parse_error_response(body)
-                if error.severity == "FATAL":
-                    raise error
-            elif tag == "Z":
-                self.tx_status = chr(body[0]) if body else "I"
-                break
+                if tag == "T":
+                    columns = _parse_row_description(body)
+                    rows = []
+                elif tag == "D":
+                    rows.append(_parse_data_row(body))
+                elif tag == "C":
+                    command_tag = body.rstrip(b"\x00").decode("utf-8", errors="replace")
+                elif tag == "I":
+                    continue
+                elif tag == "S":
+                    parts = body.split(b"\x00")
+                    if len(parts) >= 2:
+                        self.parameters[parts[0].decode("utf-8", errors="replace")] = parts[
+                            1
+                        ].decode("utf-8", errors="replace")
+                elif tag == "N":
+                    self.notices.append(_parse_error_response(body).message)
+                elif tag == "E":
+                    error = _parse_error_response(body)
+                    if error.severity == "FATAL":
+                        self.close(send_terminate=False)
+                        raise error
+                elif tag == "Z":
+                    self.tx_status = chr(body[0]) if body else "I"
+                    break
+        except BloodgresError as exc:
+            if exc.severity == "FATAL" or exc.sqlstate == "08P01":
+                self.close(send_terminate=False)
+            raise
+        except BaseException:
+            # Timeout, OSError, KeyboardInterrupt, etc. leave unread frames on the wire.
+            self.close(send_terminate=False)
+            raise
 
         if error is not None:
             raise error
@@ -441,7 +472,7 @@ class Connection:
 
     def cancel(self, *, timeout: float = 2.0) -> None:
         """Send a PostgreSQL `CancelRequest` for this connection's active query."""
-        if not self.backend_pid or not self.backend_secret:
+        if not self._has_backend_key or self.backend_pid == 0:
             raise BloodgresError("08003", "connection has no BackendKeyData for cancellation")
         packet = struct.pack(
             "!IIii", 16, CANCEL_REQUEST_CODE, self.backend_pid, self.backend_secret
@@ -462,6 +493,7 @@ class Connection:
         """Close the connection cleanly (sending PostgreSQL Terminate `X`)."""
         sock = self._sock
         self._sock = None
+        self._buf.clear()
         if sock is None:
             return
         try:

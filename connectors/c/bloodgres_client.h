@@ -2,7 +2,11 @@
  * bloodgres_client.h — Official single-header C11 in-process Bloodgres connector.
  *
  * Wraps the native Bloodgres C ABI (`bloodgres.h` + `libbloodgres.a`) with:
- *   - Refcounted `_Thread_local` `bloodgres_thread_enter()` / `bloodgres_thread_leave()`
+ *   - Safe per-call refcounted `_Thread_local` `bloodgres_thread_enter()` / `bloodgres_thread_leave()`
+ *     (never tied to movable handles; safe across translation units and OS threads; optional
+ *     `BLOODGRES_CLIENT_EXTERN` + `BLOODGRES_CLIENT_IMPLEMENTATION` for shared multi-TU pinning)
+ *   - Atomic refcounted shared engine handle (`bg_engine_t`) with shared trap poisoning across
+ *     all sessions opened via `bg_open_session()`
  *   - Automatic PostgreSQL v3.0 StartupMessage handshake + `BackendKeyData` capture
  *   - Simple Query execution with full `BLOODGRES_BUF_SMALL` / `BLOODGRES_WOULD_BLOCK` handling
  *   - RowDescription / DataRow / CommandComplete / ErrorResponse (SQLSTATE) parsing
@@ -10,7 +14,12 @@
  *   - Consistent image `bg_dump_image()` / `bg_load_image()`
  *   - Query cancellation `bg_cancel_query()` and durable `bg_checkpoint()`
  *
- * Usage:
+ * Usage (single TU — default):
+ *   #include "bloodgres_client.h"
+ *
+ * Usage (multi-TU with shared TLS refcount pinning):
+ *   // In every TU:   #define BLOODGRES_CLIENT_EXTERN
+ *   // In one .c TU:  #define BLOODGRES_CLIENT_IMPLEMENTATION
  *   #include "bloodgres_client.h"
  *
  * Compile & link (Linux):
@@ -33,10 +42,20 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__cplusplus)
+#include <atomic>
+#else
+#include <stdatomic.h>
+#endif
+
 #if defined(_WIN32)
 #include <windows.h>
 #elif defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 199309L)
 #include <unistd.h>
+#elif !defined(__cplusplus) && !defined(__STDC_NO_THREADS__) && \
+      defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+#include <threads.h>
+#define BG__HAVE_C11_THRD_SLEEP 1
 #endif
 
 #ifdef __cplusplus
@@ -50,6 +69,7 @@ extern "C" {
 #define BG_INITIAL_IMAGE_BYTES (64u * 1024u)
 #define BG_MAX_IMAGE_BYTES     (256u * 1024u * 1024u)
 #define BG_MAX_QUERY_BYTES     (64u * 1024u * 1024u)
+#define BG_MAX_STARTUP_BYTES   (64u * 1024u)
 
 typedef enum bg_status {
     BG_OK = 0,
@@ -101,12 +121,42 @@ typedef struct bg_result {
     size_t rows_cap;
 } bg_result_t;
 
+#if defined(__cplusplus)
+typedef std::atomic<size_t> bg__atomic_size_t;
+typedef std::atomic<bool> bg__atomic_bool_t;
+#define BG__ATOMIC_SET_INIT(p, v) (p)->store((v), std::memory_order_relaxed)
+#define BG__ATOMIC_LOAD(p, mo) (p)->load(mo)
+#define BG__ATOMIC_STORE(p, v, mo) (p)->store((v), (mo))
+#define BG__ATOMIC_FETCH_ADD(p, v, mo) (p)->fetch_add((v), (mo))
+#define BG__ATOMIC_FETCH_SUB(p, v, mo) (p)->fetch_sub((v), (mo))
+#define BG__MO_RELAXED std::memory_order_relaxed
+#define BG__MO_ACQUIRE std::memory_order_acquire
+#define BG__MO_RELEASE std::memory_order_release
+#define BG__MO_ACQ_REL std::memory_order_acq_rel
+#else
+typedef atomic_size_t bg__atomic_size_t;
+typedef atomic_bool bg__atomic_bool_t;
+#define BG__ATOMIC_SET_INIT(p, v) atomic_init((p), (v))
+#define BG__ATOMIC_LOAD(p, mo) atomic_load_explicit((p), (mo))
+#define BG__ATOMIC_STORE(p, v, mo) atomic_store_explicit((p), (v), (mo))
+#define BG__ATOMIC_FETCH_ADD(p, v, mo) atomic_fetch_add_explicit((p), (v), (mo))
+#define BG__ATOMIC_FETCH_SUB(p, v, mo) atomic_fetch_sub_explicit((p), (v), (mo))
+#define BG__MO_RELAXED memory_order_relaxed
+#define BG__MO_ACQUIRE memory_order_acquire
+#define BG__MO_RELEASE memory_order_release
+#define BG__MO_ACQ_REL memory_order_acq_rel
+#endif
+
+/* Shared, atomically refcounted engine box so child sessions never dangle or miss traps. */
+typedef struct bg_engine {
+    uint64_t handle;
+    bg__atomic_size_t refs;
+    bg__atomic_bool_t poisoned;
+} bg_engine_t;
+
 typedef struct bg_db {
-    uint64_t engine;
+    bg_engine_t *eng;
     uint64_t session;
-    bool owns_engine;
-    bool owns_tls_ref;
-    bool poisoned;
     int32_t backend_pid;
     int32_t backend_secret;
     char tx_status;
@@ -116,7 +166,7 @@ typedef struct bg_db {
     size_t rx_cap;
 } bg_db_t;
 
-/* --- Thread-local Blood runtime registration (refcounted) --- */
+/* --- Thread-local Blood runtime registration (per-call refcounted, never handle-bound) --- */
 
 #if defined(__cplusplus)
 #define BG_THREAD_LOCAL thread_local
@@ -124,12 +174,45 @@ typedef struct bg_db {
 #define BG_THREAD_LOCAL _Thread_local
 #endif
 
+#if defined(BLOODGRES_CLIENT_EXTERN)
+extern int bg_thread_retain(void);
+extern void bg_thread_release(void);
+#if defined(BLOODGRES_CLIENT_IMPLEMENTATION)
+static BG_THREAD_LOCAL size_t bg__tls_refcount = 0;
+
+int bg_thread_retain(void) {
+    if (bg__tls_refcount == 0) {
+        int32_t rc = bloodgres_thread_enter();
+        if (rc != 0) {
+            return (int)rc;
+        }
+    }
+    bg__tls_refcount++;
+    return 0;
+}
+
+void bg_thread_release(void) {
+    if (bg__tls_refcount == 0) {
+        return;
+    }
+    bg__tls_refcount--;
+    if (bg__tls_refcount == 0) {
+        bloodgres_thread_leave();
+    }
+}
+#endif
+#else
 static BG_THREAD_LOCAL size_t bg__tls_refcount = 0;
 
 /*
  * Retain Blood runtime registration on the current OS thread.
  * Note: `bloodgres_thread_enter()` returns `0` on success (unlike other ABI calls
  * where `BLOODGRES_OK == 1` and `BLOODGRES_TRAP == 0`).
+ *
+ * Every API call balances its own retain/release, so handles may be freely passed
+ * across translation units or OS threads without corrupting TLS refcounts. Callers
+ * running tight query loops on one thread may optionally wrap the loop in
+ * `bg_thread_retain()` / `bg_thread_release()` to keep the Blood arena warm.
  */
 static inline int bg_thread_retain(void) {
     if (bg__tls_refcount == 0) {
@@ -151,6 +234,7 @@ static inline void bg_thread_release(void) {
         bloodgres_thread_leave();
     }
 }
+#endif
 
 /* --- Internal helpers --- */
 
@@ -180,6 +264,9 @@ static inline void bg__write_u32_be(uint8_t *p, uint32_t v) {
 }
 
 static inline char *bg__strndup(const char *src, size_t len) {
+    if (len == SIZE_MAX) {
+        return NULL;
+    }
     char *copy = (char *)malloc(len + 1u);
     if (!copy) {
         return NULL;
@@ -215,24 +302,79 @@ static inline void bg__sleep_1ms(void) {
     ts.tv_sec = 0;
     ts.tv_nsec = 1000000L;
     (void)nanosleep(&ts, NULL);
+#elif defined(BG__HAVE_C11_THRD_SLEEP)
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 1000000L;
+    (void)thrd_sleep(&ts, NULL);
 #else
-    /* Pure ISO C11 fallback using timespec_get when POSIX headers are not requested. */
+    /* Bounded fallback for exotic hosts lacking both POSIX nanosleep and C11 <threads.h>. */
     struct timespec start;
     struct timespec now;
     if (timespec_get(&start, TIME_UTC) != TIME_UTC) {
         return;
     }
-    for (;;) {
+    for (unsigned i = 0; i < 100000u; i++) {
         if (timespec_get(&now, TIME_UTC) != TIME_UTC) {
             break;
         }
         int64_t elapsed_ns = ((int64_t)now.tv_sec - (int64_t)start.tv_sec) * 1000000000LL +
                              ((int64_t)now.tv_nsec - (int64_t)start.tv_nsec);
-        if (elapsed_ns >= 1000000LL) {
+        if (elapsed_ns < 0 || elapsed_ns >= 1000000LL) {
             break;
         }
     }
 #endif
+}
+
+/* --- Shared engine refcount helpers --- */
+
+static inline bool bg__engine_is_poisoned(const bg_engine_t *eng) {
+    return !eng || BG__ATOMIC_LOAD(&eng->poisoned, BG__MO_ACQUIRE);
+}
+
+static inline void bg__engine_mark_poisoned(bg_engine_t *eng) {
+    if (eng) {
+        BG__ATOMIC_STORE(&eng->poisoned, true, BG__MO_RELEASE);
+    }
+}
+
+/* Allocates a refcounted engine wrapper; closes `handle` immediately if OOM. */
+static inline bg_engine_t *bg__engine_create(uint64_t handle) {
+    bg_engine_t *eng = (bg_engine_t *)malloc(sizeof(bg_engine_t));
+    if (!eng) {
+        if (bg_thread_retain() == 0) {
+            (void)bloodgres_engine_close(handle);
+            bg_thread_release();
+        }
+        return NULL;
+    }
+    eng->handle = handle;
+    BG__ATOMIC_SET_INIT(&eng->refs, (size_t)1u);
+    BG__ATOMIC_SET_INIT(&eng->poisoned, false);
+    return eng;
+}
+
+static inline bg_engine_t *bg__engine_retain(bg_engine_t *eng) {
+    if (eng) {
+        (void)BG__ATOMIC_FETCH_ADD(&eng->refs, (size_t)1u, BG__MO_RELAXED);
+    }
+    return eng;
+}
+
+static inline void bg__engine_release(bg_engine_t *eng) {
+    if (!eng) {
+        return;
+    }
+    if (BG__ATOMIC_FETCH_SUB(&eng->refs, (size_t)1u, BG__MO_ACQ_REL) == 1u) {
+        if (eng->handle != 0 && !bg__engine_is_poisoned(eng)) {
+            if (bg_thread_retain() == 0) {
+                (void)bloodgres_engine_close(eng->handle);
+                bg_thread_release();
+            }
+        }
+        free(eng);
+    }
 }
 
 static inline void bg__record_trap(bg_db_t *db, bg_result_t *res) {
@@ -244,7 +386,7 @@ static inline void bg__record_trap(bg_db_t *db, bg_result_t *res) {
     char formatted[512];
     (void)snprintf(formatted, sizeof(formatted), "Blood runtime trap (code %d): %s", (int)code, msg);
     if (db) {
-        db->poisoned = true;
+        bg__engine_mark_poisoned(db->eng);
         bg__copy_str(db->last_sqlstate, sizeof(db->last_sqlstate), "XX000");
         bg__copy_str(db->last_error, sizeof(db->last_error), formatted);
     }
@@ -369,25 +511,36 @@ static inline size_t bg_result_value_len(const bg_result_t *res, size_t row, siz
 
 /* --- PG v3.0 wire encoding & response decoding --- */
 
-static inline bool bg__has_ready_for_query(const uint8_t *buf, size_t len, bool *malformed) {
+typedef enum bg__frame_state {
+    BG__FRAME_INCOMPLETE = 0,
+    BG__FRAME_READY = 1,
+    BG__FRAME_MALFORMED = 2
+} bg__frame_state_t;
+
+static inline bg__frame_state_t bg__scan_frames(const uint8_t *buf, size_t len) {
     size_t pos = 0;
-    *malformed = false;
-    while (pos + 5u <= len) {
+    bool saw_ready = false;
+    while (pos < len) {
+        if (len - pos < 5u) {
+            return BG__FRAME_INCOMPLETE;
+        }
         uint8_t tag = buf[pos];
         uint32_t msg_len = bg__read_u32_be(buf + pos + 1u);
-        if (msg_len < 4u || (size_t)msg_len > len - pos - 1u) {
-            *malformed = true;
-            return false;
+        if (msg_len < 4u || msg_len > BG_MAX_RESPONSE_BYTES) {
+            return BG__FRAME_MALFORMED;
+        }
+        if ((size_t)msg_len > len - pos - 1u) {
+            return BG__FRAME_INCOMPLETE;
         }
         if (tag == (uint8_t)'Z') {
-            return true;
+            if (msg_len != 5u) {
+                return BG__FRAME_MALFORMED;
+            }
+            saw_ready = true;
         }
         pos += 1u + (size_t)msg_len;
     }
-    if (pos != len) {
-        *malformed = true;
-    }
-    return false;
+    return saw_ready ? BG__FRAME_READY : BG__FRAME_INCOMPLETE;
 }
 
 static inline bg_status_t bg__parse_row_description(
@@ -442,7 +595,13 @@ static inline bg_status_t bg__parse_data_row(
     size_t pos = 2u;
 
     if (res->nrows == res->rows_cap) {
-        size_t next_cap = res->rows_cap == 0 ? 16u : res->rows_cap * 2u;
+        size_t next_cap = 16u;
+        if (res->rows_cap > 0) {
+            if (res->rows_cap > SIZE_MAX / 2u / sizeof(bg_row_t)) {
+                return BG_ERR_NOMEM;
+            }
+            next_cap = res->rows_cap * 2u;
+        }
         bg_row_t *grown = (bg_row_t *)realloc(res->rows, next_cap * sizeof(bg_row_t));
         if (!grown) {
             return BG_ERR_NOMEM;
@@ -469,9 +628,15 @@ static inline bg_status_t bg__parse_data_row(
         }
         int32_t vlen = bg__read_i32_be(body + pos);
         pos += 4u;
-        if (vlen < 0) {
+        if (vlen == -1) {
             cells[i].data = NULL;
             cells[i].len = 0;
+        } else if (vlen < -1) {
+            for (uint16_t j = 0; j < i; j++) {
+                free(cells[j].data);
+            }
+            free(cells);
+            return BG_ERR_PROTOCOL;
         } else {
             size_t ulen = (size_t)vlen;
             if (body_len - pos < ulen) {
@@ -656,16 +821,21 @@ static inline bg_result_t *bg__exchange(
     res->status = BG_OK;
     res->abi_code = BLOODGRES_OK;
 
-    if (!db || db->engine == 0 || db->session == 0) {
+    if (!db || !db->eng || db->eng->handle == 0 || db->session == 0) {
         res->status = BG_ERR_INVALID;
         res->error_message = bg__strndup("invalid Bloodgres handle", 24u);
         return res;
     }
-    if (db->poisoned) {
+    if (bg__engine_is_poisoned(db->eng)) {
         res->status = BG_ERR_POISONED;
         res->error_message = bg__strndup("engine is poisoned after a Blood runtime trap", 45u);
         return res;
     }
+
+    /* Reset stale error state before starting a new exchange. */
+    db->last_sqlstate[0] = '\0';
+    db->last_error[0] = '\0';
+
     if (bg_thread_retain() != 0) {
         res->status = BG_ERR_THREAD;
         res->error_message = bg__strndup("bloodgres_thread_enter failed", 29u);
@@ -769,9 +939,15 @@ static inline bg_result_t *bg__exchange(
             goto cleanup;
         }
         if (acc_len + written > acc_cap) {
-            size_t next_cap = acc_cap == 0 ? written : acc_cap * 2u;
-            if (next_cap < acc_len + written) {
-                next_cap = acc_len + written;
+            size_t required = acc_len + written;
+            size_t next_cap = acc_cap;
+            if (next_cap == 0 || next_cap > BG_MAX_RESPONSE_BYTES / 2u) {
+                next_cap = required;
+            } else {
+                next_cap *= 2u;
+                if (next_cap < required) {
+                    next_cap = required;
+                }
             }
             uint8_t *grown = (uint8_t *)realloc(acc, next_cap);
             if (!grown) {
@@ -784,11 +960,11 @@ static inline bg_result_t *bg__exchange(
         memcpy(acc + acc_len, db->rx_buf, written);
         acc_len += written;
 
-        bool malformed = false;
-        if (bg__has_ready_for_query(acc, acc_len, &malformed)) {
+        bg__frame_state_t fstate = bg__scan_frames(acc, acc_len);
+        if (fstate == BG__FRAME_READY) {
             break;
         }
-        if (malformed) {
+        if (fstate == BG__FRAME_MALFORMED) {
             res->status = BG_ERR_PROTOCOL;
             res->error_message = bg__strndup("malformed PostgreSQL backend frame", 34u);
             goto cleanup;
@@ -814,12 +990,16 @@ cleanup:
     return res;
 }
 
+/* Takes ownership of one reference on `eng` (releases it on failure). */
 static inline bg_db_t *bg__wrap_engine(
-    uint64_t engine,
-    bool owns_engine,
+    bg_engine_t *eng,
     const char *user,
     const char *database
 ) {
+    if (!eng || bg__engine_is_poisoned(eng)) {
+        bg__engine_release(eng);
+        return NULL;
+    }
     if (!user || user[0] == '\0') {
         user = "postgres";
     }
@@ -827,46 +1007,53 @@ static inline bg_db_t *bg__wrap_engine(
         database = "postgres";
     }
 
-    bg_db_t *db = (bg_db_t *)calloc(1u, sizeof(bg_db_t));
-    if (!db) {
+    size_t ulen = strlen(user);
+    size_t dlen = strlen(database);
+    /* Bound StartupMessage strictly <= 64 KiB before computing 32-bit wire length. */
+    if (ulen > 32000u || dlen > 32000u) {
+        bg__engine_release(eng);
         return NULL;
     }
-    db->engine = engine;
-    db->owns_engine = owns_engine;
+    /* 4 (len) + 4 (proto 196608) + "user\0" (5) + ulen+1 + "database\0" (9) + dlen+1 + "\0" (1) */
+    size_t frame_len = 4u + 4u + 5u + ulen + 1u + 9u + dlen + 1u + 1u;
+    if (frame_len > BG_MAX_STARTUP_BYTES) {
+        bg__engine_release(eng);
+        return NULL;
+    }
+
+    bg_db_t *db = (bg_db_t *)calloc(1u, sizeof(bg_db_t));
+    if (!db) {
+        bg__engine_release(eng);
+        return NULL;
+    }
+    db->eng = eng;
 
     if (bg_thread_retain() != 0) {
+        bg__engine_release(eng);
         free(db);
         return NULL;
     }
-    db->owns_tls_ref = true;
 
     uint64_t sess = 0;
-    int32_t st = bloodgres_session_open(engine, &sess);
+    int32_t st = bloodgres_session_open(eng->handle, &sess);
+    if (st == BLOODGRES_TRAP) {
+        bg__engine_mark_poisoned(eng);
+    }
+    bg_thread_release();
     if (st != BLOODGRES_OK || sess == 0) {
-        if (st == BLOODGRES_TRAP) {
-            db->poisoned = true;
-        }
-        if (owns_engine && !db->poisoned) {
-            (void)bloodgres_engine_close(engine);
-        }
-        bg_thread_release();
+        bg__engine_release(eng);
         free(db);
         return NULL;
     }
     db->session = sess;
 
-    /* Build PostgreSQL v3.0 StartupMessage. */
-    size_t ulen = strlen(user);
-    size_t dlen = strlen(database);
-    /* 4 (len) + 4 (proto 196608) + "user\0" (5) + ulen+1 + "database\0" (9) + dlen+1 + "\0" (1) */
-    size_t frame_len = 4u + 4u + 5u + ulen + 1u + 9u + dlen + 1u + 1u;
     uint8_t *startup = (uint8_t *)malloc(frame_len);
     if (!startup) {
-        (void)bloodgres_session_close(db->session);
-        if (owns_engine) {
-            (void)bloodgres_engine_close(engine);
+        if (!bg__engine_is_poisoned(eng) && bg_thread_retain() == 0) {
+            (void)bloodgres_session_close(db->session);
+            bg_thread_release();
         }
-        bg_thread_release();
+        bg__engine_release(eng);
         free(db);
         return NULL;
     }
@@ -889,16 +1076,15 @@ static inline bg_db_t *bg__wrap_engine(
     free(startup);
 
     if (!r || !bg_result_ok(r)) {
-        bool poisoned = db->poisoned;
         bg_result_free(r);
-        if (!poisoned) {
-            (void)bloodgres_session_close(db->session);
-            if (owns_engine) {
-                (void)bloodgres_engine_close(engine);
+        if (!bg__engine_is_poisoned(eng) && bg_thread_retain() == 0) {
+            if (bloodgres_session_close(db->session) == BLOODGRES_TRAP) {
+                bg__engine_mark_poisoned(eng);
             }
+            bg_thread_release();
         }
         free(db->rx_buf);
-        bg_thread_release();
+        bg__engine_release(eng);
         free(db);
         return NULL;
     }
@@ -922,17 +1108,19 @@ static inline bg_db_t *bg_open_ex(const char *path, const char *user, const char
         return NULL;
     }
     const char *effective = (path && path[0] != '\0') ? path : ":memory:";
-    uint64_t engine = 0;
+    uint64_t handle = 0;
     int32_t st = bloodgres_engine_open(
-        (const uint8_t *)effective, strlen(effective), &engine
+        (const uint8_t *)effective, strlen(effective), &handle
     );
-    if (st != BLOODGRES_OK || engine == 0) {
-        bg_thread_release();
+    bg_thread_release();
+    if (st != BLOODGRES_OK || handle == 0) {
         return NULL;
     }
-    bg_db_t *db = bg__wrap_engine(engine, true, user, database);
-    bg_thread_release();
-    return db;
+    bg_engine_t *eng = bg__engine_create(handle);
+    if (!eng) {
+        return NULL;
+    }
+    return bg__wrap_engine(eng, user, database);
 }
 
 static inline bg_db_t *bg_open(const char *path) {
@@ -943,33 +1131,27 @@ static inline bg_db_t *bg_open_memory(void) {
     return bg_open_ex(":memory:", "postgres", "postgres");
 }
 
-/* Open an additional independent PG v3.0 session against an existing database engine. */
+/* Open an additional independent PG v3.0 session sharing the parent's refcounted engine. */
 static inline bg_db_t *bg_open_session(bg_db_t *parent, const char *user, const char *database) {
-    if (!parent || parent->engine == 0 || parent->poisoned) {
+    if (!parent || !parent->eng || bg__engine_is_poisoned(parent->eng)) {
         return NULL;
     }
-    return bg__wrap_engine(parent->engine, false, user, database);
+    bg_engine_t *eng = bg__engine_retain(parent->eng);
+    return bg__wrap_engine(eng, user, database);
 }
 
 static inline void bg_close(bg_db_t *db) {
     if (!db) {
         return;
     }
-    if (!db->poisoned && bg_thread_retain() == 0) {
-        if (db->session != 0) {
-            int32_t st = bloodgres_session_close(db->session);
-            if (st == BLOODGRES_TRAP) {
-                db->poisoned = true;
-            }
-        }
-        if (db->owns_engine && db->engine != 0 && !db->poisoned) {
-            (void)bloodgres_engine_close(db->engine);
+    if (db->session != 0 && !bg__engine_is_poisoned(db->eng) && bg_thread_retain() == 0) {
+        int32_t st = bloodgres_session_close(db->session);
+        if (st == BLOODGRES_TRAP) {
+            bg__engine_mark_poisoned(db->eng);
         }
         bg_thread_release();
     }
-    if (db->owns_tls_ref) {
-        bg_thread_release();
-    }
+    bg__engine_release(db->eng);
     free(db->rx_buf);
     free(db);
 }
@@ -988,6 +1170,10 @@ static inline const char *bg_last_sqlstate(const bg_db_t *db) {
 
 static inline const char *bg_last_error(const bg_db_t *db) {
     return db ? db->last_error : "";
+}
+
+static inline bool bg_is_poisoned(const bg_db_t *db) {
+    return !db || bg__engine_is_poisoned(db->eng);
 }
 
 static inline bg_result_t *bg_query(bg_db_t *db, const char *sql) {
@@ -1039,17 +1225,17 @@ static inline bg_status_t bg_exec(bg_db_t *db, const char *sql) {
 /* --- COW Snapshots, Branching, Images, Cancel & Checkpoint --- */
 
 static inline bg_status_t bg_snapshot(bg_db_t *db, bg_snapshot_t *out_snap) {
-    if (!db || !out_snap || db->engine == 0) {
+    if (!db || !out_snap || !db->eng || db->eng->handle == 0) {
         return BG_ERR_INVALID;
     }
-    if (db->poisoned) {
+    if (bg__engine_is_poisoned(db->eng)) {
         return BG_ERR_POISONED;
     }
     if (bg_thread_retain() != 0) {
         return BG_ERR_THREAD;
     }
     uint64_t snap_id = 0;
-    int32_t st = bloodgres_engine_snapshot(db->engine, &snap_id);
+    int32_t st = bloodgres_engine_snapshot(db->eng->handle, &snap_id);
     if (st == BLOODGRES_TRAP) {
         bg__record_trap(db, NULL);
         bg_thread_release();
@@ -1072,26 +1258,28 @@ static inline bg_db_t *bg_branch_ex(
     const char *user,
     const char *database
 ) {
-    if (!db || db->engine == 0 || db->poisoned) {
+    if (!db || !db->eng || db->eng->handle == 0 || bg__engine_is_poisoned(db->eng)) {
         return NULL;
     }
     if (bg_thread_retain() != 0) {
         return NULL;
     }
     uint64_t child = 0;
-    int32_t st = bloodgres_engine_branch(db->engine, snap.id, &child);
+    int32_t st = bloodgres_engine_branch(db->eng->handle, snap.id, &child);
     if (st == BLOODGRES_TRAP) {
         bg__record_trap(db, NULL);
         bg_thread_release();
         return NULL;
     }
+    bg_thread_release();
     if (st != BLOODGRES_OK || child == 0) {
-        bg_thread_release();
         return NULL;
     }
-    bg_db_t *branched = bg__wrap_engine(child, true, user, database);
-    bg_thread_release();
-    return branched;
+    bg_engine_t *eng = bg__engine_create(child);
+    if (!eng) {
+        return NULL;
+    }
+    return bg__wrap_engine(eng, user, database);
 }
 
 static inline bg_db_t *bg_branch(bg_db_t *db, bg_snapshot_t snap) {
@@ -1099,12 +1287,12 @@ static inline bg_db_t *bg_branch(bg_db_t *db, bg_snapshot_t snap) {
 }
 
 static inline bg_status_t bg_dump_image(bg_db_t *db, uint8_t **out_buf, size_t *out_len) {
-    if (!db || !out_buf || !out_len || db->engine == 0) {
+    if (!db || !out_buf || !out_len || !db->eng || db->eng->handle == 0) {
         return BG_ERR_INVALID;
     }
     *out_buf = NULL;
     *out_len = 0;
-    if (db->poisoned) {
+    if (bg__engine_is_poisoned(db->eng)) {
         return BG_ERR_POISONED;
     }
     if (bg_thread_retain() != 0) {
@@ -1121,7 +1309,7 @@ static inline bg_status_t bg_dump_image(bg_db_t *db, uint8_t **out_buf, size_t *
     bg_status_t final_status = BG_ERR_ABI;
     for (unsigned attempt = 0; attempt < 16u; attempt++) {
         uint64_t needed = 0;
-        int32_t st = bloodgres_engine_dump_image(db->engine, buf, cap, &needed);
+        int32_t st = bloodgres_engine_dump_image(db->eng->handle, buf, cap, &needed);
         if (st == BLOODGRES_TRAP) {
             bg__record_trap(db, NULL);
             final_status = BG_ERR_TRAP;
@@ -1190,15 +1378,17 @@ static inline bg_db_t *bg_load_image_ex(
     if (bg_thread_retain() != 0) {
         return NULL;
     }
-    uint64_t engine = 0;
-    int32_t st = bloodgres_engine_load_image(data, len, &engine);
-    if (st != BLOODGRES_OK || engine == 0) {
-        bg_thread_release();
+    uint64_t handle = 0;
+    int32_t st = bloodgres_engine_load_image(data, len, &handle);
+    bg_thread_release();
+    if (st != BLOODGRES_OK || handle == 0) {
         return NULL;
     }
-    bg_db_t *db = bg__wrap_engine(engine, true, user, database);
-    bg_thread_release();
-    return db;
+    bg_engine_t *eng = bg__engine_create(handle);
+    if (!eng) {
+        return NULL;
+    }
+    return bg__wrap_engine(eng, user, database);
 }
 
 static inline bg_db_t *bg_load_image(const uint8_t *data, size_t len) {
@@ -1206,16 +1396,16 @@ static inline bg_db_t *bg_load_image(const uint8_t *data, size_t len) {
 }
 
 static inline bg_status_t bg_cancel_query(bg_db_t *db, int32_t pid, int32_t secret_key) {
-    if (!db || db->engine == 0) {
+    if (!db || !db->eng || db->eng->handle == 0) {
         return BG_ERR_INVALID;
     }
-    if (db->poisoned) {
+    if (bg__engine_is_poisoned(db->eng)) {
         return BG_ERR_POISONED;
     }
     if (bg_thread_retain() != 0) {
         return BG_ERR_THREAD;
     }
-    int32_t st = bloodgres_engine_cancel_query(db->engine, pid, secret_key);
+    int32_t st = bloodgres_engine_cancel_query(db->eng->handle, pid, secret_key);
     if (st == BLOODGRES_TRAP) {
         bg__record_trap(db, NULL);
         bg_thread_release();
@@ -1232,16 +1422,16 @@ static inline bg_status_t bg_cancel_query(bg_db_t *db, int32_t pid, int32_t secr
 }
 
 static inline bg_status_t bg_checkpoint(bg_db_t *db) {
-    if (!db || db->engine == 0) {
+    if (!db || !db->eng || db->eng->handle == 0) {
         return BG_ERR_INVALID;
     }
-    if (db->poisoned) {
+    if (bg__engine_is_poisoned(db->eng)) {
         return BG_ERR_POISONED;
     }
     if (bg_thread_retain() != 0) {
         return BG_ERR_THREAD;
     }
-    int32_t st = bloodgres_engine_checkpoint(db->engine);
+    int32_t st = bloodgres_engine_checkpoint(db->eng->handle);
     if (st == BLOODGRES_TRAP) {
         bg__record_trap(db, NULL);
         bg_thread_release();
@@ -1258,13 +1448,13 @@ static inline bg_status_t bg_checkpoint(bg_db_t *db) {
 }
 
 static inline uint64_t bg_wal_bytes(bg_db_t *db) {
-    if (!db || db->engine == 0 || db->poisoned) {
+    if (!db || !db->eng || db->eng->handle == 0 || bg__engine_is_poisoned(db->eng)) {
         return 0u;
     }
     if (bg_thread_retain() != 0) {
         return 0u;
     }
-    uint64_t bytes = bloodgres_engine_wal_bytes(db->engine);
+    uint64_t bytes = bloodgres_engine_wal_bytes(db->eng->handle);
     bg_thread_release();
     return bytes;
 }

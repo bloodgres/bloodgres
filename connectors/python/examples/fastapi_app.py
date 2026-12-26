@@ -1,8 +1,8 @@
 """Idiomatic examples for Bloodgres with FastAPI, SQLAlchemy 2, and Django.
 
-1. FastAPI (`bloodgres_lifespan` + `Depends(get_db)`):
-     pip install "bloodgres[fastapi]"
-     uvicorn examples.fastapi_app:app --reload
+1. FastAPI (`bloodgres_lifespan` + parameterized SQLAlchemy 2 queries):
+     pip install "bloodgres[fastapi,sqlalchemy,psycopg]"
+     uvicorn --factory examples.fastapi_app:create_app --reload
 
 2. SQLAlchemy 2 (sync `psycopg` and async `asyncpg` engines):
      pip install "bloodgres[sqlalchemy,psycopg,asyncpg]"
@@ -17,12 +17,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from bloodgres import Bloodgres, Connection, bloodgres_lifespan, get_db
+from bloodgres import Bloodgres, Connection, bloodgres_lifespan, get_bloodgres, get_db
 
 
 # --- 1. FastAPI application (zero-boilerplate embedded PostgreSQL + pgvector) ---
 
 def _init_schema(bg: Bloodgres) -> None:
+    """Runs off the ASGI event loop via `asyncio.to_thread` inside `bloodgres_lifespan`."""
     with bg.connect() as conn:
         conn.execute(
             """
@@ -40,8 +41,9 @@ def _init_schema(bg: Bloodgres) -> None:
 
 
 def create_app() -> Any:
-    """Create a FastAPI app wired to Bloodgres via `bloodgres_lifespan` and `get_db`."""
+    """Create a FastAPI app wired to Bloodgres via `bloodgres_lifespan`."""
     from fastapi import Depends, FastAPI
+    from sqlalchemy import create_engine, text
 
     app = FastAPI(
         title="Bloodgres Notes API",
@@ -49,15 +51,18 @@ def create_app() -> Any:
     )
 
     @app.post("/notes")
-    def create_note(title: str, conn: Connection = Depends(get_db)) -> dict[str, Any]:
-        # Note: `bloodgres.wire.Connection` uses Simple Query; for untrusted user input
-        # in production, prefer parameterized queries via SQLAlchemy 2 / psycopg / asyncpg.
-        safe_title = title.replace("'", "''")
-        res = conn.query(
-            f"INSERT INTO notes (title) VALUES ('{safe_title}') RETURNING id, title"
-        )
-        row = res.dicts()[0]
-        return {"id": int(row["id"] or 0), "title": row["title"]}
+    def create_note(title: str, bg: Bloodgres = Depends(get_bloodgres)) -> dict[str, Any]:
+        # Always bind user input with parameterized queries (psycopg / SQLAlchemy / asyncpg).
+        engine = create_engine(bg.sqlalchemy_url("psycopg"))
+        try:
+            with engine.begin() as conn:
+                row = conn.execute(
+                    text("INSERT INTO notes (title) VALUES (:title) RETURNING id, title"),
+                    {"title": title},
+                ).one()
+                return {"id": int(row.id), "title": row.title}
+        finally:
+            engine.dispose()
 
     @app.get("/notes")
     def list_notes(conn: Connection = Depends(get_db)) -> list[dict[str, Any]]:
@@ -101,7 +106,7 @@ async def sqlalchemy_async_example() -> None:
 
 def django_settings_example(data_dir: str = "./storage/bloodgres") -> dict[str, Any]:
     """Return a Django `DATABASES` dict backed by a durable Bloodgres directory."""
-    bg = Bloodgres.open(data_dir, db="app")
+    bg = Bloodgres.open(data_dir, db="app").start()
     return {
         "DATABASES": {
             "default": bg.django_db_config(),

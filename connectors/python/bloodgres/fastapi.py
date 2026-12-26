@@ -5,6 +5,7 @@ FastAPI is installed, and degrades cleanly to `Any` otherwise).
 """
 
 import asyncio
+import inspect
 from contextlib import asynccontextmanager
 from os import PathLike
 from typing import Any, AsyncIterator, Callable, Iterator, Sequence
@@ -32,36 +33,37 @@ def bloodgres_lifespan(
 
     Attaches the running `Bloodgres` instance to `app.state.<state_attr>` (default:
     `app.state.bloodgres`) and shuts it down cleanly via `SIGTERM` on application exit.
+    Both startup and synchronous `on_startup` hooks run off the ASGI event loop via
+    `asyncio.to_thread`.
     """
 
     @asynccontextmanager
     async def _lifespan(app: Any) -> AsyncIterator[None]:
         if data_dir is None:
-            bg = await asyncio.to_thread(
-                Bloodgres.in_memory,
+            bg = Bloodgres.in_memory(
                 db,
                 dbs=dbs,
                 bin_path=bin_path,
                 startup_timeout=startup_timeout,
             )
         else:
-            bg = await asyncio.to_thread(
-                Bloodgres.open,
+            bg = Bloodgres.open(
                 data_dir,
                 db,
                 dbs=dbs,
                 bin_path=bin_path,
                 startup_timeout=startup_timeout,
             )
-        setattr(app.state, state_attr, bg)
-        try:
+        async with bg:
+            setattr(app.state, state_attr, bg)
             if on_startup is not None:
-                maybe_coro = on_startup(bg)
-                if asyncio.iscoroutine(maybe_coro):
-                    await maybe_coro
+                if inspect.iscoroutinefunction(on_startup):
+                    await on_startup(bg)
+                else:
+                    result = await asyncio.to_thread(on_startup, bg)
+                    if inspect.isawaitable(result):
+                        await result
             yield
-        finally:
-            await asyncio.to_thread(bg.close)
 
     return _lifespan
 

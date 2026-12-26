@@ -36,6 +36,7 @@ namespace bloodgres {
 
 inline constexpr std::size_t kMaxResponseBytes = 64u * 1024u * 1024u;
 inline constexpr std::size_t kMaxImageBytes = 256u * 1024u * 1024u;
+inline constexpr std::size_t kMaxStartupBytes = 64u * 1024u;
 inline constexpr std::size_t kInitialRxBytes = 4096u;
 inline constexpr std::size_t kInitialImageBytes = 64u * 1024u;
 
@@ -189,26 +190,41 @@ struct EngineHandle {
     }
 };
 
-inline bool has_ready_for_query(std::span<const uint8_t> bytes, bool& malformed) noexcept {
-    malformed = false;
+enum class FrameState { Incomplete, Ready, Malformed };
+
+inline FrameState scan_frames(std::span<const uint8_t> bytes) noexcept {
     std::size_t pos = 0;
-    while (pos + 5u <= bytes.size()) {
+    bool saw_ready = false;
+    while (pos < bytes.size()) {
+        if (bytes.size() - pos < 5u) {
+            return FrameState::Incomplete;
+        }
         const uint8_t tag = bytes[pos];
         const uint32_t msg_len = read_u32_be(bytes.data() + pos + 1u);
-        if (msg_len < 4u || static_cast<std::size_t>(msg_len) > bytes.size() - pos - 1u) {
-            malformed = true;
-            return false;
+        if (msg_len < 4u || static_cast<std::size_t>(msg_len) > kMaxResponseBytes) {
+            return FrameState::Malformed;
+        }
+        if (static_cast<std::size_t>(msg_len) > bytes.size() - pos - 1u) {
+            return FrameState::Incomplete;
         }
         if (tag == static_cast<uint8_t>('Z')) {
-            return true;
+            if (msg_len != 5u) {
+                return FrameState::Malformed;
+            }
+            saw_ready = true;
         }
         pos += 1u + static_cast<std::size_t>(msg_len);
     }
-    if (pos != bytes.size()) {
-        malformed = true;
-    }
-    return false;
+    return saw_ready ? FrameState::Ready : FrameState::Incomplete;
 }
+
+template <typename T>
+inline constexpr bool is_supported_int_v =
+    std::is_same_v<T, signed char> || std::is_same_v<T, unsigned char> ||
+    std::is_same_v<T, short> || std::is_same_v<T, unsigned short> ||
+    std::is_same_v<T, int> || std::is_same_v<T, unsigned int> ||
+    std::is_same_v<T, long> || std::is_same_v<T, unsigned long> ||
+    std::is_same_v<T, long long> || std::is_same_v<T, unsigned long long>;
 
 template <typename T>
 inline T parse_value(std::string_view text) {
@@ -224,7 +240,7 @@ inline T parse_value(std::string_view text) {
             return false;
         }
         throw Error("cannot parse boolean value: '" + std::string(text) + "'", "22P02");
-    } else if constexpr (std::is_integral_v<T>) {
+    } else if constexpr (is_supported_int_v<T>) {
         T val{};
         const char* begin = text.data();
         const char* end = text.data() + text.size();
@@ -234,13 +250,14 @@ inline T parse_value(std::string_view text) {
         }
         return val;
     } else if constexpr (std::is_floating_point_v<T>) {
-        std::string copy(text);
-        std::size_t parsed = 0;
-        const double val = std::stod(copy, &parsed);
-        if (parsed != copy.size()) {
-            throw Error("cannot parse floating-point value: '" + copy + "'", "22P02");
+        T val{};
+        const char* begin = text.data();
+        const char* end = text.data() + text.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val);
+        if (ec != std::errc{} || ptr != end) {
+            throw Error("cannot parse floating-point value: '" + std::string(text) + "'", "22P02");
         }
-        return static_cast<T>(val);
+        return val;
     } else {
         static_assert(!sizeof(T), "unsupported target type for Row::get<T>()");
     }
@@ -421,8 +438,34 @@ private:
         std::string_view database
     )
         : engine_(std::move(engine)), rx_(kInitialRxBytes) {
+        if (user.empty() || database.empty()) {
+            throw Error("user and database names must be non-empty", "22023");
+        }
+        if (user.size() > 32000u || database.size() > 32000u) {
+            throw Error("PostgreSQL StartupMessage exceeds 64 KiB limit", "54000");
+        }
+
         engine_->check_not_poisoned();
         detail::ensure_thread();
+
+        // Build PostgreSQL v3.0 StartupMessage before opening a session so validation fails cleanly.
+        std::vector<uint8_t> startup;
+        startup.reserve(40u + user.size() + database.size());
+        detail::append_u32_be(startup, 0u);
+        detail::append_u32_be(startup, 196608u);
+        detail::append_cstr(startup, "user");
+        detail::append_cstr(startup, user);
+        detail::append_cstr(startup, "database");
+        detail::append_cstr(startup, database);
+        startup.push_back(0u);
+        if (startup.size() > kMaxStartupBytes) {
+            throw Error("PostgreSQL StartupMessage exceeds 64 KiB limit", "54000");
+        }
+        const uint32_t len = static_cast<uint32_t>(startup.size());
+        startup[0] = static_cast<uint8_t>((len >> 24) & 0xFFu);
+        startup[1] = static_cast<uint8_t>((len >> 16) & 0xFFu);
+        startup[2] = static_cast<uint8_t>((len >> 8) & 0xFFu);
+        startup[3] = static_cast<uint8_t>(len & 0xFFu);
 
         uint64_t sess = 0;
         const int32_t st = ::bloodgres_session_open(engine_->handle, &sess);
@@ -434,22 +477,6 @@ private:
             throw Error("bloodgres_session_open failed", "08006", "FATAL", {}, st, false);
         }
         handle_ = sess;
-
-        // Send PostgreSQL v3.0 StartupMessage.
-        std::vector<uint8_t> startup;
-        startup.reserve(40u + user.size() + database.size());
-        detail::append_u32_be(startup, 0u);
-        detail::append_u32_be(startup, 196608u);
-        detail::append_cstr(startup, "user");
-        detail::append_cstr(startup, user);
-        detail::append_cstr(startup, "database");
-        detail::append_cstr(startup, database);
-        startup.push_back(0u);
-        const uint32_t len = static_cast<uint32_t>(startup.size());
-        startup[0] = static_cast<uint8_t>((len >> 24) & 0xFFu);
-        startup[1] = static_cast<uint8_t>((len >> 16) & 0xFFu);
-        startup[2] = static_cast<uint8_t>((len >> 8) & 0xFFu);
-        startup[3] = static_cast<uint8_t>(len & 0xFFu);
 
         try {
             (void)exchange(startup);
@@ -542,11 +569,11 @@ private:
             }
             acc.insert(acc.end(), rx_.data(), rx_.data() + written);
 
-            bool malformed = false;
-            if (detail::has_ready_for_query(acc, malformed)) {
+            const auto fstate = detail::scan_frames(acc);
+            if (fstate == detail::FrameState::Ready) {
                 break;
             }
-            if (malformed) {
+            if (fstate == detail::FrameState::Malformed) {
                 throw Error("malformed PostgreSQL backend frame", "08P01");
             }
         }
@@ -621,8 +648,10 @@ private:
                         }
                         const int32_t vlen = detail::read_i32_be(body + p);
                         p += 4u;
-                        if (vlen < 0) {
+                        if (vlen == -1) {
                             cells.emplace_back(std::nullopt);
+                        } else if (vlen < -1) {
+                            throw Error("invalid negative DataRow field length", "08P01");
                         } else {
                             const std::size_t ulen = static_cast<std::size_t>(vlen);
                             if (body_len - p < ulen) {
@@ -726,6 +755,12 @@ public:
         std::string_view user = "postgres",
         std::string_view database = "postgres"
     ) {
+        if (path.empty()) {
+            throw Error("database directory path must not be empty", "22023");
+        }
+        if (path == ":memory:") {
+            return in_memory(user, database);
+        }
         auto normalized = path.lexically_normal();
         // Strip trailing slash/dot so symlink_status inspects the directory entry itself.
         while (normalized.filename().empty() || normalized.filename() == ".") {
@@ -741,6 +776,11 @@ public:
         }
         if (!std::filesystem::exists(status)) {
             std::filesystem::create_directories(normalized);
+            std::filesystem::permissions(
+                normalized,
+                std::filesystem::perms::owner_all,
+                std::filesystem::perm_options::replace
+            );
         }
         const auto u8 = normalized.u8string();
         std::string utf8_path(reinterpret_cast<const char*>(u8.data()), u8.size());
@@ -926,6 +966,12 @@ public:
         return !engine_ || engine_->poisoned.load(std::memory_order_acquire);
     }
 
+    /// Expose the default session for Transaction(Session&) interoperability.
+    [[nodiscard]] Session& default_session() {
+        ensure_open();
+        return *session_;
+    }
+
 private:
     Database(
         std::shared_ptr<detail::EngineHandle> engine,
@@ -940,6 +986,9 @@ private:
         std::string_view user,
         std::string_view database
     ) {
+        if (path.empty() || path.find('\0') != std::string_view::npos) {
+            throw Error("database path must be non-empty and contain no NUL bytes", "22023");
+        }
         detail::ensure_thread();
         uint64_t handle = 0;
         const int32_t st = ::bloodgres_engine_open(
@@ -966,38 +1015,45 @@ private:
 };
 
 /// Scoped RAII SQL transaction: issues `BEGIN` on construction and `ROLLBACK` on destruction
-/// unless `commit()` is called first.
+/// unless `commit()` or `rollback()` is called first. Works with both `Database` and `Session`.
 class Transaction {
 public:
-    explicit Transaction(Database& db) : db_(&db) { db_->exec("BEGIN"); }
+    explicit Transaction(Database& db) : session_(&db.default_session()) {
+        session_->exec("BEGIN");
+    }
+    explicit Transaction(Session& session) : session_(&session) {
+        session_->exec("BEGIN");
+    }
     Transaction(const Transaction&) = delete;
     Transaction& operator=(const Transaction&) = delete;
 
     void commit() {
         if (!done_) {
-            db_->exec("COMMIT");
+            // Mark done BEFORE exec so a failed deferred COMMIT (which already aborts the tx)
+            // never causes ~Transaction() to roll back a subsequent transaction in the same scope.
             done_ = true;
+            session_->exec("COMMIT");
         }
     }
 
     void rollback() {
         if (!done_) {
-            db_->exec("ROLLBACK");
             done_ = true;
+            session_->exec("ROLLBACK");
         }
     }
 
     ~Transaction() {
-        if (!done_ && db_ && !db_->is_poisoned()) {
+        if (!done_ && session_) {
             try {
-                db_->exec("ROLLBACK");
+                session_->exec("ROLLBACK");
             } catch (...) {
             }
         }
     }
 
 private:
-    Database* db_;
+    Session* session_;
     bool done_ = false;
 };
 

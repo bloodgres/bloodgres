@@ -17,7 +17,7 @@ endif
 
 all: example
 
-example: example.c bloodgres_client.h
+example: example.c bloodgres_client.h $(BLOODGRES_STATIC_LIB)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ example.c $(BLOODGRES_STATIC_LIB) $(LDFLAGS) $(LDLIBS)
 
 run test: example

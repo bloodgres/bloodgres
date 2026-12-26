@@ -304,6 +304,77 @@ class BloodgresConnectorTests(unittest.TestCase):
         importlib.import_module("bloodgres.pytest_plugin")
         importlib.import_module("examples.fastapi_app")
 
+    def test_regression_socket_invalidation_on_timeout_and_notices_bound(self) -> None:
+        # Regression (#9, #17, #24): socket timeout must invalidate the connection so
+        # subsequent queries cannot read stale responses from the timed-out query.
+        with Bloodgres.in_memory(db="app", bin_path=self.bin_path) as bg:
+            with bg.connect(transport="tcp", timeout=0.05) as conn:
+                self.assertEqual(conn.notices.maxlen, 256)
+                with self.assertRaises(TimeoutError):
+                    conn.query(
+                        "WITH RECURSIVE r(n) AS ("
+                        "  SELECT 1::bigint UNION ALL SELECT n + 1 FROM r WHERE n < 20000000"
+                        ") SELECT count(*) FROM r"
+                    )
+                with self.assertRaises(BloodgresError) as after:
+                    conn.query("SELECT 'must-not-read-stale'")
+                self.assertEqual(after.exception.sqlstate, "08003")
+
+            # Validation regressions (#17, #24)
+            with self.assertRaises(ValueError):
+                Bloodgres.in_memory(db="app", dbs=["bad\x00name"], bin_path=self.bin_path)
+            with self.assertRaises(ValueError):
+                Bloodgres.in_memory(db="app", startup_timeout=0, bin_path=self.bin_path)
+
+    def test_regression_base_exception_during_startup_reaps_child(self) -> None:
+        # Regression (#7): KeyboardInterrupt / CancelledError during startup must clean up child & runtime_dir
+        bg = Bloodgres.in_memory(db="app", bin_path=self.bin_path)
+        orig_spawn = bg._spawn_and_wait
+
+        def interrupt_mid_start(timeout: float) -> None:
+            orig_spawn(timeout)
+            raise KeyboardInterrupt("simulated interrupt")
+
+        bg._spawn_and_wait = interrupt_mid_start  # type: ignore[method-assign]
+        with self.assertRaises(KeyboardInterrupt):
+            bg.start()
+        self.assertFalse(bg.is_running)
+        self.assertIsNone(bg._runtime_dir)
+
+    def test_regression_async_startup_and_sync_on_startup_do_not_block_loop(self) -> None:
+        import time
+
+        async def run_nonblocking() -> None:
+            ticks = 0
+            done = False
+
+            async def ticker() -> None:
+                nonlocal ticks
+                while not done:
+                    ticks += 1
+                    await asyncio.sleep(0.005)
+
+            tick_task = asyncio.create_task(ticker())
+            try:
+                def slow_sync_hook(bg: Bloodgres) -> None:
+                    time.sleep(0.05)
+                    with bg.connect() as conn:
+                        conn.execute("CREATE TABLE boot_ok (v INT)")
+
+                fake_app = types.SimpleNamespace(state=types.SimpleNamespace())
+                lifespan = bloodgres_lifespan(
+                    db="app", bin_path=self.bin_path, on_startup=slow_sync_hook
+                )
+                async with lifespan(fake_app):
+                    self.assertGreater(ticks, 2)
+                    with fake_app.state.bloodgres.connect() as conn:
+                        self.assertEqual(conn.query("SELECT count(*) FROM boot_ok").scalar(), "0")
+            finally:
+                done = True
+                await tick_task
+
+        asyncio.run(run_nonblocking())
+
     def test_async_context_manager_and_fastapi_helpers(self) -> None:
         async def run_async() -> None:
             async with Bloodgres.in_memory(db="app", bin_path=self.bin_path) as bg:
