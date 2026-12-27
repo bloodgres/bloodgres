@@ -4,10 +4,10 @@
 //!
 //! 1. `DOCS_RS`: link nothing.
 //! 2. `BLOODGRES_LIB_DIR`: a directory that holds the library.
-//! 3. A prebuilt platform package: `BLOODGRES_PREBUILT_DIR`, or the `lib_dir` metadata of a
-//!    `bloodgres-lib-<target>` dependency.
-//! 4. `../../blood/target` in a repository checkout.
+//! 3. `BLOODGRES_PREBUILT_DIR`: an unpacked prebuilt platform package.
+//! 4. `../../blood/target` in a repository checkout (after `./scripts/build-native.sh`).
 //! 5. The `from-source` feature: run `blood build` into `OUT_DIR`.
+//! 6. A prebuilt platform crate dependency (`DEP_BLOODGRES_PREBUILT_<TARGET>_LIB_DIR`).
 
 use std::env;
 use std::fs;
@@ -87,17 +87,6 @@ fn main() {
         return;
     }
 
-    let triple_key = target.triple.to_uppercase().replace(['-', '.'], "_");
-    for var in [
-        format!("DEP_BLOODGRES_PREBUILT_{triple_key}_LIB_DIR"),
-        "DEP_BLOODGRES_PREBUILT_LIB_DIR".to_owned(),
-    ] {
-        if let Some(dir) = env_path(&var) {
-            link_required(&dir, &var, &target, candidates);
-            return;
-        }
-    }
-
     let manifest_dir = PathBuf::from(env_string("CARGO_MANIFEST_DIR"));
     let blood_dir = manifest_dir.join("../../blood");
     // Only a repository checkout has this file. A copy of the crate in the Cargo registry must
@@ -109,10 +98,13 @@ fn main() {
     } else {
         blood_dir.join("target").join(&target.triple)
     };
-    if in_checkout && let Some(found) = find(&workspace_dir, candidates) {
-        watch(&workspace_dir, found);
-        link(&workspace_dir, found, &target);
-        return;
+    if in_checkout {
+        println!("cargo:rerun-if-changed={}", workspace_dir.display());
+        if let Some(found) = find(&workspace_dir, candidates) {
+            watch(&workspace_dir, found);
+            link(&workspace_dir, found, &target);
+            return;
+        }
     }
 
     if env::var_os("CARGO_FEATURE_FROM_SOURCE").is_some() {
@@ -125,6 +117,17 @@ fn main() {
         let out_dir = build_from_source(&blood_dir, &target);
         link(&out_dir, &STATIC, &target);
         return;
+    }
+
+    let triple_key = target.triple.to_uppercase().replace(['-', '.'], "_");
+    for var in [
+        format!("DEP_BLOODGRES_PREBUILT_{triple_key}_LIB_DIR"),
+        "DEP_BLOODGRES_PREBUILT_LIB_DIR".to_owned(),
+    ] {
+        if let Some(dir) = env_path(&var) {
+            link_required(&dir, &var, &target, candidates);
+            return;
+        }
     }
 
     let checkout_hint = if in_checkout {

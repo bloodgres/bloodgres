@@ -14,9 +14,10 @@ one.
 |---|---|---|
 | 1 | `DOCS_RS` set: link nothing | Building documentation (docs.rs sets it) |
 | 2 | `BLOODGRES_LIB_DIR` | You have the library in a directory |
-| 3 | `BLOODGRES_PREBUILT_DIR`, or a `bloodgres-lib-<target>` crate | You have a prebuilt package |
-| 4 | `blood/target` in this repository | Developing Bloodgres |
+| 3 | `BLOODGRES_PREBUILT_DIR` | You unpacked a prebuilt release tarball |
+| 4 | `blood/target` in this repository | Developing Bloodgres locally (`./scripts/build-native.sh`) |
 | 5 | `from-source` feature | A git checkout and Blood are available |
+| 6 | `bloodgres-lib-<target>` crate dependency | Installing `bloodgres` from crates.io (automatic) |
 
 A directory named by 2 or 3 that lacks the library is an error; the script does not fall back to
 another source. All decisions follow the target being built for, not the host.

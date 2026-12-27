@@ -191,9 +191,10 @@ On `bloodgres-sys 0.5.0` from crates.io, `x86_64-unknown-linux-gnu`, `aarch64-un
 | Order | Source | Notes |
 | --- | --- | --- |
 | 1 | `BLOODGRES_LIB_DIR` | Absolute path. Missing library: error, no further search |
-| 2 | `BLOODGRES_PREBUILT_DIR` or a `bloodgres-lib-<target>` crate | Prebuilt packages |
-| 3 | `blood/target` in the repository | After `scripts/build-native.sh` |
+| 2 | `BLOODGRES_PREBUILT_DIR` | Unpacked prebuilt release package |
+| 3 | `blood/target` in the repository | After `scripts/build-native.sh` (only inside a git checkout) |
 | 4 | Feature `from-source` | Needs Blood `0.0.23` and Clang 16; Linux and Apple arm64; only for git and path dependencies |
+| 5 | `bloodgres-lib-<target>` crate | Automatic default when installing `bloodgres` from crates.io |
 
 ```sh
 ./scripts/build-native.sh                       # writes blood/target/libbloodgres.a and include/bloodgres.h
