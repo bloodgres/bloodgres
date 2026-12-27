@@ -1,0 +1,171 @@
+---
+title: Transactions, MVCC and locking
+description: Isolation levels, snapshots, savepoints, row locks, advisory locks, deadlocks, timeouts and notifications in Bloodgres, with the retry rule for every concurrency SQLSTATE.
+canonical_url: https://luis-silva.me/bloodgres/docs/transactions-mvcc-and-locking.md
+order: 6
+applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); native server and in-process sessions. WASM runs one engine per instance
+scope: Transaction statements, isolation, serializable conflicts, savepoints, transactional DDL, deferred constraints, row and advisory locks, deadlocks, timeouts, cancellation, retry rules
+related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [rust-api-and-cli.md](rust-api-and-cli.md)
+sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/ssi10.blood, blood/pkg/bloodgres/src/lock6b.blood, blood/pkg/bloodgres/src/storage.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/server.rs
+---
+
+# Transactions, MVCC and locking
+
+## Two rules that differ from PostgreSQL {#key-differences}
+
+1. **Send `ROLLBACK` immediately after any error in a transaction.** A failed transaction keeps its row locks until the `ROLLBACK` arrives. PostgreSQL frees them at the moment of the error. After a deadlock error (`40P01`) the other transaction stays blocked until the victim rolls back.
+2. **`READ ONLY` is accepted and not enforced.** `BEGIN READ ONLY; INSERT ...` writes the row. Use a role without write rights, or a [standby](replication-and-cdc.md#standby), which rejects writes with `25006`.
+
+## Transaction statements {#statements}
+
+| Statement | Behaviour |
+| --- | --- |
+| `BEGIN [WORK \| TRANSACTION] [modes]`, `START TRANSACTION [modes]` | Inside a transaction: does nothing, no warning |
+| `COMMIT`, `END` | On a failed transaction the tag is `ROLLBACK`: **check the tag**. Outside a transaction it succeeds silently |
+| `ROLLBACK`, `ABORT` | Outside a transaction it succeeds silently |
+| `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` | Starts the next transaction with the same modes; outside a transaction `25P01` |
+| `SAVEPOINT name` | At most 128 per transaction (`54000`); outside a transaction `42601` |
+| `ROLLBACK TO [SAVEPOINT] name` | Also repairs a failed transaction. Unknown name: `42601` (PostgreSQL `3B001`) |
+| `RELEASE [SAVEPOINT] name` | Unknown name: `42601` |
+| `SET TRANSACTION ISOLATION LEVEL ...` | Before the first query, otherwise `25001` |
+| `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...` | Default for the session; same as `default_transaction_isolation` |
+| `SET CONSTRAINTS { ALL \| name, ... } { DEFERRED \| IMMEDIATE }` | Unknown constraint: `42704`; not deferrable: `42809` |
+| `PREPARE TRANSACTION`, `LOCK TABLE` | `0A000` |
+| `COMMIT PREPARED 'x'`, `ROLLBACK PREPARED 'x'` | **Read as plain `COMMIT` and `ROLLBACK`**, without an error. DO NOT send them |
+| `SET TRANSACTION SNAPSHOT` | `42601` |
+
+Modes: `ISOLATION LEVEL ...`, `READ WRITE`, `READ ONLY` (ignored), `[NOT] DEFERRABLE` (ignored).
+
+A statement in a failed transaction gives `25P02`. A query string with several statements and no `BEGIN` is one implicit transaction; see [several statements](sql-syntax-and-dml.md#multi-statement).
+
+## Isolation levels {#isolation}
+
+| Level | Snapshot | Conflict behaviour |
+| --- | --- | --- |
+| `READ COMMITTED` (default) | New for each statement | Waits for the other writer, then checks the `WHERE` clause again on the new row and goes on |
+| `READ UNCOMMITTED` | Same as `READ COMMITTED` | Same |
+| `REPEATABLE READ` | One for the transaction | Updating a row changed since then: `40001`, `could not serialize access due to concurrent update` |
+| `SERIALIZABLE` | One for the transaction | As above, plus read/write dependency checks: `40001`, `could not serialize access due to read/write dependencies among transactions`, usually at `COMMIT` |
+
+Readers never block writers and writers never block readers, except during [schema changes](#ddl). Dead row versions are removed by [VACUUM and autovacuum](storage-durability-and-pitr.md#vacuum).
+
+```sql
+CREATE TABLE seat (id int PRIMARY KEY, holder text);
+INSERT INTO seat VALUES (1, NULL), (2, NULL);
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SELECT count(*) FROM seat WHERE holder IS NULL;             -- => 2
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;             -- ERROR 25001
+SELECT 1;                                                   -- ERROR 25P02
+ROLLBACK;
+BEGIN;
+UPDATE seat SET holder = 'ana' WHERE id = 1;
+SAVEPOINT s;
+INSERT INTO seat VALUES (1, 'dup');                         -- ERROR 23505
+ROLLBACK TO s;
+COMMIT;
+SELECT holder FROM seat WHERE id = 1;                       -- => ana
+```
+
+## Schema changes in transactions {#ddl}
+
+All DDL can be rolled back, except `CREATE DATABASE` and `DROP DATABASE`, which fail with `25001` inside a transaction block. So do `VACUUM` and `CREATE INDEX CONCURRENTLY`.
+
+`ALTER TABLE` and `DROP TABLE` in an open transaction block **both readers and writers** of that table until the transaction ends. Keep such transactions short and set `lock_timeout` first.
+
+## Deferred constraints {#deferred}
+
+`UNIQUE`, `PRIMARY KEY`, `FOREIGN KEY`, `EXCLUDE` and constraint triggers can be `DEFERRABLE [INITIALLY DEFERRED]`. They are then checked at `COMMIT` or at `SET CONSTRAINTS ... IMMEDIATE`. A violation at `COMMIT` rolls the transaction back.
+
+```sql
+CREATE TABLE slot (id int PRIMARY KEY, pos int UNIQUE DEFERRABLE INITIALLY DEFERRED);
+INSERT INTO slot VALUES (1, 1), (2, 2);
+BEGIN;
+UPDATE slot SET pos = 2 WHERE id = 1;
+UPDATE slot SET pos = 1 WHERE id = 2;
+COMMIT;
+BEGIN;
+INSERT INTO slot VALUES (3, 1);
+COMMIT;                                   -- ERROR 23505
+SELECT count(*) FROM slot;                -- => 2
+```
+
+## Row locks {#row-locks}
+
+`UPDATE` and `DELETE` lock the rows they change; `SELECT ... FOR ...` locks without changing. Conflicts between two transactions:
+
+| Requested | Held `KEY SHARE` | Held `SHARE` | Held `NO KEY UPDATE` | Held `UPDATE` |
+| --- | --- | --- | --- | --- |
+| `FOR KEY SHARE` | ok | ok | ok | waits |
+| `FOR SHARE` | ok | ok | waits | waits |
+| `FOR NO KEY UPDATE` | ok | waits | waits | waits |
+| `FOR UPDATE` | waits | waits | waits | waits |
+
+| Option | Behaviour |
+| --- | --- |
+| `NOWAIT` | `55P03`, `could not obtain lock on row` |
+| `SKIP LOCKED` | Leaves locked rows out |
+| `lock_timeout` | `55P03`, `canceling statement due to lock timeout` |
+
+An `INSERT` with a key that another open transaction has inserted waits for that transaction, then gives `23505`, or the `ON CONFLICT` action.
+
+Job queue pattern: each worker takes different rows and never waits.
+
+```sql
+CREATE TABLE job (id bigserial PRIMARY KEY, payload jsonb, done bool NOT NULL DEFAULT false);
+INSERT INTO job (payload) VALUES ('{"n":1}'), ('{"n":2}');
+BEGIN;
+SELECT id, payload FROM job WHERE NOT done ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;  -- => 1|{"n": 1}
+UPDATE job SET done = true WHERE id = 1;
+COMMIT;
+```
+
+## Advisory locks {#advisory-locks}
+
+| Function | Scope | Result |
+| --- | --- | --- |
+| `pg_advisory_lock(key)` | Session | Waits; `void` |
+| `pg_advisory_xact_lock(key)` | Transaction | Waits; `void` |
+| `pg_try_advisory_lock(key)`, `pg_try_advisory_xact_lock(key)` | Session, transaction | `true`, or `false` at once |
+| `pg_advisory_unlock(key)` | Session | `false` when not held. Locks are counted: unlock as often as you lock |
+| `pg_advisory_unlock_all()` | Session | `void` |
+
+`key` is one `bigint` or two `int` values, as a constant, a parameter or an expression such as `hashtext('job')`. The call must be the **whole statement**: `SELECT pg_try_advisory_lock(1) AS got` works; another column or a `WHERE` is `42601`, and an argument from a table is `42703`. The `_shared` variants are `0A000`. Closing the session frees its locks.
+
+## Deadlocks {#deadlocks}
+
+A lock request that closes a cycle fails at once with `40P01`; there is no `deadlock_timeout`. The session that asked last is the victim. It must send `ROLLBACK` before the other transaction can go on. Avoid deadlocks by locking rows in the same order, for example `ORDER BY id FOR UPDATE`.
+
+## Timeouts and cancellation {#timeouts}
+
+| Mechanism | SQLSTATE | Notes |
+| --- | --- | --- |
+| `SET statement_timeout = '5s'` | `57014` | Default 0, off. Units `us`, `ms`, `s`, `min`, `h`, `d`; no unit means ms; negative `22023` |
+| `SET lock_timeout = '1s'` | `55P03` | Applies to each lock wait |
+| CancelRequest message | `57014` | With the process ID and key of BackendKeyData; see [wire protocol](wire-protocol-and-troubleshooting.md#cancel) |
+| Too much work | `54000` | [Hard limits](sql-syntax-and-dml.md#limits) |
+
+`idle_in_transaction_session_timeout` and `deadlock_timeout` do not exist. `SET` accepts the names and does nothing.
+
+## Retry table {#retry}
+
+| SQLSTATE | Retry? | What to do |
+| --- | --- | --- |
+| `40001` | Yes | `ROLLBACK`, then run the whole transaction again, reads included |
+| `40P01` | Yes | Same |
+| `55P03` | Yes, later | Same, with a delay |
+| `57014` | Only if the timeout was too short | Raise the timeout or make the query cheaper |
+| `25P02` | No | An earlier statement failed; send `ROLLBACK` and look at the first error |
+| `23505` | Depends | Use `INSERT ... ON CONFLICT` |
+
+```python Retry loop with psycopg
+import psycopg
+
+def run(conn, work, attempts=5):
+    for attempt in range(attempts):
+        try:
+            with conn.transaction():
+                return work(conn)
+        except (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected):
+            if attempt == attempts - 1:
+                raise
+```

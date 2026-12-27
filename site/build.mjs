@@ -13,6 +13,10 @@
 //   {{code snippets/file.ext | Title}}  a highlighted, copyable code card from a snippet file
 //   {{scene name | LABEL | caption}}    a 3D blood-dot viewport driven by dots3d.js
 //
+// The reference documentation is written for language models first. Each site/src/docs/<slug>.md is
+// published three ways: verbatim as docs/<slug>.md, rendered as docs/<slug>.html, and as part of
+// llms.txt (the index) and llms-full.txt (every file joined, in reading order).
+//
 // Everything is then checked: links, anchors, assets, external link safety, and a forbidden-term
 // guard over every file under site/.
 
@@ -28,6 +32,8 @@ const DIST_DIR = path.join(SITE_DIR, "dist");
 
 const PAGES = ["index.html", "guides.html", "examples.html", "architecture.html", "roadmap.html"];
 const ASSETS = ["styles.css", "app.js", "dots3d.js", "favicon.svg"];
+const DOCS_DIR = path.join(SRC_DIR, "docs");
+const SITE_URL = "https://luis-silva.me/bloodgres/";
 const SCENES = ["core", "branch-tree", "shield-mesh", "hnsw-graph", "page-cube", "wal-helix"];
 
 // A name that must never appear anywhere under site/. It is assembled from pieces so that this
@@ -39,8 +45,7 @@ const FORBIDDEN = new RegExp(["ac", "ta", "z"].join(""), "i");
 // ---------------------------------------------------------------------------
 
 const esc = (s) =>
-  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\{/g, "&#123;");
-const escAttr = (s) => esc(s).replace(/"/g, "&quot;");
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\{/g, "&#123;");
 
 const words = (s) => new Set(s.trim().split(/\s+/));
 
@@ -131,6 +136,32 @@ const LANGS = {
   },
   yaml: { label: "YAML", comments: ["(?<=^|\\s)#[^\\n]*"], strings: [DQ, "'[^']*'"], keywords: new Set(), yamlKeys: true },
   toml: { label: "TOML", comments: ["#[^\\n]*"], strings: [DQ], keywords: words("true false") },
+  json: { label: "JSON", comments: [], strings: [DQ], keywords: words("true false null") },
+  xml: { label: "XML", comments: ["<!--[\\s\\S]*?-->"], strings: [DQ], keywords: new Set() },
+  csharp: {
+    label: "C#",
+    comments: C_COMMENTS,
+    strings: [DQ],
+    keywords: words("async await class else false for foreach if new null public return static true using var void while"),
+  },
+  php: {
+    label: "PHP",
+    comments: [...C_COMMENTS, "#[^\\n]*"],
+    strings: [DQ, SQ],
+    keywords: words("array class echo else false foreach function if new null public return static true use while"),
+  },
+  ruby: {
+    label: "Ruby",
+    comments: ["#[^\\n]*"],
+    strings: [DQ, SQ],
+    keywords: words("class def do else end false if module nil require return self true unless while"),
+  },
+  elixir: {
+    label: "Elixir",
+    comments: ["#[^\\n]*"],
+    strings: [DQ],
+    keywords: words("alias case def defmodule do else end false fn if import nil true use"),
+  },
   env: { label: "ENV", comments: ["#[^\\n]*"], strings: [], keywords: new Set() },
   text: { label: "Output", comments: [], strings: [], keywords: new Set() },
 };
@@ -139,6 +170,12 @@ const EXT_LANG = {
   rs: "rust", ts: "ts", js: "ts", mjs: "ts", sql: "sql", sh: "bash", py: "python", go: "go",
   java: "java", kt: "kotlin", cpp: "cpp", c: "c", yml: "yaml", yaml: "yaml", toml: "toml",
   env: "env", txt: "text",
+};
+
+// Language tags that Markdown fences may use, beyond the names in LANGS.
+const FENCE_LANG = {
+  ...EXT_LANG, typescript: "ts", javascript: "ts", tsx: "ts", shell: "bash", ini: "env", plpgsql: "sql",
+  cs: "csharp", rb: "ruby", ex: "elixir", "c++": "cpp", h: "c",
 };
 
 function highlight(source, langName) {
@@ -187,14 +224,16 @@ function codeCard(args, page) {
   const ext = path.extname(rel).slice(1);
   const langName = EXT_LANG[ext];
   if (!langName) throw new Error(`${page}: no language for snippet extension ".${ext}" (${rel})`);
-  const source = readSrc(rel).replace(/\s+$/, "");
-  const title = titleArg || path.basename(rel);
+  return codeFigure(readSrc(rel).replace(/\s+$/, ""), langName, titleArg || path.basename(rel));
+}
+
+function codeFigure(source, langName, title) {
   return (
     `<figure class="code-card" data-lang="${langName}">` +
     `<figcaption class="code-head"><span class="code-dots" aria-hidden="true"><i></i><i></i><i></i></span>` +
     `<span class="code-title">${esc(title)}</span>` +
     `<span class="code-lang">${LANGS[langName].label}</span>` +
-    `<button type="button" class="copy-btn" data-copy aria-label="Copy ${escAttr(title)} to the clipboard">` +
+    `<button type="button" class="copy-btn" data-copy aria-label="Copy ${esc(title)} to the clipboard">` +
     `<span class="copy-label">COPY</span></button></figcaption>` +
     `<pre tabindex="0"><code>${highlight(source, langName)}</code></pre></figure>`
   );
@@ -205,11 +244,11 @@ function sceneViewport(args, page) {
   if (!SCENES.includes(name)) throw new Error(`${page}: unknown 3D scene "${name}"`);
   if (!label || !caption) throw new Error(`${page}: scene "${name}" needs a label and a caption`);
   return (
-    `<figure class="dots3d${size ? ` dots3d-${escAttr(size)}` : ""}" data-scene="${name}">` +
+    `<figure class="dots3d${size ? ` dots3d-${esc(size)}` : ""}" data-scene="${name}">` +
     `<div class="dots3d-head"><span class="dots3d-live"><span class="pulse-dot" aria-hidden="true"></span>${esc(label)}</span>` +
     `<span class="dots3d-telemetry" data-telemetry aria-hidden="true">FRAME 0000</span></div>` +
     `<div class="dots3d-stage">` +
-    `<canvas role="img" aria-label="${escAttr(caption)}"></canvas>` +
+    `<canvas role="img" aria-label="${esc(caption)}"></canvas>` +
     `<span class="reticle tl" aria-hidden="true"></span><span class="reticle tr" aria-hidden="true"></span>` +
     `<span class="reticle bl" aria-hidden="true"></span><span class="reticle br" aria-hidden="true"></span>` +
     `</div>` +
@@ -217,21 +256,399 @@ function sceneViewport(args, page) {
   );
 }
 
-function assemble(page) {
-  let html = readSrc(page);
+function inlinePartials(source, page) {
+  let html = source;
   for (let depth = 0; /\{\{>\s*[\w-]+\s*\}\}/.test(html); depth++) {
     if (depth > 4) throw new Error(`${page}: partials are nested too deeply`);
     html = html.replace(/\{\{>\s*([\w-]+)\s*\}\}/g, (_, name) => readSrc(`partials/${name}.html`).trimEnd());
   }
-  // Mark this page in the shared navigation.
-  html = html.replace(
+  return html;
+}
+
+// Mark a page in the shared navigation.
+function markCurrent(html, page) {
+  return html.replace(
     new RegExp(`(<a class="nav-link")( href="${page.replace(".", "\\.")}")`, "g"),
     '$1 aria-current="page"$2',
   );
-  html = html.replace(/\{\{(code|scene)\s+([^}]+)\}\}/g, (_, kind, args) =>
+}
+
+function assemble(page) {
+  const html = markCurrent(inlinePartials(readSrc(page), page), page);
+  return html.replace(/\{\{(code|scene)\s+([^}]+)\}\}/g, (_, kind, args) =>
     kind === "code" ? codeCard(args, page) : sceneViewport(args, page),
   );
-  return html;
+}
+
+// ---------------------------------------------------------------------------
+// Reference documentation: Markdown -> docs/*.md, docs/*.html, llms.txt, llms-full.txt
+// ---------------------------------------------------------------------------
+
+const DOC_FIELDS = ["title", "description", "canonical_url", "order", "applies_to", "scope", "related", "sources"];
+const CORPUS_RULE = "=".repeat(80);
+
+const slugify = (text) =>
+  text.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, "").trim().replace(/\s+/g, "-");
+
+// Every site/src/docs/*.md, in reading order. Each starts with a front matter block of
+// `key: value` lines holding exactly DOC_FIELDS.
+function loadDocs() {
+  const docs = fs
+    .readdirSync(DOCS_DIR)
+    .filter((name) => name.endsWith(".md"))
+    .map((name) => {
+      const file = `docs/${name}`;
+      const source = readSrc(file);
+      const front = source.match(/^---\n([\s\S]*?)\n---\n/);
+      if (!front) throw new Error(`${file}: must start with a --- metadata block`);
+      const meta = {};
+      for (const line of front[1].split("\n")) {
+        const m = line.match(/^([a-z_]+): (.+)$/);
+        if (!m) throw new Error(`${file}: bad metadata line "${line}"`);
+        meta[m[1]] = m[2].trim();
+      }
+      for (const field of DOC_FIELDS) if (!meta[field]) throw new Error(`${file}: metadata lacks "${field}"`);
+      for (const source of meta.sources.split(", ")) {
+        if (!fs.existsSync(path.join(SITE_DIR, "..", source))) throw new Error(`${file}: no such source file "${source}"`);
+      }
+      return { slug: name.slice(0, -3), file, source, meta, body: source.slice(front[0].length), bodyLine: front[0].split("\n").length };
+    });
+  docs.sort((a, b) => Number(a.meta.order) - Number(b.meta.order));
+  return docs;
+}
+
+// Inline Markdown: code spans, links, bold and italics. Everything else is literal text.
+function inlineMarkdown(text, ctx) {
+  const held = [];
+  const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
+  let out = text.replace(/(`+)(.+?)\1(?!`)/g, (_, ticks, code) => {
+    const body = ticks.length > 1 ? code.replace(/^ (.*) $/, "$1") : code;
+    return hold(`<code>${esc(body)}</code>`);
+  });
+  out = esc(out);
+  out = out.replace(/\[([^\]]+)\]\(([^()\s]+)\)/g, (_, label, target) => {
+    const href = target.replace(/&amp;/g, "&");
+    ctx.links.push(href);
+    if (/^https?:/.test(href)) {
+      return `${hold(`<a href="${esc(href)}" target="_blank" rel="noopener">`)}${label}${hold("</a>")}`;
+    }
+    // The raw files link to each other as .md; the rendered pages link to the rendered pages.
+    const page = href.replace(/^([\w-]+)\.md(?=#|$)/, "$1.html");
+    return `${hold(`<a href="${esc(page)}">`)}${label}${hold("</a>")}`;
+  });
+  out = out.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>").replace(/(^|[^*\w])\*([^*\s][^*]*?)\*(?![*\w])/g, "$1<em>$2</em>");
+  while (/\u0000\d+\u0000/.test(out)) out = out.replace(/\u0000(\d+)\u0000/g, (_, i) => held[Number(i)]);
+  return out;
+}
+
+// Cells of one table row. A literal pipe inside a cell is written \|, in code spans too.
+function tableCells(line) {
+  const cells = [];
+  let cell = "";
+  const text = line.trim().replace(/^\|/, "").replace(/(?<!\\)\|$/, "");
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && text[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (text[i] === "|") {
+      cells.push(cell.trim());
+      cell = "";
+    } else cell += text[i];
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+// The subset of Markdown the docs use: ATX headings (with an optional {#anchor}), paragraphs,
+// fences, tables, lists, quotes and rules. Anything that cannot be rendered faithfully throws.
+function renderMarkdown(doc) {
+  const ctx = { links: [], headings: [] };
+  const lines = doc.body.split("\n");
+  const ids = new Set(["main", "docs-md", "rail-label", "rail-fill", "rail-pct"]);
+  const bad = (i, msg) => new Error(`${doc.file}:${doc.bodyLine + i}: ${msg}`);
+  const isTable = (i) => /^\s*\|/.test(lines[i]) && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1] || "");
+  const isItem = (line) => /^\s*(?:[-*]|\d+\.)\s+\S/.test(line);
+  const isBlock = (i) => /^(#{1,6}\s|```|>|---+\s*$)/.test(lines[i]) || isItem(lines[i]) || isTable(i);
+  let context = doc.meta.title;
+
+  function list(start) {
+    const indent = lines[start].match(/^\s*/)[0].length;
+    const tag = /^\s*\d+\./.test(lines[start]) ? "ol" : "ul";
+    let html = `<${tag}>`;
+    let i = start;
+    while (i < lines.length && isItem(lines[i]) && lines[i].match(/^\s*/)[0].length === indent) {
+      let text = lines[i].replace(/^\s*(?:[-*]|\d+\.)\s+/, "");
+      let nested = "";
+      i++;
+      while (i < lines.length && lines[i].trim() && lines[i].match(/^\s*/)[0].length > indent) {
+        if (isItem(lines[i])) {
+          const inner = list(i);
+          nested += inner.html;
+          i = inner.next;
+        } else {
+          if (/^\s*(```|\|)/.test(lines[i])) throw bad(i, "fences and tables may not sit inside a list");
+          text += ` ${lines[i].trim()}`;
+          i++;
+        }
+      }
+      html += `<li>${inlineMarkdown(text, ctx)}${nested}</li>`;
+    }
+    return { html: `${html}</${tag}>`, next: i };
+  }
+
+  let html = "";
+  for (let i = 0; i < lines.length; ) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+    const heading = line.match(/^(#{1,6})\s+(.*?)(?:\s+\{#([\w-]+)\})?\s*$/);
+    if (heading) {
+      const level = heading[1].length;
+      if (level > 3) throw bad(i, "headings go at most three levels deep");
+      const text = heading[2];
+      let id = heading[3] || slugify(text.replace(/`/g, ""));
+      if (ids.has(id)) {
+        if (heading[3]) throw bad(i, `duplicate anchor {#${id}}`);
+        let n = 1;
+        while (ids.has(`${id}-${n}`)) n++;
+        id = `${id}-${n}`;
+      }
+      ids.add(id);
+      ctx.headings.push({ level, id, text: text.replace(/`/g, "") });
+      context = text.replace(/`/g, "");
+      html += `<h${level} id="${esc(id)}">${inlineMarkdown(text, ctx)}<a class="anchor" href="#${esc(id)}" aria-label="Link to this section">#</a></h${level}>\n`;
+      i++;
+      continue;
+    }
+    const fence = line.match(/^```(\S*)\s*(.*)$/);
+    if (fence) {
+      const langName = LANGS[fence[1]] ? fence[1] : FENCE_LANG[fence[1]];
+      if (!langName) throw bad(i, `unknown code fence language "${fence[1]}"`);
+      const end = lines.indexOf("```", i + 1);
+      if (end < 0) throw bad(i, "code fence is never closed");
+      html += `${codeFigure(lines.slice(i + 1, end).join("\n"), langName, fence[2] || context)}\n`;
+      i = end + 1;
+      continue;
+    }
+    if (isTable(i)) {
+      const head = tableCells(line);
+      let body = "";
+      let r = i + 2;
+      for (; r < lines.length && /^\s*\|/.test(lines[r]); r++) {
+        const cells = tableCells(lines[r]);
+        if (cells.length !== head.length) throw bad(r, `table row has ${cells.length} cells, its header has ${head.length}`);
+        body += `<tr>${cells.map((c) => `<td>${inlineMarkdown(c, ctx)}</td>`).join("")}</tr>`;
+      }
+      if (tableCells(lines[i + 1]).length !== head.length) throw bad(i + 1, "table rule does not match its header");
+      html +=
+        `<div class="table-wrap" tabindex="0"><table><thead><tr>${head.map((c) => `<th scope="col">${inlineMarkdown(c, ctx)}</th>`).join("")}</tr></thead>` +
+        `<tbody>${body}</tbody></table></div>\n`;
+      i = r;
+      continue;
+    }
+    if (/^\s*\|/.test(line)) throw bad(i, "table without a header rule");
+    if (isItem(line)) {
+      const block = list(i);
+      html += `${block.html}\n`;
+      i = block.next;
+      continue;
+    }
+    if (line.startsWith(">")) {
+      const quoted = [];
+      while (i < lines.length && lines[i].startsWith(">")) quoted.push(lines[i++].replace(/^>\s?/, ""));
+      html += `<div class="note"><span class="mk" aria-hidden="true">!</span><p>${inlineMarkdown(quoted.join(" "), ctx)}</p></div>\n`;
+      continue;
+    }
+    if (/^---+\s*$/.test(line)) {
+      html += "<hr>\n";
+      i++;
+      continue;
+    }
+    const para = [];
+    while (i < lines.length && lines[i].trim() && (para.length === 0 || !isBlock(i))) para.push(lines[i++].trim());
+    html += `<p>${inlineMarkdown(para.join(" "), ctx)}</p>\n`;
+  }
+  return { html, ...ctx };
+}
+
+function docPage(doc, docs) {
+  const { html, headings } = renderMarkdown(doc);
+  const { meta } = doc;
+  const ctx = { links: [] };
+  const metaRows = DOC_FIELDS.filter((f) => !["title", "description", "order"].includes(f))
+    .map((f) => {
+      const value = f === "sources" ? meta[f].split(", ").map((s) => `\`${s}\``).join(", ") : meta[f];
+      return `<tr><th scope="row">${f}</th><td>${inlineMarkdown(value, ctx)}</td></tr>`;
+    })
+    .join("");
+  const sidebar = docs
+    .map((d, i) => {
+      const here = d.slug === doc.slug ? ' class="is-here" aria-current="page"' : "";
+      return `<li><a${here} href="${d.slug}.html"><span class="idx">${String(i).padStart(2, "0")}</span> ${esc(d.meta.title)}</a></li>`;
+    })
+    .join("\n        ");
+  const sections = headings
+    .filter((h) => h.level === 2)
+    .map((h, i) => `<li><a href="#${h.id}"><span class="idx">${String(i + 1).padStart(2, "0")}</span> ${esc(h.text)}</a></li>`)
+    .join("\n        ");
+  const at = docs.indexOf(doc);
+  const step = (d, label) => (d ? `<a href="${d.slug}.html">${label}: ${esc(d.meta.title)}</a>` : "<span></span>");
+
+  // The shared partials are written for the root pages; move their relative links up one level.
+  const partial = (name) =>
+    markCurrent(inlinePartials(`{{> ${name}}}`, doc.file), "docs/index.html").replace(
+      /\b(href|src)="(?!https?:|mailto:|data:|#)([^"]+)"/g,
+      (_, key, target) => `${key}="../${target}"`,
+    );
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(meta.title)}: Bloodgres reference</title>
+<meta name="description" content="${esc(meta.description)}">
+<link rel="alternate" type="text/markdown" href="${doc.slug}.md" title="Raw Markdown">
+${partial("head")}
+</head>
+<body data-page="DOCS">
+${partial("header")}
+
+<main class="shell" id="main">
+  <div class="llm-bar">
+    <span class="llm-label"><span class="pulse-dot" aria-hidden="true"></span> LLM ACCESS</span>
+    <a href="${doc.slug}.md">RAW .MD</a>
+    <a href="../llms.txt">llms.txt</a>
+    <a href="../llms-full.txt">llms-full.txt</a>
+    <button type="button" class="copy-btn" data-copy data-copy-from="docs-md" aria-label="Copy this page as Markdown"><span class="copy-label">COPY MARKDOWN</span></button>
+  </div>
+  <div class="doc-layout">
+    <nav class="toc docs-toc" aria-label="Documentation">
+      <p class="toc-title">REFERENCE</p>
+      <ol>
+        ${sidebar}
+      </ol>
+      <p class="toc-title">ON THIS PAGE</p>
+      <ol>
+        ${sections}
+      </ol>
+    </nav>
+    <article class="panel md">
+<div class="table-wrap md-meta" tabindex="0"><table><tbody>${metaRows}</tbody></table></div>
+${html}
+<nav class="md-steps" aria-label="Previous and next reference">${step(docs[at - 1], "Previous")}${step(docs[at + 1], "Next")}</nav>
+    </article>
+  </div>
+  <textarea id="docs-md" hidden readonly aria-label="Markdown source">
+${esc(doc.source)}</textarea>
+</main>
+
+${partial("footer")}
+</body>
+</html>
+`;
+}
+
+const byteLength = (text) => Buffer.byteLength(text, "utf8");
+
+function fullCorpus(docs) {
+  const parts = docs.map(
+    (d) => `${CORPUS_RULE}\nFILE: docs/${d.slug}.md\nURL: ${d.meta.canonical_url}\n${CORPUS_RULE}\n\n${d.source.trimEnd()}\n`,
+  );
+  return `# Bloodgres: complete reference documentation (${docs.length} files, in reading order)\n\n${parts.join("\n")}`;
+}
+
+function llmsIndex(docs, full) {
+  const kb = (n) => `${n.toLocaleString("en-US")} bytes`;
+  const item = (d) => `- [${d.meta.title}](${d.meta.canonical_url}): ${d.meta.description} (${kb(byteLength(d.source))})`;
+  const [index, ...rest] = docs;
+  return `# Bloodgres
+
+> ${index.meta.description}
+
+Everything below is plain Markdown. Read the index first, then only the files the task needs. The files
+are listed in reading order. Every statement in them was checked against the Bloodgres source tree.
+
+## Start here
+
+${item(index)}
+- [Complete corpus](${SITE_URL}llms-full.txt): all ${docs.length} files below joined into one text file, in the same order. (${kb(byteLength(full))})
+
+## Reference
+
+${rest.map(item).join("\n")}
+
+## Optional
+
+- [Guides](${SITE_URL}guides.html): step-by-step setup guides as HTML.
+- [Examples](${SITE_URL}examples.html): worked application examples as HTML.
+- [Architecture and benchmarks](${SITE_URL}architecture.html): design notes and measurements as HTML.
+- [Capabilities and roadmap](${SITE_URL}roadmap.html): what is shipped and what is planned, as HTML.
+`;
+}
+
+function buildDocs() {
+  const docs = loadDocs();
+  fs.mkdirSync(path.join(DIST_DIR, "docs"), { recursive: true });
+  for (const doc of docs) {
+    fs.copyFileSync(path.join(SRC_DIR, doc.file), path.join(DIST_DIR, doc.file));
+    fs.writeFileSync(path.join(DIST_DIR, `docs/${doc.slug}.html`), docPage(doc, docs), "utf8");
+  }
+  const full = fullCorpus(docs);
+  fs.writeFileSync(path.join(DIST_DIR, "llms-full.txt"), full, "utf8");
+  fs.writeFileSync(path.join(DIST_DIR, "llms.txt"), llmsIndex(docs, full), "utf8");
+}
+
+// The machine-readable half of the docs. The HTML half goes through the same checks as every page.
+function checkDocs(docs, pages, fail) {
+  const read = (rel) => fs.readFileSync(path.join(DIST_DIR, rel), "utf8");
+  const index = read("llms.txt");
+  const full = read("llms-full.txt");
+  const hub = read("docs/index.md");
+  const orders = new Set();
+  let links = 0;
+  let md = 0;
+
+  if (docs[0].slug !== "index") fail("docs/index.md must come first in reading order");
+  for (const doc of docs) {
+    const { file, slug, source, meta } = doc;
+    md += byteLength(source);
+    if (orders.has(meta.order)) fail(`${file}: order ${meta.order} is used twice`);
+    orders.add(meta.order);
+    if (meta.canonical_url !== `${SITE_URL}docs/${slug}.md`) fail(`${file}: wrong canonical_url ${meta.canonical_url}`);
+    if (read(file) !== source) fail(`${file}: the published copy differs from its source`);
+    if (source.includes(CORPUS_RULE)) fail(`${file}: contains the llms-full.txt delimiter`);
+    if (!full.includes(`FILE: ${file}\n`) || !full.includes(source.trimEnd())) fail(`llms-full.txt: lacks ${file}`);
+    if (!index.includes(`(${meta.canonical_url})`)) fail(`llms.txt: does not list ${file}`);
+    if (slug !== "index" && !hub.includes(`](${slug}.md`)) fail(`docs/index.md: does not link to ${slug}.md`);
+
+    const found = renderMarkdown(doc).links;
+    for (const field of ["related", "scope"]) inlineMarkdown(meta[field], { links: found });
+    for (const ref of found) {
+      links++;
+      if (/^https:/.test(ref)) continue;
+      if (/^(\/|[a-z]+:)/i.test(ref)) {
+        fail(`${file}: link must be relative or https: ${ref}`);
+        continue;
+      }
+      const [target, fragment] = ref.split("#");
+      const rel = target ? path.posix.join("docs", target) : file;
+      if (rel.startsWith("..") || !fs.existsSync(path.join(DIST_DIR, rel))) {
+        fail(`${file}: Markdown link points to a missing file: ${ref}`);
+      } else if (fragment !== undefined) {
+        const page = pages.get(rel.replace(/\.md$/, ".html"));
+        if (!page || !page.ids.has(fragment)) fail(`${file}: broken Markdown anchor ${ref}`);
+      }
+    }
+  }
+  for (const m of index.matchAll(/\]\(([^)]+)\)/g)) {
+    links++;
+    const target = m[1].startsWith(SITE_URL) ? m[1].slice(SITE_URL.length) : null;
+    if (!target || !fs.existsSync(path.join(DIST_DIR, target))) fail(`llms.txt: broken link ${m[1]}`);
+  }
+  return { links, md, index: byteLength(index), full: byteLength(full) };
 }
 
 function listFiles(dir) {
@@ -249,6 +666,7 @@ function build() {
   fs.mkdirSync(DIST_DIR, { recursive: true });
   for (const page of PAGES) fs.writeFileSync(path.join(DIST_DIR, page), assemble(page), "utf8");
   for (const asset of ASSETS) fs.writeFileSync(path.join(DIST_DIR, asset), readSrc(asset), "utf8");
+  buildDocs();
   fs.writeFileSync(path.join(DIST_DIR, ".nojekyll"), "", "utf8");
 }
 
@@ -266,7 +684,8 @@ function check() {
   const fail = (msg) => problems.push(msg);
   const pages = new Map();
 
-  for (const page of PAGES) {
+  const docs = loadDocs();
+  for (const page of [...PAGES, ...docs.map((d) => `docs/${d.slug}.html`)]) {
     const html = fs.readFileSync(path.join(DIST_DIR, page), "utf8");
     const ids = new Set();
     for (const m of html.matchAll(/\sid="([^"]+)"/g)) {
@@ -285,7 +704,7 @@ function check() {
     if (!/<title>[^<]+<\/title>/.test(html)) fail(`${page}: missing <title>`);
     if (!/<meta name="description" content="[^"]{50,}"/.test(html)) fail(`${page}: missing meta description`);
     if ((html.match(/<h1[\s>]/g) || []).length !== 1) fail(`${page}: expected exactly one <h1>`);
-    if (!/<figure class="dots3d[^"]*" data-scene="/.test(html)) fail(`${page}: has no 3D blood-dot scene`);
+    if (PAGES.includes(page) && !/<figure class="dots3d[^"]*" data-scene="/.test(html)) fail(`${page}: has no 3D blood-dot scene`);
 
     for (const m of html.matchAll(/<(a|link|script|img|source|iframe)\b[^>]*>/g)) {
       const tag = m[0];
@@ -314,15 +733,21 @@ function check() {
         continue;
       }
       const [filePart, fragment] = ref.split("#");
-      const file = filePart.replace(/^\.\//, "").split("?")[0];
-      if (file === "") {
+      const relative = filePart.split("?")[0];
+      // Links resolve from the page's own directory: docs/ pages sit one level down.
+      const file = path.posix.join(path.posix.dirname(page), relative);
+      if (relative === "") {
         anchors++;
         if (!fragment) fail(`${page}: empty link href="${ref}"`);
         else if (!ids.has(fragment)) fail(`${page}: broken anchor #${fragment}`);
         continue;
       }
       links++;
-      if (!fs.existsSync(path.join(DIST_DIR, file))) {
+      if (file.startsWith("..")) {
+        fail(`${page}: link leaves the site: ${ref}`);
+        continue;
+      }
+      if (!fs.existsSync(path.join(DIST_DIR, file)) || fs.statSync(path.join(DIST_DIR, file)).isDirectory()) {
         fail(`${page}: ${kind === "a" ? "link" : "asset"} points to a missing file: ${ref}`);
         continue;
       }
@@ -334,6 +759,8 @@ function check() {
       }
     }
   }
+
+  const corpus = checkDocs(docs, pages, fail);
 
   // No remote code or styles of any kind.
   for (const asset of ASSETS.filter((a) => /\.(css|js)$/.test(a))) {
@@ -375,7 +802,11 @@ function check() {
 
   const bytes = listFiles(DIST_DIR).reduce((n, f) => n + fs.statSync(f).size, 0);
   console.log(
-    `ok: built ${PAGES.length} pages + ${ASSETS.length} assets into site/dist/ (${bytes.toLocaleString("en-US")} bytes)`,
+    `ok: built ${PAGES.length} pages + ${docs.length} docs pages + ${ASSETS.length} assets into site/dist/ (${bytes.toLocaleString("en-US")} bytes)`,
+  );
+  console.log(
+    `ok: ${docs.length} docs/*.md (${corpus.md.toLocaleString("en-US")} bytes), ${corpus.links} Markdown links, ` +
+      `llms.txt (${corpus.index.toLocaleString("en-US")} bytes), llms-full.txt (${corpus.full.toLocaleString("en-US")} bytes)`,
   );
   console.log(
     `ok: ${links} internal links, ${anchors} anchors, ${externals} external links, ${SCENES.length} 3D scenes verified`,
@@ -401,6 +832,8 @@ function serve() {
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
   };
   let stamp = sourceStamp();
   const server = http.createServer((req, res) => {
