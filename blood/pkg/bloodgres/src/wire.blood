@@ -54,6 +54,14 @@ pub struct Session {
     pub wait_has_lock_mark: bool = false
     pub wait_lock_mark: u64 = 0u64  // EngineState.lock_seq before the parked statement began
     pub lock_timed_out: bool = false    // deliver 55P03 inside the retried statement
+    pub chained: bool = false           // AND CHAIN has put a transaction in the place of another
+    // COPY FROM STDIN (copy10.blood). CopyDone takes the place of the message that began it.
+    pub copy_state: u8 = 0u8            // COPY_*
+    pub copy_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub copy_sql: Option<str> = .None   // the simple query it is part of, going on at batch_pos, or
+    pub copy_portal: u64 = 0u64         // its portal
+    pub copy_target: Option<CopyTarget> = .None
+    pub copy_start_ns: u64 = 0u64
 }
 
 @overflow(wrap)
@@ -176,6 +184,8 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         // Standard tagged PG v3.0 message: [u8 tag][u32 len][body: len-4 bytes]
         if avail < 5u64 {
             if !sess.waiting { sess.has_stmt_start = false }
+            if copy_expired(mut sess, mut st) { continue }
+            if !sess.waiting && sess.copy_state == COPY_IDLE { deliver_mail(mut sess, mut st) }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
         }
         let view = sess.rx_buf.view_of()
@@ -190,6 +200,16 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         if avail < total {
             if !sess.waiting { sess.has_stmt_start = false }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
+        }
+
+        if tag == 100u8 {
+            // 'd' CopyData, or what is left of a COPY that has failed.
+            if sess.copy_state == COPY_RECEIVING {
+                if !copy_fits(sess.copy_data.len(), total) { copy_failed(mut sess, mut st, SqlState.ProgramLimitExceeded, "COPY data is too large") }
+                else { sess.copy_data.push_bytes(view[5u64..total]) }
+            }
+            sess.rx_buf.consume(total)
+            continue
         }
 
         // Copy body into owned Vec so we can consume rx_buf safely (except on WouldBlock!)
@@ -218,6 +238,20 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             continue
         }
 
+        if sess.copy_state == COPY_RECEIVING {
+            if copy_expired(mut sess, mut st) { continue }
+            if tag != 99u8 {
+                sess.rx_buf.consume(total)
+                if tag == 102u8 { copy_failed(mut sess, mut st, SqlState.QueryCanceled, "COPY from stdin failed: ${read_cstr(body.view_of(), 0u64).0}") }
+                // Flush and Sync say nothing here. A driver may have sent them along with Execute.
+                else if tag != 72u8 && tag != 83u8 { copy_failed(mut sess, mut st, custom_state("08P01"), "unexpected message type ${tag} during COPY from stdin") }
+                continue
+            }
+            sess.copy_state = COPY_READY
+            sess.stmt_start_ns = sess.copy_start_ns
+            sess.has_stmt_start = QueryWatch.has_clock()
+        }
+
         // If re-entering a parked lock wait, enforce external cancellation, lock_timeout, and
         // statement_timeout before retrying the blocked statement.
         if sess.waiting {
@@ -238,7 +272,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                         // When only lock_timeout expired on a Query/Execute, deliver 55P03 inside
                         // the retried statement so PL/pgSQL EXCEPTION WHEN lock_not_available can
                         // catch it cleanly!
-                        if !stmt_hit && (tag == 81u8 || tag == 69u8) {
+                        if !stmt_hit && (tag == 81u8 || tag == 69u8 || tag == 99u8) {
                             sess.lock_timed_out = true
                         } else {
                             return abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
@@ -273,11 +307,11 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         }
         // Keep pre-mutex stmt_start_ns across non-waiting Parse/Bind/Describe into Execute in
         // pipelined extended queries; clear wait timing once an execution or Sync completes.
-        if sess.waiting || tag == 81u8 || tag == 69u8 || tag == 83u8 {
+        if sess.waiting || tag == 81u8 || tag == 69u8 || tag == 83u8 || tag == 99u8 {
             clear_wait_timing(mut sess)
         }
         sess.rx_buf.consume(total)
-        if tag == 81u8 || tag == 83u8 { QueryWatch.clear_cancel() }
+        if tag == 81u8 || tag == 83u8 || (tag == 99u8 && sess.copy_state == COPY_IDLE) { QueryWatch.clear_cancel() }
         if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
     }
     FEED_OK
@@ -309,32 +343,90 @@ fn abort_waiting_msg(mut sess: Session, mut st: EngineState, state: SqlState, me
         release_locks_since(mut st, xid, sess.wait_lock_mark)
     }
     clear_wait_timing(mut sess)
+    fail_message(mut sess, mut st, tag == 81u8 || (tag == 99u8 && sess.copy_sql is .Some(_)), state, message)
+    session_step_watched(mut sess, mut st, [])
+}
+
+/// Give up the statement at hand, which came by a simple query or by Execute.
+fn fail_message(mut sess: Session, mut st: EngineState, simple: bool, state: SqlState, message: str) needs { std.sys.Fs, QueryWatch } {
     sess.batch_pos = 0u64
-    if tag == 81u8 {
-        mark_aborted_if_in_tx(mut sess)
+    if simple {
+        mark_aborted_if_in_tx(mut sess, mut st)
         end_failed_query(mut sess, mut st, state, message)
         finish_simple_query(mut sess)
         QueryWatch.clear_cancel()
     } else {
-        extended_error(mut sess, state, message)
+        extended_error(mut sess, mut st, state, message)
         if state == SqlState.QueryCanceled { QueryWatch.clear_cancel() }
     }
-    session_step_watched(mut sess, mut st, [])
+}
+
+// --- COPY FROM STDIN ---
+
+/// Give up a COPY whose data is still coming. Nothing of it has been stored.
+fn copy_failed(mut sess: Session, mut st: EngineState, state: SqlState, message: str) needs { std.sys.Fs, QueryWatch } {
+    fail_message(mut sess, mut st, sess.copy_sql is .Some(_), state, message)
+}
+
+/// Has a COPY that waits for data been canceled, or run out of time? Then it is over.
+fn copy_expired(mut sess: Session, mut st: EngineState) -> bool needs { std.sys.Fs, QueryWatch } {
+    if sess.copy_state != COPY_RECEIVING { return false }
+    let canceled = QueryWatch.is_canceled()
+    let limit = if QueryWatch.has_clock() { session_timeout_ns(sess, "statement_timeout") } else { 0u64 }
+    if !canceled && (limit == 0u64 || QueryWatch.now_ns() < sat_add_u64(sess.copy_start_ns, limit)) { return false }
+    copy_failed(mut sess, mut st, SqlState.QueryCanceled, if canceled { "canceling statement due to user request" } else { "canceling statement due to statement timeout" })
+    true
+}
+
+fn end_copy(mut sess: Session) {
+    if sess.copy_state == COPY_IDLE { return }
+    sess.copy_state = COPY_IDLE
+    sess.copy_data = std.bytes.Bytes.new()
+    sess.copy_target = .None
+    sess.copy_sql = .None
+}
+
+/// Send what COPY has to say. True if it now waits for data.
+fn send_copy(mut sess: Session, mut out: ExecOutput, began_ns: u64) -> bool {
+    let .Some(reply) = std.mem.take(mut out.copy) else { return false }
+    let CopyReply { input, frames } = move reply
+    sess.tx_buf.push_bytes(frames.view_of())
+    if input is .None { return false }
+    sess.copy_state = COPY_RECEIVING
+    sess.copy_data = std.bytes.Bytes.new()
+    sess.copy_target = move input
+    sess.copy_start_ns = began_ns
+    true
 }
 
 /// Go on after FEED_COMMIT_SYNC: the commit is durable, or `failed` and rolled back. The response in
 /// tx_buf says it succeeded, and is taken back if not. Neither needs the engine, for which there may be a
 /// queue. What else is in rx_buf waits for the next session_step.
 pub fn session_commit_done(mut sess: Session, move failed: Option<PgError>) {
+    session_commit_done_with(mut sess, move failed, std.bytes.Bytes.new())
+}
+
+/// Will session_commit_done end with ReadyForQuery?
+pub fn commit_ends_turn(sess: Session, failed: bool) -> bool {
+    if sess.commit_in_query { failed || sess.commit_ends_query } else { sess.rx_buf.view_of() == SYNC_MESSAGE }
+}
+
+const SYNC_MESSAGE: [u8] = b"S\x00\x00\x00\x04"
+
+/// session_commit_done for a session that listens: `mail` goes out ahead of ReadyForQuery. There may only be
+/// any if commit_ends_turn.
+pub fn session_commit_done_with(mut sess: Session, move failed: Option<PgError>, mail: std.bytes.Bytes) {
     let ok = failed is .None
     if !sess.commit_in_query {
         if move failed is .Some(PgError { state, message }) {
+            // The transaction is gone, so there is none to mark as failed.
             sess.tx_buf.truncate(sess.commit_mark)
-            extended_error(mut sess, state, message)
+            report_extended(mut sess, state, message)
         }
         // Nearly always this is all that follows.
-        if sess.rx_buf.view_of() == b"S\x00\x00\x00\x04" {
+        if commit_ends_turn(sess, !ok) {
             sess.rx_buf.clear()
+            sess.tx_buf.push_bytes(mail.view_of())
             sync_message(mut sess)
         }
         return
@@ -347,6 +439,7 @@ pub fn session_commit_done(mut sess: Session, move failed: Option<PgError>) {
     }
     sess.batch_pos = 0u64
     sess.rx_buf.consume(1u64 + read_u32_be(sess.rx_buf.view_of(), 1u64).to_u64())
+    sess.tx_buf.push_bytes(mail.view_of())
     finish_simple_query(mut sess)
 }
 
@@ -364,7 +457,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
 
     // Describe / Close need their kind byte.
     if (tag == 68u8 || tag == 67u8) && body.len() == 0u64 {
-        extended_error(mut sess, SqlState.SyntaxError, "invalid message format")
+        extended_error(mut sess, mut st, SqlState.SyntaxError, "invalid message format")
         return false
     }
 
@@ -382,7 +475,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
             pi = pi + 1u64
         }
         if sess_tx_indicator(sess) == 69u8 && !is_txn_control(sql) {
-            extended_error(mut sess, SqlState.InFailedSqlTransaction, "current transaction is aborted, commands ignored until end of transaction block")
+            extended_error(mut sess, mut st, SqlState.InFailedSqlTransaction, "current transaction is aborted, commands ignored until end of transaction block")
             return false
         }
         let snap = current_session_snapshot(sess, st)
@@ -394,10 +487,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         let meta_res: Result<PreparedMeta, PgError> = try {
             Result.Ok(analyze_statement(st, snap, sql, hints)?)
         } catch {
-            PgError { state, message } => {
-                mark_aborted_if_in_tx(mut sess)
-                Result.Err(PgError { state, message: move message })
-            },
+            PgError { state, message } => Result.Err(PgError { state, message: move message }),
         }
         match move meta_res {
             .Ok(meta) => {
@@ -405,7 +495,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
                 write_simple_msg(mut sess.tx_buf, 49u8) // '1' ParseComplete
             },
             .Err(PgError { state, message }) => {
-                extended_error(mut sess, state, message)
+                extended_error(mut sess, mut st, state, message)
             },
         }
         return false
@@ -421,11 +511,11 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         let plan: u64 = 0u64
         if body[0u64] == 83u8 {
             // 'S' Statement: the formats are not known yet and reported as text.
-            let .Some(i) = find_stmt(sess.stmts, name) else { return no_such(mut sess, "prepared statement", name) }
+            let .Some(i) = find_stmt(sess.stmts, name) else { return no_such(mut sess, mut st, "prepared statement", name) }
             plan = sess.stmts[i].plan
             if sess.plans[plan] is .Some(meta) { write_param_description(mut sess.tx_buf, meta.param_oids) }
         } else {
-            let .Some(i) = find_portal(sess.portals, name) else { return no_such(mut sess, "portal", name) }
+            let .Some(i) = find_portal(sess.portals, name) else { return no_such(mut sess, mut st, "portal", name) }
             plan = sess.portals[i].plan
             fmts = sess.portals[i].result_formats.clone()
         }
@@ -436,18 +526,20 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         return false
     }
 
+    // 'c' CopyDone and 'f' CopyFail, unless they belong to a COPY that has failed
+    if tag == 99u8 || tag == 102u8 {
+        if tag == 102u8 || sess.copy_state == COPY_IDLE { return false }
+        if sess.copy_sql is .Some(sql) { return run_simple_query(mut sess, mut st, sql.clone()) }
+        let wait = execute_message(mut sess, mut st, sess.copy_portal)
+        if !wait { end_copy(mut sess) }
+        return wait
+    }
+
     // 'E' Execute
     if tag == 69u8 {
         let (portal_name, _) = read_cstr(body, 0u64)
-        let .Some(at) = find_portal(sess.portals, portal_name) else { return no_such(mut sess, "portal", portal_name) }
-        let plan = sess.portals[at].plan
-        // Lent to the statement and put back whatever becomes of it.
-        let .Some(meta) = std.mem.take(mut sess.plans[plan]) else { return false }
-        let params = std.mem.take(mut sess.portals[at].params)
-        let wait = execute_portal(mut sess, mut st, at, mut meta, params)
-        sess.portals[at].params = move params
-        sess.plans[plan] = .Some(move meta)
-        return wait
+        let .Some(at) = find_portal(sess.portals, portal_name) else { return no_such(mut sess, mut st, "portal", portal_name) }
+        return execute_message(mut sess, mut st, at)
     }
 
     // 'C' Close
@@ -470,6 +562,7 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
 
     // 'S' Sync
     if tag == 83u8 {
+        deliver_mail(mut sess, mut st)
         sync_message(mut sess)
         return false
     }
@@ -478,11 +571,23 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
     false
 }
 
+/// Execute portal `at`. Returns true to wait.
+fn execute_message(mut sess: Session, mut st: EngineState, at: u64) -> bool needs { std.sys.Fs, QueryWatch } {
+    let plan = sess.portals[at].plan
+    // Lent to the statement and put back whatever becomes of it.
+    let .Some(meta) = std.mem.take(mut sess.plans[plan]) else { return false }
+    let params = std.mem.take(mut sess.portals[at].params)
+    let wait = execute_portal(mut sess, mut st, at, mut meta, params)
+    sess.portals[at].params = move params
+    sess.plans[plan] = .Some(move meta)
+    wait
+}
+
 /// Handle a Bind message. Returns true to wait.
-fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool {
+fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool needs { QueryWatch } {
     let (portal_name, pos1) = read_cstr(body, 0u64)
     let (stmt_name, pos2) = read_cstr(body, pos1)
-    let .Some(at) = find_stmt(sess.stmts, stmt_name) else { return no_such(mut sess, "prepared statement", stmt_name) }
+    let .Some(at) = find_stmt(sess.stmts, stmt_name) else { return no_such(mut sess, mut st, "prepared statement", stmt_name) }
     if stmt_name.len() > 0u64 {
         match revalidate(mut sess, mut st, at) {
             PlanWait.Ready => {},
@@ -508,14 +613,14 @@ fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool {
             }
             write_simple_msg(mut sess.tx_buf, 50u8) // '2' BindComplete
         },
-        .Err(PgError { state, message }) => extended_error(mut sess, state, message),
+        .Err(PgError { state, message }) => extended_error(mut sess, mut st, state, message),
     }
     false
 }
 
 /// If the catalog has changed since statement `at` was analyzed, analyze it again. It may go on if its
 /// result has the same types; the statement then has the new plan.
-fn revalidate(mut sess: Session, mut st: EngineState, at: u64) -> PlanWait {
+fn revalidate(mut sess: Session, mut st: EngineState, at: u64) -> PlanWait needs { QueryWatch } {
     let plan = sess.stmts[at].plan
     let sql = ""
     let hints: Vec<u32> = []
@@ -535,7 +640,7 @@ fn revalidate(mut sess: Session, mut st: EngineState, at: u64) -> PlanWait {
             return PlanWait.Ready
         }
     }
-    extended_error(mut sess, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
+    extended_error(mut sess, mut st, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
     PlanWait.Failed
 }
 
@@ -587,11 +692,12 @@ fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: Pre
         .Ok(out) => {
             if out.would_block { return true }
             sess.commit_mark = sess.tx_buf.len()
+            if send_copy(mut sess, mut out, sess.stmt_start_ns) { sess.copy_portal = at; return false }
             // Encode with the described types so rows can never disagree with them.
             if out.has_rows { write_data_rows(mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
             if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) } else { write_empty_query(mut sess.tx_buf) }
         },
-        .Err(PgError { state, message }) => extended_error(mut sess, state, message),
+        .Err(PgError { state, message }) => extended_error(mut sess, mut st, state, message),
     }
     false
 }
@@ -608,6 +714,9 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
         _ => return false,
     }
     let xid: u64 = 0u64
+    let iso = if sess.active_txn is .Some(tx) { tx.iso } else { session_isolation(st, sess.id) }
+    // It would not say what it read.
+    if iso == IsolationLevel.Serializable { return false }
     if sess.active_txn is .Some(tx) {
         if tx.aborted { return false }
         xid = tx.xid
@@ -675,8 +784,15 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                     sess.batch_pos = i
                     return true
                 }
+                let began_ns = sess.stmt_start_ns
                 clear_wait_timing(mut sess)
                 sess.commit_mark = sess.tx_buf.len()
+                if sess.copy_state == COPY_READY { sess.copy_state = COPY_DONE; sess.copy_data = std.bytes.Bytes.new() }
+                if send_copy(mut sess, mut out, began_ns) {
+                    sess.batch_pos = i
+                    sess.copy_sql = .Some(sql.clone())
+                    return false
+                }
                 if out.has_rows {
                     let fmts: Vec<u16> = Vec.new() // Simple query always uses text (0)
                     write_row_description(mut sess.tx_buf, out.cols, fmts)
@@ -712,6 +828,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
             .Err(PgError { state, message }) => write_error_response(mut sess.tx_buf, state, message),
         }
     }
+    deliver_mail(mut sess, mut st)
     finish_simple_query(mut sess)
     false
 }
@@ -731,6 +848,7 @@ fn end_failed_query(mut sess: Session, mut st: EngineState, state: SqlState, mes
 }
 
 fn finish_simple_query(mut sess: Session) {
+    end_copy(mut sess)
     clear_wait_timing(mut sess)
     sess.implicit_block = false
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
@@ -764,21 +882,22 @@ enum PlanWait {
 }
 
 /// Before Parse or Bind plans `sql`: must it wait for an open ALTER of a table it uses?
-fn planning_wait(mut sess: Session, mut st: EngineState, snap: Snapshot, sql: str, param_oids: Vec<u32>) -> PlanWait {
+fn planning_wait(mut sess: Session, mut st: EngineState, snap: Snapshot, sql: str, param_oids: Vec<u32>) -> PlanWait needs { QueryWatch } {
     let xid = if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 }
     end_wait(mut st, xid, sess.id)
     let holder = planning_must_wait(st, snap, sql, param_oids)
     if holder == 0u64 { return PlanWait.Ready }
     if begin_wait(mut st, xid, sess.id, holder) { return PlanWait.Wait }
     let PgError { state, message } = deadlock_error()
-    extended_error(mut sess, state, message)
+    extended_error(mut sess, mut st, state, message)
     PlanWait.Failed
 }
 
-fn mark_aborted_if_in_tx(mut sess: Session) {
+fn mark_aborted_if_in_tx(mut sess: Session, mut st: EngineState) needs { QueryWatch } {
     match std.mem.take(mut sess.active_txn) {
         .Some(tx) => {
             tx.aborted = true
+            ssi_failed(mut st, tx)
             sess.active_txn = .Some(move tx)
         },
         .None => {},
@@ -803,56 +922,71 @@ fn current_session_snapshot(sess: Session, st: EngineState) -> Snapshot {
     }
 }
 
-fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
+fn open_xid(sess: Session) -> u64 { if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 } }
+
+/// Before a statement runs: what `st` needs to know of its session. Returns the XID of the open transaction.
+fn lend_to_statement(mut sess: Session, mut st: EngineState) -> u64 {
     if !sess.waiting {
         sess.wait_lock_mark = st.lock_seq
         sess.wait_has_lock_mark = true
     }
     st.session_gucs = std.mem.take(mut sess.gucs)
+    if sess.copy_state == COPY_READY && move std.mem.take(mut sess.copy_target) is .Some(target) {
+        st.copy_in = .Some(CopyInput { data: std.mem.take(mut sess.copy_data), target: move target })
+    }
     st.stmt_start_hint_set = sess.has_stmt_start
     st.stmt_start_hint_ns = sess.stmt_start_ns
     st.lock_timeout_fired = std.mem.replace(mut sess.lock_timed_out, false)
-    let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
+    open_xid(sess)
+}
+
+/// And after it, when `xid` was the transaction before.
+fn take_from_statement(mut sess: Session, mut st: EngineState, xid: u64, failed: bool) needs { QueryWatch } {
     st.stmt_start_hint_set = false
     st.lock_timeout_fired = false
     sess.gucs = std.mem.take(mut st.session_gucs)
-    if res is .Err(_) {
-        if sess.wait_has_lock_mark {
-            if sess.active_txn is .Some(tx) { release_locks_since(mut st, tx.xid, sess.wait_lock_mark) }
-        }
-        mark_aborted_if_in_tx(mut sess)
+    if move std.mem.take(mut st.copy_in) is .Some(CopyInput { data, target }) {
+        sess.copy_data = move data
+        sess.copy_target = .Some(move target)
     }
+    let now = open_xid(sess)
+    if xid != 0u64 && now != 0u64 && now != xid { sess.chained = true }
+    if !failed { return }
+    if sess.wait_has_lock_mark && now != 0u64 { release_locks_since(mut st, now, sess.wait_lock_mark) }
+    mark_aborted_if_in_tx(mut sess, mut st)
+}
+
+fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
+    let xid = lend_to_statement(mut sess, mut st)
+    let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
+    take_from_statement(mut sess, mut st, xid, res is .Err(_))
     move res
 }
 
 /// Run a prepared statement from its tokens.
 fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
-    if !sess.waiting {
-        sess.wait_lock_mark = st.lock_seq
-        sess.wait_has_lock_mark = true
-    }
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
-    st.session_gucs = std.mem.take(mut sess.gucs)
-    st.stmt_start_hint_set = sess.has_stmt_start
-    st.stmt_start_hint_ns = sess.stmt_start_ns
-    st.lock_timeout_fired = std.mem.replace(mut sess.lock_timed_out, false)
+    let xid = lend_to_statement(mut sess, mut st)
     let res = try execute_tokens_watched(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
-    st.stmt_start_hint_set = false
-    st.lock_timeout_fired = false
-    sess.gucs = std.mem.take(mut st.session_gucs)
-    if res is .Err(_) {
-        if sess.wait_has_lock_mark {
-            if sess.active_txn is .Some(tx) { release_locks_since(mut st, tx.xid, sess.wait_lock_mark) }
-        }
-        mark_aborted_if_in_tx(mut sess)
-    }
+    take_from_statement(mut sess, mut st, xid, res is .Err(_))
     move res
 }
 
+/// Between transactions, send the notifications that have come.
+fn deliver_mail(mut sess: Session, mut st: EngineState) {
+    if std.mem.replace(mut sess.chained, false) || sess.active_txn is .None { deliver_notifications(mut st, sess.id, mut sess.tx_buf) }
+}
+
+/// Fail an extended-protocol message, and with it the open transaction.
+fn extended_error(mut sess: Session, mut st: EngineState, state: SqlState, message: str) needs { QueryWatch } {
+    mark_aborted_if_in_tx(mut sess, mut st)
+    report_extended(mut sess, state, message)
+}
+
 /// Report an extended-protocol error; later messages are ignored until Sync.
-fn extended_error(mut sess: Session, state: SqlState, message: str) {
-    mark_aborted_if_in_tx(mut sess)
+fn report_extended(mut sess: Session, state: SqlState, message: str) {
     write_error_response(mut sess.tx_buf, state, message)
+    end_copy(mut sess)
     sess.skip_until_sync = true
 }
 
@@ -867,8 +1001,8 @@ fn has_bytes(body: [u8], off: u64, n: u64) -> bool {
 
 fn bad_bind() -> PgError { pg_err(SqlState.SyntaxError, "invalid Bind message format") }
 
-fn no_such(mut sess: Session, what: str, name: str) -> bool {
-    extended_error(mut sess, SqlState.InvalidSqlStatementName, "${what} '${name}' does not exist")
+fn no_such(mut sess: Session, mut st: EngineState, what: str, name: str) -> bool needs { QueryWatch } {
+    extended_error(mut sess, mut st, SqlState.InvalidSqlStatementName, "${what} '${name}' does not exist")
     false
 }
 
@@ -1127,12 +1261,17 @@ fn col_format(fmts: Vec<u16>, idx: u64) -> u16 {
 }
 
 fn write_error_response(mut out: std.bytes.Bytes, state: SqlState, message: str) {
-    out.push_byte(69u8) // 'E'
+    write_report(mut out, 69u8, "ERROR", state, message)
+}
+
+/// ErrorResponse ('E') or NoticeResponse ('N').
+fn write_report(mut out: std.bytes.Bytes, tag: u8, severity: str, state: SqlState, message: str) {
+    out.push_byte(tag)
     let at = out.len()
     out.push_u32_be(0u32)
     // Severity (localized 'S' and non-localized 'V')
-    out.push_byte(83u8); out.push_str("ERROR"); out.push_byte(0u8)
-    out.push_byte(86u8); out.push_str("ERROR"); out.push_byte(0u8)
+    out.push_byte(83u8); out.push_str(severity); out.push_byte(0u8)
+    out.push_byte(86u8); out.push_str(severity); out.push_byte(0u8)
     // SQLSTATE 'C'
     out.push_byte(67u8); out.push_str(sqlstate_code(state)); out.push_byte(0u8)
     // Message 'M'

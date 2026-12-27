@@ -1,0 +1,547 @@
+namespace bloodgres
+
+// Phase 10A: COPY ... FROM STDIN and COPY ... TO STDOUT in text, csv and binary format.
+//
+// COPY FROM runs twice. The first run checks the statement and answers with CopyInResponse; the session
+// then collects the data (see copy_step), and the second run finds it in `st.copy_in` and inserts it as
+// one INSERT of many rows would. A statement that waits for a lock keeps the data and runs again.
+
+pub const COPY_IDLE: u8 = 0u8
+pub const COPY_RECEIVING: u8 = 1u8
+pub const COPY_READY: u8 = 2u8          // all data is there: the statement may run
+pub const COPY_DONE: u8 = 3u8           // it has run, and the simple query it is part of goes on
+
+/// How much data one COPY FROM may bring.
+const MAX_COPY_BYTES: u64 = 1073741824u64
+
+/// Is there room, next to `held` bytes, for the data in a CopyData message of `total` bytes? Its tag and
+/// length are no data.
+pub fn copy_fits(held: u64, total: u64) -> bool { held + (total - 5u64) <= MAX_COPY_BYTES }
+
+const COPY_TEXT: u8 = 0u8
+const COPY_CSV: u8 = 1u8
+const COPY_BINARY: u8 = 2u8
+
+const HEADER_MATCH: u8 = 2u8
+
+/// What a COPY sends ahead of CommandComplete: with `input` the CopyInResponse, otherwise everything from
+/// CopyOutResponse to CopyDone.
+pub struct CopyReply {
+    pub input: Option<CopyTarget> = .None
+    pub frames: std.bytes.Bytes
+}
+
+/// What CopyInResponse told the client that its data is for. Nothing locks the table while that comes.
+pub struct CopyTarget {
+    pub table_oid: u32
+    pub alters: u64
+    pub cols: Vec<u64>
+}
+
+/// The data for a COPY FROM and what it is for.
+pub struct CopyInput {
+    pub data: std.bytes.Bytes
+    pub target: CopyTarget
+}
+
+struct CopyOptions {
+    format: u8 = 0u8
+    delim: u8 = 9u8
+    null: Vec<u8> = []
+    header: u8 = 0u8
+    quote: u8 = 34u8
+    escape: u8 = 34u8
+}
+
+fn bad_copy(message: str) -> PgError { pg_err(custom_state("22P04"), message.clone()) }
+
+// --- The statement ---
+
+/// The one character that option `name` is set to.
+fn copy_char(name: str, value: str) -> u8 fails { PgError } {
+    if value.len() != 1u64 { fail pg_err_of(SqlState.FeatureNotSupported, "COPY % must be a single one-byte character", name) }
+    value.byte(0u64)
+}
+
+/// `[WITH] ( option [value], ... )`, or the options of old: `[WITH] [CSV | BINARY] [HEADER] [DELIMITER [AS] 'c'] ...`
+@overflow(wrap)
+fn copy_options(mut p: Parser, input: bool) -> CopyOptions fails { PgError } {
+    let _ = p_eat_kw(mut p, "with")
+    let o = CopyOptions {}
+    let null = "\\N"
+    let paren = p_eat_sym(mut p, "(")
+    let seen: Vec<str> = []
+    while paren || p_peek(p).kind == TOK_IDENT {
+        let name = ascii_lower(p_expect_ident(mut p)?)
+        if !paren && (text_is(name, "csv") || text_is(name, "binary")) { p.pos = p.pos - 1u64; name = "format" }
+        if seen.contains(name) { fail pg_err(SqlState.SyntaxError, "conflicting or redundant options") }
+        seen.push(name.clone())
+        if name.starts_with("force") || text_is(name, "freeze") || text_is(name, "where") || text_is(name, "on_error") || text_is(name, "log_verbosity") {
+            fail pg_err_of(SqlState.FeatureNotSupported, "COPY option \"%\" is not supported", name)
+        }
+        let _ = !paren && p_eat_kw(mut p, "as")
+        let t = p_peek(p)
+        let has_value = if paren { !p_is_sym(p, ",") && !p_is_sym(p, ")") } else { !text_is(name, "header") }
+        let value = ""
+        if has_value {
+            if t.kind != TOK_STRING && t.kind != TOK_IDENT && t.kind != TOK_INT { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", t.text) }
+            value = t.text.clone()
+            p.pos = p.pos + 1u64
+        } else if !text_is(name, "header") { fail pg_err_of(SqlState.SyntaxError, "% requires a parameter", name) }
+        let word = ascii_lower(value)
+        if text_is(name, "format") {
+            if text_is(word, "text") { o.format = COPY_TEXT }
+            else if text_is(word, "csv") { o.format = COPY_CSV }
+            else if text_is(word, "binary") { o.format = COPY_BINARY }
+            else { fail pg_err_of(SqlState.InvalidArgument, "COPY format \"%\" not recognized", value) }
+        } else if text_is(name, "delimiter") { o.delim = copy_char("delimiter", value)? }
+        else if text_is(name, "null") { null = move value }
+        else if text_is(name, "quote") { o.quote = copy_char("quote", value)? }
+        else if text_is(name, "escape") { o.escape = copy_char("escape", value)? }
+        else if text_is(name, "header") {
+            if !has_value || text_is(word, "true") || text_is(word, "on") || (t.kind == TOK_INT && t.num == 1i64) { o.header = 1u8 }
+            else if text_is(word, "match") {
+                if !input { fail pg_err(SqlState.FeatureNotSupported, "cannot use \"match\" with HEADER in COPY TO") }
+                o.header = HEADER_MATCH
+            }
+            else if !(text_is(word, "false") || text_is(word, "off") || (t.kind == TOK_INT && t.num == 0i64)) { fail pg_err(SqlState.SyntaxError, "header requires a Boolean value or \"match\"") }
+        } else if text_is(name, "encoding") {
+            if !text_is(word, "utf8") && !text_is(word, "utf-8") { fail pg_err(SqlState.FeatureNotSupported, "COPY supports only the encoding UTF8") }
+        } else { fail pg_err_of(SqlState.SyntaxError, "option \"%\" not recognized", name) }
+        if paren && !p_eat_sym(mut p, ",") { p_require_sym(mut p, ")")?; break }
+    }
+    expect_statement_end(p)?
+
+    // The defaults depend on the format, wherever that was given.
+    let csv = o.format == COPY_CSV
+    if csv && !seen.contains("delimiter") { o.delim = 44u8 }
+    if csv && !seen.contains("null") { null = "" }
+    if seen.contains("quote") && !seen.contains("escape") { o.escape = o.quote }
+    for name in ["delimiter", "null", "header"] {
+        if o.format == COPY_BINARY && seen.contains(name) { fail pg_err_of(SqlState.SyntaxError, "cannot specify % in BINARY mode", name) }
+    }
+    for name in ["quote", "escape"] { if !csv && seen.contains(name) { fail pg_err_of(SqlState.FeatureNotSupported, "COPY % requires CSV mode", name) } }
+    if o.delim == 10u8 || o.delim == 13u8 { fail pg_err(SqlState.InvalidArgument, "COPY delimiter cannot be newline or carriage return") }
+    for c in [o.quote, o.escape] { if c == 10u8 || c == 13u8 { fail pg_err(SqlState.InvalidArgument, "COPY quote and escape cannot be newline or carriage return") } }
+    o.null = std.bytes.of_str(null)
+    if null.contains("\n") || null.contains("\r") { fail pg_err(SqlState.InvalidArgument, "COPY null representation cannot use newline or carriage return") }
+    if !csv && (is_alnum(o.delim) || o.delim == 92u8 || o.delim == 46u8) { fail pg_err(SqlState.InvalidArgument, "COPY delimiter cannot be a letter, a digit, \".\" or \"\\\"") }
+    if csv && o.delim == o.quote { fail pg_err(SqlState.InvalidArgument, "COPY delimiter and quote must be different") }
+    for b in o.null {
+        if b == o.delim { fail pg_err(SqlState.InvalidArgument, "COPY delimiter character must not appear in the NULL specification") }
+        if csv && b == o.quote { fail pg_err(SqlState.InvalidArgument, "CSV quote character must not appear in the NULL specification") }
+    }
+    move o
+}
+
+fn is_alnum(b: u8) -> bool { (b >= 48u8 && b <= 57u8) || ((b | 32u8) >= 97u8 && (b | 32u8) <= 122u8) }
+
+fn copy_token(kind: u8, text: str, num: i64) -> Token { Token { kind, text: text.clone(), num } }
+
+/// The query of `COPY (query) TO ...`, after its '('.
+@overflow(wrap)
+fn copy_query(mut p: Parser) -> Vec<Token> fails { PgError } {
+    let query: Vec<Token> = []
+    let depth: u64 = 1u64
+    while !p_at_end(p) {
+        if p_is_sym(p, "(") { depth = depth + 1u64 } else if p_is_sym(p, ")") { depth = depth - 1u64 }
+        if depth == 0u64 { break }
+        query.push(p_peek(p))
+        p.pos = p.pos + 1u64
+    }
+    p_require_sym(mut p, ")")?
+    query.push(copy_token(TOK_EOF, "", 0i64))
+    move query
+}
+
+/// The same for the tokens of a statement, or nothing if it is no COPY of a query.
+fn copied_query(toks: Vec<Token>) -> Vec<Token> fails { PgError } {
+    let p = Parser { toks: toks.clone(), pos: 1u64 }
+    if !text_is(statement_head(toks), "copy") || !p_eat_sym(mut p, "(") { return [] }
+    copy_query(mut p)?
+}
+
+@overflow(wrap)
+pub fn exec_copy(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params: Vec<Val>, stmt_clock: i64) -> ExecOutput needs { QueryWatch } fails { PgError } {
+    if st.call_depth > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "cannot COPY to/from client in PL/pgSQL") }
+    let p = Parser { toks: toks.clone(), pos: 1u64 }
+    // The query whose rows go out, as given or made of the table and its columns.
+    let query: Vec<Token> = []
+    let ti: u64 = 0u64
+    let cols: Vec<u64> = []
+    let input = false
+    if p_eat_sym(mut p, "(") {
+        query = copy_query(mut p)?
+        p_require_kw(mut p, "to")?
+    } else {
+        let from = p.pos
+        let name = p_parse_qualified_name(mut p)?
+        let named = p.pos
+        let idx = find_table_idx(st, tx.snapshot, name)
+        if idx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
+        ti = idx.to_u64()
+        let holder = table_altered_by_other(st, ti, tx.xid)
+        if holder != 0u64 { return exec_would_block(holder) }
+        let listed = p_eat_sym(mut p, "(")
+        while listed {
+            let cn = p_expect_ident(mut p)?
+            let ci = find_col_idx(st.tables[ti].cols, cn)
+            if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cn) }
+            if cols.contains(ci.to_u64()) { fail pg_err_of(custom_state("42701"), "column \"%\" specified more than once", cn) }
+            if st.tables[ti].cols[ci.to_u64()].generated_toks.len() > 0u64 { fail pg_err_of(custom_state("42P10"), "column \"%\" is a generated column", cn) }
+            cols.push(ci.to_u64())
+            if !p_eat_sym(mut p, ",") { p_require_sym(mut p, ")")?; break }
+        }
+        if !listed { for c in 0u64..st.tables[ti].cols.len() { if st.tables[ti].cols[c].generated_toks.len() == 0u64 { cols.push(c) } } }
+        input = p_eat_kw(mut p, "from")
+        if !input { p_require_kw(mut p, "to")? }
+        if st.tables[ti].relkind != REL_TABLE { fail pg_err_of(SqlState.WrongObjectType, if input { "cannot copy to \"%\": it is not a table" } else { "cannot copy from \"%\": it is not a table" }, name) }
+        if !input {
+            query.push(copy_token(TOK_IDENT, "select", 0i64))
+            for c in cols {
+                if query.len() > 1u64 { query.push(copy_token(TOK_SYM, ",", 0i64)) }
+                query.push(copy_token(TOK_IDENT, st.tables[ti].cols[c].name, 1i64))
+            }
+            query.push(copy_token(TOK_IDENT, "from", 0i64))
+            for i in from..named { query.push(p.toks[i].clone()) }
+            query.push(copy_token(TOK_EOF, "", 0i64))
+        }
+    }
+    let stdin = p_eat_kw(mut p, "stdin")
+    if !stdin && !p_eat_kw(mut p, "stdout") { fail pg_err(SqlState.FeatureNotSupported, "COPY to or from a file or program is not supported: use STDIN or STDOUT") }
+    if stdin != input { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", if stdin { "stdin" } else { "stdout" }) }
+    let o = copy_options(mut p, input)?
+
+    if input {
+        let target = CopyTarget { table_oid: st.tables[ti].oid, alters: st.tables[ti].alters, cols: cols.clone() }
+        let .Some(given) = std.mem.take(mut st.copy_in) else {
+            let out = exec_tag_only("")
+            let frames = std.bytes.Bytes.new()
+            copy_response(mut frames, 71u8, o, cols.len())
+            out.copy = .Some(CopyReply { input: .Some(move target), frames: move frames })
+            return move out
+        }
+        if given.target.table_oid != target.table_oid || given.target.alters != target.alters || given.target.cols != cols {
+            fail pg_err_of(custom_state("55000"), "table \"%\" was altered while COPY was receiving data", st.tables[ti].name)
+        }
+        return copy_from(mut st, mut tx, ti, move cols, o, move given, stmt_clock)?
+    }
+    let holder = altered_table_holder(st, tx.snapshot, query, params, [])
+    if holder != 0u64 { return exec_would_block(holder) }
+    let out = if is_dml_head(main_head(query)) { exec_dml_at(mut st, mut tx, mut query, params, stmt_clock)? }
+        else if is_query_head(statement_head(query)) { exec_select_at(mut st, mut tx, mut query, params, stmt_clock)? }
+        else { fail pg_err(SqlState.SyntaxError, "COPY needs a query in the parentheses") }
+    if out.would_block { return move out }
+    if !out.has_rows { fail pg_err(SqlState.FeatureNotSupported, "COPY query must have a RETURNING clause") }
+    out.tag = "COPY ${out.rows.len()}"
+    out.copy = .Some(CopyReply { frames: copy_to(st, o, out.cols, out.rows)? })
+    out.rows = []
+    out.cols = []
+    out.has_rows = false
+    move out
+}
+
+/// CopyInResponse ('G') or CopyOutResponse ('H').
+@overflow(wrap)
+fn copy_response(mut out: std.bytes.Bytes, tag: u8, o: CopyOptions, ncols: u64) {
+    let code: u16 = if o.format == COPY_BINARY { 1u16 } else { 0u16 }
+    out.push_byte(tag)
+    out.push_u32_be((7u64 + 2u64 * ncols).to_u32())
+    out.push_byte(code.to_u8())
+    out.push_u16_be(ncols.to_u16())
+    for _ in 0u64..ncols { out.push_u16_be(code) }
+}
+
+// --- COPY FROM ---
+
+fn copy_from(mut st: EngineState, mut tx: TxnState, ti: u64, move cols: Vec<u64>, o: CopyOptions, move given: CopyInput, stmt_clock: i64) -> ExecOutput needs { QueryWatch } fails { PgError } {
+    let rows: Vec<Vec<Val>> = []
+    if o.format == COPY_BINARY { read_binary_rows(st, ti, cols, given.data.view_of(), mut rows)? }
+    else { read_text_rows(st, ti, cols, o, given.data.view_of(), mut rows)? }
+    // Should it have to wait, it runs again.
+    st.copy_in = .Some(move given)
+
+    let pl = planner_new(st, tx.snapshot, [], false)
+    pl.env.clock_pg_us = stmt_clock
+    pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+    let checks = compile_checks(mut pl, st, ti)?
+    let plan = DmlPlan { kind: DML_INSERT, insert: [], update: [], delete: [] }
+    plan.insert.push(InsertPlan { ti, targets: move cols, values: [], query: [], conflict: [], returning: [], ret_cols: [], checks: move checks, rows: move rows })
+    let out = run_dml_plan(mut st, mut tx, mut pl, plan, [], 0u64)?
+    if !out.would_block { out.tag = "COPY ${out.tag[9u64..]}" }
+    move out
+}
+
+/// No text may hold a NUL.
+pub fn nul_error() -> PgError { pg_err(custom_state("22021"), "invalid byte sequence for encoding \"UTF8\": 0x00") }
+
+fn holds_nul(v: Val) -> bool {
+    match v {
+        Val.Text(s) => s.contains("\0"),
+        Val.Array(_, items) => { for x in items { if holds_nul(x) { return true } }; false },
+        _ => false,
+    }
+}
+
+fn copy_text(b: [u8]) -> str fails { PgError } {
+    let s = try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail pg_err(custom_state("22021"), "invalid byte sequence for encoding \"UTF8\"") }
+    if s.contains("\0") { fail nul_error() }
+    move s
+}
+
+@overflow(wrap)
+fn read_text_rows(st: EngineState, ti: u64, cols: Vec<u64>, o: CopyOptions, data: [u8], mut rows: Vec<Vec<Val>>) needs { QueryWatch } fails { PgError } {
+    let at: u64 = 0u64
+    let eol: u8 = 0u8
+    let ticks: u64 = 0u64
+    let header = o.header
+    while true {
+        tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+        let row: Vec<Val> = Vec.with_capacity(cols.len())
+        let blank = at < data.len() && line_end(data, at) != 0u8
+        if !read_text_row(data, mut at, mut eol, o, mut row, mut ticks, st.stmt_deadline_ns)? { return }
+        // Of no columns an empty line is all there is.
+        if blank && cols.len() == 0u64 { row.truncate(0u64) }
+        if header == 1u8 { header = 0u8; continue }
+        if row.len() > cols.len() { fail bad_copy("extra data after last expected column") }
+        if row.len() < cols.len() { fail pg_err_of(custom_state("22P04"), "missing data for column \"%\"", st.tables[ti].cols[cols[row.len()]].name) }
+        if header == HEADER_MATCH {
+            header = 0u8
+            for i in 0u64..cols.len() {
+                if val_is_null(row[i]) || val_to_str(row[i]) != st.tables[ti].cols[cols[i]].name { fail bad_copy("column name mismatch in header line field ${i + 1u64}") }
+            }
+            continue
+        }
+        rows.push(move row)
+    }
+}
+
+/// How the line ends at `at`, if it does: 1 newline, 2 carriage return, 3 both.
+@overflow(wrap)
+fn line_end(data: [u8], at: u64) -> u8 {
+    if data[at] == 10u8 { return 1u8 }
+    if data[at] != 13u8 { return 0u8 }
+    if at + 1u64 < data.len() && data[at + 1u64] == 10u8 { 3u8 } else { 2u8 }
+}
+
+/// Read the line at `at`. False at the end of the data, or at the end marker `\.`. All lines must end
+/// as the first does (`eol`).
+@overflow(wrap)
+fn read_text_row(data: [u8], mut at: u64, mut eol: u8, o: CopyOptions, mut row: Vec<Val>, mut ticks: u64, deadline_ns: u64) -> bool needs { QueryWatch } fails { PgError } {
+    let n = data.len()
+    let csv = o.format == COPY_CSV
+    if at >= n { return false }
+    if n - at >= 2u64 && data[at] == 92u8 && data[at + 1u64] == 46u8 && (at + 2u64 == n || line_end(data, at + 2u64) != 0u8) { return false }
+    let buf = std.bytes.Bytes.new()
+    let i = at
+    while true {
+        // One field: data[from..i] is what buf does not have yet.
+        buf.clear()
+        let start = i
+        let from = i
+        let quoted = false
+        let ending: u8 = 0u8
+        while i < n {
+            tick_interrupt(mut ticks, deadline_ns)?
+            let c = data[i]
+            if c == o.delim { break }
+            if c == 10u8 || c == 13u8 {
+                ending = line_end(data, i)
+                if eol == 0u8 { eol = ending }
+                if ending == eol { break }
+                fail bad_copy(if c == 10u8 { "unquoted newline found in data" } else { "unquoted carriage return found in data" })
+            }
+            if csv && c == o.quote {
+                quoted = true
+                buf.push_bytes(data[from..i])
+                i = i + 1u64
+                from = i
+                let closed = false
+                while i < n {
+                    tick_interrupt(mut ticks, deadline_ns)?
+                    let q = data[i]
+                    if q == o.escape && i + 1u64 < n && (data[i + 1u64] == o.escape || data[i + 1u64] == o.quote) {
+                        buf.push_bytes(data[from..i])
+                        from = i + 1u64
+                        i = i + 2u64
+                    } else if q == o.quote { closed = true; break }
+                    else { i = i + 1u64 }
+                }
+                if !closed { fail bad_copy("unterminated CSV quoted field") }
+                buf.push_bytes(data[from..i])
+                i = i + 1u64
+                from = i
+                continue
+            }
+            if !csv && c == 92u8 {
+                buf.push_bytes(data[from..i])
+                i = i + 1u64
+                from = i
+                if i >= n { fail bad_copy("unexpected end of COPY data after a backslash") }
+                i = i + 1u64
+                let e = data[from]
+                if e == 46u8 { fail bad_copy("end-of-copy marker corrupt") }
+                let plain: u8 = if e == 98u8 { 8u8 } else if e == 102u8 { 12u8 } else if e == 110u8 { 10u8 } else if e == 114u8 { 13u8 } else if e == 116u8 { 9u8 } else if e == 118u8 { 11u8 } else { 0u8 }
+                if plain != 0u8 { buf.push_byte(plain); from = i; continue }
+                // \123 and \x7F
+                let base: u32 = if e == 120u8 { 16u32 } else { 8u32 }
+                let k = if e == 120u8 { i } else { from }
+                let stop = if e == 120u8 { i + 2u64 } else { from + 3u64 }
+                let first = k
+                let code: u32 = 0u32
+                while k < n && k < stop {
+                    let d = digit_value(data[k])
+                    if d >= base { break }
+                    code = code * base + d
+                    k = k + 1u64
+                }
+                if k > first { buf.push_byte((code & 255u32).to_u8()); i = k; from = k }
+                continue
+            }
+            i = i + 1u64
+        }
+        if !quoted && o.null.len() == i - start && data[start..i] == o.null.view_of() { row.push(Val.Null) }
+        else if buf.len() == 0u64 { row.push(Val.Text(copy_text(data[from..i])?)) }
+        else {
+            buf.push_bytes(data[from..i])
+            row.push(Val.Text(copy_text(buf.view_of())?))
+        }
+        if i < n && ending == 0u8 { i = i + 1u64; continue }
+        at = i + (if ending == 0u8 { 0u64 } else if ending == 3u8 { 2u64 } else { 1u64 })
+        return true
+    }
+    true
+}
+
+@overflow(wrap)
+fn digit_value(b: u8) -> u32 {
+    let low = (b | 32u8).to_u32()
+    if b >= 48u8 && b <= 57u8 { b.to_u32() - 48u32 } else if low >= 97u32 && low <= 102u32 { low - 87u32 } else { 99u32 }
+}
+
+@overflow(wrap)
+fn read_binary_rows(st: EngineState, ti: u64, cols: Vec<u64>, data: [u8], mut rows: Vec<Vec<Val>>) needs { QueryWatch } fails { PgError } {
+    let n = data.len()
+    if n < 11u64 || data[0u64..11u64] != b"PGCOPY\n\xff\r\n\x00" { fail bad_copy("COPY file signature not recognized") }
+    if n < 19u64 { fail bad_copy("invalid COPY file header (missing flags or length)") }
+    if (read_u32_be(data, 11u64) >> 16u32) != 0u32 { fail bad_copy("unrecognized critical flags in COPY file header") }
+    let skip = read_i32_be(data, 15u64)
+    if skip < 0i32 || skip.to_u64() > n - 19u64 { fail bad_copy("invalid COPY file header (wrong length)") }
+    let at = 19u64 + skip.to_u64()
+    let ticks: u64 = 0u64
+    // Only the end marker ends it well.
+    while true {
+        tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+        if n - at < 2u64 { fail bad_copy("unexpected EOF in COPY data") }
+        let count = read_i16_be(data, at)
+        at = at + 2u64
+        if count == -1i16 {
+            if at < n { fail bad_copy("received copy data after EOF marker") }
+            return
+        }
+        if count.to_i64() != cols.len().to_i64() { fail bad_copy("row field count is ${count}, expected ${cols.len()}") }
+        let row: Vec<Val> = Vec.with_capacity(cols.len())
+        for c in cols {
+            if n - at < 4u64 { fail bad_copy("unexpected EOF in COPY data") }
+            let len = read_i32_be(data, at)
+            at = at + 4u64
+            if len == -1i32 { row.push(Val.Null); continue }
+            if len < 0i32 { fail bad_copy("invalid field size") }
+            if len.to_u64() > n - at { fail bad_copy("unexpected EOF in COPY data") }
+            let v = decode_pg_param(st.tables[ti].cols[c].oid, 1u16, data[at..at + len.to_u64()])?
+            if holds_nul(v) { fail nul_error() }
+            row.push(move v)
+            at = at + len.to_u64()
+        }
+        rows.push(move row)
+    }
+}
+
+// --- COPY TO ---
+
+@overflow(wrap)
+fn copy_to(st: EngineState, o: CopyOptions, cols: Vec<ColDesc>, rows: Vec<Vec<Val>>) -> std.bytes.Bytes needs { QueryWatch } fails { PgError } {
+    let out = std.bytes.Bytes.new()
+    copy_response(mut out, 72u8, o, cols.len())
+    let ticks: u64 = 0u64
+    let cell = std.bytes.Bytes.new()
+    let binary = o.format == COPY_BINARY
+    // The header of the binary format and its first row share a message, which some clients rely on.
+    let at = begin_copy_data(mut out)
+    if binary {
+        out.push_bytes(b"PGCOPY\n\xff\r\n\x00")
+        out.push_u32_be(0u32)
+        out.push_u32_be(0u32)
+    } else if o.header != 0u8 {
+        for c in 0u64..cols.len() {
+            if c > 0u64 { out.push_byte(o.delim) }
+            write_copy_field(mut out, o, std.bytes.of_str(cols[c].name).view_of(), cols.len() == 1u64)
+        }
+        out.push_byte(10u8)
+        end_copy_data(mut out, at)
+        at = begin_copy_data(mut out)
+    }
+    for row in rows {
+        tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+        if binary { out.push_u16_be(cols.len().to_u16()) }
+        for c in 0u64..cols.len() {
+            if binary { encode_pg_cell(row[c], cols[c].type_oid, 1u16, mut out); continue }
+            if c > 0u64 { out.push_byte(o.delim) }
+            if val_is_null(row[c]) { out.push_bytes(o.null.view_of()); continue }
+            cell.clear()
+            encode_pg_cell(row[c], cols[c].type_oid, 0u16, mut cell)
+            write_copy_field(mut out, o, cell.view_of()[4u64..], cols.len() == 1u64)
+        }
+        if !binary { out.push_byte(10u8) }
+        end_copy_data(mut out, at)
+        at = begin_copy_data(mut out)
+    }
+    if binary {
+        out.push_u16_be(65535u16)
+        end_copy_data(mut out, at)
+    } else {
+        out.truncate(at - 1u64)
+    }
+    write_simple_msg(mut out, 99u8) // 'c' CopyDone
+    move out
+}
+
+/// Begin a CopyData message. Returns where its length goes.
+@overflow(wrap)
+fn begin_copy_data(mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(100u8) // 'd'
+    out.push_u32_be(0u32)
+    out.len() - 4u64
+}
+
+@overflow(wrap)
+fn end_copy_data(mut out: std.bytes.Bytes, at: u64) { out.put_u32_be(at, (out.len() - at).to_u32()) }
+
+@overflow(wrap)
+fn write_copy_field(mut out: std.bytes.Bytes, o: CopyOptions, b: [u8], single: bool) {
+    let csv = o.format == COPY_CSV
+    // Quoted if it would be read as anything else, among that the end marker.
+    let quote = csv && (b == o.null.view_of() || (single && b == b"\\."))
+    if csv && !quote { for c in b { if c == o.delim || c == o.quote || c == 10u8 || c == 13u8 { quote = true; break } } }
+    if quote { out.push_byte(o.quote) }
+    let from: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if csv {
+            if !quote || (c != o.quote && c != o.escape) { continue }
+            out.push_bytes(b[from..i])
+            out.push_byte(o.escape)
+            from = i
+            continue
+        }
+        let short: u8 = if c == o.delim || c == 92u8 { c } else if c == 8u8 { 98u8 } else if c == 9u8 { 116u8 } else if c == 10u8 { 110u8 } else if c == 11u8 { 118u8 } else if c == 12u8 { 102u8 } else if c == 13u8 { 114u8 } else { 0u8 }
+        if short == 0u8 { continue }
+        if c == 9u8 { short = 116u8 }
+        out.push_bytes(b[from..i])
+        out.push_byte(92u8)
+        out.push_byte(short)
+        from = i + 1u64
+    }
+    out.push_bytes(b[from..])
+    if quote { out.push_byte(o.quote) }
+}

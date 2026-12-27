@@ -31,6 +31,7 @@ pub struct ExecOutput {
     pub has_rows: bool
     pub would_block: bool
     pub wait_xid: u64 = 0u64    // with would_block: whom the statement waits for (see begin_wait)
+    pub copy: Option<CopyReply> = .None     // what COPY sends (copy10.blood)
 }
 
 pub fn exec_tag_only(move tag: str) -> ExecOutput {
@@ -115,6 +116,7 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { PgError } {
                     i = i + 1u64
                 }
             }
+            if buf.len() == 0u64 { fail pg_err(SqlState.SyntaxError, "zero-length delimited identifier") }
             let s = try { buf.to_str()? } catch { std.Malformed { .. } => fail pg_err(SqlState.SyntaxError, "invalid utf8 identifier") }
             push_tok(mut toks, TOK_IDENT, move s, 1i64)
             continue
@@ -519,6 +521,7 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
     }
 
     let head = main_head(toks)
+    let copied = copied_query(toks)?
     let advisory = advisory_call_name(toks)
     let rcols: Vec<ColDesc> = Vec.new()
     let has_rows = false
@@ -579,6 +582,18 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
         expect_statement_end(p)?
         rcols = dml_ret_cols(plan)
         has_rows = dml_returns(plan)
+    } else if copied.len() > 0u64 {
+        // Its rows go out as CopyData, so only the types of its parameters are wanted.
+        let inner = main_head(copied)
+        let q = Parser { toks: move copied, pos: 0u64 }
+        if is_dml_head(inner) {
+            let _ = parse_with_list(mut q, mut pl, st)?
+            let _ = plan_dml(mut q, mut pl, st)?
+            expect_statement_end(q)?
+        } else if is_query_head(inner) {
+            let _ = parse_query(mut q, mut pl, st)?
+            expect_statement_end(q)?
+        }
     }
 
     let param_oids: Vec<u32> = Vec.with_capacity(pl.env.param_oids.len())
@@ -696,7 +711,7 @@ fn parse_isolation_level(mut p: Parser) -> IsolationLevel fails { PgError } {
 /// Change the level of an open transaction, which is only possible before its first statement.
 fn set_isolation(mut tx: TxnState, iso: Option<IsolationLevel>) fails { PgError } {
     let .Some(level) = iso else { return }
-    if tx.queried && level != tx.iso { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+    if tx.queried { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
     tx.iso = level
 }
 
@@ -922,8 +937,11 @@ pub fn execute_tokens_watched(
                     engine_rollback_txn_watched(mut st, move tx)
                 } else {
                     // Deferred constraints are due. A violation ends the transaction.
+                    st.running_reads = []
+                    let mark = tx.pending_wal.len()
                     let due: Result<u64, PgError> = try {
                         let wait = run_deferred(mut st, mut tx, session_id, true)?
+                        ssi_statement(mut st, tx, mark)?
                         if wait != 0u64 && !begin_wait(mut st, tx.xid, session_id, wait) { fail deadlock_error() }
                         Result.Ok(wait)
                     } catch {
@@ -1010,7 +1028,16 @@ pub fn execute_tokens_watched(
     }
 
     if text_is(first, "set") && toks.len() > 2u64 && text_is(ascii_lower(toks[1u64].text), "constraints") {
-        return exec_set_constraints(mut st, mut txn, std.mem.take(mut toks), session_id)?
+        // Constraints that are due now run queries and triggers.
+        st.running_reads = []
+        let mark = if txn is .Some(tx) { tx.pending_wal.len() } else { 0u64 }
+        let res = try exec_set_constraints(mut st, mut txn, std.mem.take(mut toks), session_id)
+        if move std.mem.take(mut txn) is .Some(tx) {
+            if res is .Ok(_) && move (try ssi_statement(mut st, tx, mark)) is .Err(e) { res = .Err(move e) }
+            if res is .Err(_) { tx.aborted = true; ssi_failed(mut st, tx) }
+            txn = .Some(move tx)
+        }
+        match move res { .Ok(out) => return move out, .Err(PgError { state, message }) => fail PgError { state, message: move message } }
     }
     if text_is(first, "set") || text_is(first, "reset") {
         let res = try exec_set(mut st, mut txn, std.mem.take(mut toks), session_id)
@@ -1030,6 +1057,7 @@ pub fn execute_tokens_watched(
     if text_is(first, "checkpoint") { return exec_checkpoint(mut st, txn, toks, session_id)? }
     if text_is(first, "discard") {
         st.session_gucs.truncate(0u64)
+        unlisten_all(mut st, session_id)
         return exec_tag_only("DISCARD ALL")
     }
     if text_is(first, "deallocate") { return exec_tag_only("DEALLOCATE") }
@@ -1069,8 +1097,11 @@ pub fn execute_tokens_watched(
     let wal_mark = tx.pending_wal.len()
     let checks_mark = tx.pending_checks.len()
     let prev_deadline = arm_stmt_deadline(mut st)
+    st.running_reads = []
+    if tx.iso == IsolationLevel.Serializable { ssi_begin(mut st, tx.xid) }
     let res: Result<ExecOutput, PgError> = try {
         check_interrupt(st.stmt_deadline_ns)?
+        ssi_check(st, tx.xid)?
         let out = waiting_output(try dispatch_statement_at(mut st, mut tx, mut toks, params, implicit, session_id, stmt_clock))?
         // An autocommit statement ends its transaction: deferred constraints are due.
         if implicit && !out.would_block {
@@ -1096,6 +1127,7 @@ pub fn execute_tokens_watched(
             if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) { fail deadlock_error() }
         } else {
             wal_sequences(st, mut tx)
+            ssi_statement(mut st, tx, wal_mark)?
         }
         Result.Ok(move out)
     } catch {
@@ -1129,6 +1161,7 @@ pub fn execute_tokens_watched(
                 engine_rollback_txn_watched(mut st, move tx)
             } else {
                 tx.aborted = true
+                ssi_failed(mut st, tx)
                 // Keep the aborted txn alive until an explicit ROLLBACK.
                 txn = .Some(move tx)
             }
@@ -1170,30 +1203,29 @@ fn parse_chain(mut p: Parser) -> bool fails { PgError } {
 /// End a transaction. One whose log record cannot be written is rolled back, and the error says so.
 /// In a group, one that has something to log is not at its end yet but in `st.staged`.
 fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    if st.group_commit {
-        let frame = std.bytes.Bytes.new()
-        let ops = encode_ops(st, tx.pending_wal, tx.xid, mut frame) catch {
-            PgError { state, message } => {
-                let reason = message.clone()
-                engine_rollback_txn_watched(mut st, move tx)
-                fail pg_err(state, move reason)
-            },
-        }
-        if ops > 0u32 {
-            st.committing.push(tx.xid)
-            st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops })
-            return
-        }
-    }
-    let gucs = std.mem.take(mut tx.local_gucs)
-    engine_commit_txn_watched(mut st, tx.pending_wal, tx.xid) catch {
+    let frame = std.bytes.Bytes.new()
+    let ops: u32 = 0u32
+    // All that can fail comes before ssi_commit, which makes others fail on account of this commit.
+    try {
+        ssi_check(st, tx.xid)?
+        if st.group_commit { ops = encode_ops(st, tx.pending_wal, tx.xid, mut frame)? }
+        if ops == 0u32 { engine_commit_txn_watched(mut st, tx.pending_wal, tx.xid)? }
+    } catch {
         PgError { state, message } => {
             let reason = message.clone()
             engine_rollback_txn_watched(mut st, move tx)
             fail pg_err(state, move reason)
         },
     }
+    if ops > 0u32 {
+        ssi_commit(mut st, tx.xid)
+        st.committing.push(tx.xid)
+        st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops })
+        return
+    }
+    let gucs = std.mem.take(mut tx.local_gucs)
     apply_committed_gucs(mut st, gucs)
+    if gucs.len() > 0u64 { publish_notifications(mut st, gucs, tx.snapshot.db_name) }
 }
 
 /// `CHECKPOINT`. It waits for other transactions that are changing the catalog.
@@ -1262,6 +1294,8 @@ fn drop_savepoints_from(mut tx: TxnState, keep: u64) {
 fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs { QueryWatch } fails { PgError } {
     let idx = find_savepoint(tx, name)?
     drop_savepoints_from(mut tx, idx + 1u64)
+    // Whoever handles an error in a block has learned from it what the queries before it did not get to say.
+    if st.running_xid != 0u64 && name != GUARD_SAVEPOINT { let _ = add_read(mut st.running_reads, SiRead { table_oid: 0u32, terms: [] }) }
     forget_waits(mut st, tx.xid)
     restore_savepoint(mut st, mut tx, idx)
     tx.pending_wal.truncate(tx.savepoints[idx].wal_len)
@@ -1278,6 +1312,8 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
         st.next_xid = st.next_xid + 1u64
         tx.sub_xid = fresh
     }
+    // The writes of a statement that is still running are not among its transaction's yet.
+    if st.running_xid == 0u64 { ssi_rewind(mut st, tx) }
 }
 
 fn release_savepoint(mut tx: TxnState, name: str) fails { PgError } {
@@ -1326,6 +1362,8 @@ fn dispatch_statement_at(
     if text_is(first, "truncate") { return exec_truncate(mut st, mut tx, std.mem.take(mut toks))? }
     if text_is(first, "refresh") { return exec_refresh_matview(mut st, mut tx, std.mem.take(mut toks))? }
     if text_is(first, "do") { return exec_do(mut st, mut tx, toks)? }
+    if text_is(first, "listen") || text_is(first, "unlisten") || text_is(first, "notify") { return exec_notify(mut st, toks, session_id)? }
+    if text_is(first, "copy") { return exec_copy(mut st, mut tx, toks, params, stmt_clock)? }
     if text_is(first, "comment") { return exec_comment(st, tx, std.mem.take(mut toks))? }
     let what = toks[0u64].text.clone()
     fail pg_err_of(SqlState.FeatureNotSupported, "unsupported SQL statement '%'", what)
@@ -1566,6 +1604,7 @@ struct InsertPlan {
     returning: Vec<ExprProg>
     ret_cols: Vec<ColDesc>
     checks: Vec<ExprProg>
+    rows: Vec<Vec<Val>> = []     // of COPY, in place of values and query
 }
 
 struct UpdatePlan {
@@ -1617,6 +1656,10 @@ fn altered_table_holder(st: EngineState, snap: Snapshot, toks: Vec<Token>, param
     if text_is(statement_head(toks), "explain") {
         let inner = explained_tokens(toks) catch { PgError { .. } => return 0u64 }
         return altered_table_holder(st, snap, inner, params, param_oids)
+    }
+    if text_is(statement_head(toks), "copy") {
+        let inner = copied_query(toks) catch { PgError { .. } => return 0u64 }
+        return if inner.len() == 0u64 { 0u64 } else { altered_table_holder(st, snap, inner, params, param_oids) }
     }
     let head = main_head(toks)
     if !being_altered(st, snap) || !(is_query_head(head) || is_dml_head(head)) { return 0u64 }
@@ -2341,6 +2384,10 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
             tick_cx(mut cx)?
             new_rows.push(build_insert_row(mut st, plan, env, mut cx, exprs, none, false)?)
         }
+        for r in plan.rows {
+            tick_cx(mut cx)?
+            new_rows.push(build_insert_row(mut st, plan, env, mut cx, [], r, true)?)
+        }
     }
 
     // Phase 2: apply. ON CONFLICT DO UPDATE learns only here which values it stores, so it can still
@@ -2435,6 +2482,7 @@ fn apply_insert(
         if plan.conflict.len() > 0u64 {
             for s in sets {
                 if plan.conflict[0u64].has_target && !plan.conflict[0u64].arbiter.contains(st.indexes[s.ix].oid) { continue }
+                ssi_note_key(st, mut cx, ti, s.ix, row)
                 if index_find_conflict(st, s.ix, row, .None, tx.xid)? is .Some(found) {
                     arbiter_hit = .Some(found.row)
                     break
@@ -2444,14 +2492,14 @@ fn apply_insert(
 
         if arbiter_hit is .Some(hit) {
             let ri = hit
-            if !plan.conflict[0u64].do_update { continue }
             let rid = st.tables[ti].rows[ri].row_id
-            if run.touched.contains(rid) {
+            if plan.conflict[0u64].do_update && run.touched.contains(rid) {
                 fail pg_err(SqlState.CardinalityViolation, "ON CONFLICT DO UPDATE command cannot affect row a second time")
             }
             if tx.iso != IsolationLevel.ReadCommitted && concurrently_changed(st, tx.snapshot, st.tables[ti].rows[ri], tx.xid) {
                 fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update")
             }
+            if !plan.conflict[0u64].do_update { continue }
             let arbiter_cols: Vec<u64> = Vec.new()
             for a in plan.conflict[0u64].assigns { arbiter_cols.push(a.col_idx) }
             let locker = acquire_row_lock_as(mut st, st.tables[ti].oid, rid, tx.xid, update_lock_mode(st, ti, arbiter_cols))
