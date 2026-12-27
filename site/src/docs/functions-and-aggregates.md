@@ -144,7 +144,7 @@ SELECT to_char(1234.5, '9999.99');                                           -- 
 | `jsonb_array_length(jsonb)` | `int4` | Not an array: `22023` |
 | `jsonb_exists(jsonb, key)` | `boolean` | Same as `?`; useful when a driver takes `?` as a placeholder |
 | `jsonb_path_query_array(jsonb, path)` | `jsonb` | See below |
-| `(jsonb_populate_record(NULL::table, doc)).*` | Columns of the table | Only in this exact form |
+| `(jsonb_populate_record(NULL::table, doc)).*`, `(json_populate_record(NULL::table, doc)).*` | Columns of the table | Only in this exact form, in the select list |
 | `jsonb_array_elements`, `json_array_elements`, `..._text` | Set | [Set-returning functions](#set-returning) |
 
 Path language of `jsonb_path_query_array`: `$`, `.key`, `."key"`, `.*`, `[*]`, `[0]`, `[last]`, `[0 to 2]` and the word `lax`. Filters `? (...)`, methods such as `.size()` and `strict` fail with `0A000`.

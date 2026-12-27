@@ -223,7 +223,7 @@ cc -std=c11 -Iconnectors/c -Iblood/target/include main.c blood/target/libbloodgr
 | --- | --- |
 | Open | `bg_open_memory()`, `bg_open(path)`, `bg_open_ex(path, user, database)`, `bg_open_session(parent, user, database)`, `bg_close(db)` |
 | Run | `bg_query(db, sql)` → `bg_result_t *`, `bg_exec(db, sql)` → `bg_status_t` |
-| Result | `bg_result_ok`, `_status`, `_sqlstate`, `_error`, `_command_tag`, `_ncols`, `_nrows`, `_col_name(res, col)`, `_col_oid(res, col)`, `_is_null(res, row, col)`, `_value(res, row, col)`, `_value_len(res, row, col)`, `bg_result_free` |
+| Result | `bg_result_ok(res)`, `bg_result_status(res)`, `bg_result_sqlstate(res)`, `bg_result_error(res)`, `bg_result_command_tag(res)`, `bg_result_ncols(res)`, `bg_result_nrows(res)`, `bg_result_col_name(res, col)`, `bg_result_col_oid(res, col)`, `bg_result_is_null(res, row, col)`, `bg_result_value(res, row, col)`, `bg_result_value_len(res, row, col)`, `bg_result_free(res)` |
 | Branch and image | `bg_snapshot(db, &snap)`, `bg_branch(db, snap)`, `bg_branch_ex(db, snap, user, database)`, `bg_dump_image(db, &buf, &len)`, `bg_free_image(buf)`, `bg_load_image(data, len)`, `bg_load_image_ex(data, len, user, database)` |
 | Control | `bg_checkpoint`, `bg_wal_bytes`, `bg_cancel_query(db, pid, secret)`, `bg_backend_pid`, `bg_backend_secret`, `bg_is_poisoned`, `bg_last_sqlstate`, `bg_last_error`, `bg_abi_version` |
 | Threads | `bg_thread_retain()`, `bg_thread_release()` |

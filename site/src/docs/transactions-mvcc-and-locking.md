@@ -128,6 +128,7 @@ COMMIT;
 | `pg_try_advisory_lock(key)`, `pg_try_advisory_xact_lock(key)` | Session, transaction | `true`, or `false` at once |
 | `pg_advisory_unlock(key)` | Session | `false` when not held. Locks are counted: unlock as often as you lock |
 | `pg_advisory_unlock_all()` | Session | `void` |
+| `pg_advisory_lock_shared`, `pg_advisory_unlock_shared` and the other shared forms | | Not supported: `0A000` |
 
 `key` is one `bigint` or two `int` values, as a constant, a parameter or an expression such as `hashtext('job')`. The call must be the **whole statement**: `SELECT pg_try_advisory_lock(1) AS got` works; another column or a `WHERE` is `42601`, and an argument from a table is `42703`. The `_shared` variants are `0A000`. Closing the session frees its locks.
 

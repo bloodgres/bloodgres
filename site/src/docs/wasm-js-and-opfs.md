@@ -313,7 +313,7 @@ For proxies and tests that speak the [protocol](wire-protocol-and-troubleshootin
 | Export | Signature |
 | --- | --- |
 | `MessageWriter` | Chained methods `startup(user, database)`, `query(sql)`, `parse(name, sql)`, `bind(statement, params)`, `describe("S" \| "P", name)`, `execute()`, `closeStatement(name)`, `sync()`; `finish()` returns `Uint8Array` |
-| `readMessages` | `(bytes: Uint8Array) => Generator<{ tag: string, body: Uint8Array }>` |
+| `readMessages` | `(bytes: Uint8Array) => Generator<BackendMessage>`; `BackendMessage` is `{ tag: string, body: Uint8Array }` |
 | `readError` | `(body) => BloodgresError` |
 | `readFields` | `(body) => FieldInfo[]` |
 | `readParameterTypes` | `(body) => number[]` |
