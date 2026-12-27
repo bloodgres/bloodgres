@@ -3,12 +3,19 @@
 //! Spawns a dedicated OS thread per session (with 8 MiB stack and automatic `bloodgres_thread_enter`
 //! RAII registration), keeping Tokio's current-thread test runtimes completely unblocked and
 //! allowing true multi-session concurrent MVCC (`SKIP LOCKED`, `outside_transaction()`, lock waits).
+//!
+//! Supports:
+//! - Loopback TCP with cleartext password (backwards-compatible default) or RFC 5802 / RFC 7677
+//!   `SCRAM-SHA-256` and `SCRAM-SHA-256-PLUS` authentication.
+//! - Real TLS 1.3 (`SSLRequest` -> `'S'`) via `rustls` (when the default `tls` feature is enabled),
+//!   with optional `--require-tls` / `.require_tls(true)` enforcement and RFC 5929
+//!   `tls-server-end-point` channel binding.
+//! - Local `0700` Unix domain socket (on Unix) with peer-trust authentication.
 
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -19,7 +26,13 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
+pub use crate::auth::{AuthMode, RoleLookup, ScramVerifier};
+use crate::auth::{
+    MAX_SASL_MESSAGE_BYTES, ScramServer, csprng_bytes, ct_eq, extract_startup_user, resolve_role,
+};
 use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot};
+#[cfg(feature = "tls")]
+pub use crate::tls::TlsConfig;
 
 /// Concurrent sessions per listener. Each listener counts its own, so that a flood of TCP
 /// connections cannot lock out the Unix socket.
@@ -30,7 +43,7 @@ const CANCEL_HEADROOM: usize = 16;
 /// Initial-frame deadline when a connection enters through [`CANCEL_HEADROOM`] while all session
 /// slots are full.
 const CANCEL_HEADROOM_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a client has to complete its startup / authentication handshake.
+/// How long a client has to complete its startup / TLS / authentication handshake.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for the 8-byte `(pid, secret)` body of a 16-byte `CancelRequest`.
 const CANCEL_BODY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -51,13 +64,319 @@ const WRITE_STEP_TIMEOUT: Duration = Duration::from_millis(250);
 /// to reclaim its session slot and prevent unbounded notification mailbox buildup.
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
 
+/// Configuration for a Bloodgres [`Server`] (authentication mode, TLS 1.3, role lookup, and
+/// connection limits).
+#[derive(Clone)]
+pub struct ServerConfig {
+    auth_mode: AuthMode,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsConfig>,
+    require_tls: bool,
+    role_lookup: Option<RoleLookup>,
+    tcp_token: Option<String>,
+    postgres_verifier: Option<ScramVerifier>,
+    max_sessions: usize,
+    auth_timeout: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            auth_mode: AuthMode::Cleartext,
+            #[cfg(feature = "tls")]
+            tls: None,
+            require_tls: false,
+            role_lookup: None,
+            tcp_token: None,
+            postgres_verifier: None,
+            max_sessions: MAX_SESSIONS,
+            auth_timeout: AUTH_TIMEOUT,
+        }
+    }
+}
+
+impl fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut ds = f.debug_struct("ServerConfig");
+        ds.field("auth_mode", &self.auth_mode);
+        #[cfg(feature = "tls")]
+        ds.field("tls", &self.tls);
+        ds.field("require_tls", &self.require_tls)
+            .field("role_lookup", &self.role_lookup)
+            .field(
+                "tcp_token",
+                &self.tcp_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("postgres_verifier", &self.postgres_verifier)
+            .field("max_sessions", &self.max_sessions)
+            .field("auth_timeout", &self.auth_timeout)
+            .finish()
+    }
+}
+
+impl ServerConfig {
+    /// Create a default configuration (`AuthMode::Cleartext`, no TLS, `MAX_SESSIONS = 512`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set the TCP authentication mode (`Cleartext`, `ScramSha256`, or `ScramSha256Plus`).
+    pub fn with_auth_mode(mut self, mode: AuthMode) -> Self {
+        self.auth_mode = mode;
+        self
+    }
+
+    /// Configure TLS 1.3 (`SSLRequest` -> `'S'`).
+    #[cfg(feature = "tls")]
+    pub fn with_tls(mut self, tls: TlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Require TLS on all TCP client startups (rejecting unencrypted `StartupMessage` with `28000`
+    /// while still permitting plaintext `CancelRequest`).
+    pub fn with_require_tls(mut self, require: bool) -> Self {
+        self.require_tls = require;
+        self
+    }
+
+    /// Enable or disable `pg_catalog.pg_authid` role credential lookup during SCRAM auth.
+    pub fn with_role_auth(mut self, enabled: bool) -> Self {
+        self.role_lookup = enabled.then_some(RoleLookup::EnginePgAuthid);
+        self
+    }
+
+    /// Set a custom [`RoleLookup`] strategy (`Static` or `EnginePgAuthid`).
+    pub fn with_role_lookup(mut self, lookup: RoleLookup) -> Self {
+        self.role_lookup = Some(lookup);
+        self
+    }
+
+    /// Set an explicit TCP password/token for `postgres` (defaults to a random 128-bit hex token).
+    pub fn with_tcp_token(mut self, token: impl Into<String>) -> Self {
+        self.tcp_token = Some(token.into());
+        self
+    }
+
+    /// Set a precomputed [`ScramVerifier`] for `postgres` instead of deriving one from `tcp_token`.
+    pub fn with_postgres_verifier(mut self, verifier: ScramVerifier) -> Self {
+        self.postgres_verifier = Some(verifier);
+        self
+    }
+
+    /// Set maximum concurrent sessions per listener.
+    pub fn with_max_sessions(mut self, max_sessions: usize) -> Self {
+        self.max_sessions = max_sessions;
+        self
+    }
+
+    /// Set the startup / TLS / authentication handshake deadline.
+    pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
+        self.auth_timeout = timeout;
+        self
+    }
+
+    /// Configured TCP authentication mode.
+    pub const fn auth_mode(&self) -> AuthMode {
+        self.auth_mode
+    }
+
+    /// Configured TLS 1.3 settings, if any.
+    #[cfg(feature = "tls")]
+    pub fn tls(&self) -> Option<&TlsConfig> {
+        self.tls.as_ref()
+    }
+
+    /// Whether unencrypted TCP startups are rejected.
+    pub const fn require_tls(&self) -> bool {
+        self.require_tls
+    }
+
+    /// Configured role lookup strategy, if any.
+    pub fn role_lookup(&self) -> Option<&RoleLookup> {
+        self.role_lookup.as_ref()
+    }
+
+    /// Maximum concurrent sessions per listener.
+    pub const fn max_sessions(&self) -> usize {
+        self.max_sessions
+    }
+
+    /// Startup / TLS / authentication handshake timeout.
+    pub const fn auth_timeout(&self) -> Duration {
+        self.auth_timeout
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.max_sessions == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_sessions must be at least 1",
+            )
+            .into());
+        }
+        if self.auth_timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "auth_timeout must be non-zero",
+            )
+            .into());
+        }
+        if let Some(ref token) = self.tcp_token
+            && token.contains('\0')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "tcp_token must not contain NUL bytes",
+            )
+            .into());
+        }
+        #[cfg(feature = "tls")]
+        {
+            if self.require_tls && self.tls.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "require_tls requires a TLS configuration",
+                )
+                .into());
+            }
+            if self.auth_mode == AuthMode::ScramSha256Plus && self.tls.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SCRAM-SHA-256-PLUS requires a TLS configuration",
+                )
+                .into());
+            }
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            if self.require_tls {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "require_tls requires the `tls` Cargo feature",
+                )
+                .into());
+            }
+            if self.auth_mode == AuthMode::ScramSha256Plus {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SCRAM-SHA-256-PLUS requires the `tls` Cargo feature",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+enum EngineSource {
+    Existing(Engine),
+    InMemory,
+    OpenDir(PathBuf),
+}
+
+/// Fluent builder for configuring and launching a Bloodgres [`Server`].
+pub struct ServerBuilder {
+    source: EngineSource,
+    config: ServerConfig,
+}
+
+impl ServerBuilder {
+    /// Set the TCP authentication mode (`Cleartext`, `ScramSha256`, or `ScramSha256Plus`).
+    pub fn auth_mode(mut self, mode: AuthMode) -> Self {
+        self.config.auth_mode = mode;
+        self
+    }
+
+    /// Enable TLS 1.3 (`SSLRequest` -> `'S'`) with the supplied [`TlsConfig`].
+    #[cfg(feature = "tls")]
+    pub fn tls(mut self, tls: TlsConfig) -> Self {
+        self.config.tls = Some(tls);
+        self
+    }
+
+    /// Require TLS on all TCP `StartupMessage` connections (plaintext `CancelRequest` remains
+    /// permitted).
+    pub fn require_tls(mut self, require: bool) -> Self {
+        self.config.require_tls = require;
+        self
+    }
+
+    /// Enable or disable `pg_catalog.pg_authid` role lookup during SCRAM authentication.
+    pub fn role_auth(mut self, enabled: bool) -> Self {
+        self.config.role_lookup = enabled.then_some(RoleLookup::EnginePgAuthid);
+        self
+    }
+
+    /// Set a custom [`RoleLookup`] strategy (`RoleLookup::Static` or `RoleLookup::EnginePgAuthid`).
+    pub fn role_lookup(mut self, lookup: RoleLookup) -> Self {
+        self.config.role_lookup = Some(lookup);
+        self
+    }
+
+    /// Set a custom TCP password/token for `postgres`.
+    pub fn tcp_token(mut self, token: impl Into<String>) -> Self {
+        self.config.tcp_token = Some(token.into());
+        self
+    }
+
+    /// Set a precomputed [`ScramVerifier`] for `postgres`.
+    pub fn postgres_verifier(mut self, verifier: ScramVerifier) -> Self {
+        self.config.postgres_verifier = Some(verifier);
+        self
+    }
+
+    /// Set maximum concurrent sessions per listener.
+    pub fn max_sessions(mut self, max_sessions: usize) -> Self {
+        self.config.max_sessions = max_sessions;
+        self
+    }
+
+    /// Set the startup / TLS / authentication handshake deadline.
+    pub fn auth_timeout(mut self, timeout: Duration) -> Self {
+        self.config.auth_timeout = timeout;
+        self
+    }
+
+    /// Replace the builder's [`ServerConfig`] wholesale.
+    pub fn config(mut self, config: ServerConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Validate configuration, open the underlying [`Engine`] if needed, and start listening.
+    pub fn build(self) -> Result<Server> {
+        self.config.validate()?;
+        let engine = match self.source {
+            EngineSource::Existing(engine) => engine,
+            EngineSource::InMemory => Engine::in_memory()?,
+            EngineSource::OpenDir(path) => Engine::open_dir(path)?,
+        };
+        Server::start(engine, self.config)
+    }
+}
+
+/// Shared runtime authentication and TLS configuration passed to TCP accept/session threads.
+struct TcpAuthConfig {
+    auth_mode: AuthMode,
+    tcp_token: Arc<str>,
+    postgres_verifier: Option<ScramVerifier>,
+    mock_secret: [u8; 32],
+    role_lookup: Option<RoleLookup>,
+    #[cfg(feature = "tls")]
+    tls: Option<TlsConfig>,
+    require_tls: bool,
+    auth_timeout: Duration,
+}
+
 /// Running in-process PostgreSQL v3.0 server backed by a Bloodgres [`Engine`].
 pub struct Server {
     engine: Engine,
     shutdown: Arc<AtomicBool>,
     tcp_port: u16,
-    /// Password every loopback TCP client must present.
+    /// Password every loopback TCP `postgres` client presents (unless overridden via SCRAM verifier).
     tcp_token: Arc<str>,
+    config: ServerConfig,
     #[cfg(unix)]
     socket_dir: PathBuf,
     accept_handles: Vec<thread::JoinHandle<()>>,
@@ -73,6 +392,14 @@ impl Server {
         Self::from_engine(Engine::in_memory()?)
     }
 
+    /// Create a [`ServerBuilder`] for a fresh in-memory database.
+    pub fn in_memory_builder() -> ServerBuilder {
+        ServerBuilder {
+            source: EngineSource::InMemory,
+            config: ServerConfig::default(),
+        }
+    }
+
     /// Start a Bloodgres server on the database directory `path`, creating it (mode `0700` on
     /// Unix) if it does not exist. See [`Engine::open_dir`].
     ///
@@ -82,17 +409,76 @@ impl Server {
         Self::from_engine(Engine::open_dir(path)?)
     }
 
-    /// Start a Bloodgres server backed by an existing [`Engine`] (e.g. a COW [`Engine::branch`]).
-    pub fn from_engine(engine: Engine) -> Result<Self> {
-        Self::from_engine_with_max_sessions(engine, MAX_SESSIONS)
+    /// Create a [`ServerBuilder`] for the database directory `path`.
+    pub fn open_builder(path: impl AsRef<Path>) -> ServerBuilder {
+        ServerBuilder {
+            source: EngineSource::OpenDir(path.as_ref().to_path_buf()),
+            config: ServerConfig::default(),
+        }
     }
 
+    /// Start a Bloodgres server backed by an existing [`Engine`] (e.g. a COW [`Engine::branch`]).
+    pub fn from_engine(engine: Engine) -> Result<Self> {
+        Self::builder(engine).build()
+    }
+
+    /// Create a [`ServerBuilder`] backed by an existing [`Engine`].
+    pub fn builder(engine: Engine) -> ServerBuilder {
+        ServerBuilder {
+            source: EngineSource::Existing(engine),
+            config: ServerConfig::default(),
+        }
+    }
+
+    /// Start a Bloodgres server backed by `engine` with the given [`ServerConfig`].
+    pub fn from_engine_with_config(engine: Engine, config: ServerConfig) -> Result<Self> {
+        Self::builder(engine).config(config).build()
+    }
+
+    #[cfg(test)]
     fn from_engine_with_max_sessions(engine: Engine, max_sessions: usize) -> Result<Self> {
+        Self::builder(engine).max_sessions(max_sessions).build()
+    }
+
+    fn start(engine: Engine, config: ServerConfig) -> Result<Self> {
+        config.validate()?;
+
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
         let tcp_listener = TcpListener::bind("127.0.0.1:0")?;
         let tcp_port = tcp_listener.local_addr()?.port();
         tcp_listener.set_nonblocking(true)?;
-        let tcp_token: Arc<str> = random_hex(16)?.into();
+        let tcp_token: Arc<str> = match &config.tcp_token {
+            Some(tok) => Arc::from(tok.as_str()),
+            None => random_hex(16)?.into(),
+        };
+
+        // Only run PBKDF2 to derive the default `postgres` verifier when SCRAM is enabled, so
+        // cleartext `Server::in_memory()` keeps its sub-millisecond cold start.
+        let postgres_verifier = if config.auth_mode != AuthMode::Cleartext {
+            match &config.postgres_verifier {
+                Some(v) => Some(v.clone()),
+                None => Some(ScramVerifier::from_password(&tcp_token)?),
+            }
+        } else {
+            None
+        };
+        let mut mock_secret = [0u8; 32];
+        if config.auth_mode != AuthMode::Cleartext {
+            csprng_bytes(&mut mock_secret)?;
+        }
+
+        let tcp_auth = Arc::new(TcpAuthConfig {
+            auth_mode: config.auth_mode,
+            tcp_token: Arc::clone(&tcp_token),
+            postgres_verifier,
+            mock_secret,
+            role_lookup: config.role_lookup.clone(),
+            #[cfg(feature = "tls")]
+            tls: config.tls.clone(),
+            require_tls: config.require_tls,
+            auth_timeout: config.auth_timeout,
+        });
+        let max_sessions = config.max_sessions;
 
         // Built before any thread starts, so that an error below drops it and stops them.
         let mut server = Self {
@@ -100,6 +486,7 @@ impl Server {
             shutdown: Arc::new(AtomicBool::new(false)),
             tcp_port,
             tcp_token,
+            config,
             #[cfg(unix)]
             socket_dir: PathBuf::new(),
             accept_handles: Vec::new(),
@@ -107,11 +494,12 @@ impl Server {
         {
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
-            let token = Arc::clone(&server.tcp_token);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-tcp-accept".into())
-                    .spawn(move || accept_tcp_loop(tcp_listener, eng, stop, token, max_sessions))?,
+                    .spawn(move || {
+                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions)
+                    })?,
             );
         }
 
@@ -125,16 +513,21 @@ impl Server {
             let sock_path = server.socket_dir.join(format!(".s.PGSQL.{tcp_port}"));
             // 104 bytes is macOS's `sun_path`; Linux allows 108.
             if sock_path.as_os_str().len() >= 104 {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "socket path too long").into());
+                return Err(
+                    io::Error::new(io::ErrorKind::InvalidInput, "socket path too long").into(),
+                );
             }
             let unix_listener = UnixListener::bind(&sock_path)?;
             unix_listener.set_nonblocking(true)?;
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
+            let auth_timeout = server.config.auth_timeout;
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-uds-accept".into())
-                    .spawn(move || accept_unix_loop(unix_listener, eng, stop, max_sessions))?,
+                    .spawn(move || {
+                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout)
+                    })?,
             );
         }
 
@@ -154,12 +547,34 @@ impl Server {
     /// Spawn a brand-new isolated [`Server`] branched from `snap` in sub-millisecond time.
     pub fn branch_server(&self, snap: Snapshot) -> Result<Self> {
         let child = self.engine.branch(snap)?;
-        Self::from_engine(child)
+        let mut child_cfg = self.config.clone();
+        // Give each branched server its own random token unless the caller pinned one explicitly.
+        if self.config.tcp_token.is_none() {
+            child_cfg.tcp_token = None;
+        }
+        Self::start(child, child_cfg)
     }
 
     /// Ephemeral loopback TCP port.
     pub fn port(&self) -> u16 {
         self.tcp_port
+    }
+
+    /// Configured TCP authentication mode.
+    pub const fn auth_mode(&self) -> AuthMode {
+        self.config.auth_mode
+    }
+
+    /// Whether TLS 1.3 is enabled on this server's TCP listener.
+    pub fn has_tls(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            self.config.tls.is_some()
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
     }
 
     /// Flush a durable checkpoint (`db.bg` + truncated `wal.bg`) on disk-backed engines.
@@ -180,6 +595,17 @@ impl Server {
         format_tcp_url(self.tcp_port, &self.tcp_token, database)
     }
 
+    /// PostgreSQL connection URL over loopback TCP with `?sslmode=require` when TLS is configured
+    /// (falling back to [`Server::tcp_url`] when TLS is not configured). It carries this server's
+    /// password, so treat it as a secret.
+    pub fn tls_url(&self, database: &str) -> String {
+        if self.has_tls() {
+            format_tls_url(self.tcp_port, &self.tcp_token, database)
+        } else {
+            self.tcp_url(database)
+        }
+    }
+
     pub(crate) fn tcp_token(&self) -> &str {
         &self.tcp_token
     }
@@ -198,22 +624,33 @@ impl Server {
     }
 }
 
+fn percent_encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub(crate) fn format_tcp_url(port: u16, token: &str, database: &str) -> String {
-    format!("postgres://postgres:{token}@127.0.0.1:{port}/{database}?sslmode=disable")
+    let encoded = percent_encode_userinfo(token);
+    format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{database}?sslmode=disable")
+}
+
+pub(crate) fn format_tls_url(port: u16, token: &str, database: &str) -> String {
+    let encoded = percent_encode_userinfo(token);
+    format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{database}?sslmode=require")
 }
 
 /// `bytes` random bytes, as lowercase hex.
 pub(crate) fn random_hex(bytes: usize) -> io::Result<String> {
     let mut random = vec![0u8; bytes];
-    #[cfg(unix)]
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-    // Without `/dev/urandom`: SipHash under keys the standard library seeds from the OS.
-    #[cfg(not(unix))]
-    for chunk in random.chunks_mut(8) {
-        use std::hash::{BuildHasher, RandomState};
-        let word = RandomState::new().hash_one(std::process::id()).to_le_bytes();
-        chunk.copy_from_slice(&word[..chunk.len()]);
-    }
+    csprng_bytes(&mut random)?;
     Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
@@ -224,14 +661,21 @@ fn create_socket_dir() -> io::Result<PathBuf> {
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
     for _ in 0..16 {
-        let dir = PathBuf::from(format!("/tmp/bg-{}-{}", std::process::id(), random_hex(4)?));
+        let dir = PathBuf::from(format!(
+            "/tmp/bg-{}-{}",
+            std::process::id(),
+            random_hex(4)?
+        ));
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free socket directory in /tmp"))
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free socket directory in /tmp",
+    ))
 }
 
 #[cfg(unix)]
@@ -260,39 +704,221 @@ impl Drop for Server {
     }
 }
 
-/// A client connection the server can configure and cut off from another thread.
-trait ClientStream: Send + Sync + 'static {
+/// A raw underlying socket that `Sessions::close` can cut off from another thread.
+trait HangUp: Send + Sync + 'static {
     fn hang_up(&self);
-    fn shutdown_write(&self);
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
+    fn write_refusal(&self, bytes: &[u8]);
 }
 
-impl ClientStream for TcpStream {
+impl HangUp for TcpStream {
     fn hang_up(&self) {
         let _ = self.shutdown(Shutdown::Both);
     }
 
-    fn shutdown_write(&self) {
-        let _ = self.shutdown(Shutdown::Write);
-    }
-
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        TcpStream::set_read_timeout(self, timeout)
+    fn write_refusal(&self, bytes: &[u8]) {
+        let mut s = self;
+        let _ = s.write_all(bytes);
     }
 }
 
 #[cfg(unix)]
-impl ClientStream for UnixStream {
+impl HangUp for UnixStream {
     fn hang_up(&self) {
         let _ = self.shutdown(Shutdown::Both);
     }
 
-    fn shutdown_write(&self) {
-        let _ = self.shutdown(Shutdown::Write);
+    fn write_refusal(&self, bytes: &[u8]) {
+        let mut s = self;
+        let _ = s.write_all(bytes);
+    }
+}
+
+/// Owned handle to a shared `Arc<TcpStream>` so `rustls::StreamOwned` can hold `Read + Write`
+/// without `dup(2)`-ing a second file descriptor while `Sessions` retains a `Weak<TcpStream>` to
+/// call `shutdown(Shutdown::Both)` during `Server::drop`.
+#[derive(Clone)]
+struct SharedTcp(Arc<TcpStream>);
+
+impl Read for SharedTcp {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for SharedTcp {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+/// Unified client session transport across plaintext TCP, TLS 1.3 TCP, and Unix domain sockets.
+enum ClientTransport {
+    Tcp(SharedTcp),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, SharedTcp>>),
+    #[cfg(unix)]
+    Unix(Arc<UnixStream>),
+}
+
+impl ClientTransport {
+    fn is_tls(&self) -> bool {
+        #[cfg(feature = "tls")]
+        {
+            matches!(self, Self::Tls(_))
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            false
+        }
     }
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        UnixStream::set_read_timeout(self, timeout)
+        match self {
+            Self::Tcp(s) => s.0.set_read_timeout(timeout),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.0.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(u) => u.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.0.set_write_timeout(timeout),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.0.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Self::Unix(u) => u.set_write_timeout(timeout),
+        }
+    }
+
+    fn shutdown_write(&mut self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.0.shutdown(Shutdown::Write);
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => {
+                tls.conn.send_close_notify();
+                let _ = tls.sock.0.set_write_timeout(Some(WRITE_STEP_TIMEOUT));
+                let _ = tls.flush();
+                let _ = tls.sock.0.shutdown(Shutdown::Write);
+            }
+            #[cfg(unix)]
+            Self::Unix(u) => {
+                let _ = u.shutdown(Shutdown::Write);
+            }
+        }
+    }
+
+    fn hang_up(&self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.0.shutdown(Shutdown::Both);
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => {
+                let _ = tls.sock.0.shutdown(Shutdown::Both);
+            }
+            #[cfg(unix)]
+            Self::Unix(u) => {
+                let _ = u.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Write all of `data` to the transport, aborting promptly on `shutdown` or if the peer makes
+    /// zero forward progress for `stall_limit`.
+    fn write_all_checked(
+        &mut self,
+        data: &[u8],
+        shutdown: &AtomicBool,
+        stall_limit: Duration,
+    ) -> bool {
+        match self {
+            Self::Tcp(s) => write_all_checked(s, data, shutdown, stall_limit),
+            #[cfg(unix)]
+            Self::Unix(u) => {
+                let mut stream = &**u;
+                write_all_checked(&mut stream, data, shutdown, stall_limit)
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => {
+                // Chunk at TLS 1.3's 16 KiB max plaintext record size so large responses (e.g.
+                // 300 KiB) stay bounded in memory and every write_tls step tracks socket progress.
+                let mut stalled_since: Option<Instant> = None;
+                for chunk in data.chunks(16 * 1024) {
+                    if shutdown.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if tls.conn.writer().write_all(chunk).is_err() {
+                        return false;
+                    }
+                    while tls.conn.wants_write() {
+                        if shutdown.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        match tls.conn.write_tls(&mut tls.sock) {
+                            Ok(0) => return false,
+                            Ok(_) => stalled_since = None,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e)
+                                if e.kind() == io::ErrorKind::WouldBlock
+                                    || e.kind() == io::ErrorKind::TimedOut =>
+                            {
+                                if shutdown.load(Ordering::Acquire) {
+                                    return false;
+                                }
+                                let start = *stalled_since.get_or_insert_with(Instant::now);
+                                if start.elapsed() >= stall_limit {
+                                    return false;
+                                }
+                            }
+                            Err(_) => return false,
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+}
+
+impl Read for ClientTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.read(buf),
+            #[cfg(unix)]
+            Self::Unix(u) => (&**u).read(buf),
+        }
+    }
+}
+
+impl Write for ClientTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.write(buf),
+            #[cfg(unix)]
+            Self::Unix(u) => (&**u).write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.flush(),
+            #[cfg(unix)]
+            Self::Unix(u) => (&**u).flush(),
+        }
     }
 }
 
@@ -334,10 +960,7 @@ struct Sessions<S> {
     max_sessions: usize,
 }
 
-impl<S: ClientStream> Sessions<S>
-where
-    for<'a> &'a S: Read + Write,
-{
+impl<S: HangUp> Sessions<S> {
     fn new(max_sessions: usize) -> Self {
         Self {
             live: Vec::new(),
@@ -347,19 +970,25 @@ where
     }
 
     /// Serve `stream` on its own thread. `admit` runs there first, before any Blood session
-    /// exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy) or
-    /// acquires a session slot and returns the bytes to open the session with, or `None` to hang
-    /// up.
+    /// exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy), optional
+    /// TLS 1.3 upgrade, and authentication, returning the live [`ClientTransport`], initial
+    /// `StartupMessage` bytes, and reserved session slot, or `None` to close.
     fn spawn<A>(&mut self, stream: S, engine: Engine, shutdown: Arc<AtomicBool>, admit: A)
     where
-        A: FnOnce(&S, &Engine, &AtomicBool, &Arc<AtomicUsize>, usize) -> Option<(Vec<u8>, SessionSlotGuard)>
+        A: FnOnce(
+                Arc<S>,
+                &Engine,
+                &AtomicBool,
+                &Arc<AtomicUsize>,
+                usize,
+            ) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)>
             + Send
             + 'static,
     {
         self.live.retain(|(_, handle)| !handle.is_finished());
         if self.live.len() >= self.max_sessions.saturating_add(CANCEL_HEADROOM) {
             let refusal = fatal_error("53300", "sorry, too many clients already");
-            let _ = (&stream).write_all(&refusal);
+            stream.write_refusal(&refusal);
             return;
         }
         let stream = Arc::new(stream);
@@ -370,10 +999,11 @@ where
             .name("bloodgres-session".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                if let Some((startup, slot)) =
-                    admit(&stream, &engine, &shutdown, &active, max_sessions)
+                if let Some((mut transport, startup, slot)) =
+                    admit(stream, &engine, &shutdown, &active, max_sessions)
                 {
-                    run_session(&*stream, engine, &shutdown, &startup);
+                    run_session(&mut transport, engine, &shutdown, &startup);
+                    drop(transport);
                     drop(slot);
                 }
             });
@@ -413,7 +1043,7 @@ fn accept_tcp_loop(
     listener: TcpListener,
     engine: Engine,
     shutdown: Arc<AtomicBool>,
-    token: Arc<str>,
+    auth: Arc<TcpAuthConfig>,
     max_sessions: usize,
 ) {
     let mut sessions = Sessions::new(max_sessions);
@@ -426,13 +1056,13 @@ fn accept_tcp_loop(
             Ok((stream, _)) => {
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_nonblocking(false);
-                let token = Arc::clone(&token);
+                let auth = Arc::clone(&auth);
                 sessions.spawn(
                     stream,
                     engine.clone(),
                     Arc::clone(&shutdown),
                     move |stream, engine, shutdown, active, max_sessions| {
-                        authenticate(stream, engine, shutdown, &token, active, max_sessions)
+                        admit_tcp(stream, engine, shutdown, &auth, active, max_sessions)
                     },
                 );
             }
@@ -454,6 +1084,7 @@ fn accept_unix_loop(
     engine: Engine,
     shutdown: Arc<AtomicBool>,
     max_sessions: usize,
+    auth_timeout: Duration,
 ) {
     let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
@@ -467,7 +1098,14 @@ fn accept_unix_loop(
                 // Only this user can reach the socket, so no password is requested, but we still
                 // intercept `CancelRequest` before opening a Blood session so cancellation never
                 // blocks behind an executing query's engine lock.
-                sessions.spawn(stream, engine.clone(), Arc::clone(&shutdown), admit_unix);
+                sessions.spawn(
+                    stream,
+                    engine.clone(),
+                    Arc::clone(&shutdown),
+                    move |stream, engine, shutdown, active, max_sessions| {
+                        admit_unix(stream, engine, shutdown, active, max_sessions, auth_timeout)
+                    },
+                );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_micros(250));
@@ -483,7 +1121,10 @@ fn accept_unix_loop(
 fn shut_down_poisoned(shutdown: &AtomicBool, cause: Option<&Error>) {
     let first = !shutdown.swap(true, Ordering::AcqRel);
     if worth_logging(first, cause) {
-        eprintln!("bloodgres: shutting down: {}", cause.unwrap_or(&Error::Poisoned));
+        eprintln!(
+            "bloodgres: shutting down: {}",
+            cause.unwrap_or(&Error::Poisoned)
+        );
     }
 }
 
@@ -510,105 +1151,266 @@ fn handle_cancel(engine: &Engine, shutdown: &AtomicBool, pid: i32, secret: i32) 
     }
 }
 
-fn initial_frame_deadline(active: &AtomicUsize, max_sessions: usize) -> Instant {
+fn initial_frame_deadline(
+    active: &AtomicUsize,
+    max_sessions: usize,
+    auth_timeout: Duration,
+) -> Instant {
     if active.load(Ordering::Acquire) >= max_sessions {
-        Instant::now() + CANCEL_HEADROOM_TIMEOUT
+        Instant::now() + CANCEL_HEADROOM_TIMEOUT.min(auth_timeout)
     } else {
-        Instant::now() + AUTH_TIMEOUT
+        Instant::now() + auth_timeout
     }
 }
 
 #[cfg(unix)]
 fn admit_unix(
-    stream: &UnixStream,
+    stream: Arc<UnixStream>,
     engine: &Engine,
     shutdown: &AtomicBool,
     active: &Arc<AtomicUsize>,
     max_sessions: usize,
-) -> Option<(Vec<u8>, SessionSlotGuard)> {
-    let deadline = initial_frame_deadline(active, max_sessions);
-    match read_initial_frame(stream, deadline)? {
+    auth_timeout: Duration,
+) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)> {
+    let deadline = initial_frame_deadline(active, max_sessions, auth_timeout);
+    let mut transport = ClientTransport::Unix(stream);
+    match read_initial_frame_plain(&mut transport, deadline)? {
         InitialFrame::Cancel { pid, secret } => {
             handle_cancel(engine, shutdown, pid, secret);
             None
         }
         InitialFrame::Startup(startup) => {
             let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
-                reject(stream, "53300", "sorry, too many clients already", deadline);
+                reject(
+                    &mut transport,
+                    "53300",
+                    "sorry, too many clients already",
+                    deadline,
+                );
                 return None;
             };
             // Wake periodically while idle to flush async notifications and check COPY deadlines.
-            stream.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
-            stream.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
-            Some((startup, slot))
+            transport.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
+            transport.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
+            Some((transport, startup, slot))
         }
     }
 }
 
-/// Ask a TCP client for the server's password (`AuthenticationCleartextPassword`; the
-/// connection never leaves the loopback interface), except for PostgreSQL `CancelRequest`
-/// connections which authenticate solely via the 32-bit `secret_key` and close immediately.
-/// Returns the client's `StartupMessage` and reserved session slot once authenticated.
-fn authenticate(
-    stream: &TcpStream,
+/// Admit a TCP client: handle `CancelRequest`, optional TLS 1.3 upgrade (`SSLRequest` -> `'S'`),
+/// `require_tls` enforcement, session slot reservation, and cleartext or SCRAM-SHA-256[-PLUS]
+/// authentication.
+fn admit_tcp(
+    stream: Arc<TcpStream>,
     engine: &Engine,
     shutdown: &AtomicBool,
-    token: &str,
+    auth: &TcpAuthConfig,
     active: &Arc<AtomicUsize>,
     max_sessions: usize,
-) -> Option<(Vec<u8>, SessionSlotGuard)> {
-    let auth_deadline = Instant::now() + AUTH_TIMEOUT;
-    let initial_deadline = initial_frame_deadline(active, max_sessions);
-    let startup = match read_initial_frame(stream, initial_deadline)? {
+) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)> {
+    let auth_deadline = Instant::now() + auth.auth_timeout;
+    let initial_deadline = initial_frame_deadline(active, max_sessions, auth.auth_timeout);
+    let mut transport = ClientTransport::Tcp(SharedTcp(stream));
+
+    let startup = match read_initial_frame_tcp(&mut transport, auth, shutdown, initial_deadline)? {
         InitialFrame::Cancel { pid, secret } => {
             handle_cancel(engine, shutdown, pid, secret);
             return None;
         }
         InitialFrame::Startup(startup) => startup,
     };
-    let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
-        reject(stream, "53300", "sorry, too many clients already", initial_deadline);
-        return None;
-    };
-    let mut writer = stream;
-    writer.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 3]).ok()?;
-    if !read_password(stream, auth_deadline).is_some_and(|p| ct_eq(&p, token.as_bytes())) {
-        reject(stream, "28P01", "password authentication failed", auth_deadline);
+
+    if !transport.is_tls() && (auth.require_tls || auth.auth_mode == AuthMode::ScramSha256Plus) {
+        reject(
+            &mut transport,
+            "28000",
+            "no pg_hba.conf entry for host \"127.0.0.1\", no encryption",
+            initial_deadline,
+        );
         return None;
     }
+
+    let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
+        reject(
+            &mut transport,
+            "53300",
+            "sorry, too many clients already",
+            initial_deadline,
+        );
+        return None;
+    };
+
+    match auth.auth_mode {
+        AuthMode::Cleartext => {
+            write_all_by(&mut transport, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3], auth_deadline)?;
+            if !read_password(&mut transport, auth_deadline)
+                .is_some_and(|p| ct_eq(&p, auth.tcp_token.as_bytes()))
+            {
+                reject(
+                    &mut transport,
+                    "28P01",
+                    "password authentication failed",
+                    auth_deadline,
+                );
+                return None;
+            }
+        }
+        AuthMode::ScramSha256 | AuthMode::ScramSha256Plus => {
+            authenticate_scram(
+                &mut transport,
+                &startup,
+                engine,
+                shutdown,
+                auth,
+                auth_deadline,
+            )?;
+        }
+    }
+
     // An authenticated session may idle indefinitely; wake periodically to flush async
     // notifications and check idle COPY deadlines without busy-spinning.
-    stream.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
-    stream.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
-    Some((startup, slot))
+    transport.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
+    transport.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
+    Some((transport, startup, slot))
 }
 
-/// Read the initial untagged PostgreSQL frame (`StartupMessage` or `CancelRequest`), after turning
-/// down any offer of SSL or GSSAPI encryption.
-fn read_initial_frame<S: ClientStream>(stream: &S, deadline: Instant) -> Option<InitialFrame>
-where
-    for<'a> &'a S: Read + Write,
-{
+/// Complete RFC 5802 / RFC 7677 `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS` authentication over
+/// `transport`. On success, `AuthenticationSASLFinal` has been flushed and `run_session` will
+/// immediately feed `startup` to Blood to emit `AuthenticationOk` + `ReadyForQuery`.
+fn authenticate_scram(
+    transport: &mut ClientTransport,
+    startup: &[u8],
+    engine: &Engine,
+    shutdown: &AtomicBool,
+    auth: &TcpAuthConfig,
+    deadline: Instant,
+) -> Option<()> {
+    let Some(username) = extract_startup_user(startup) else {
+        reject(transport, "08P01", "malformed StartupMessage", deadline);
+        return None;
+    };
+
+    #[cfg(feature = "tls")]
+    let channel_binding = if transport.is_tls() {
+        auth.tls.as_ref().map(|t| t.channel_binding_hash())
+    } else {
+        None
+    };
+    #[cfg(not(feature = "tls"))]
+    let channel_binding: Option<&[u8]> = None;
+
+    let mut scram = match ScramServer::new(auth.auth_mode, channel_binding) {
+        Ok(s) => s,
+        Err(err) => {
+            reject(transport, err.sqlstate, err.message, deadline);
+            return None;
+        }
+    };
+
+    // 1. Send AuthenticationSASL (code 10).
+    let sasl_frame = scram.authentication_sasl_frame();
+    write_all_by(transport, &sasl_frame, deadline)?;
+
+    // 2. Read SASLInitialResponse ('p').
+    let init_body = match read_sasl_message(transport, deadline) {
+        SaslRead::Message(body) => body,
+        SaslRead::Malformed(msg) => {
+            reject(transport, "08P01", msg, deadline);
+            return None;
+        }
+        SaslRead::ClosedOrTimeout => return None,
+    };
+
+    let Some(postgres_verifier) = auth.postgres_verifier.as_ref() else {
+        reject(
+            transport,
+            "XX000",
+            "SCRAM verifier unavailable",
+            deadline,
+        );
+        return None;
+    };
+
+    let resolved = match resolve_role(
+        engine,
+        auth.role_lookup.as_ref(),
+        postgres_verifier,
+        &auth.mock_secret,
+        &username,
+    ) {
+        Ok(role) => role,
+        Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+            shut_down_poisoned(shutdown, Some(&e));
+            return None;
+        }
+        Err(_) => {
+            reject(
+                transport,
+                "XX000",
+                "failed to resolve role credentials",
+                deadline,
+            );
+            return None;
+        }
+    };
+
+    // 3. Validate client-first-message & send AuthenticationSASLContinue (code 11).
+    let continue_frame = match scram.handle_initial_response(&init_body, resolved) {
+        Ok(frame) => frame,
+        Err(err) => {
+            reject(transport, err.sqlstate, err.message, deadline);
+            return None;
+        }
+    };
+    write_all_by(transport, &continue_frame, deadline)?;
+
+    // 4. Read SASLResponse ('p').
+    let final_body = match read_sasl_message(transport, deadline) {
+        SaslRead::Message(body) => body,
+        SaslRead::Malformed(msg) => {
+            reject(transport, "08P01", msg, deadline);
+            return None;
+        }
+        SaslRead::ClosedOrTimeout => return None,
+    };
+
+    // 5. Verify channel binding, nonce, and ClientProof; send AuthenticationSASLFinal (code 12).
+    let final_frame = match scram.handle_client_final(&final_body) {
+        Ok(frame) => frame,
+        Err(err) => {
+            reject(transport, err.sqlstate, err.message, deadline);
+            return None;
+        }
+    };
+    write_all_by(transport, &final_frame, deadline)?;
+    Some(())
+}
+
+/// Read the initial untagged PostgreSQL frame (`StartupMessage` or `CancelRequest`) on a Unix
+/// socket (turning down SSL/GSSAPI negotiation).
+#[cfg(unix)]
+fn read_initial_frame_plain(
+    transport: &mut ClientTransport,
+    deadline: Instant,
+) -> Option<InitialFrame> {
     const PROTOCOL_3_0: u32 = 196_608;
     const CANCEL_REQUEST: u32 = 80_877_102;
     const SSL_REQUEST: u32 = 80_877_103;
     const GSSENC_REQUEST: u32 = 80_877_104;
-    // At most one `SSLRequest` and one `GSSENCRequest` precede the startup or cancel message.
     for _ in 0..3 {
         let mut frame = vec![0u8; 8];
-        read_exact_by(stream, &mut frame, deadline)?;
+        read_exact_by(transport, &mut frame, deadline)?;
         let len = u32::from_be_bytes(frame[..4].try_into().ok()?) as usize;
         if !(8..=MAX_STARTUP_BYTES).contains(&len) {
             return None;
         }
         match u32::from_be_bytes(frame[4..].try_into().ok()?) {
             SSL_REQUEST | GSSENC_REQUEST if len == 8 => {
-                let mut writer = stream;
-                writer.write_all(b"N").ok()?;
+                write_all_by(transport, b"N", deadline)?;
             }
             PROTOCOL_3_0 => {
                 frame.resize(len, 0);
-                read_exact_by(stream, &mut frame[8..], deadline)?;
+                read_exact_by(transport, &mut frame[8..], deadline)?;
                 return Some(InitialFrame::Startup(frame));
             }
             CANCEL_REQUEST => {
@@ -617,13 +1419,13 @@ where
                 }
                 let mut payload = [0u8; 8];
                 let cancel_deadline = deadline.min(Instant::now() + CANCEL_BODY_TIMEOUT);
-                read_exact_by(stream, &mut payload, cancel_deadline)?;
+                read_exact_by(transport, &mut payload, cancel_deadline)?;
                 let pid = i32::from_be_bytes(payload[..4].try_into().ok()?);
                 let secret = i32::from_be_bytes(payload[4..8].try_into().ok()?);
                 return Some(InitialFrame::Cancel { pid, secret });
             }
             _ => {
-                reject(stream, "0A000", "unsupported frontend protocol", deadline);
+                reject(transport, "0A000", "unsupported frontend protocol", deadline);
                 return None;
             }
         }
@@ -631,28 +1433,164 @@ where
     None
 }
 
+/// Read the initial untagged PostgreSQL frame on TCP, upgrading to TLS 1.3 (`SSLRequest` -> `'S'`)
+/// when TLS is configured, and rejecting nested `SSLRequest` frames inside TLS cleanly.
+fn read_initial_frame_tcp(
+    transport: &mut ClientTransport,
+    auth: &TcpAuthConfig,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Option<InitialFrame> {
+    const PROTOCOL_3_0: u32 = 196_608;
+    const CANCEL_REQUEST: u32 = 80_877_102;
+    const SSL_REQUEST: u32 = 80_877_103;
+    const GSSENC_REQUEST: u32 = 80_877_104;
+    #[cfg(not(feature = "tls"))]
+    let _ = (auth, shutdown);
+
+    // At most one `GSSENCRequest` and one `SSLRequest` precede the startup or cancel message.
+    for _ in 0..4 {
+        let mut frame = vec![0u8; 8];
+        read_exact_by(transport, &mut frame, deadline)?;
+        let len = u32::from_be_bytes(frame[..4].try_into().ok()?) as usize;
+        if !(8..=MAX_STARTUP_BYTES).contains(&len) {
+            return None;
+        }
+        match u32::from_be_bytes(frame[4..].try_into().ok()?) {
+            SSL_REQUEST if len == 8 => {
+                if transport.is_tls() {
+                    reject(
+                        transport,
+                        "0A000",
+                        "nested SSLRequest is not allowed on an encrypted connection",
+                        deadline,
+                    );
+                    return None;
+                }
+                #[cfg(feature = "tls")]
+                if let Some(tls_cfg) = &auth.tls {
+                    write_all_by(transport, b"S", deadline)?;
+                    upgrade_transport_to_tls(transport, tls_cfg, shutdown, deadline)?;
+                    continue;
+                }
+                write_all_by(transport, b"N", deadline)?;
+            }
+            GSSENC_REQUEST if len == 8 => {
+                write_all_by(transport, b"N", deadline)?;
+            }
+            PROTOCOL_3_0 => {
+                frame.resize(len, 0);
+                read_exact_by(transport, &mut frame[8..], deadline)?;
+                return Some(InitialFrame::Startup(frame));
+            }
+            CANCEL_REQUEST => {
+                if len != 16 {
+                    return None;
+                }
+                let mut payload = [0u8; 8];
+                let cancel_deadline = deadline.min(Instant::now() + CANCEL_BODY_TIMEOUT);
+                read_exact_by(transport, &mut payload, cancel_deadline)?;
+                let pid = i32::from_be_bytes(payload[..4].try_into().ok()?);
+                let secret = i32::from_be_bytes(payload[4..8].try_into().ok()?);
+                return Some(InitialFrame::Cancel { pid, secret });
+            }
+            _ => {
+                reject(transport, "0A000", "unsupported frontend protocol", deadline);
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Perform a blocking TLS 1.3 server handshake on `transport` within `deadline`, replacing
+/// `ClientTransport::Tcp` with `ClientTransport::Tls`.
+#[cfg(feature = "tls")]
+fn upgrade_transport_to_tls(
+    transport: &mut ClientTransport,
+    tls_cfg: &TlsConfig,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Option<()> {
+    let shared_tcp = match transport {
+        ClientTransport::Tcp(s) => s.clone(),
+        _ => return None,
+    };
+    let mut conn = rustls::ServerConnection::new(Arc::clone(tls_cfg.server_config())).ok()?;
+    let mut io_stream = shared_tcp.clone();
+    while conn.is_handshaking() {
+        if shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        shared_tcp.0.set_read_timeout(Some(left)).ok()?;
+        shared_tcp.0.set_write_timeout(Some(left)).ok()?;
+        match conn.complete_io(&mut io_stream) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    *transport = ClientTransport::Tls(Box::new(rustls::StreamOwned::new(conn, io_stream)));
+    Some(())
+}
+
 /// The password in a `PasswordMessage`; `None` for anything else.
-fn read_password(stream: &TcpStream, deadline: Instant) -> Option<Vec<u8>> {
+fn read_password(transport: &mut ClientTransport, deadline: Instant) -> Option<Vec<u8>> {
     let mut header = [0u8; 5];
-    read_exact_by(stream, &mut header, deadline)?;
+    read_exact_by(transport, &mut header, deadline)?;
     let len = u32::from_be_bytes(header[1..].try_into().ok()?) as usize;
     if header[0] != b'p' || !(5..=MAX_PASSWORD_BYTES).contains(&len) {
         return None;
     }
     let mut password = vec![0u8; len - 4];
-    read_exact_by(stream, &mut password, deadline)?;
+    read_exact_by(transport, &mut password, deadline)?;
     (password.pop() == Some(0)).then_some(password)
 }
 
+enum SaslRead {
+    Message(Vec<u8>),
+    Malformed(&'static str),
+    ClosedOrTimeout,
+}
+
+/// Read a bounded `SASLInitialResponse` or `SASLResponse` (`'p'`) message body within `deadline`.
+fn read_sasl_message(transport: &mut ClientTransport, deadline: Instant) -> SaslRead {
+    let mut header = [0u8; 5];
+    if read_exact_by(transport, &mut header, deadline).is_none() {
+        return SaslRead::ClosedOrTimeout;
+    }
+    if header[0] != b'p' {
+        return SaslRead::Malformed("expected SASL response message ('p')");
+    }
+    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+    if len < 4 {
+        return SaslRead::Malformed("invalid SASL message length");
+    }
+    if len > MAX_SASL_MESSAGE_BYTES {
+        return SaslRead::Malformed("SASL message exceeds maximum allowed size");
+    }
+    let mut body = vec![0u8; len - 4];
+    if read_exact_by(transport, &mut body, deadline).is_none() {
+        return SaslRead::ClosedOrTimeout;
+    }
+    SaslRead::Message(body)
+}
+
 /// `read_exact` that gives up at `deadline`, however slowly the bytes arrive.
-fn read_exact_by<S: ClientStream>(mut stream: &S, mut buf: &mut [u8], deadline: Instant) -> Option<()>
-where
-    for<'a> &'a S: Read,
-{
+fn read_exact_by(
+    transport: &mut ClientTransport,
+    mut buf: &mut [u8],
+    deadline: Instant,
+) -> Option<()> {
     while !buf.is_empty() {
-        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
-        stream.set_read_timeout(Some(left)).ok()?;
-        match stream.read(buf) {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        transport.set_read_timeout(Some(left)).ok()?;
+        match transport.read(buf) {
             Ok(0) => return None,
             Ok(n) => buf = &mut buf[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -662,25 +1600,62 @@ where
     Some(())
 }
 
+/// `write_all` + `flush` that gives up at `deadline`, ensuring TLS records hit the wire.
+fn write_all_by(
+    transport: &mut ClientTransport,
+    mut data: &[u8],
+    deadline: Instant,
+) -> Option<()> {
+    while !data.is_empty() {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        transport.set_write_timeout(Some(left)).ok()?;
+        match transport.write(data) {
+            Ok(0) => return None,
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())?;
+        transport.set_write_timeout(Some(left)).ok()?;
+        match transport.flush() {
+            Ok(()) => return Some(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 /// Send a fatal error and close the connection.
-fn reject<S: ClientStream>(mut stream: &S, code: &str, message: &str, deadline: Instant)
-where
-    for<'a> &'a S: Read + Write,
-{
-    let _ = stream.write_all(&fatal_error(code, message));
-    stream.shutdown_write();
+fn reject(transport: &mut ClientTransport, code: &str, message: &str, deadline: Instant) {
+    let now = Instant::now();
+    // Always allow a brief bounded window to flush the FATAL ErrorResponse even if `deadline` is
+    // nearly reached, while never stalling shutdown.
+    let err_deadline = (now + Duration::from_millis(250)).max(deadline.min(now + Duration::from_millis(500)));
+    let _ = write_all_by(transport, &fatal_error(code, message), err_deadline);
+    transport.shutdown_write();
     // Closing with unread input would reset the connection and could lose the error.
-    let deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+    let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
     let mut discard = [0u8; 1024];
     // Ends when the client closes, or at the deadline.
-    while read_exact_by(stream, &mut discard, deadline).is_some() {}
-    stream.hang_up();
+    while read_exact_by(transport, &mut discard, drain_deadline).is_some() {}
+    transport.hang_up();
 }
 
 /// A PostgreSQL `ErrorResponse` of severity `FATAL`.
 fn fatal_error(code: &str, message: &str) -> Vec<u8> {
     let mut fields = Vec::new();
-    for (tag, value) in [(b'S', "FATAL"), (b'V', "FATAL"), (b'C', code), (b'M', message)] {
+    for (tag, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', code),
+        (b'M', message),
+    ] {
         fields.push(tag);
         fields.extend_from_slice(value.as_bytes());
         fields.push(0);
@@ -692,18 +1667,14 @@ fn fatal_error(code: &str, message: &str) -> Vec<u8> {
     frame
 }
 
-/// Compare without stopping at the first difference. The length of the token is no secret.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len()
-        && std::hint::black_box(a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
-}
-
 /// Serve one connection until the client leaves or the server shuts down. `startup` is what was
 /// already read from the client.
-fn run_session<S>(mut stream: &S, engine: Engine, shutdown: &AtomicBool, startup: &[u8])
-where
-    for<'a> &'a S: Read + Write,
-{
+fn run_session(
+    transport: &mut ClientTransport,
+    engine: Engine,
+    shutdown: &AtomicBool,
+    startup: &[u8],
+) {
     if shutdown.load(Ordering::Acquire) {
         return;
     }
@@ -714,21 +1685,25 @@ where
                 shut_down_poisoned(shutdown, Some(&e));
             } else if !shutdown.load(Ordering::Acquire) {
                 eprintln!("bloodgres: failed to open session: {e}");
-                let _ = stream.write_all(&fatal_error("XX000", "failed to open database session"));
+                let _ = transport.write_all_checked(
+                    &fatal_error("XX000", "failed to open database session"),
+                    shutdown,
+                    WRITE_STEP_TIMEOUT,
+                );
             }
             return;
         }
     };
     let mut rx = vec![0u8; BUFFER_BYTES];
     let mut tx = vec![0u8; BUFFER_BYTES];
-    if !startup.is_empty() && !pump(&mut session, stream, startup, &mut tx, shutdown) {
+    if !startup.is_empty() && !pump(&mut session, transport, startup, &mut tx, shutdown) {
         return;
     }
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let n = match stream.read(&mut rx) {
+        let n = match transport.read(&mut rx) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -739,7 +1714,7 @@ where
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if !pump(&mut session, stream, &[], &mut tx, shutdown) {
+                if !pump(&mut session, transport, &[], &mut tx, shutdown) {
                     break;
                 }
                 continue;
@@ -749,7 +1724,7 @@ where
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        if !pump(&mut session, stream, &rx[..n], &mut tx, shutdown) {
+        if !pump(&mut session, transport, &rx[..n], &mut tx, shutdown) {
             break;
         }
     }
@@ -757,15 +1732,12 @@ where
 
 /// Write all of `data` to `stream`, aborting promptly on `shutdown` or if the peer makes
 /// zero forward progress for `stall_limit`.
-fn write_all_checked<S>(
-    mut stream: &S,
+fn write_all_checked<W: Write>(
+    stream: &mut W,
     mut data: &[u8],
     shutdown: &AtomicBool,
     stall_limit: Duration,
-) -> bool
-where
-    for<'a> &'a S: Write,
-{
+) -> bool {
     let mut stalled_since: Option<Instant> = None;
     while !data.is_empty() {
         if shutdown.load(Ordering::Acquire) {
@@ -797,21 +1769,18 @@ where
 }
 
 /// Feed `input` to the session and send what it answers. `false` ends the connection.
-fn pump<S>(
+fn pump(
     session: &mut Session,
-    stream: &S,
+    transport: &mut ClientTransport,
     mut input: &[u8],
     tx: &mut Vec<u8>,
     shutdown: &AtomicBool,
-) -> bool
-where
-    for<'a> &'a S: Read + Write,
-{
+) -> bool {
     loop {
         match session.feed(input, tx) {
             Ok(FeedStatus::Ok(written)) => {
                 let sent = written == 0
-                    || write_all_checked(stream, &tx[..written], shutdown, WRITE_STALL_LIMIT);
+                    || transport.write_all_checked(&tx[..written], shutdown, WRITE_STALL_LIMIT);
                 // One large result must not stay allocated for the life of the session.
                 if tx.len() > 64 * 1024 {
                     tx.truncate(BUFFER_BYTES);
@@ -868,7 +1837,7 @@ mod tests {
             flip_shutdown: Option<Arc<AtomicBool>>,
         }
 
-        impl Write for &ScriptedWriter {
+        impl Write for ScriptedWriter {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                 let step = {
                     let mut steps = self.steps.borrow_mut();
@@ -893,7 +1862,7 @@ mod tests {
 
         // 1. Slow forward progress across WouldBlock + Interrupted + partial writes succeeds.
         let shutdown = AtomicBool::new(false);
-        let slow = ScriptedWriter {
+        let mut slow = ScriptedWriter {
             steps: RefCell::new(vec![
                 Err(io::Error::new(io::ErrorKind::WouldBlock, "full")),
                 Ok(2),
@@ -905,7 +1874,7 @@ mod tests {
             flip_shutdown: None,
         };
         assert!(write_all_checked(
-            &slow,
+            &mut slow,
             b"hello",
             &shutdown,
             Duration::from_secs(5),
@@ -914,27 +1883,30 @@ mod tests {
 
         // 2. Shutdown arriving during a write timeout aborts immediately.
         let stop = Arc::new(AtomicBool::new(false));
-        let shutting = ScriptedWriter {
-            steps: RefCell::new(vec![Err(io::Error::new(io::ErrorKind::TimedOut, "stalled"))]),
+        let mut shutting = ScriptedWriter {
+            steps: RefCell::new(vec![Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "stalled",
+            ))]),
             out: RefCell::new(Vec::new()),
             flip_shutdown: Some(Arc::clone(&stop)),
         };
         assert!(!write_all_checked(
-            &shutting,
+            &mut shutting,
             b"hello",
             &stop,
             Duration::from_secs(10),
         ));
 
         // 3. Persistent zero-progress stall disconnects once stall_limit elapses.
-        let stall = ScriptedWriter {
+        let mut stall = ScriptedWriter {
             steps: RefCell::new(Vec::new()),
             out: RefCell::new(Vec::new()),
             flip_shutdown: None,
         };
         let t0 = Instant::now();
         assert!(!write_all_checked(
-            &stall,
+            &mut stall,
             b"hello",
             &AtomicBool::new(false),
             Duration::from_millis(15),
@@ -965,8 +1937,14 @@ mod tests {
             dir.join("db.bg").exists()
         };
         std::fs::create_dir_all(&root).expect("root");
-        assert!(checkpointed("healthy", false), "closing a healthy engine checkpoints");
-        assert!(!checkpointed("poisoned", true), "a poisoned engine was written out");
+        assert!(
+            checkpointed("healthy", false),
+            "closing a healthy engine checkpoints"
+        );
+        assert!(
+            !checkpointed("poisoned", true),
+            "a poisoned engine was written out"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1018,7 +1996,8 @@ mod tests {
 
     fn start_tcp_session(port: u16, token: &str) -> (TcpStream, i32, i32) {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect tcp");
-        s.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        s.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
         s.write_all(&pg_startup_packet()).expect("startup");
         assert_eq!(read_pg_frame(&mut s), (b'R', vec![0, 0, 0, 3]));
         s.write_all(&pg_password_packet(token)).expect("password");
@@ -1058,7 +2037,8 @@ mod tests {
 
         // A 3rd StartupMessage must receive FATAL 53300 (`too_many_connections`).
         let mut s3 = TcpStream::connect(("127.0.0.1", port)).expect("connect 3rd");
-        s3.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+        s3.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
         s3.write_all(&pg_startup_packet()).expect("startup 3rd");
         let (tag, body) = read_pg_frame(&mut s3);
         assert_eq!(tag, b'E', "expected ErrorResponse when full");
@@ -1069,10 +2049,16 @@ mod tests {
 
         // A CancelRequest MUST still succeed via CANCEL_HEADROOM even while all slots are full.
         let mut cancel = TcpStream::connect(("127.0.0.1", port)).expect("connect cancel");
-        cancel.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-        cancel.write_all(&pg_cancel_packet(pid1, secret1)).expect("send cancel");
+        cancel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        cancel
+            .write_all(&pg_cancel_packet(pid1, secret1))
+            .expect("send cancel");
         let mut reply = Vec::new();
-        cancel.read_to_end(&mut reply).expect("cancel closes silently");
+        cancel
+            .read_to_end(&mut reply)
+            .expect("cancel closes silently");
         assert!(reply.is_empty());
 
         // Slot 1 receives SQLSTATE 57014 promptly.
@@ -1093,13 +2079,17 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let mut s4 = TcpStream::connect(("127.0.0.1", port)).expect("connect s4");
-            s4.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            s4.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
             s4.write_all(&pg_startup_packet()).expect("startup s4");
             let (tag, _) = read_pg_frame(&mut s4);
             if tag == b'R' {
                 break;
             }
-            assert!(Instant::now() < deadline, "freed slot never became available");
+            assert!(
+                Instant::now() < deadline,
+                "freed slot never became available"
+            );
             thread::sleep(Duration::from_millis(10));
         }
 
@@ -1111,7 +2101,8 @@ mod tests {
             let sock_path = srv.socket_dir().join(format!(".s.PGSQL.{port}"));
             let start_uds = || -> (UnixStream, i32, i32) {
                 let mut u = UnixStream::connect(&sock_path).expect("connect uds");
-                u.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+                u.set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("timeout");
                 u.write_all(&pg_startup_packet()).expect("uds startup");
                 let mut pid = 0i32;
                 let mut secret = 0i32;
@@ -1136,17 +2127,24 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
 
             let mut u3 = UnixStream::connect(&sock_path).expect("connect uds 3rd");
-            u3.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
+            u3.set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
             u3.write_all(&pg_startup_packet()).expect("uds startup 3rd");
             let (tag, body) = read_pg_frame(&mut u3);
             assert_eq!(tag, b'E');
             assert!(body.split(|&b| b == 0).any(|f| f == b"C53300"));
 
             let mut ucancel = UnixStream::connect(&sock_path).expect("connect uds cancel");
-            ucancel.set_read_timeout(Some(Duration::from_secs(5))).expect("timeout");
-            ucancel.write_all(&pg_cancel_packet(upid1, usecret1)).expect("send uds cancel");
+            ucancel
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            ucancel
+                .write_all(&pg_cancel_packet(upid1, usecret1))
+                .expect("send uds cancel");
             let mut ureply = Vec::new();
-            ucancel.read_to_end(&mut ureply).expect("uds cancel closes silently");
+            ucancel
+                .read_to_end(&mut ureply)
+                .expect("uds cancel closes silently");
             assert!(ureply.is_empty());
 
             let mut saw_57014 = false;

@@ -28,7 +28,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 
 use crate::ffi::{Result, prepare_db_dir};
-use crate::server::{Server, format_tcp_url, random_hex};
+use crate::server::{Server, ServerConfig, format_tcp_url, random_hex};
 
 const LOCK_FILE: &str = "owner.lock";
 const META_FILE: &str = "endpoint.meta";
@@ -119,6 +119,12 @@ pub(crate) const O_NONBLOCK: i32 = 0;
 /// seconds while an owner is starting or stopping, then fails with
 /// [`io::ErrorKind::TimedOut`].
 pub fn shared(dir: impl AsRef<Path>) -> Result<SharedHandle> {
+    shared_with_config(dir, ServerConfig::default())
+}
+
+/// Like [`shared`], but applies `config` if this process becomes the directory owner and starts
+/// the [`Server`].
+pub fn shared_with_config(dir: impl AsRef<Path>, config: ServerConfig) -> Result<SharedHandle> {
     let dir = prepare_db_dir(dir.as_ref())?;
     let meta_path = dir.join(META_FILE);
     let lock = open_lock_file(&dir.join(LOCK_FILE))?;
@@ -141,7 +147,7 @@ pub fn shared(dir: impl AsRef<Path>) -> Result<SharedHandle> {
     let mut backoff = Duration::from_millis(10);
     loop {
         match lock.try_lock() {
-            Ok(()) => return SharedHandle::own(&dir, lock, meta_path),
+            Ok(()) => return SharedHandle::own(&dir, lock, meta_path, config),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
@@ -178,7 +184,7 @@ pub struct SharedHandle {
 }
 
 impl SharedHandle {
-    fn own(dir: &Path, lock: File, meta_path: PathBuf) -> Result<Self> {
+    fn own(dir: &Path, lock: File, meta_path: PathBuf, config: ServerConfig) -> Result<Self> {
         // Whatever is published now was left by an owner that is gone. Withdraw it before
         // starting, so that clients do not probe it in the meantime.
         #[cfg(unix)]
@@ -198,7 +204,9 @@ impl SharedHandle {
             meta_path,
             lock,
         };
-        let server = owner.server.insert(Server::open(dir)?);
+        let server = owner
+            .server
+            .insert(Server::open_builder(dir).config(config).build()?);
         let endpoint = Endpoint {
             pid: std::process::id(),
             port: server.port(),
