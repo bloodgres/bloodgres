@@ -406,9 +406,18 @@ pub fn is_cluster_guc(name: str) -> bool {
     text_is(name, "shared_buffers") || text_is(name, "autovacuum")
 }
 
-/// Gate cluster-wide buffer-pool / autovacuum GUCs behind superuser and forbid SET LOCAL (C3).
+pub fn is_readonly_guc(name: str) -> bool {
+    text_is(name, "archive_mode") || text_is(name, "archive_dir")
+}
+
+/// Gate cluster-wide buffer-pool / autovacuum GUCs behind superuser and forbid SET LOCAL (C3),
+/// and reject runtime SQL writes to host-configured archive_mode / archive_dir.
 pub fn check_cluster_guc(st: EngineState, snap: Snapshot, name: str, local: bool) fails { PgError } {
+    if is_readonly_guc(name) {
+        fail pg_err_of(SqlState.InvalidArgument, "parameter \"%\" cannot be changed at runtime", name)
+    }
     if !is_cluster_guc(name) { return }
+    check_not_standby(st, "SET ${name}")?
     need_superuser(st, snap, "set parameter \"${name}\"")?
     if local {
         fail pg_err_of(SqlState.FeatureNotSupported, "parameter \"%\" cannot be changed with SET LOCAL", name)
@@ -544,6 +553,8 @@ fn layer_setting(layer: Vec<TxnGuc>, name: str) -> Option<Option<str>> {
 
 /// The present value of the setting `name` (lower case), changes of the running statement first.
 pub fn read_setting(st: EngineState, pending: Vec<TxnGuc>, name: str, iso: IsolationLevel) -> Option<str> {
+    if text_is(name, "archive_mode") { return .Some(if st.archive_dir.len() > 0u64 { "on" } else { "off" }) }
+    if text_is(name, "archive_dir") { return .Some(st.archive_dir.clone()) }
     if is_role_setting(name) { return .Some(shown_role(st, pending, name)) }
     let changed = layer_setting(pending, name)
     if changed is .None { changed = layer_setting(st.running_gucs, name) }
@@ -630,10 +641,13 @@ pub fn resolve_session_fn(lo: str) -> u32 {
     if text_is(lo, "has_schema_privilege") { return FN_HAS_SCHEMA }
     if text_is(lo, "has_sequence_privilege") { return FN_HAS_SEQUENCE }
     if text_is(lo, "has_function_privilege") { return FN_HAS_FUNCTION }
+    let r = resolve_repl_fn(lo)
+    if r != 0u32 { return r }
     resolve_routine_fn(lo)
 }
 
 pub fn session_fn_arity(fn_id: u32) -> (u64, u64) {
+    if fn_id >= FN_REPL_BASE { return repl_fn_arity(fn_id) }
     if fn_id >= FN_ROUTINE_BASE { return routine_fn_arity(fn_id) }
     if fn_id == FN_SET_CONFIG { return (3u64, 3u64) }
     if fn_id == FN_CURRENT_SETTING { return (1u64, 2u64) }
@@ -645,6 +659,7 @@ pub fn session_fn_arity(fn_id: u32) -> (u64, u64) {
 }
 
 pub fn session_fn_return_oid(fn_id: u32) -> u32 {
+    if fn_id >= FN_REPL_BASE { return repl_fn_return_oid(fn_id) }
     if fn_id >= FN_ROUTINE_BASE { return OID_INT8 }
     if fn_id == FN_BACKEND_PID { return OID_INT4 }
     if fn_id == FN_BLOCKING_PIDS { return elem_to_array_oid(OID_INT4) }
@@ -657,6 +672,7 @@ pub fn session_fn_return_oid(fn_id: u32) -> u32 {
 
 /// The type of a parameter in argument `argi`.
 pub fn session_fn_param(fn_id: u32, argi: u64) -> u32 {
+    if fn_id >= FN_REPL_BASE { return OID_TEXT }
     if fn_id >= FN_ROUTINE_BASE { return if argi == 0u64 { OID_TEXT } else if argi == 1u64 { OID_INT8 } else { OID_BOOL } }
     if fn_id == FN_SET_CONFIG { return if argi == 2u64 { OID_BOOL } else { OID_TEXT } }
     if fn_id == FN_CURRENT_SETTING { return if argi == 1u64 { OID_BOOL } else { OID_TEXT } }
@@ -676,12 +692,15 @@ fn text_of(v: Val) -> str {
 fn setting_name(v: Val) -> str { ascii_lower(text_of(v)) }
 
 pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if fn_id >= FN_REPL_BASE { return eval_repl_fn(fn_id, args, st, env, mut cx)? }
     if fn_id >= FN_ROUTINE_BASE { return eval_routine_fn(fn_id, args, st, env, mut cx)? }
     if fn_id == FN_NOTIFY {
+        check_not_standby(st, "pg_notify()")?
         queue_notify(mut cx.gucs, text_of(args[0u64]), text_of(args[1u64]), st.running_session)?
         return Val.Text("")
     }
     if fn_id == FN_STAT_RESET {
+        check_not_standby(st, "pg_stat_reset()")?
         need_superuser(st, env.snap, "reset statistics")?
         cx.uses.truncate(0u64)
         cx.stat_reset = true
@@ -708,6 +727,9 @@ pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEn
         cx.gucs.push(TxnGuc { name: name.clone(), value: move value, local })
         return Val.Text(read_setting(st, cx.gucs, name, st.running_iso) ?? "")
     }
+    if text_is(name, "archive_dir") {
+        need_superuser(st, env.snap, "examine \"archive_dir\"")?
+    }
     if read_setting(st, cx.gucs, name, st.running_iso) is .Some(value) { return Val.Text(move value) }
     if args.len() == 2u64 && (val_is_null(args[1u64]) || text_of(args[1u64]).starts_with("t")) { return Val.Null }
     fail pg_err_of(SqlState.UndefinedObject, "unrecognized configuration parameter \"%\"", name)
@@ -721,6 +743,9 @@ pub fn flush_gucs(mut st: EngineState, mut cx: ExecCx) {
     flush_sequences(mut st, mut cx)
     flush_locks(mut st, mut cx)
     if cx.stat_reset || cx.uses.len() > 0u64 { flush_scans(mut st, mut cx) }
+    if cx.repl_ops.len() > 0u64 {
+        for op in move std.mem.take(mut cx.repl_ops) { st.pending_repl_ops.push(move op) }
+    }
     bp_flush_cx_ro(mut st, mut cx)
 }
 
