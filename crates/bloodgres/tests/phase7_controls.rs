@@ -88,12 +88,20 @@ async fn assert_cancel_works_over(url: &str, label: &str) {
     let client = connect(url).await;
     let cancel_token = client.cancel_token();
 
+    let cancel_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_done_bg = std::sync::Arc::clone(&cancel_done);
     let cancel_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        cancel_token
-            .cancel_query(NoTls)
-            .await
-            .expect("cancel_query transport succeeds");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        for _ in 0..40 {
+            if cancel_done_bg.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            cancel_token
+                .cancel_query(NoTls)
+                .await
+                .expect("cancel_query transport succeeds");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     });
 
     let started = Instant::now();
@@ -104,6 +112,7 @@ async fn assert_cancel_works_over(url: &str, label: &str) {
     .await
     .unwrap_or_else(|_| panic!("{label}: CPU query was not canceled in time"))
     .expect_err("CPU query must fail with 57014 when canceled");
+    cancel_done.store(true, std::sync::atomic::Ordering::Release);
     cancel_task.await.expect("cancel task joined");
     assert_eq!(sqlstate(&err), "57014", "{label}: expected 57014, got {err:?}");
     assert!(

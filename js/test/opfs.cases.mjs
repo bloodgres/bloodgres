@@ -924,7 +924,9 @@ export function opfsCases({ openOpfs, OpfsBloodgres, OpfsPersistence, BloodgresE
       Object.defineProperty(globalThis, "navigator", {
         configurable: true,
         writable: true,
-        value: Object.assign(Object.create(origNav ?? null), { locks: mockLocks }),
+        value: Object.create(origNav ?? null, {
+          locks: { value: mockLocks, configurable: true, enumerable: true },
+        }),
       });
       try {
         for (const [label, makeMock] of [
