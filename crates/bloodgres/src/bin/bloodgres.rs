@@ -20,7 +20,9 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use bloodgres::{Engine, FeedStatus, Server, Session, SharedHandle};
+#[cfg(feature = "tls")]
+use bloodgres::TlsConfig;
+use bloodgres::{AuthMode, Engine, FeedStatus, Server, ServerConfig, Session, SharedHandle};
 
 /// Largest snapshot image accepted by `restore` / `verify` (matches `Engine::dump_image`).
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
@@ -151,6 +153,8 @@ fn print_main_help() -> io::Result<()> {
          \n\
          Usage:\n\
          \x20 bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
+         \x20                 [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
+         \x20                 [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
          \x20 bloodgres snapshot --dir PATH --out FILE\n\
          \x20 bloodgres restore --in FILE --dir PATH [--force]\n\
          \x20 bloodgres verify FILE\n\
@@ -177,6 +181,10 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let mut data_dir: Option<PathBuf> = None;
     let mut dbs: Vec<String> = Vec::new();
     let mut ready_file: Option<PathBuf> = None;
+    let mut auth_mode = AuthMode::Cleartext;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
+    let mut require_tls = false;
 
     while let Some(arg) = args.next() {
         if arg == "--memory" {
@@ -193,9 +201,26 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
             dbs.push(name);
         } else if let Some(val) = take_opt_os(&arg, "--ready-file", &mut args)? {
             ready_file = Some(PathBuf::from(val));
+        } else if let Some(val) = take_opt_os(&arg, "--auth", &mut args)? {
+            let mode_str = val
+                .into_string()
+                .map_err(|_| "--auth value must be valid UTF-8")?;
+            auth_mode = AuthMode::parse(&mode_str).ok_or_else(|| {
+                format!(
+                    "serve: invalid --auth value '{mode_str}' (expected cleartext, scram-sha-256, or scram-sha-256-plus)"
+                )
+            })?;
+        } else if let Some(val) = take_opt_os(&arg, "--tls-cert", &mut args)? {
+            tls_cert = Some(PathBuf::from(val));
+        } else if let Some(val) = take_opt_os(&arg, "--tls-key", &mut args)? {
+            tls_key = Some(PathBuf::from(val));
+        } else if arg == "--require-tls" {
+            require_tls = true;
         } else if arg == "-h" || arg == "--help" {
             write_stdout(
-                "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n",
+                "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
+                 \x20                      [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
+                 \x20                      [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n",
             )?;
             return Ok(());
         } else {
@@ -205,6 +230,40 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
 
     if use_memory && data_dir.is_some() {
         return Err("serve: --memory and --dir cannot be used together".into());
+    }
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err("serve: --tls-cert and --tls-key must be provided together".into());
+    }
+    if require_tls && (tls_cert.is_none() || tls_key.is_none()) {
+        return Err("serve: --require-tls requires both --tls-cert and --tls-key".into());
+    }
+    if auth_mode == AuthMode::ScramSha256Plus && (tls_cert.is_none() || tls_key.is_none()) {
+        return Err(
+            "serve: --auth=scram-sha-256-plus requires both --tls-cert and --tls-key".into(),
+        );
+    }
+
+    let config = ServerConfig::new()
+        .with_auth_mode(auth_mode)
+        .with_require_tls(require_tls);
+
+    #[cfg(feature = "tls")]
+    let config = if let (Some(cert_path), Some(key_path)) = (&tls_cert, &tls_key) {
+        let tls = TlsConfig::from_pem_files(cert_path, key_path)
+            .map_err(|e| format!("serve: failed to load TLS certificate/key: {e}"))?;
+        config.with_tls(tls)
+    } else {
+        config
+    };
+    #[cfg(not(feature = "tls"))]
+    if tls_cert.is_some()
+        || tls_key.is_some()
+        || require_tls
+        || auth_mode == AuthMode::ScramSha256Plus
+    {
+        return Err(
+            "serve: TLS support is not compiled in (rebuild with the `tls` feature)".into(),
+        );
     }
 
     // Reset flag and install signal handlers before publishing readiness so an immediate
@@ -228,7 +287,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
 
     let handle = match &data_dir {
         Some(dir) => {
-            let shared = bloodgres::shared(dir)?;
+            let shared = bloodgres::shared_with_config(dir, config)?;
             if !shared.is_owner() {
                 return Err(format!(
                     "serve: {} is already owned by another running Bloodgres server (port {})",
@@ -243,19 +302,28 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
         None => {
             let engine = Engine::in_memory()?;
             precreate_databases(&engine, &dbs)?;
-            ServeHandle::Memory(Server::from_engine(engine)?)
+            ServeHandle::Memory(Server::from_engine_with_config(engine, config)?)
         }
     };
 
     let server = handle.server();
     let primary_db = dbs.first().map(String::as_str).unwrap_or("postgres");
-    let encoded_primary_db = percent_encode_path_segment(primary_db);
-    let uds_url = server.url(&encoded_primary_db);
-    let tcp_url = server.tcp_url(&encoded_primary_db);
+    let uds_url = server.url(primary_db);
+    let tcp_url = server.tcp_url(primary_db);
     let port = server.port();
 
-    let payload =
-        format!("UDS_URL={uds_url}\nTCP_URL={tcp_url}\nDATABASE_URL={uds_url}\nPORT={port}\n");
+    let payload = if server.has_tls() {
+        let tls_url = server.tls_url(primary_db);
+        if require_tls {
+            format!("UDS_URL={uds_url}\nTLS_URL={tls_url}\nDATABASE_URL={uds_url}\nPORT={port}\n")
+        } else {
+            format!(
+                "UDS_URL={uds_url}\nTCP_URL={tcp_url}\nTLS_URL={tls_url}\nDATABASE_URL={uds_url}\nPORT={port}\n"
+            )
+        }
+    } else {
+        format!("UDS_URL={uds_url}\nTCP_URL={tcp_url}\nDATABASE_URL={uds_url}\nPORT={port}\n")
+    };
     let ready_guard = if let Some(path) = &ready_file {
         let norm: PathBuf = path.components().collect();
         write_file_atomic_0600(&norm, payload.as_bytes(), ".bloodgres-ready")?;
@@ -761,19 +829,6 @@ impl Drop for TempDirGuard {
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Percent-encode a single URI path segment per RFC 3986 (leaving unreserved bytes intact).
-fn percent_encode_path_segment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 /// Extract `(version, next_xid)` from an already-validated `BGDB0001` snapshot image.
