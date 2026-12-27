@@ -57,6 +57,127 @@ text_bytes() {
     fi
 }
 
+# Compact Linux/ELF static archives by merging non-COMDAT `.rodata..*` / `.rodata.qconst_*` and
+# `.data.rel.ro.*` micro-sections with `ld -r`, then stripping unneeded local symbols. Preserves
+# every `.text.*` section (for `--gc-sections`), `.blood_blame`, COMDAT `.rodata.__blood_*` groups,
+# and mergeable `.rodata.str*` / `.rodata.cst*` sections. Skips Mach-O and degrades gracefully on
+# cross-targets whose arch the host linker cannot process.
+compact_archive() {
+    local archive=$1 abs_archive before after saved tmp_dir members member
+    [ -f "$archive" ] || return 0
+    case "$TARGET" in
+        *darwin* | *windows*) return 0 ;;
+    esac
+    if [ -z "$TARGET" ] && [ "$(uname -s)" = Darwin ]; then
+        return 0
+    fi
+
+    local archiver=""
+    if command -v ar >/dev/null 2>&1; then
+        archiver=ar
+    elif command -v llvm-ar >/dev/null 2>&1; then
+        archiver=llvm-ar
+    else
+        return 0
+    fi
+
+    abs_archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
+    before=$(wc -c <"$abs_archive" | tr -d ' ')
+    members=$("$archiver" t "$abs_archive" 2>/dev/null || true)
+    [ -n "$members" ] || return 0
+
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-compact.XXXXXX")
+    (
+        trap 'rm -rf "$tmp_dir"' EXIT
+        mkdir -p "$tmp_dir/extract" "$tmp_dir/out"
+        (cd "$tmp_dir/extract" && "$archiver" x "$abs_archive")
+
+        set --
+        while IFS= read -r member; do
+            [ -n "$member" ] || continue
+            set -- "$@" "$member"
+        done <<EOF
+$members
+EOF
+        [ $# -gt 0 ] || exit 0
+
+        has_elf=0
+        for member in "$@"; do
+            obj="$tmp_dir/extract/$member"
+            [ -f "$obj" ] || continue
+            magic=$(od -An -tx1 -N4 "$obj" | tr -d ' \t\r\n')
+            if [ "$magic" = "7f454c46" ]; then
+                has_elf=1
+                break
+            fi
+        done
+        [ "$has_elf" -eq 1 ] || exit 0
+
+        cat >"$tmp_dir/merge_rodata.lds" <<'EOF'
+SECTIONS
+{
+  .rodata 0 : { *(.rodata .rodata..* .rodata.qconst_*) }
+  .data.rel.ro 0 : { *(.data.rel.ro .data.rel.ro.*) }
+}
+EOF
+
+        if [ -n "$TARGET" ]; then
+            linkers="ld.lld ld"
+            strippers="llvm-strip strip"
+        else
+            linkers="ld ld.lld"
+            strippers="strip llvm-strip"
+        fi
+
+        compacted=0
+        for member in "$@"; do
+            obj="$tmp_dir/extract/$member"
+            dst="$tmp_dir/out/$member"
+            [ -f "$obj" ] || continue
+            magic=$(od -An -tx1 -N4 "$obj" | tr -d ' \t\r\n')
+            if [ "$magic" != "7f454c46" ]; then
+                cp "$obj" "$dst"
+                continue
+            fi
+
+            cur="$obj"
+            for tool in $linkers; do
+                if command -v "$tool" >/dev/null 2>&1 &&
+                    "$tool" -r -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null; then
+                    cur="$tmp_dir/merged.o"
+                    compacted=1
+                    break
+                fi
+            done
+            cp "$cur" "$dst"
+            rm -f "$tmp_dir/merged.o"
+
+            for tool in $strippers; do
+                if command -v "$tool" >/dev/null 2>&1 &&
+                    "$tool" --strip-unneeded "$dst" 2>/dev/null; then
+                    compacted=1
+                    break
+                fi
+            done
+        done
+
+        if [ "$compacted" -eq 0 ]; then
+            echo "compact : skipped (no compatible ELF linker/strip for ${TARGET:-host})"
+            exit 0
+        fi
+
+        rm -f "$tmp_dir/out.a"
+        (cd "$tmp_dir/out" && "$archiver" rcs "$tmp_dir/out.a" "$@")
+        mv "$tmp_dir/out.a" "$abs_archive"
+    )
+
+    after=$(wc -c <"$abs_archive" | tr -d ' ')
+    saved=$((before - after))
+    if [ "$saved" -gt 0 ]; then
+        echo "compact : $before -> $after bytes (-$saved bytes)"
+    fi
+}
+
 # Every global symbol a Blood library defines must carry the prefix, or two Blood libraries in
 # one program would collide. Also enforces the size cap.
 check_archive() {
@@ -141,6 +262,8 @@ set -- build bloodgres_cabi --release --opt z --emit staticlib --rt-prefix "$RT_
     --emit-header target/include/bloodgres.h -o "$archive"
 [ -z "$TARGET" ] || set -- "$@" --target "$TARGET"
 "$BLOOD" "$@"
+
+compact_archive "$archive"
 
 # In a subshell so that a rejected archive can be removed before anything links it.
 if ! (check_archive "$archive"); then
