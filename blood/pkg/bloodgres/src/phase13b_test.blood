@@ -708,3 +708,109 @@ test "Phase 13B audit: C4 persistence/WAL/COW snapshots, H5 comment lifecycle, H
     p13b_eq(mut reopened, mut ptx, "INSERT INTO ser_rt (v) VALUES ('c') RETURNING id", "3")?
     p13b_eq(mut reopened, mut ptx, "SELECT count(*) FROM pg_class WHERE relname = 'ser_rt_id_seq'", "1")?
 } }
+
+test "phase 13B audit R1-R5: pg_depend attrdef, BGCM bounds/owner validation, dotted SERIAL, partition/row LOCK TABLE, COPY RLS/partitioned" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+
+    // R1: pg_depend includes pg_attrdef (2604) -> sequence ('n') for both custom OWNED BY and SERIAL
+    p13b_ok(mut st, mut tx, [
+        "CREATE SEQUENCE seq_owned",
+        "CREATE TABLE t_seq_own (id bigint DEFAULT nextval('seq_owned'))",
+        "ALTER SEQUENCE seq_owned OWNED BY t_seq_own.id",
+        "CREATE TABLE \"a.b\" (id serial primary key, x text)",
+        "INSERT INTO \"a.b\" (x) VALUES ('dot')",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class s ON s.oid = d.refobjid WHERE d.classid = 2604 AND d.deptype = 'n' AND a.adrelid = 't_seq_own'::regclass AND s.relname = 'seq_owned'", "1")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class s ON s.oid = d.refobjid WHERE d.classid = 2604 AND d.deptype = 'n' AND a.adrelid = '\"a.b\"'::regclass AND s.relname = 'a.b_id_seq'", "1")?
+
+    // R3: literal dot in SERIAL table name resolves cleanly in SELECT / nextval / setval
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM public.\"a.b_id_seq\"", "1|t")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('public.\"a.b_id_seq\"')", "2")?
+
+    // R2: BGCM loader rejects allocation bomb & unvalidated owner_table_oid/owner_attnum with XX001 (never traps/OOMs)
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_byte(1u8)
+    bomb.push_byte(128u8)
+    bomb.push_byte(128u8)
+    bomb.push_byte(64u8)
+    let r_bomb = std.bytes.Reader.new(bomb.view_of())
+    let bomb_code = ""
+    apply_cm_payload(mut st, mut r_bomb) catch { PgError { state, .. } => { bomb_code = sqlstate_code(state) } }
+    assert bomb_code == "XX001"
+
+    let seq_oid = st.tables[0u64].oid
+    let bad_ow = std.bytes.Bytes.new()
+    bad_ow.push_byte(1u8)
+    bad_ow.push_byte(0u8)
+    bad_ow.push_byte(1u8)
+    bad_ow.push_u32_le(seq_oid)
+    bad_ow.push_u32_le(888888u32)
+    bad_ow.push_u32_le(99999u32)
+    bad_ow.push_byte(0u8)
+    let r_ow = std.bytes.Reader.new(bad_ow.view_of())
+    let ow_code = ""
+    apply_cm_payload(mut st, mut r_ow) catch { PgError { state, .. } => { ow_code = sqlstate_code(state) } }
+    assert ow_code == "XX001"
+
+    let bad_att = std.bytes.Bytes.new()
+    bad_att.push_byte(1u8)
+    bad_att.push_byte(0u8)
+    bad_att.push_byte(1u8)
+    bad_att.push_u32_le(seq_oid)
+    bad_att.push_u32_le(st.tables[1u64].oid)
+    bad_att.push_u32_le(99u32)
+    bad_att.push_byte(0u8)
+    let r_att = std.bytes.Reader.new(bad_att.view_of())
+    let att_code = ""
+    apply_cm_payload(mut st, mut r_att) catch { PgError { state, .. } => { att_code = sqlstate_code(state) } }
+    assert att_code == "XX001"
+
+    // R4: leaf partition LOCK TABLE blocks parent SELECT/DML; LOCK TABLE respects active FOR UPDATE / FOR SHARE row locks
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE lp (id int) PARTITION BY RANGE (id)",
+        "CREATE TABLE lp1 PARTITION OF lp FOR VALUES FROM (0) TO (100)",
+        "INSERT INTO lp VALUES (10)",
+        "CREATE TABLE lt (id int primary key, v text)",
+        "INSERT INTO lt VALUES (1, 'a')",
+    ])?
+    let tx2: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, ["BEGIN", "LOCK TABLE lp1 IN ACCESS EXCLUSIVE MODE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_run(mut st, mut tx2, P13B_DB, "SELECT count(*) FROM lp")?.would_block
+    assert t_run(mut st, mut tx2, P13B_DB, "INSERT INTO lp VALUES (50)")?.would_block
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lp IN SHARE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+
+    p13b_ok(mut st, mut tx, ["BEGIN", "SELECT * FROM lt WHERE id = 1 FOR UPDATE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN EXCLUSIVE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK", "BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN SHARE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+
+    p13b_ok(mut st, mut tx, ["BEGIN", "SELECT * FROM lt WHERE id = 1 FOR SHARE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN EXCLUSIVE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK", "BEGIN", "LOCK TABLE lt IN SHARE MODE NOWAIT", "ROLLBACK"])?
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+
+    // R5: COPY <partitioned> TO STDOUT -> 0A000; COPY <rls_table> TO STDOUT -> 0A000 (on) / 42501 (off or no SELECT)
+    let su = session_new(61u32)
+    assert p11_login(mut su, mut st, "postgres") == ""
+    assert p6_err(mut su, mut st, "CREATE TABLE lp_c (id int) PARTITION BY RANGE (id); CREATE TABLE lp_c1 PARTITION OF lp_c FOR VALUES FROM (0) TO (100); INSERT INTO lp_c VALUES (10); CREATE TABLE lt_c (id int primary key, v text); INSERT INTO lt_c VALUES (1, 'a'); CREATE ROLE r_sel LOGIN; CREATE ROLE r_none LOGIN; ALTER TABLE lt_c ENABLE ROW LEVEL SECURITY; CREATE POLICY lt_p ON lt_c FOR SELECT TO r_sel USING (id = 1); GRANT SELECT ON lt_c TO r_sel") == ""
+    assert p6_err(mut su, mut st, "COPY lp_c TO STDOUT") == "0A000"
+    assert p10_text(p10_out(mut su, mut st, "COPY ONLY lp_c TO STDOUT")) == ""
+    assert p10_text(p10_out(mut su, mut st, "COPY (SELECT id FROM lp_c) TO STDOUT")) == "10\n"
+    let low = session_new(62u32)
+    assert p11_login(mut low, mut st, "r_sel") == ""
+    assert p6_err(mut low, mut st, "COPY lt_c TO STDOUT") == "0A000"
+    assert p10_text(p10_out(mut low, mut st, "COPY (SELECT id FROM lt_c) TO STDOUT")) == "1\n"
+    assert p6_err(mut low, mut st, "SET row_security = off") == ""
+    assert p6_err(mut low, mut st, "COPY lt_c TO STDOUT") == "42501"
+    let none = session_new(63u32)
+    assert p11_login(mut none, mut st, "r_none") == ""
+    assert p6_err(mut none, mut st, "COPY lt_c TO STDOUT") == "42501"
+} }
