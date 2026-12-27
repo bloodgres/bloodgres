@@ -1628,3 +1628,846 @@ async fn cli_pitr_replica_and_scram_role_auth() {
         stop_process_sigterm(&mut child.0);
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Audit Regressions: C1 (No TLS downgrade), C2 (SCRAM MITM state machine),
+//    H2 (Interruptible PBKDF2 / bounded connect & promote latency)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_c1_c2_h2_walrecv_tls_mitm_and_pbkdf2_interrupt() {
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AOrd},
+    };
+
+    // --- C1: TLS sslmode & channel_binding=require MUST fail closed with ZERO bytes sent ---
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        for q in [
+            "sslmode=require",
+            "sslmode=verify-ca",
+            "sslmode=verify-full",
+            "sslmode=prefer",
+            "sslmode=disable&channel_binding=require",
+        ] {
+            let url = format!("postgres://postgres:topsecret@127.0.0.1:{port}/postgres?{q}");
+            let res = Server::in_memory_builder().replica_of(url).build();
+            assert!(res.is_err(), "C1: must fail closed for {q}");
+        }
+        assert!(
+            matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "C1: failed-closed URL must never open a cleartext TCP socket"
+        );
+    }
+
+    // --- C2: Mock primary MITM attacks MUST be rejected by complete_client_auth ---
+    for attack in ["skip_scram_11_12", "trust_when_pw_set", "unsolicited_11"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let saw_identify = Arc::new(AtomicBool::new(false));
+        let saw_identify_t = Arc::clone(&saw_identify);
+        let saw_attempt = Arc::new(AtomicBool::new(false));
+        let saw_attempt_t = Arc::clone(&saw_attempt);
+        let attack_name = attack.to_owned();
+
+        let mock = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                // Read StartupMessage
+                let mut len_b = [0u8; 4];
+                if s.read_exact(&mut len_b).is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_b) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if s.read_exact(&mut body).is_err() {
+                    return;
+                }
+                saw_attempt_t.store(true, AOrd::Release);
+
+                match attack_name.as_str() {
+                    "skip_scram_11_12" => {
+                        // Send R(10) AuthenticationSASL, read client 'p', then skip 11 & 12 and send R(0) + Z('I')!
+                        let mut sasl = Vec::new();
+                        sasl.extend_from_slice(&10u32.to_be_bytes());
+                        sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+                        let _ = s.write_all(&pg_frame(b'R', &sasl));
+                        let mut hdr = [0u8; 5];
+                        if s.read_exact(&mut hdr).is_err() {
+                            return;
+                        }
+                        let plen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                        let mut pbody = vec![0u8; plen.saturating_sub(4)];
+                        if s.read_exact(&mut pbody).is_err() {
+                            return;
+                        }
+                        let _ = s.write_all(&pg_frame(b'R', &0u32.to_be_bytes()));
+                        let _ = s.write_all(&pg_frame(b'Z', b"I"));
+                    }
+                    "trust_when_pw_set" => {
+                        // Skip auth completely with R(0) + Z('I') even though client has a password over TCP
+                        let _ = s.write_all(&pg_frame(b'R', &0u32.to_be_bytes()));
+                        let _ = s.write_all(&pg_frame(b'Z', b"I"));
+                    }
+                    "unsolicited_11" => {
+                        // Send R(11) without prior R(10)
+                        let mut cont = Vec::new();
+                        cont.extend_from_slice(&11u32.to_be_bytes());
+                        cont.extend_from_slice(b"r=fake,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+                        let _ = s.write_all(&pg_frame(b'R', &cont));
+                    }
+                    _ => {}
+                }
+
+                // Wait briefly to see if walrecv sends IDENTIFY_SYSTEM (it MUST NOT!)
+                let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut probe = [0u8; 64];
+                if let Ok(n) = s.read(&mut probe)
+                    && n > 0
+                {
+                    saw_identify_t.store(true, AOrd::Release);
+                }
+            }
+        });
+
+        let url = format!("postgres://postgres:realpass@127.0.0.1:{port}/postgres?sslmode=disable");
+        let stby = Server::in_memory_builder()
+            .replica_of(url)
+            .build()
+            .expect("start standby");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_attempt.load(AOrd::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(saw_attempt.load(AOrd::Acquire), "C2({attack}): standby never connected");
+        let _ = mock.join();
+        drop(stby);
+        assert!(
+            !saw_identify.load(AOrd::Acquire),
+            "C2({attack}): MITM auth bypass must NEVER proceed to IDENTIFY_SYSTEM"
+        );
+    }
+
+    // --- H2: High-iteration SCRAM PBKDF2 is interruptible on promote() (< 1s, never hangs!) ---
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent_challenge = Arc::new(AtomicBool::new(false));
+        let sent_challenge_t = Arc::clone(&sent_challenge);
+
+        let mock = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut len_b = [0u8; 4];
+                if s.read_exact(&mut len_b).is_err() {
+                    return;
+                }
+                let len = u32::from_be_bytes(len_b) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if s.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let mut sasl = Vec::new();
+                sasl.extend_from_slice(&10u32.to_be_bytes());
+                sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+                let _ = s.write_all(&pg_frame(b'R', &sasl));
+
+                // Read SASLInitialResponse and extract client nonce
+                let mut hdr = [0u8; 5];
+                if s.read_exact(&mut hdr).is_err() {
+                    return;
+                }
+                let plen = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut pbody = vec![0u8; plen.saturating_sub(4)];
+                if s.read_exact(&mut pbody).is_err() {
+                    return;
+                }
+                let text = String::from_utf8_lossy(&pbody);
+                let cnonce = text
+                    .split("r=")
+                    .nth(1)
+                    .unwrap_or("x")
+                    .split(',')
+                    .next()
+                    .unwrap_or("x");
+                // Send 900,000 iterations (within 1M cap, takes several seconds if uninterruptible)
+                let server_first =
+                    format!("r={cnonce}srvnonce,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=900000");
+                let mut cont = Vec::new();
+                cont.extend_from_slice(&11u32.to_be_bytes());
+                cont.extend_from_slice(server_first.as_bytes());
+                let _ = s.write_all(&pg_frame(b'R', &cont));
+                sent_challenge_t.store(true, AOrd::Release);
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        });
+
+        let url = format!("postgres://postgres:realpass@127.0.0.1:{port}/postgres?sslmode=disable");
+        let stby = Server::in_memory_builder()
+            .replica_of(url)
+            .build()
+            .expect("start standby for H2");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !sent_challenge.load(AOrd::Acquire) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(sent_challenge.load(AOrd::Acquire));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let t0 = Instant::now();
+        stby.promote().expect("promote during PBKDF2");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "H2: promote() must interrupt client PBKDF2 promptly, took {elapsed:?}"
+        );
+        let _ = mock.join();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Audit Regressions: H1 (NOLOGIN/empty user), H3 (Logical delivery safety),
+//    H4 (Persisted timeline + systemid + live is_standby), M1, M2, L3, L4
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_h1_h3_h4_m1_m2_l3_l4_walsender_security_and_fidelity() {
+    let scratch = Scratch::new("audit-walsender");
+
+    // --- H1: NOLOGIN superuser & empty username after ALTER ROLE postgres NOLOGIN ---
+    #[cfg(unix)]
+    {
+        let srv = Server::in_memory().expect("start h1 server");
+        let port = srv.port();
+        let sock = srv.socket_dir().join(format!(".s.PGSQL.{port}"));
+        let c = connect(&srv.url("postgres")).await;
+        c.batch_execute("CREATE ROLE dba_group SUPERUSER NOLOGIN;")
+            .await
+            .expect("create nologin superuser");
+
+        // dba_group (SUPERUSER NOLOGIN) MUST be rejected with 28000!
+        let mut u = UnixStream::connect(&sock).unwrap();
+        u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        u.write_all(&build_startup(&[
+            ("user", "dba_group"),
+            ("database", "postgres"),
+            ("replication", "true"),
+        ]))
+        .unwrap();
+        let (tag, body) = read_frame(&mut u);
+        assert_eq!(tag, b'E');
+        assert_eq!(
+            extract_err_sqlstate(&body).as_deref(),
+            Some("28000"),
+            "H1: SUPERUSER NOLOGIN must be rejected with 28000"
+        );
+
+        // ALTER ROLE postgres NOLOGIN -> empty username `user=""` MUST ALSO be rejected with 28000!
+        c.batch_execute("ALTER ROLE postgres NOLOGIN;")
+            .await
+            .expect("alter postgres nologin");
+        let mut u2 = UnixStream::connect(&sock).unwrap();
+        u2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        u2.write_all(&build_startup(&[
+            ("user", ""),
+            ("database", "postgres"),
+            ("replication", "true"),
+        ]))
+        .unwrap();
+        let (tag2, body2) = read_frame(&mut u2);
+        assert_eq!(tag2, b'E');
+        assert_eq!(
+            extract_err_sqlstate(&body2).as_deref(),
+            Some("28000"),
+            "H1: empty username must check oid=10 rolcanlogin and reject with 28000"
+        );
+    }
+
+    // --- H3 (delivery-safe logical streaming), M1, M2, L3 (COPY + real CancelRequest), L4 ---
+    {
+        let srv = Server::in_memory().expect("start walsender server");
+        let port = srv.port();
+        let token = srv.tcp_url("postgres");
+        let pw = token
+            .strip_prefix("postgres://postgres:")
+            .unwrap()
+            .split('@')
+            .next()
+            .unwrap()
+            .to_owned();
+        let c = connect(&srv.url("postgres")).await;
+        c.batch_execute(
+            "CREATE TABLE l3_copy (id INT8 PRIMARY KEY, v TEXT NOT NULL);
+             CREATE TABLE h3_tbl (id INT8 PRIMARY KEY, v TEXT NOT NULL);",
+        )
+        .await
+        .expect("create tables");
+
+        // M1 + M2: Physical mode with unknown DB does NOT auto-create it; rejects LOGICAL slot;
+        //          rejects future LSN; rejects invalid trailing options.
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&build_startup(&[
+                ("user", "postgres"),
+                ("database", "ghost_phys_db"),
+                ("replication", "true"),
+            ]))
+            .unwrap();
+            // Cleartext auth
+            let (tag, _) = read_frame(&mut s);
+            assert_eq!(tag, b'R');
+            let mut pwb = pw.as_bytes().to_vec();
+            pwb.push(0);
+            s.write_all(&pg_frame(b'p', &pwb)).unwrap();
+            loop {
+                let (tag, _) = read_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+
+            // IDENTIFY_SYSTEM must NOT create ghost_phys_db
+            s.write_all(&query_frame("IDENTIFY_SYSTEM")).unwrap();
+            loop {
+                let (tag, _) = read_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            let ghost_cnt: i64 = c
+                .query_one(
+                    "SELECT count(*) FROM pg_database WHERE datname = 'ghost_phys_db'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(ghost_cnt, 0, "M1: physical mode must not auto-create DB");
+
+            // M1: CREATE_REPLICATION_SLOT ... LOGICAL rejected in physical mode with 0A000
+            s.write_all(&query_frame(
+                "CREATE_REPLICATION_SLOT bad_log LOGICAL test_decoding",
+            ))
+            .unwrap();
+            let mut code = None;
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'E' {
+                    code = extract_err_sqlstate(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(code.as_deref(), Some("0A000"));
+
+            // M2: Future LSN rejected with 22023
+            s.write_all(&query_frame("START_REPLICATION FFFFFFFF/0"))
+                .unwrap();
+            let mut code = None;
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'E' {
+                    code = extract_err_sqlstate(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(code.as_deref(), Some("22023"));
+
+            // M2: Invalid trailing option in CREATE_REPLICATION_SLOT rejected with 42601
+            s.write_all(&query_frame(
+                "CREATE_REPLICATION_SLOT p_bad PHYSICAL NONSENSE_OPT",
+            ))
+            .unwrap();
+            let mut code = None;
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'E' {
+                    code = extract_err_sqlstate(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(code.as_deref(), Some("42601"));
+            s.write_all(&pg_frame(b'X', &[])).unwrap();
+        }
+
+        // H3: Disconnect before standby status 'r' MUST preserve logical CDC events;
+        //     sending 'r' with flush_lsn advances confirmed_flush_lsn cleanly!
+        c.query_one(
+            "SELECT slot_name, lsn FROM pg_create_logical_replication_slot('h3_slot', 'test_decoding')",
+            &[],
+        )
+        .await
+        .expect("create h3_slot");
+        c.execute("INSERT INTO h3_tbl VALUES (1, 'must_not_lose')", &[])
+            .await
+            .expect("insert h3 row");
+
+        // Session 1: read first XLogData frame and disconnect WITHOUT sending 'r'
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&build_startup(&[
+                ("user", "postgres"),
+                ("database", "postgres"),
+                ("replication", "database"),
+            ]))
+            .unwrap();
+            let _ = read_frame(&mut s);
+            let mut pwb = pw.as_bytes().to_vec();
+            pwb.push(0);
+            s.write_all(&pg_frame(b'p', &pwb)).unwrap();
+            loop {
+                let (tag, _) = read_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            s.write_all(&query_frame("START_REPLICATION SLOT h3_slot LOGICAL 0/0"))
+                .unwrap();
+            assert_eq!(read_frame(&mut s).0, b'W');
+            // Read only first frame (BEGIN) then abruptly close socket!
+            let (tag, body) = read_frame(&mut s);
+            assert_eq!(tag, b'd');
+            assert_eq!(body[0], b'w');
+            drop(s);
+        }
+
+        // Unacknowledged rows MUST still be present in pg_logical_slot_peek_changes!
+        let still_there: Vec<String> = c
+            .query(
+                "SELECT data FROM pg_logical_slot_peek_changes('h3_slot', NULL, NULL)",
+                &[],
+            )
+            .await
+            .expect("peek after abrupt disconnect")
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert!(
+            still_there.iter().any(|d| d.contains("must_not_lose")),
+            "H3: unacknowledged CDC event was lost on disconnect: {still_there:?}"
+        );
+
+        // Session 2: read all frames through COMMIT, acknowledge via 'r', verify slot advances!
+        // Also test L3 (COPY FROM stdin + real BackendKeyData query cancellation) on the same DB connection!
+        {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(&build_startup(&[
+                ("user", "postgres"),
+                ("database", "postgres"),
+                ("replication", "database"),
+            ]))
+            .unwrap();
+            let _ = read_frame(&mut s);
+            let mut pwb = pw.as_bytes().to_vec();
+            pwb.push(0);
+            s.write_all(&pg_frame(b'p', &pwb)).unwrap();
+            let mut bkd_pid = 0i32;
+            let mut bkd_secret = 0i32;
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'K' && body.len() == 8 {
+                    bkd_pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
+                    bkd_secret = i32::from_be_bytes(body[4..8].try_into().unwrap());
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert!(bkd_pid > 0);
+
+            // M2: Invalid trailing option on START_REPLICATION LOGICAL rejected with 42601
+            s.write_all(&query_frame(
+                "START_REPLICATION SLOT h3_slot LOGICAL 0/0 GARBAGE",
+            ))
+            .unwrap();
+            let mut err_c = None;
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'E' {
+                    err_c = extract_err_sqlstate(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(err_c.as_deref(), Some("42601"));
+
+            // H3: Stream logical changes and ACK via 34-byte Standby Status Update 'r'
+            s.write_all(&query_frame("START_REPLICATION SLOT h3_slot LOGICAL 0/0"))
+                .unwrap();
+            assert_eq!(read_frame(&mut s).0, b'W');
+            let commit_lsn = loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'd' && body.first() == Some(&b'w') {
+                    let lsn = u64::from_be_bytes(body[9..17].try_into().unwrap());
+                    let text = String::from_utf8_lossy(&body[25..]);
+                    if text.starts_with("COMMIT") {
+                        break lsn;
+                    }
+                }
+            };
+            assert!(commit_lsn > 0);
+            // Send 34-byte 'r' with flush_lsn = commit_lsn and reply_requested = 1
+            let mut status = [0u8; 34];
+            status[0] = b'r';
+            status[1..9].copy_from_slice(&commit_lsn.to_be_bytes());
+            status[9..17].copy_from_slice(&commit_lsn.to_be_bytes());
+            status[17..25].copy_from_slice(&commit_lsn.to_be_bytes());
+            status[33] = 1;
+            s.write_all(&pg_frame(b'd', &status)).unwrap();
+            // Wait for Keepalive 'k' confirming status was processed
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'd' && body.first() == Some(&b'k') {
+                    break;
+                }
+            }
+            s.write_all(&pg_frame(b'c', &[])).unwrap();
+            loop {
+                let (tag, _) = read_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+
+            let after_ack = c
+                .query(
+                    "SELECT data FROM pg_logical_slot_peek_changes('h3_slot', NULL, NULL)",
+                    &[],
+                )
+                .await
+                .expect("peek after ack");
+            assert!(after_ack.is_empty(), "H3: slot must advance after standby 'r' ACK");
+
+            // L3: COPY FROM STDIN over replication=database
+            s.write_all(&query_frame("COPY l3_copy (id, v) FROM stdin"))
+                .unwrap();
+            assert_eq!(read_frame(&mut s).0, b'G', "L3: expected CopyInResponse");
+            s.write_all(&pg_frame(b'd', b"7\tcopied_ok\n")).unwrap();
+            s.write_all(&pg_frame(b'c', &[])).unwrap();
+            loop {
+                let (tag, _) = read_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            let copied_v: String = c
+                .query_one("SELECT v FROM l3_copy WHERE id = 7", &[])
+                .await
+                .expect("L3: COPY row must exist")
+                .get(0);
+            assert_eq!(copied_v, "copied_ok");
+
+            // L3: Real BackendKeyData cancellation over replication=database
+            s.write_all(&query_frame(
+                "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
+            ))
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let mut cancel = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let mut pkt = [0u8; 16];
+            pkt[0..4].copy_from_slice(&16u32.to_be_bytes());
+            pkt[4..8].copy_from_slice(&80_877_102u32.to_be_bytes());
+            pkt[8..12].copy_from_slice(&bkd_pid.to_be_bytes());
+            pkt[12..16].copy_from_slice(&bkd_secret.to_be_bytes());
+            cancel.write_all(&pkt).unwrap();
+            drop(cancel);
+
+            let mut saw_57014 = false;
+            loop {
+                let (tag, body) = read_frame(&mut s);
+                if tag == b'E' && extract_err_sqlstate(&body).as_deref() == Some("57014") {
+                    saw_57014 = true;
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert!(saw_57014, "L3: CancelRequest using walsender BKD must cancel sql_session");
+            s.write_all(&pg_frame(b'X', &[])).unwrap();
+        }
+    }
+
+    // --- H4 + L4: Persisted timeline & cluster.id across restarts, TIMELINE_HISTORY 2, live is_standby() ---
+    #[cfg(unix)]
+    {
+        let h4_dir = scratch.path("h4_persist");
+        let sysid_before: String;
+        {
+            let srv = Server::open(&h4_dir).expect("open h4 #1");
+            assert!(!srv.is_standby());
+            // Direct engine().set_standby(true) is reflected live by Server::is_standby()!
+            srv.engine().set_standby(true).expect("direct set_standby");
+            assert!(srv.is_standby(), "H4: is_standby() must reflect direct engine toggle");
+
+            // Promote via Server::promote() -> bumps persisted timeline to 2
+            srv.promote().expect("promote h4");
+            assert!(!srv.is_standby());
+
+            // Check IDENTIFY_SYSTEM & TIMELINE_HISTORY 2 via UDS
+            let sock = srv.socket_dir().join(format!(".s.PGSQL.{}", srv.port()));
+            let mut u = UnixStream::connect(&sock).unwrap();
+            u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            u.write_all(&build_startup(&[
+                ("user", "postgres"),
+                ("database", "postgres"),
+                ("replication", "true"),
+            ]))
+            .unwrap();
+            loop {
+                if read_frame(&mut u).0 == b'Z' {
+                    break;
+                }
+            }
+            u.write_all(&query_frame("IDENTIFY_SYSTEM")).unwrap();
+            let mut cells = Vec::new();
+            loop {
+                let (tag, body) = read_frame(&mut u);
+                if tag == b'D' {
+                    cells = decode_row_cells(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            sysid_before = cells[0].clone().unwrap();
+            assert_eq!(cells[1].as_deref(), Some("2"), "H4: promoted timeline must be 2");
+
+            // L4: TIMELINE_HISTORY 2 returns 00000002.history!
+            u.write_all(&query_frame("TIMELINE_HISTORY 2")).unwrap();
+            let mut hist_cells = Vec::new();
+            loop {
+                let (tag, body) = read_frame(&mut u);
+                if tag == b'D' {
+                    hist_cells = decode_row_cells(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(hist_cells.len(), 2);
+            assert_eq!(hist_cells[0].as_deref(), Some("00000002.history"));
+            assert!(hist_cells[1].as_deref().unwrap().contains("promoted"));
+            srv.checkpoint().expect("checkpoint h4");
+        }
+
+        // Reopen on the SAME directory -> IDENTIFY_SYSTEM MUST return SAME systemid & timeline 2!
+        {
+            let srv = Server::open(&h4_dir).expect("reopen h4 #2");
+            let sock = srv.socket_dir().join(format!(".s.PGSQL.{}", srv.port()));
+            let mut u = UnixStream::connect(&sock).unwrap();
+            u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            u.write_all(&build_startup(&[
+                ("user", "postgres"),
+                ("database", "postgres"),
+                ("replication", "true"),
+            ]))
+            .unwrap();
+            loop {
+                if read_frame(&mut u).0 == b'Z' {
+                    break;
+                }
+            }
+            u.write_all(&query_frame("IDENTIFY_SYSTEM")).unwrap();
+            let mut cells = Vec::new();
+            loop {
+                let (tag, body) = read_frame(&mut u);
+                if tag == b'D' {
+                    cells = decode_row_cells(&body);
+                } else if tag == b'Z' {
+                    break;
+                }
+            }
+            assert_eq!(
+                cells[0].as_deref(),
+                Some(sysid_before.as_str()),
+                "H4: cluster systemid must remain stable across restarts"
+            );
+            assert_eq!(
+                cells[1].as_deref(),
+                Some("2"),
+                "H4: persisted timeline=2 must survive restart"
+            );
+
+            // START_REPLICATION 0/0 TIMELINE 2 must succeed!
+            u.write_all(&query_frame("START_REPLICATION 0/0 TIMELINE 2"))
+                .unwrap();
+            let (tag, _) = read_frame(&mut u);
+            assert_eq!(tag, b'W', "H4: START_REPLICATION TIMELINE 2 must succeed after reopen");
+            u.write_all(&pg_frame(b'c', &[])).unwrap();
+            loop {
+                if read_frame(&mut u).0 == b'Z' {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Audit Regressions: M3, M4, M5, L1, L2 (FFI & CLI hygiene)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_m3_m4_m5_l1_l2_ffi_and_cli_hygiene() {
+    let bin = env!("CARGO_BIN_EXE_bloodgres");
+    let scratch = Scratch::new("audit-cli");
+
+    // Seed a valid base snapshot & archive dir
+    let pri_dir = scratch.path("pri");
+    let arch_dir = scratch.path("arch");
+    let base_img: Vec<u8>;
+    {
+        let srv = Server::open_builder(&pri_dir)
+            .archive_dir(&arch_dir)
+            .build()
+            .unwrap();
+        let c = connect(&srv.url("postgres")).await;
+        c.batch_execute("CREATE TABLE t (id INT PRIMARY KEY); INSERT INTO t VALUES (1);")
+            .await
+            .unwrap();
+        c.batch_execute("CHECKPOINT").await.unwrap();
+        base_img = srv.engine().dump_image().unwrap();
+        c.execute("INSERT INTO t VALUES (2)", &[]).await.unwrap();
+        c.batch_execute("CHECKPOINT").await.unwrap();
+    }
+    let snap_path = scratch.path("base.bg");
+    fs::write(&snap_path, &base_img).unwrap();
+
+    // --- M3: Empty archive_dir rejected in FFI and CLI; bare --exclusive rejected ---
+    assert!(
+        Engine::restore_pitr_to_dir(
+            &base_img,
+            Path::new(""),
+            &scratch.path("m3_out"),
+            PitrTarget::Latest,
+            true,
+        )
+        .is_err(),
+        "M3: empty archive_dir must be rejected"
+    );
+    let m3_empty_cli = Command::new(bin)
+        .args(["restore", "--in"])
+        .arg(&snap_path)
+        .args(["--wal-archive", "", "--dir"])
+        .arg(scratch.path("m3_cli_empty"))
+        .output()
+        .unwrap();
+    assert!(!m3_empty_cli.status.success(), "M3: empty --wal-archive must fail");
+
+    let m3_bare_excl = Command::new(bin)
+        .args(["restore", "--in"])
+        .arg(&snap_path)
+        .arg("--wal-archive")
+        .arg(&arch_dir)
+        .args(["--exclusive", "--dir"])
+        .arg(scratch.path("m3_cli_excl"))
+        .output()
+        .unwrap();
+    assert!(
+        !m3_bare_excl.status.success(),
+        "M3: --exclusive without --pitr-xid or --pitr-time must fail"
+    );
+
+    // --- M4: Obstructing DB filename as subdirectory rejected without leaking .pitr-bak-* ---
+    let m4_dir = scratch.path("m4_target");
+    fs::create_dir_all(m4_dir.join("wal.bg")).unwrap();
+    let m4_out = Command::new(bin)
+        .args(["restore", "--in"])
+        .arg(&snap_path)
+        .arg("--wal-archive")
+        .arg(&arch_dir)
+        .args(["--force", "--dir"])
+        .arg(&m4_dir)
+        .output()
+        .unwrap();
+    assert!(!m4_out.status.success(), "M4: subdirectory at wal.bg must fail");
+    assert!(m4_dir.join("wal.bg").is_dir(), "M4: original wal.bg dir must remain untouched");
+    for entry in fs::read_dir(&m4_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".pitr-bak-"),
+            "M4: must not leak backup directory {name}"
+        );
+    }
+
+    // --- M5: In-memory ServerBuilder::archive_dir must NOT leak directory on disk;
+    //         unbracketed IPv6 rejected ---
+    let m5_no_leak = scratch.path("must_not_be_created");
+    assert!(
+        Server::in_memory_builder()
+            .archive_dir(&m5_no_leak)
+            .build()
+            .is_err()
+    );
+    assert!(
+        !m5_no_leak.exists(),
+        "M5: in-memory set_archive_dir must not create directory on disk"
+    );
+    assert!(
+        Server::in_memory_builder()
+            .replica_of("postgres://::1/postgres")
+            .build()
+            .is_err(),
+        "M5: unbracketed IPv6 must be rejected"
+    );
+
+    // --- L1: Non-force PITR on non-empty unrelated dir must NOT leave owner.lock behind;
+    //         failed PITR with missing parent must NOT create parent ---
+    let l1_unrelated = scratch.path("l1_unrelated");
+    fs::create_dir_all(&l1_unrelated).unwrap();
+    fs::write(l1_unrelated.join("README.txt"), b"keep").unwrap();
+    let l1_res = Command::new(bin)
+        .args(["restore", "--in"])
+        .arg(&snap_path)
+        .arg("--wal-archive")
+        .arg(&arch_dir)
+        .arg("--dir")
+        .arg(&l1_unrelated)
+        .output()
+        .unwrap();
+    assert!(!l1_res.status.success());
+    assert!(
+        !l1_unrelated.join("owner.lock").exists(),
+        "L1: rejected non-empty dir must not have owner.lock created"
+    );
+
+    let l1_missing_parent = scratch.path("l1_nonexistent_parent");
+    let l1_fail_parent = Command::new(bin)
+        .args(["restore", "--in"])
+        .arg(&snap_path)
+        .arg("--wal-archive")
+        .arg(&arch_dir)
+        .args(["--pitr-xid", "999999999", "--dir"])
+        .arg(l1_missing_parent.join("child"))
+        .output()
+        .unwrap();
+    assert!(!l1_fail_parent.status.success());
+    assert!(
+        !l1_missing_parent.exists(),
+        "L1: failed PITR must not create nonexistent parent directory"
+    );
+
+    // --- L2: `bloodgres serve --replica-of ... --db ...` rejected ---
+    let l2_res = Command::new(bin)
+        .args([
+            "serve",
+            "--memory",
+            "--replica-of",
+            "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable",
+            "--db",
+            "app",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !l2_res.status.success(),
+        "L2: --db with --replica-of must be rejected"
+    );
+}

@@ -16,8 +16,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::auth::{
-    MAX_PARSED_SCRAM_ITERATIONS, base64_decode, base64_encode, csprng_bytes, ct_eq, hmac_sha256,
-    pbkdf2_hmac_sha256, sha256, zeroize_bytes,
+    base64_decode, base64_encode, csprng_bytes, ct_eq, hmac_sha256,
+    pbkdf2_hmac_sha256_interruptible, sha256, zeroize_bytes,
 };
 use crate::ffi::{Engine, Error, FeedStatus, PG_EPOCH_UNIX_MICROS, Result, Session};
 use crate::server::{ClientTransport, deadline_after, shut_down_poisoned};
@@ -26,6 +26,12 @@ use crate::server::{ClientTransport, deadline_after, shut_down_poisoned};
 const MAX_WALSENDER_MSG_BYTES: usize = 1024 * 1024;
 /// Maximum size of a backend frame accepted by the standby WAL receiver (matches 64 MiB WAL read).
 const MAX_WALRECV_FRAME_BYTES: usize = 64 * 1024 * 1024 + 4096;
+/// Maximum SCRAM PBKDF2 iterations accepted by the WAL receiver client (caps DoS latency).
+const MAX_CLIENT_SCRAM_ITERATIONS: u32 = 1_000_000;
+/// Maximum rows peeked per logical streaming batch.
+const LOGICAL_STREAM_BATCH_ROWS: usize = 256;
+/// Maximum unacknowledged logical rows kept in flight before pausing for standby `'r'` acks.
+const MAX_UNACKED_LOGICAL_ROWS: usize = 4096;
 /// Interval between idle Primary Keepalive (`'k'`) messages sent by the walsender.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Interval between periodic Standby Status Updates (`'r'`) sent by the WAL receiver when idle.
@@ -40,11 +46,17 @@ const REPL_WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
 const WALRECV_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 /// Maximum reconnect backoff for the standby WAL receiver.
 const WALRECV_MAX_BACKOFF: Duration = Duration::from_secs(1);
-/// Connect / auth handshake timeout for the standby WAL receiver.
+/// Overall handshake deadline for a standby WAL receiver connection attempt.
 const WALRECV_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Per-address TCP connect step timeout so blackholed endpoints never stall `promote()`/`Drop`.
+const WALRECV_CONNECT_STEP_TIMEOUT: Duration = Duration::from_millis(250);
+/// Bounded timeout for sending clean disconnect (`CopyDone` + `Terminate`) on stop/promote.
+const WALRECV_BYE_TIMEOUT: Duration = Duration::from_millis(50);
 /// WAL v3 frame constants matching `blood/pkg/bloodgres/src/persist.blood` & `pitr13.blood`.
 const WAL_V3_FRAME_MIN_BYTES: usize = 52;
 const WAL_V3_FRAME_LSN_OFFSET: usize = 32;
+/// XID/LSN limit matching `persist.blood`.
+const BLOOD_XID_LIMIT: u64 = 4_611_686_018_427_387_904;
 
 const PG_OID_INT4: u32 = 23;
 const PG_OID_TEXT: u32 = 25;
@@ -193,20 +205,20 @@ fn parse_replication_param(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplPrivResult {
     Allowed,
+    CannotLogin,
     Denied,
     Failed,
 }
 
-/// Verify that `username` holds `rolsuper` or `rolreplication` in `pg_catalog.pg_roles`.
+/// Verify that `username` holds `rolcanlogin && (rolsuper || rolreplication)` in
+/// `pg_catalog.pg_roles` (checking `oid = 10` for empty bootstrap username rather than
+/// short-circuiting).
 pub(crate) fn check_replication_privilege(
     engine: &Engine,
     username: &str,
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> Result<ReplPrivResult> {
-    if username.is_empty() {
-        return Ok(ReplPrivResult::Allowed);
-    }
     if username.contains('\0') {
         return Ok(ReplPrivResult::Denied);
     }
@@ -219,21 +231,50 @@ pub(crate) fn check_replication_privilege(
     let Some(startup_reply) = exchange_internal(&mut session, &startup, deadline, shutdown)? else {
         return Ok(ReplPrivResult::Failed);
     };
-    if extract_pg_error(&startup_reply).is_some() {
-        return Ok(ReplPrivResult::Failed);
+    if let Some((code, _)) = extract_pg_error(&startup_reply) {
+        if code == "28000" {
+            if username.is_empty() {
+                // Bootstrap superuser (oid 10) is NOLOGIN.
+                return Ok(ReplPrivResult::CannotLogin);
+            }
+            // Bootstrap role (oid 10) may have been altered NOLOGIN while another SUPERUSER LOGIN
+            // role is connecting; fall back to opening the session as `username` itself (pg_roles
+            // is readable by any login role, and Blood's login_role checks rolcanlogin).
+            session = engine.open_session()?;
+            let user_startup = build_startup_frame(username, "postgres", None, None);
+            let Some(user_reply) =
+                exchange_internal(&mut session, &user_startup, deadline, shutdown)?
+            else {
+                return Ok(ReplPrivResult::Failed);
+            };
+            if let Some((ucode, _)) = extract_pg_error(&user_reply) {
+                if ucode == "28000" {
+                    return Ok(ReplPrivResult::CannotLogin);
+                }
+                return Ok(ReplPrivResult::Failed);
+            }
+        } else {
+            return Ok(ReplPrivResult::Failed);
+        }
     }
 
-    let pipeline = build_param_query_pipeline(
-        "SELECT rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1",
-        &[username],
-        1,
-    );
-    let Some(query_reply) = exchange_internal(&mut session, &pipeline, deadline, shutdown)? else {
+    let query_msg = if username.is_empty() {
+        build_simple_query_frame(
+            "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE oid = 10",
+        )
+    } else {
+        build_param_query_pipeline(
+            "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1",
+            &[username],
+            1,
+        )
+    };
+    let Some(query_reply) = exchange_internal(&mut session, &query_msg, deadline, shutdown)? else {
         return Ok(ReplPrivResult::Failed);
     };
     if let Some((code, _)) = extract_pg_error(&query_reply) {
         if code == "42P01" {
-            return Ok(if username == "postgres" {
+            return Ok(if username.is_empty() || username == "postgres" {
                 ReplPrivResult::Allowed
             } else {
                 ReplPrivResult::Denied
@@ -248,15 +289,19 @@ pub(crate) fn check_replication_privilege(
     let Some(row) = rows.first() else {
         return Ok(ReplPrivResult::Denied);
     };
-    if row.len() != 2 {
+    if row.len() != 3 {
         return Ok(ReplPrivResult::Failed);
     }
-    let is_super = row[0]
-        .as_deref()
-        .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"));
-    let is_repl = row[1]
-        .as_deref()
-        .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"));
+    let parse_bool = |cell: &Option<String>| {
+        cell.as_deref()
+            .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"))
+    };
+    let can_login = parse_bool(&row[0]);
+    let is_super = parse_bool(&row[1]);
+    let is_repl = parse_bool(&row[2]);
+    if !can_login {
+        return Ok(ReplPrivResult::CannotLogin);
+    }
     if is_super || is_repl {
         Ok(ReplPrivResult::Allowed)
     } else {
@@ -264,8 +309,11 @@ pub(crate) fn check_replication_privilege(
     }
 }
 
-/// Query `SELECT pg_is_in_recovery()` via an internal session.
+/// Query `SELECT pg_is_in_recovery()` directly from Blood via an internal session.
 pub(crate) fn query_is_in_recovery(engine: &Engine) -> bool {
+    if engine.is_poisoned() {
+        return false;
+    }
     let shutdown = AtomicBool::new(false);
     let deadline = deadline_after(Duration::from_secs(2));
     let Ok(mut session) = engine.open_session() else {
@@ -289,13 +337,132 @@ pub(crate) fn query_is_in_recovery(engine: &Engine) -> bool {
         .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"))
 }
 
+/// Query the real persisted WAL timeline of `engine` by inspecting the trailing `"BGRP"` section
+/// of [`Engine::dump_image`], defaulting to `1` if no `"BGRP"` section is present.
+pub(crate) fn query_engine_timeline(engine: &Engine) -> u32 {
+    if engine.is_poisoned() {
+        return 1;
+    }
+    match engine.dump_image() {
+        Ok(img) => parse_bgrp_timeline(&img),
+        Err(_) => 1,
+    }
+}
+
+/// Strictly parse the trailing `"BGRP"` replication trailer from a `BGDB0001` snapshot image,
+/// verifying exact end-of-body alignment at `image.len() - 4` before the CRC32C checksum.
+pub(crate) fn parse_bgrp_timeline(image: &[u8]) -> u32 {
+    // 40-byte BGDB0001 header + 4-byte trailing CRC32C.
+    if image.len() < 44 || &image[0..8] != b"BGDB0001" {
+        return 1;
+    }
+    let body = &image[40..image.len() - 4];
+    if body.len() < 22 {
+        return 1;
+    }
+    // Scan right-to-left for `"BGRP"` so table payloads containing the 4 bytes cannot spoof it,
+    // and verify the entire section parses strictly to exact end-of-body.
+    let mut pos = body.len() - 4;
+    loop {
+        if &body[pos..pos + 4] == b"BGRP"
+            && let Some(tl) = validate_bgrp_at(&body[pos + 4..])
+        {
+            return tl;
+        }
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    1
+}
+
+fn read_leb128_u64(data: &[u8], off: &mut usize) -> Option<u64> {
+    let mut v = 0u64;
+    let mut shift = 0u32;
+    while shift < 64 {
+        let b = *data.get(*off)?;
+        *off += 1;
+        v |= u64::from(b & 0x7F) << shift;
+        if b < 0x80 {
+            return Some(v);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_bgrp_str<'a>(data: &'a [u8], off: &mut usize) -> Option<&'a str> {
+    let n = usize::try_from(read_leb128_u64(data, off)?).ok()?;
+    let slice = data.get(*off..off.checked_add(n)?)?;
+    *off += n;
+    std::str::from_utf8(slice).ok()
+}
+
+fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
+    // Minimum: ver(1) + timeline(4) + wal_lsn(8) + archived_lsn(8) + slot_count(1) = 22 bytes.
+    if tail.len() < 22 || tail[0] != 1 {
+        return None;
+    }
+    let timeline = u32::from_le_bytes(tail[1..5].try_into().ok()?);
+    if timeline == 0 || timeline >= 0x7FFF_FFFF {
+        return None;
+    }
+    let wal_lsn = u64::from_le_bytes(tail[5..13].try_into().ok()?);
+    let archived_lsn = u64::from_le_bytes(tail[13..21].try_into().ok()?);
+    if wal_lsn >= BLOOD_XID_LIMIT || archived_lsn > wal_lsn {
+        return None;
+    }
+    let mut off = 21usize;
+    let slot_count = read_leb128_u64(tail, &mut off)?;
+    if slot_count > 256 {
+        return None;
+    }
+    for _ in 0..slot_count {
+        let name = read_bgrp_str(tail, &mut off)?;
+        if name.is_empty() || name.len() > 63 {
+            return None;
+        }
+        let plugin = read_bgrp_str(tail, &mut off)?;
+        let stype = *tail.get(off)?;
+        off += 1;
+        if stype > 1 {
+            return None;
+        }
+        let is_log = stype == 1;
+        if is_log && plugin != "test_decoding" && plugin != "pgoutput" {
+            return None;
+        }
+        if !is_log && !plugin.is_empty() {
+            return None;
+        }
+        let db = read_bgrp_str(tail, &mut off)?;
+        if is_log && db.is_empty() {
+            return None;
+        }
+        if !is_log && !db.is_empty() {
+            return None;
+        }
+        let restart_lsn = u64::from_le_bytes(tail.get(off..off + 8)?.try_into().ok()?);
+        off += 8;
+        let confirmed_lsn = u64::from_le_bytes(tail.get(off..off + 8)?.try_into().ok()?);
+        off += 8;
+        if restart_lsn >= BLOOD_XID_LIMIT || confirmed_lsn >= BLOOD_XID_LIMIT {
+            return None;
+        }
+    }
+    // Must end EXACTLY at end of body before the 4-byte CRC32C.
+    (off == tail.len()).then_some(timeline)
+}
+
 /// Shared server-level metadata exposed to walsender connections.
 pub(crate) struct WalsenderContext {
     pub(crate) system_id: Arc<str>,
     pub(crate) timeline: Arc<AtomicU32>,
+    pub(crate) was_standby: Arc<AtomicBool>,
 }
 
-/// Generate a stable 64-bit PostgreSQL-style decimal cluster system identifier.
+/// Generate a 64-bit PostgreSQL-style decimal cluster system identifier.
 pub(crate) fn generate_system_id() -> io::Result<Arc<str>> {
     let mut bytes = [0u8; 8];
     csprng_bytes(&mut bytes)?;
@@ -339,12 +506,14 @@ pub(crate) fn now_pg_micros() -> i64 {
     unix_us.saturating_sub(PG_EPOCH_UNIX_MICROS)
 }
 
-/// Walk concatenated Blood WAL v3 frames and return the final frame's `lsn` (`offset 32`, LE).
-fn scan_wal_v3_last_lsn(wal_bytes: &[u8]) -> Option<u64> {
+/// Walk concatenated Blood WAL v3 frames, enforcing strict monotonic `lsn > prev_lsn` starting
+/// from `cursor_lsn`, and return the final frame's `lsn` (`offset 32`, LE).
+fn scan_wal_v3_last_lsn(wal_bytes: &[u8], cursor_lsn: u64) -> Option<u64> {
     if wal_bytes.is_empty() {
         return None;
     }
     let mut at = 0usize;
+    let mut prev_lsn = cursor_lsn;
     let mut last_lsn = None;
     while at < wal_bytes.len() {
         if wal_bytes.len() - at < WAL_V3_FRAME_MIN_BYTES {
@@ -359,10 +528,14 @@ fn scan_wal_v3_last_lsn(wal_bytes: &[u8]) -> Option<u64> {
                 .try_into()
                 .ok()?,
         );
+        if lsn <= prev_lsn {
+            return None;
+        }
+        prev_lsn = lsn;
         last_lsn = Some(lsn);
         at += flen;
     }
-    last_lsn
+    last_lsn.filter(|&end| end > cursor_lsn)
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +591,10 @@ impl<'a> BufferedTransport<'a> {
         }
         let body = self.rx_buf[5..total].to_vec();
         self.rx_buf.drain(..total);
+        // L4: reclaim peak capacity once drained so one large message does not stick forever.
+        if self.rx_buf.is_empty() && self.rx_buf.capacity() > 64 * 1024 {
+            self.rx_buf.shrink_to(4096);
+        }
         Some(ClientFrame::Frame { tag, body })
     }
 
@@ -475,60 +652,106 @@ struct WalsenderState<'a> {
     mode: ReplicationMode,
     user: String,
     database: String,
-    /// Privileged internal session (connected as bootstrap superuser on `database`) for catalog
-    /// & replication metadata queries after the walsender privilege gate has succeeded.
+    /// Privileged internal session for catalog & replication metadata queries after the walsender
+    /// privilege gate succeeded. Always connects to `"postgres"` in Physical mode so unknown
+    /// database names are never auto-created (M1).
     admin_session: Option<Session>,
-    /// User-scoped internal SQL session (for `replication=database` normal SQL passthrough).
+    /// User-scoped internal SQL session (for `replication=database` normal SQL & COPY passthrough).
     sql_session: Option<Session>,
     /// Temporary replication slots created by this walsender, dropped on disconnect.
     temp_slots: Vec<String>,
 }
 
 impl<'a> WalsenderState<'a> {
+    fn current_timeline(&self) -> u32 {
+        // Refresh cached timeline if engine transitioned out of standby (e.g., direct `engine().promote()`).
+        if self.ctx.was_standby.load(Ordering::Acquire) && !query_is_in_recovery(&self.engine) {
+            let tl = query_engine_timeline(&self.engine);
+            self.ctx.timeline.store(tl, Ordering::Release);
+            self.ctx.was_standby.store(false, Ordering::Release);
+        }
+        self.ctx.timeline.load(Ordering::Acquire)
+    }
+
     fn ensure_admin_session(&mut self) -> Result<&mut Session> {
         if self.admin_session.is_none() {
             let mut s = self.engine.open_session()?;
-            let db = if self.database.is_empty() {
-                "postgres"
-            } else {
-                &self.database
+            // M1: Physical replication NEVER binds to or auto-creates `self.database`.
+            let db = match self.mode {
+                ReplicationMode::Physical => "postgres",
+                ReplicationMode::Database => {
+                    if self.database.is_empty() {
+                        "postgres"
+                    } else {
+                        &self.database
+                    }
+                }
             };
             let startup = build_startup_frame("", db, None, None);
             let deadline = deadline_after(Duration::from_secs(5));
             let reply = exchange_internal(&mut s, &startup, deadline, self.shutdown)?;
-            if reply.is_none()
-                || reply
-                    .as_deref()
-                    .and_then(extract_pg_error)
-                    .is_some()
+            if reply
+                .as_deref()
+                .and_then(extract_pg_error)
+                .is_some_and(|(c, _)| c == "28000")
+                && !self.user.is_empty()
             {
-                return Err(io::Error::other("failed to initialize internal replication session").into());
+                s = self.engine.open_session()?;
+                let user_startup = build_startup_frame(&self.user, db, None, None);
+                let user_reply =
+                    exchange_internal(&mut s, &user_startup, deadline, self.shutdown)?;
+                if user_reply.is_none()
+                    || user_reply.as_deref().and_then(extract_pg_error).is_some()
+                {
+                    return Err(io::Error::other(
+                        "failed to initialize internal replication session",
+                    )
+                    .into());
+                }
+            } else if reply.is_none() || reply.as_deref().and_then(extract_pg_error).is_some() {
+                return Err(
+                    io::Error::other("failed to initialize internal replication session").into(),
+                );
             }
             self.admin_session = Some(s);
         }
         Ok(self.admin_session.as_mut().expect("admin session initialized"))
     }
 
-    fn ensure_sql_session(&mut self) -> Result<std::result::Result<&mut Session, (String, String)>> {
-        if self.sql_session.is_none() {
-            let mut s = self.engine.open_session()?;
-            let db = if self.database.is_empty() {
-                "postgres"
-            } else {
-                &self.database
-            };
-            let startup = build_startup_frame(&self.user, db, None, None);
-            let deadline = deadline_after(Duration::from_secs(5));
-            let Some(reply) = exchange_internal(&mut s, &startup, deadline, self.shutdown)? else {
-                return Ok(Err((
-                    "XX000".to_owned(),
-                    "failed to initialize database session".to_owned(),
-                )));
-            };
-            if let Some((code, msg)) = extract_pg_error(&reply) {
-                return Ok(Err((code, msg)));
-            }
-            self.sql_session = Some(s);
+    /// Open `sql_session` for `replication=database` and return its real `(pid, secret)`
+    /// `BackendKeyData` so `CancelRequest` cancels queries running on this session (L3).
+    fn init_sql_session(
+        &mut self,
+    ) -> Result<std::result::Result<(i32, i32), (String, String)>> {
+        let mut s = self.engine.open_session()?;
+        let db = if self.database.is_empty() {
+            "postgres"
+        } else {
+            &self.database
+        };
+        let startup = build_startup_frame(&self.user, db, None, None);
+        let deadline = deadline_after(Duration::from_secs(5));
+        let Some(reply) = exchange_internal(&mut s, &startup, deadline, self.shutdown)? else {
+            return Ok(Err((
+                "XX000".to_owned(),
+                "failed to initialize database session".to_owned(),
+            )));
+        };
+        if let Some((code, msg)) = extract_pg_error(&reply) {
+            return Ok(Err((code, msg)));
+        }
+        let bkd = extract_backend_key_data(&reply).unwrap_or_else(random_backend_key_data);
+        self.sql_session = Some(s);
+        Ok(Ok(bkd))
+    }
+
+    fn ensure_sql_session(
+        &mut self,
+    ) -> Result<std::result::Result<&mut Session, (String, String)>> {
+        if self.sql_session.is_none()
+            && let Err(e) = self.init_sql_session()?
+        {
+            return Ok(Err(e));
         }
         Ok(Ok(self.sql_session.as_mut().expect("sql session initialized")))
     }
@@ -536,9 +759,14 @@ impl<'a> WalsenderState<'a> {
     fn admin_simple_query(&mut self, sql: &str) -> Result<PgQueryOutcome> {
         let deadline = deadline_after(Duration::from_secs(10));
         let shutdown = self.shutdown;
-        let session = self.ensure_admin_session()?;
         let frame = build_simple_query_frame(sql);
-        let Some(reply) = exchange_internal(session, &frame, deadline, shutdown)? else {
+        let reply_opt = {
+            let session = self.ensure_admin_session()?;
+            exchange_internal(session, &frame, deadline, shutdown)?
+        };
+        let Some(reply) = reply_opt else {
+            // H3: never reuse a session that timed out mid-response!
+            self.admin_session = None;
             return Ok(Err((
                 "XX000".to_owned(),
                 "internal replication query timed out or aborted".to_owned(),
@@ -559,9 +787,14 @@ impl<'a> WalsenderState<'a> {
     ) -> Result<PgQueryOutcome> {
         let deadline = deadline_after(Duration::from_secs(10));
         let shutdown = self.shutdown;
-        let session = self.ensure_admin_session()?;
         let pipeline = build_param_query_pipeline(sql, params, max_rows);
-        let Some(reply) = exchange_internal(session, &pipeline, deadline, shutdown)? else {
+        let reply_opt = {
+            let session = self.ensure_admin_session()?;
+            exchange_internal(session, &pipeline, deadline, shutdown)?
+        };
+        let Some(reply) = reply_opt else {
+            // H3: never reuse a session that timed out mid-response!
+            self.admin_session = None;
             return Ok(Err((
                 "XX000".to_owned(),
                 "internal replication query timed out or aborted".to_owned(),
@@ -629,9 +862,32 @@ pub(crate) fn run_walsender(
         temp_slots: Vec::new(),
     };
 
+    // L3: For `replication=database`, eagerly initialize `sql_session` and emit its real
+    // `BackendKeyData` (pid, secret) so `CancelRequest` cancels active SQL queries.
+    let bkd = match mode {
+        ReplicationMode::Database => match state.init_sql_session() {
+            Ok(Ok(bkd)) => bkd,
+            Ok(Err((code, msg))) => {
+                let err = build_error_response("FATAL", &code, &msg);
+                let _ = state.io.write_all_checked(&err, shutdown);
+                return;
+            }
+            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+                shut_down_poisoned(shutdown, Some(&e));
+                return;
+            }
+            Err(e) => {
+                let err = build_error_response("FATAL", "XX000", &e.to_string());
+                let _ = state.io.write_all_checked(&err, shutdown);
+                return;
+            }
+        },
+        ReplicationMode::Physical => random_backend_key_data(),
+    };
+
     // Send standard PG v3.0 startup handshake: AuthenticationOk + ParameterStatus +
     // BackendKeyData + ReadyForQuery('I').
-    let handshake = build_walsender_handshake();
+    let handshake = build_walsender_handshake(bkd);
     if !state.io.write_all_checked(&handshake, shutdown) {
         return;
     }
@@ -688,9 +944,13 @@ pub(crate) fn run_walsender(
                     }
                 }
             }
+            // L3: Forward Extended Query AND COPY FROM STDIN frames to `sql_session` in Database mode.
             ClientFrame::Frame { tag, body }
                 if state.mode == ReplicationMode::Database
-                    && matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H' | b'S') =>
+                    && matches!(
+                        tag,
+                        b'P' | b'B' | b'D' | b'E' | b'C' | b'H' | b'S' | b'd' | b'c' | b'f'
+                    ) =>
             {
                 let mut raw = Vec::with_capacity(5 + body.len());
                 raw.push(tag);
@@ -849,7 +1109,7 @@ fn handle_identify_system(
         );
     }
     let xlogpos = state.current_wal_lsn_str()?;
-    let timeline = state.ctx.timeline.load(Ordering::Acquire).to_string();
+    let timeline = state.current_timeline().to_string();
     let dbname = match state.mode {
         ReplicationMode::Physical => None,
         ReplicationMode::Database => Some(state.database.as_str()),
@@ -901,6 +1161,32 @@ fn handle_timeline_history(
             },
         );
     };
+    let cur_tli = state.current_timeline();
+    // L4: Timeline 1 has no history file (58P01); promoted/PITR timelines 2..=cur_tli return
+    // standard PG 2-column history content (`filename`, `content`).
+    if tli >= 2 && tli <= cur_tli {
+        let filename = format!("{tli:08X}.history");
+        let mut content = String::new();
+        for prev in 1..tli {
+            let _ = writeln!(content, "{prev}\t0/0\tpromoted");
+        }
+        let mut out = build_row_description(&[
+            ("filename", PG_OID_TEXT, -1),
+            ("content", PG_OID_TEXT, -1),
+        ]);
+        out.extend_from_slice(&build_data_row(&[
+            Some(filename.as_str()),
+            Some(content.as_str()),
+        ]));
+        out.extend_from_slice(&command_complete_frame("TIMELINE_HISTORY"));
+        out.extend_from_slice(&ready_for_query_frame(b'I'));
+        return Ok(if state.io.write_all_checked(&out, state.shutdown) {
+            WalsenderStep::Continue
+        } else {
+            WalsenderStep::Abort
+        });
+    }
+
     let msg = format!(
         "could not open file \"{tli:08X}.history\": No such file or directory"
     );
@@ -915,7 +1201,7 @@ fn handle_create_slot(
     state: &mut WalsenderState<'_>,
     tokens: &[ReplToken],
 ) -> Result<WalsenderStep> {
-    // CREATE_REPLICATION_SLOT <name> [TEMPORARY] {PHYSICAL | LOGICAL <plugin>} [...]
+    // CREATE_REPLICATION_SLOT <name> [TEMPORARY] {PHYSICAL | LOGICAL <plugin>} [options]
     if tokens.len() < 3 {
         return Ok(
             if state.send_error_and_ready("42601", "syntax error in CREATE_REPLICATION_SLOT") {
@@ -971,6 +1257,17 @@ fn handle_create_slot(
     let (is_logical, plugin) = if kind.eq_ignore_ascii_case("PHYSICAL") {
         (false, None)
     } else if kind.eq_ignore_ascii_case("LOGICAL") {
+        // M1: Logical slot creation requires a database connection (`replication=database`).
+        if state.mode == ReplicationMode::Physical {
+            return Ok(if state.send_error_and_ready(
+                "0A000",
+                "logical decoding requires a database connection",
+            ) {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        }
         let Some(p) = tokens.get(idx).and_then(ReplToken::as_ident) else {
             return Ok(if state.send_error_and_ready(
                 "42601",
@@ -981,6 +1278,7 @@ fn handle_create_slot(
                 WalsenderStep::Abort
             });
         };
+        idx += 1;
         if p.is_empty() || p.contains('\0') {
             return Ok(
                 if state.send_error_and_ready("22023", "invalid output plugin name") {
@@ -1001,6 +1299,15 @@ fn handle_create_slot(
             WalsenderStep::Abort
         });
     };
+
+    // M2: Strictly validate trailing options in CREATE_REPLICATION_SLOT.
+    if let Err((code, msg)) = validate_create_slot_options(&tokens[idx..], is_logical) {
+        return Ok(if state.send_error_and_ready(code, msg) {
+            WalsenderStep::Continue
+        } else {
+            WalsenderStep::Abort
+        });
+    }
 
     let res = if is_logical {
         let p = plugin.as_deref().unwrap_or("");
@@ -1062,6 +1369,82 @@ fn handle_create_slot(
     } else {
         WalsenderStep::Abort
     })
+}
+
+fn validate_create_slot_options(
+    rest: &[ReplToken],
+    is_logical: bool,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    if rest.is_empty() {
+        return Ok(());
+    }
+    if rest[0] == ReplToken::LParen {
+        return validate_parenthesized_options(rest, |opt| {
+            if is_logical {
+                opt.eq_ignore_ascii_case("SNAPSHOT")
+                    || opt.eq_ignore_ascii_case("TWO_PHASE")
+                    || opt.eq_ignore_ascii_case("FAILOVER")
+            } else {
+                opt.eq_ignore_ascii_case("RESERVE_WAL")
+            }
+        });
+    }
+    for tok in rest {
+        let Some(w) = tok.as_word() else {
+            return Err(("42601", "unexpected option token in CREATE_REPLICATION_SLOT"));
+        };
+        let allowed = if is_logical {
+            w.eq_ignore_ascii_case("EXPORT_SNAPSHOT")
+                || w.eq_ignore_ascii_case("NOEXPORT_SNAPSHOT")
+                || w.eq_ignore_ascii_case("USE_SNAPSHOT")
+                || w.eq_ignore_ascii_case("TWO_PHASE")
+        } else {
+            w.eq_ignore_ascii_case("RESERVE_WAL")
+        };
+        if !allowed {
+            return Err(("42601", "unsupported option in CREATE_REPLICATION_SLOT"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_parenthesized_options(
+    tokens: &[ReplToken],
+    allow_key: impl Fn(&str) -> bool,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    if tokens.len() < 2 || tokens.first() != Some(&ReplToken::LParen) {
+        return Err(("42601", "expected parenthesized option list"));
+    }
+    if tokens.last() != Some(&ReplToken::RParen) {
+        return Err(("42601", "unexpected tokens after option list"));
+    }
+    let inner = &tokens[1..tokens.len() - 1];
+    if inner.is_empty() {
+        return Ok(());
+    }
+    let mut i = 0usize;
+    while i < inner.len() {
+        let Some(key) = inner[i].as_ident() else {
+            return Err(("42601", "expected option name in option list"));
+        };
+        if !allow_key(key) {
+            return Err(("42601", "unsupported replication option"));
+        }
+        i += 1;
+        if i < inner.len() && inner[i] != ReplToken::Comma {
+            match &inner[i] {
+                ReplToken::QuotedLit(_) | ReplToken::Word(_) => i += 1,
+                _ => return Err(("42601", "invalid option value in option list")),
+            }
+        }
+        if i < inner.len() {
+            if inner[i] != ReplToken::Comma || i + 1 == inner.len() {
+                return Err(("42601", "malformed comma separator in option list"));
+            }
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 fn handle_drop_slot(
@@ -1181,6 +1564,16 @@ fn handle_start_replication(
     idx += 1;
 
     if is_logical {
+        if state.mode == ReplicationMode::Physical {
+            return Ok(if state.send_error_and_ready(
+                "0A000",
+                "logical decoding requires a database connection",
+            ) {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        }
         let Some(slot) = slot_name else {
             return Ok(if state.send_error_and_ready(
                 "42601",
@@ -1191,6 +1584,16 @@ fn handle_start_replication(
                 WalsenderStep::Abort
             });
         };
+        // M2: Validate trailing options for logical replication cleanly.
+        if idx < tokens.len()
+            && let Err((code, msg)) = validate_parenthesized_options(&tokens[idx..], |k| !k.is_empty())
+        {
+            return Ok(if state.send_error_and_ready(code, msg) {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        }
         return run_logical_streaming(state, &slot, start_lsn);
     }
 
@@ -1217,7 +1620,7 @@ fn handle_start_replication(
                 });
             };
             idx += 1;
-            let cur_tli = state.ctx.timeline.load(Ordering::Acquire);
+            let cur_tli = state.current_timeline();
             if tli != cur_tli {
                 return Ok(if state.send_error_and_ready(
                     "22023",
@@ -1239,6 +1642,24 @@ fn handle_start_replication(
                 WalsenderStep::Abort
             });
         }
+    }
+
+    // M2: Reject starting LSN strictly ahead of primary's current WAL LSN (`22023`).
+    let cur_lsn_str = state.current_wal_lsn_str()?;
+    let cur_lsn = parse_lsn_strict(&cur_lsn_str).unwrap_or(0);
+    if start_lsn > cur_lsn {
+        return Ok(if state.send_error_and_ready(
+            "22023",
+            &format!(
+                "requested starting LSN {} is ahead of current WAL LSN {}",
+                format_lsn(start_lsn),
+                format_lsn(cur_lsn)
+            ),
+        ) {
+            WalsenderStep::Continue
+        } else {
+            WalsenderStep::Abort
+        });
     }
 
     // Verify physical slot if requested.
@@ -1317,10 +1738,10 @@ fn run_physical_streaming(
         let mut sent_wal = false;
         match state.engine.wal_read_since(cursor_lsn) {
             Ok(wal_bytes) if !wal_bytes.is_empty() => {
-                let Some(wal_end) = scan_wal_v3_last_lsn(&wal_bytes) else {
+                let Some(wal_end) = scan_wal_v3_last_lsn(&wal_bytes, cursor_lsn) else {
                     let _ = state.send_error_and_ready(
                         "XX001",
-                        "corrupt WAL v3 frame header encountered while streaming",
+                        "corrupt or non-monotonic WAL v3 frame header encountered while streaming",
                     );
                     return Ok(WalsenderStep::Abort);
                 };
@@ -1375,10 +1796,13 @@ fn run_physical_streaming(
                 });
             }
             ClientFrame::Frame { tag: b'd', body } => {
-                if handle_standby_copy_data(&mut state.io, &body, cursor_lsn, state.shutdown) {
-                    last_keepalive = Instant::now();
-                } else {
+                let Some(_flush_lsn) =
+                    handle_standby_copy_data(&mut state.io, &body, cursor_lsn, state.shutdown)
+                else {
                     return Ok(WalsenderStep::Abort);
+                };
+                if body.len() == 34 && body[0] == b'r' && body[33] != 0 {
+                    last_keepalive = Instant::now();
                 }
             }
             ClientFrame::Frame { .. } => {}
@@ -1386,6 +1810,14 @@ fn run_physical_streaming(
     }
 }
 
+/// H3: Delivery-safe, bounded logical streaming:
+/// - Peeks at most `LOGICAL_STREAM_BATCH_ROWS` (256) new rows per poll via
+///   `pg_logical_slot_peek_changes` (capped at `MAX_UNACKED_LOGICAL_ROWS` in flight).
+/// - Emits `XLogData ('w')` frames without prematurely advancing `confirmed_flush_lsn`.
+/// - Advances the slot via `pg_logical_slot_get_changes($1, $2, NULL)` ONLY when the client
+///   acknowledges `flush_lsn` via Standby Status Update (`'r'`), so disconnects before `'r'`
+///   preserve unacknowledged events intact in the slot.
+/// - Aborts cleanly on `exchange_internal` timeout so a desynchronized session is never reused.
 fn run_logical_streaming(
     state: &mut WalsenderState<'_>,
     slot_name: &str,
@@ -1424,7 +1856,25 @@ fn run_logical_streaming(
         deadline_after(Duration::from_secs(5)),
         state.shutdown,
     )?;
-    if init_reply.is_none() || init_reply.as_deref().and_then(extract_pg_error).is_some() {
+    let init_failed = if init_reply
+        .as_deref()
+        .and_then(extract_pg_error)
+        .is_some_and(|(c, _)| c == "28000")
+        && !state.user.is_empty()
+    {
+        slot_sess = state.engine.open_session()?;
+        let user_startup = build_startup_frame(&state.user, &slot_db, None, None);
+        let user_reply = exchange_internal(
+            &mut slot_sess,
+            &user_startup,
+            deadline_after(Duration::from_secs(5)),
+            state.shutdown,
+        )?;
+        user_reply.is_none() || user_reply.as_deref().and_then(extract_pg_error).is_some()
+    } else {
+        init_reply.is_none() || init_reply.as_deref().and_then(extract_pg_error).is_some()
+    };
+    if init_failed {
         return Ok(if state.send_error_and_ready(
             "XX000",
             "failed to open logical replication database session",
@@ -1443,12 +1893,9 @@ fn run_logical_streaming(
     }
 
     let mut cursor_lsn = start_lsn;
+    let mut confirmed_lsn = 0u64;
+    let mut sent_skip = 0usize;
     let mut last_keepalive = Instant::now();
-    let get_changes_pipeline = build_param_query_pipeline(
-        "SELECT lsn, xid, data FROM pg_logical_slot_get_changes($1, NULL, NULL)",
-        &[slot_name],
-        0,
-    );
 
     loop {
         if state.shutdown.load(Ordering::Acquire) {
@@ -1460,21 +1907,31 @@ fn run_logical_streaming(
         }
 
         let mut sent_any = false;
-        let deadline = deadline_after(Duration::from_secs(5));
-        if let Some(reply) =
-            exchange_internal(&mut slot_sess, &get_changes_pipeline, deadline, state.shutdown)?
-        {
+        if sent_skip < MAX_UNACKED_LOGICAL_ROWS {
+            let limit = (sent_skip + LOGICAL_STREAM_BATCH_ROWS).min(MAX_UNACKED_LOGICAL_ROWS);
+            let peek_sql = format!(
+                "SELECT lsn, xid, data FROM pg_logical_slot_peek_changes($1, NULL, {limit})"
+            );
+            let peek_pipeline = build_param_query_pipeline(&peek_sql, &[slot_name], 0);
+            let deadline = deadline_after(Duration::from_secs(5));
+            let Some(reply) =
+                exchange_internal(&mut slot_sess, &peek_pipeline, deadline, state.shutdown)?
+            else {
+                // H3: never reuse a timed-out/desynced internal session.
+                return Ok(WalsenderStep::Abort);
+            };
             if let Some((code, msg)) = extract_pg_error(&reply) {
                 let _ = state.send_error_and_ready(&code, &msg);
                 return Ok(WalsenderStep::Continue);
             }
             if let Some(rows) = parse_data_rows(&reply) {
-                for row in rows {
+                for row in rows.into_iter().skip(sent_skip) {
                     let lsn = row
                         .first()
                         .and_then(|v| v.as_deref())
                         .and_then(parse_lsn_strict)
                         .unwrap_or(cursor_lsn);
+                    sent_skip += 1;
                     if start_lsn > 0 && lsn < start_lsn {
                         continue;
                     }
@@ -1522,10 +1979,41 @@ fn run_logical_streaming(
                 });
             }
             ClientFrame::Frame { tag: b'd', body } => {
-                if handle_standby_copy_data(&mut state.io, &body, cursor_lsn, state.shutdown) {
-                    last_keepalive = Instant::now();
-                } else {
+                let Some(ack_opt) =
+                    handle_standby_copy_data(&mut state.io, &body, cursor_lsn, state.shutdown)
+                else {
                     return Ok(WalsenderStep::Abort);
+                };
+                if let Some(flush_lsn) = ack_opt {
+                    if body.len() == 34 && body[33] != 0 {
+                        last_keepalive = Instant::now();
+                    }
+                    let ack_lsn = flush_lsn.min(cursor_lsn);
+                    if ack_lsn > confirmed_lsn {
+                        let ack_str = format_lsn(ack_lsn);
+                        let adv_pipeline = build_param_query_pipeline(
+                            "SELECT lsn FROM pg_logical_slot_get_changes($1, $2, NULL)",
+                            &[slot_name, &ack_str],
+                            0,
+                        );
+                        let deadline = deadline_after(Duration::from_secs(5));
+                        let Some(reply) = exchange_internal(
+                            &mut slot_sess,
+                            &adv_pipeline,
+                            deadline,
+                            state.shutdown,
+                        )?
+                        else {
+                            return Ok(WalsenderStep::Abort);
+                        };
+                        if let Some((code, msg)) = extract_pg_error(&reply) {
+                            let _ = state.send_error_and_ready(&code, &msg);
+                            return Ok(WalsenderStep::Continue);
+                        }
+                        let consumed = parse_data_rows(&reply).map(|r| r.len()).unwrap_or(0);
+                        confirmed_lsn = ack_lsn;
+                        sent_skip = sent_skip.saturating_sub(consumed);
+                    }
                 }
             }
             ClientFrame::Frame { .. } => {}
@@ -1533,23 +2021,29 @@ fn run_logical_streaming(
     }
 }
 
-/// Process a client `CopyData ('d')` payload during `CopyBoth`. Returns `false` if writing a
-/// keepalive reply failed.
+/// Process a client `CopyData ('d')` payload during `CopyBoth`.
+/// Returns `None` if writing a keepalive reply failed, `Some(Some(flush_lsn))` for a valid
+/// 34-byte Standby Status Update (`'r'`), or `Some(None)` for other CopyData frames.
 fn handle_standby_copy_data(
     io: &mut BufferedTransport<'_>,
     body: &[u8],
     wal_end: u64,
     shutdown: &AtomicBool,
-) -> bool {
-    // Standby status update ('r'): 34 bytes = [b'r'][write:8][flush:8][apply:8][time:8][reply:1]
-    if body.len() >= 34 && body[0] == b'r' {
+) -> Option<Option<u64>> {
+    // L4: Standby status update ('r') is strictly 34 bytes:
+    // [b'r'][write:8][flush:8][apply:8][time:8][reply:1]
+    if body.len() == 34 && body[0] == b'r' {
+        let flush_lsn = u64::from_be_bytes(body[9..17].try_into().ok()?);
         let reply_requested = body[33];
         if reply_requested != 0 {
             let ka = build_keepalive_frame(wal_end, now_pg_micros(), false);
-            return io.write_all_checked(&ka, shutdown);
+            if !io.write_all_checked(&ka, shutdown) {
+                return None;
+            }
         }
+        return Some(Some(flush_lsn));
     }
-    true
+    Some(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1706,16 +2200,28 @@ impl Drop for PrimaryEndpoint {
 }
 
 impl PrimaryEndpoint {
+    fn has_password(&self) -> bool {
+        self.password.is_some()
+    }
+
     fn password_str(&self) -> &str {
         self.password
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("")
     }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self.addr, PrimaryTransportAddr::Tcp { .. })
+    }
 }
 
 /// Parse a `postgres://` or `postgresql://` primary URL supporting loopback/remote TCP and
 /// `?host=/path/to/socket_dir` Unix domain sockets.
+///
+/// C1: Explicitly parses `sslmode` and `channel_binding` and fails closed whenever TLS
+/// (`sslmode=prefer|require|verify-ca|verify-full`) or `channel_binding=require` is requested,
+/// guaranteeing zero silent downgrade to cleartext TCP.
 pub(crate) fn parse_primary_url(raw: &str) -> io::Result<PrimaryEndpoint> {
     if raw.contains('\0') {
         return Err(io::Error::new(
@@ -1749,10 +2255,7 @@ pub(crate) fn parse_primary_url(raw: &str) -> io::Result<PrimaryEndpoint> {
 
     let (user, password) = match userinfo {
         Some(ui) => match ui.split_once(':') {
-            Some((u, p)) => (
-                percent_decode(u)?,
-                Some(percent_decode(p)?.into_bytes()),
-            ),
+            Some((u, p)) => (percent_decode(u)?, Some(percent_decode(p)?.into_bytes())),
             None => (percent_decode(ui)?, None),
         },
         None => ("postgres".to_owned(), None),
@@ -1768,6 +2271,8 @@ pub(crate) fn parse_primary_url(raw: &str) -> io::Result<PrimaryEndpoint> {
     let mut query_host: Option<String> = None;
     let mut query_port: Option<u16> = None;
     let mut app_name = "bloodgres_walreceiver".to_owned();
+    let mut sslmode: Option<String> = None;
+    let mut channel_binding: Option<String> = None;
 
     if let Some(q) = query_str {
         for pair in q.split('&') {
@@ -1792,8 +2297,47 @@ pub(crate) fn parse_primary_url(raw: &str) -> io::Result<PrimaryEndpoint> {
                     query_port = Some(p);
                 }
                 "application_name" if !val.is_empty() => app_name = val,
+                "sslmode" if !val.is_empty() => sslmode = Some(val),
+                "channel_binding" if !val.is_empty() => channel_binding = Some(val),
                 _ => {}
             }
+        }
+    }
+
+    // C1: Fail closed on any TLS-requesting sslmode or channel_binding=require so credentials
+    // and WAL frames can NEVER silently downgrade to cleartext TCP.
+    if let Some(ref mode) = sslmode {
+        if mode.eq_ignore_ascii_case("disable") || mode.eq_ignore_ascii_case("allow") {
+            // Allowed plaintext / UDS modes.
+        } else if mode.eq_ignore_ascii_case("prefer")
+            || mode.eq_ignore_ascii_case("require")
+            || mode.eq_ignore_ascii_case("verify-ca")
+            || mode.eq_ignore_ascii_case("verify-full")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "replica_of sslmode='{mode}' requires TLS, which is not supported by the WAL receiver (refusing silent cleartext downgrade; use sslmode=disable on loopback or a Unix domain socket)"
+                ),
+            ));
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid sslmode '{mode}' in replica_of URL"),
+            ));
+        }
+    }
+    if let Some(ref cb) = channel_binding {
+        if cb.eq_ignore_ascii_case("require") {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "replica_of channel_binding=require requires TLS, which is not supported by the WAL receiver",
+            ));
+        } else if !cb.eq_ignore_ascii_case("disable") && !cb.eq_ignore_ascii_case("prefer") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid channel_binding '{cb}' in replica_of URL"),
+            ));
         }
     }
 
@@ -1856,6 +2400,12 @@ fn parse_host_port(hostport: &str) -> io::Result<(String, Option<u16>)> {
                 "unclosed IPv6 bracket in replica_of URL",
             ));
         };
+        if ipv6.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "empty IPv6 host in replica_of URL",
+            ));
+        }
         let port = if let Some(p_str) = after.strip_prefix(':') {
             let p: u16 = p_str.parse().map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, "invalid port in replica_of URL")
@@ -1878,6 +2428,19 @@ fn parse_host_port(hostport: &str) -> io::Result<(String, Option<u16>)> {
         return Ok((ipv6.to_owned(), port));
     }
     if let Some((host, p_str)) = hostport.rsplit_once(':') {
+        // M5: Reject unbracketed IPv6 addresses such as `postgres://::1/postgres`.
+        if host.contains(':') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPv6 host in replica_of URL must be enclosed in brackets (e.g. [::1])",
+            ));
+        }
+        if host.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "missing host before port in replica_of URL",
+            ));
+        }
         let p: u16 = p_str.parse().map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "invalid port in replica_of URL")
         })?;
@@ -1949,12 +2512,34 @@ enum RecvStream {
 }
 
 impl RecvStream {
-    fn connect(addr: &PrimaryTransportAddr) -> io::Result<Self> {
+    fn connect(
+        addr: &PrimaryTransportAddr,
+        deadline: Instant,
+        stop: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> io::Result<Self> {
         match addr {
             PrimaryTransportAddr::Tcp { host, port } => {
                 let mut last_err = None;
                 for sock in (host.as_str(), *port).to_socket_addrs()? {
-                    match TcpStream::connect_timeout(&sock, WALRECV_CONNECT_TIMEOUT) {
+                    if stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "WAL receiver stopped during connect",
+                        ));
+                    }
+                    let Some(rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "WAL receiver connect deadline exceeded",
+                        ));
+                    };
+                    // H2: bound each connect attempt so blackholed IPs never stall promote()/Drop.
+                    let step = rem.min(WALRECV_CONNECT_STEP_TIMEOUT);
+                    match TcpStream::connect_timeout(&sock, step) {
                         Ok(s) => {
                             let _ = s.set_nodelay(true);
                             return Ok(Self::Tcp(s));
@@ -1963,11 +2548,20 @@ impl RecvStream {
                     }
                 }
                 Err(last_err.unwrap_or_else(|| {
-                    io::Error::new(io::ErrorKind::AddrNotAvailable, "could not resolve primary host")
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "could not resolve primary host",
+                    )
                 }))
             }
             #[cfg(unix)]
             PrimaryTransportAddr::Unix { socket_path } => {
+                if stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "WAL receiver stopped during connect",
+                    ));
+                }
                 let s = UnixStream::connect(socket_path)?;
                 Ok(Self::Unix(s))
             }
@@ -2051,7 +2645,17 @@ impl RecvClient {
         }
     }
 
-    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+    fn write_all_by(&mut self, data: &[u8], deadline: Instant) -> io::Result<()> {
+        let Some(rem) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WAL receiver write deadline exceeded",
+            ));
+        };
+        let _ = self.stream.set_write_timeout(Some(rem));
         self.stream.write_all(data)?;
         self.stream.flush()
     }
@@ -2079,11 +2683,15 @@ impl RecvClient {
         Some(RecvFrame::Frame { tag, body })
     }
 
-    fn read_frame(&mut self, wait: Duration, stop: &AtomicBool, shutdown: &AtomicBool) -> RecvFrame {
+    fn read_frame_until(
+        &mut self,
+        deadline: Instant,
+        stop: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> RecvFrame {
         if let Some(frame) = self.try_pop() {
             return frame;
         }
-        let deadline = deadline_after(wait);
         let mut tmp = [0u8; 8192];
         loop {
             if stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
@@ -2142,15 +2750,14 @@ pub(crate) fn run_wal_receiver(
             break;
         }
 
-        let established =
-            match run_wal_receiver_session(&engine, &endpoint, &stop, &shutdown) {
-                Ok(est) => est,
-                Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
-                    shut_down_poisoned(&shutdown, Some(&e));
-                    break;
-                }
-                Err(_) => false,
-            };
+        let established = match run_wal_receiver_session(&engine, &endpoint, &stop, &shutdown) {
+            Ok(est) => est,
+            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+                shut_down_poisoned(&shutdown, Some(&e));
+                break;
+            }
+            Err(_) => false,
+        };
 
         if stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             break;
@@ -2204,36 +2811,50 @@ fn run_wal_receiver_session(
     stop: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> Result<bool> {
-    let Ok(stream) = RecvStream::connect(&endpoint.addr) else {
+    // H2: One single absolute deadline covers connect + auth + IDENTIFY_SYSTEM + CopyBoth setup
+    // so a malicious/trickling peer cannot reset timeouts indefinitely with 'N'/'S' frames.
+    let handshake_deadline = deadline_after(WALRECV_CONNECT_TIMEOUT);
+
+    let Ok(stream) = RecvStream::connect(&endpoint.addr, handshake_deadline, stop, shutdown) else {
         return Ok(false);
     };
-    let _ = stream.set_write_timeout(Some(WALRECV_CONNECT_TIMEOUT));
     let mut client = RecvClient::new(stream);
 
-    // 1. StartupMessage with replication=database
+    // 1. M1: Physical replication startup (`replication=true`)
     let startup = build_startup_frame(
         &endpoint.user,
         &endpoint.database,
-        Some("database"),
+        Some("true"),
         Some(&endpoint.application_name),
     );
-    if client.write_all(&startup).is_err() {
+    if client.write_all_by(&startup, handshake_deadline).is_err() {
         return Ok(false);
     }
 
-    // 2. Complete authentication (Trust / Cleartext / SCRAM-SHA-256) through ReadyForQuery
-    if !complete_client_auth(&mut client, endpoint.password_str(), stop, shutdown) {
+    // 2. C2: Strict mutual-auth client state machine (Peer-trust / Cleartext / SCRAM-SHA-256)
+    if !complete_client_auth(
+        &mut client,
+        endpoint.is_tcp(),
+        endpoint.has_password(),
+        endpoint.password_str(),
+        handshake_deadline,
+        stop,
+        shutdown,
+    ) {
         return Ok(false);
     }
 
-    // 3. IDENTIFY_SYSTEM
+    // 3. M1: IDENTIFY_SYSTEM with response validation (`systemid`, `timeline >= 1`, `xlogpos`)
     if client
-        .write_all(&build_simple_query_frame("IDENTIFY_SYSTEM"))
+        .write_all_by(
+            &build_simple_query_frame("IDENTIFY_SYSTEM"),
+            handshake_deadline,
+        )
         .is_err()
     {
         return Ok(false);
     }
-    if !drain_until_ready(&mut client, stop, shutdown) {
+    if !read_and_validate_identify_system(&mut client, handshake_deadline, stop, shutdown) {
         return Ok(false);
     }
 
@@ -2241,15 +2862,15 @@ fn run_wal_receiver_session(
     let mut current_lsn = query_standby_start_lsn(engine)?;
     let start_cmd = format!("START_REPLICATION {}", format_lsn(current_lsn));
     if client
-        .write_all(&build_simple_query_frame(&start_cmd))
+        .write_all_by(&build_simple_query_frame(&start_cmd), handshake_deadline)
         .is_err()
     {
         return Ok(false);
     }
 
-    // Wait for CopyBothResponse ('W')
+    // Wait for CopyBothResponse ('W') under the same handshake deadline.
     loop {
-        match client.read_frame(WALRECV_CONNECT_TIMEOUT, stop, shutdown) {
+        match client.read_frame_until(handshake_deadline, stop, shutdown) {
             RecvFrame::Frame { tag: b'W', .. } => break,
             RecvFrame::Frame { tag: b'N' | b'S', .. } => continue,
             _ => return Ok(false),
@@ -2259,17 +2880,23 @@ fn run_wal_receiver_session(
     // Streaming established! Send an initial standby status update right away.
     let mut last_status = Instant::now();
     let init_status = build_standby_status_frame(current_lsn, now_pg_micros(), false);
-    if client.write_all(&init_status).is_err() {
+    if client
+        .write_all_by(&init_status, deadline_after(Duration::from_secs(2)))
+        .is_err()
+    {
         return Ok(true);
     }
 
     // 5. Continuous streaming receive & atomic WAL apply loop
     while !stop.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
-        match client.read_frame(Duration::from_millis(50), stop, shutdown) {
+        match client.read_frame_until(deadline_after(Duration::from_millis(50)), stop, shutdown) {
             RecvFrame::Timeout => {
                 if last_status.elapsed() >= STANDBY_STATUS_INTERVAL {
                     let st = build_standby_status_frame(current_lsn, now_pg_micros(), false);
-                    if client.write_all(&st).is_err() {
+                    if client
+                        .write_all_by(&st, deadline_after(Duration::from_secs(2)))
+                        .is_err()
+                    {
                         break;
                     }
                     last_status = Instant::now();
@@ -2290,7 +2917,10 @@ fn run_wal_receiver_session(
                                     now_pg_micros(),
                                     false,
                                 );
-                                if client.write_all(&st).is_err() {
+                                if client
+                                    .write_all_by(&st, deadline_after(Duration::from_secs(2)))
+                                    .is_err()
+                                {
                                     break;
                                 }
                                 last_status = Instant::now();
@@ -2303,7 +2933,10 @@ fn run_wal_receiver_session(
                     let reply_requested = body[17] != 0;
                     if reply_requested || last_status.elapsed() >= STANDBY_STATUS_INTERVAL {
                         let st = build_standby_status_frame(current_lsn, now_pg_micros(), false);
-                        if client.write_all(&st).is_err() {
+                        if client
+                            .write_all_by(&st, deadline_after(Duration::from_secs(2)))
+                            .is_err()
+                        {
                             break;
                         }
                         last_status = Instant::now();
@@ -2311,7 +2944,7 @@ fn run_wal_receiver_session(
                 }
             }
             RecvFrame::Frame { tag: b'c', .. } => {
-                let _ = client.write_all(&copy_done_frame());
+                let _ = client.write_all_by(&copy_done_frame(), deadline_after(WALRECV_BYE_TIMEOUT));
                 break;
             }
             RecvFrame::Frame { tag: b'N' | b'S', .. } => {}
@@ -2319,26 +2952,45 @@ fn run_wal_receiver_session(
         }
     }
 
-    // Best-effort clean protocol shutdown when stopping or promoting.
-    let mut bye = copy_done_frame();
-    bye.extend_from_slice(&[b'X', 0, 0, 0, 4]);
-    let _ = client.write_all(&bye);
+    // H2: Skip `bye` on forced shutdown, and bound it tightly (50ms) during promotion.
+    if !shutdown.load(Ordering::Acquire) {
+        let mut bye = copy_done_frame();
+        bye.extend_from_slice(&[b'X', 0, 0, 0, 4]);
+        let _ = client.write_all_by(&bye, deadline_after(WALRECV_BYE_TIMEOUT));
+    }
     client.stream.shutdown();
     Ok(true)
 }
 
+enum ClientAuthState {
+    Init,
+    SentCleartext,
+    SentScramFirst {
+        client_nonce: String,
+        client_first_bare: String,
+    },
+    SentScramFinal {
+        expected_server_sig: [u8; 32],
+    },
+    VerifiedScram,
+    Authed,
+}
+
+/// C2 + H2: Explicit mutual-auth client state machine with SCRAM `ServerSignature` enforcement,
+/// interruptible/bounded PBKDF2, zeroization of secrets, and single absolute handshake deadline.
 fn complete_client_auth(
     client: &mut RecvClient,
+    is_tcp: bool,
+    has_password: bool,
     password: &str,
+    deadline: Instant,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
 ) -> bool {
-    let mut expected_server_sig: Option<[u8; 32]> = None;
-    let mut scram_client_first_bare = String::new();
-    let mut scram_client_nonce = String::new();
+    let mut state = ClientAuthState::Init;
 
     loop {
-        match client.read_frame(WALRECV_CONNECT_TIMEOUT, stop, shutdown) {
+        match client.read_frame_until(deadline, stop, shutdown) {
             RecvFrame::Frame { tag: b'R', body } => {
                 if body.len() < 4 {
                     return false;
@@ -2346,28 +2998,44 @@ fn complete_client_auth(
                 let code = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 match code {
                     0 => {
-                        // AuthenticationOk — if we ran SCRAM, server signature must have matched.
-                        if expected_server_sig.is_some() {
+                        // AuthenticationOk: strictly permitted ONLY from VerifiedScram,
+                        // SentCleartext, or Init (only on UDS / passwordless connections).
+                        let ok = match &state {
+                            ClientAuthState::Init => !is_tcp || !has_password,
+                            ClientAuthState::SentCleartext | ClientAuthState::VerifiedScram => true,
+                            ClientAuthState::SentScramFirst { .. }
+                            | ClientAuthState::SentScramFinal { .. }
+                            | ClientAuthState::Authed => false,
+                        };
+                        if !ok {
                             return false;
                         }
+                        state = ClientAuthState::Authed;
                     }
                     3 => {
-                        // AuthenticationCleartextPassword
+                        // AuthenticationCleartextPassword: only valid from Init.
+                        if !matches!(state, ClientAuthState::Init) {
+                            return false;
+                        }
                         let mut pw_body = Vec::with_capacity(password.len() + 1);
                         pw_body.extend_from_slice(password.as_bytes());
                         pw_body.push(0);
-                        let frame = encode_frame(b'p', &pw_body);
+                        let mut frame = encode_frame(b'p', &pw_body);
                         zeroize_bytes(&mut pw_body);
-                        if client.write_all(&frame).is_err() {
+                        let write_res = client.write_all_by(&frame, deadline);
+                        zeroize_bytes(&mut frame);
+                        if write_res.is_err() {
                             return false;
                         }
+                        state = ClientAuthState::SentCleartext;
                     }
                     10 => {
-                        // AuthenticationSASL
+                        // AuthenticationSASL: only valid from Init.
+                        if !matches!(state, ClientAuthState::Init) {
+                            return false;
+                        }
                         let mechs = &body[4..];
-                        let has_scram = mechs
-                            .split(|&b| b == 0)
-                            .any(|m| m == b"SCRAM-SHA-256");
+                        let has_scram = mechs.split(|&b| b == 0).any(|m| m == b"SCRAM-SHA-256");
                         if !has_scram {
                             return false;
                         }
@@ -2375,33 +3043,57 @@ fn complete_client_auth(
                         if csprng_bytes(&mut nonce_raw).is_err() {
                             return false;
                         }
-                        scram_client_nonce = base64_encode(&nonce_raw);
-                        scram_client_first_bare = format!("n=,r={scram_client_nonce}");
-                        let client_first = format!("n,,{scram_client_first_bare}");
+                        let client_nonce = base64_encode(&nonce_raw);
+                        zeroize_bytes(&mut nonce_raw);
+                        let client_first_bare = format!("n=,r={client_nonce}");
+                        let client_first = format!("n,,{client_first_bare}");
                         let mut resp_body = Vec::with_capacity(32 + client_first.len());
                         resp_body.extend_from_slice(b"SCRAM-SHA-256\0");
                         resp_body.extend_from_slice(&(client_first.len() as i32).to_be_bytes());
                         resp_body.extend_from_slice(client_first.as_bytes());
-                        if client.write_all(&encode_frame(b'p', &resp_body)).is_err() {
+                        if client
+                            .write_all_by(&encode_frame(b'p', &resp_body), deadline)
+                            .is_err()
+                        {
                             return false;
                         }
+                        state = ClientAuthState::SentScramFirst {
+                            client_nonce,
+                            client_first_bare,
+                        };
                     }
                     11 => {
-                        // AuthenticationSASLContinue
+                        // AuthenticationSASLContinue: strictly only from SentScramFirst.
+                        let ClientAuthState::SentScramFirst {
+                            client_nonce,
+                            client_first_bare,
+                        } = state
+                        else {
+                            return false;
+                        };
                         let Ok(server_first) = std::str::from_utf8(&body[4..]) else {
                             return false;
                         };
                         let Some((full_nonce, salt, iters)) =
-                            parse_scram_server_first(server_first, &scram_client_nonce)
+                            parse_scram_server_first(server_first, &client_nonce)
                         else {
                             return false;
                         };
-                        let mut salted = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+                        let Some(mut salted) = pbkdf2_hmac_sha256_interruptible(
+                            password.as_bytes(),
+                            &salt,
+                            iters,
+                            deadline,
+                            stop,
+                            shutdown,
+                        ) else {
+                            return false;
+                        };
                         let mut client_key = hmac_sha256(&salted, b"Client Key");
-                        let stored_key = sha256(&client_key);
+                        let mut stored_key = sha256(&client_key);
                         let without_proof = format!("c=biws,r={full_nonce}");
                         let auth_msg =
-                            format!("{scram_client_first_bare},{server_first},{without_proof}");
+                            format!("{client_first_bare},{server_first},{without_proof}");
                         let mut client_sig = hmac_sha256(&stored_key, auth_msg.as_bytes());
                         let mut proof = [0u8; 32];
                         for i in 0..32 {
@@ -2409,37 +3101,54 @@ fn complete_client_auth(
                         }
                         let mut server_key = hmac_sha256(&salted, b"Server Key");
                         let srv_sig = hmac_sha256(&server_key, auth_msg.as_bytes());
+
+                        let mut client_final =
+                            format!("{without_proof},p={}", base64_encode(&proof)).into_bytes();
+                        let mut final_frame = encode_frame(b'p', &client_final);
                         zeroize_bytes(&mut salted);
                         zeroize_bytes(&mut client_key);
+                        zeroize_bytes(&mut stored_key);
                         zeroize_bytes(&mut client_sig);
+                        zeroize_bytes(&mut proof);
                         zeroize_bytes(&mut server_key);
-                        expected_server_sig = Some(srv_sig);
+                        zeroize_bytes(&mut client_final);
 
-                        let client_final = format!("{without_proof},p={}", base64_encode(&proof));
-                        if client
-                            .write_all(&encode_frame(b'p', client_final.as_bytes()))
-                            .is_err()
-                        {
+                        let write_res = client.write_all_by(&final_frame, deadline);
+                        zeroize_bytes(&mut final_frame);
+                        if write_res.is_err() {
                             return false;
                         }
+                        state = ClientAuthState::SentScramFinal {
+                            expected_server_sig: srv_sig,
+                        };
                     }
                     12 => {
-                        // AuthenticationSASLFinal
-                        let Some(expected) = expected_server_sig.take() else {
+                        // AuthenticationSASLFinal: strictly only from SentScramFinal.
+                        let ClientAuthState::SentScramFinal {
+                            mut expected_server_sig,
+                        } = state
+                        else {
                             return false;
                         };
                         let Ok(server_final) = std::str::from_utf8(&body[4..]) else {
+                            zeroize_bytes(&mut expected_server_sig);
                             return false;
                         };
                         let Some(sig_b64) = server_final.strip_prefix("v=") else {
+                            zeroize_bytes(&mut expected_server_sig);
                             return false;
                         };
-                        let Some(sig_bytes) = base64_decode(sig_b64) else {
+                        let Some(mut sig_bytes) = base64_decode(sig_b64) else {
+                            zeroize_bytes(&mut expected_server_sig);
                             return false;
                         };
-                        if !ct_eq(&sig_bytes, &expected) {
+                        let ok = ct_eq(&sig_bytes, &expected_server_sig);
+                        zeroize_bytes(&mut sig_bytes);
+                        zeroize_bytes(&mut expected_server_sig);
+                        if !ok {
                             return false;
                         }
+                        state = ClientAuthState::VerifiedScram;
                     }
                     _ => return false,
                 }
@@ -2448,7 +3157,7 @@ fn complete_client_auth(
                 tag: b'S' | b'K' | b'N',
                 ..
             } => {}
-            RecvFrame::Frame { tag: b'Z', .. } => return expected_server_sig.is_none(),
+            RecvFrame::Frame { tag: b'Z', .. } => return matches!(state, ClientAuthState::Authed),
             _ => return false,
         }
     }
@@ -2458,6 +3167,9 @@ fn parse_scram_server_first(
     server_first: &str,
     client_nonce: &str,
 ) -> Option<(String, Vec<u8>, u32)> {
+    if client_nonce.is_empty() {
+        return None;
+    }
     let mut r_val: Option<&str> = None;
     let mut s_val: Option<&str> = None;
     let mut i_val: Option<&str> = None;
@@ -2479,16 +3191,45 @@ fn parse_scram_server_first(
         return None;
     }
     let iters: u32 = i_val?.parse().ok()?;
-    if !(1..=MAX_PARSED_SCRAM_ITERATIONS).contains(&iters) {
+    // H2: Cap client PBKDF2 iterations so an adversarial primary cannot DoS CPU/promote().
+    if !(1..=MAX_CLIENT_SCRAM_ITERATIONS).contains(&iters) {
         return None;
     }
     Some((full_nonce.to_owned(), salt, iters))
 }
 
-fn drain_until_ready(client: &mut RecvClient, stop: &AtomicBool, shutdown: &AtomicBool) -> bool {
+/// M1 + H2: Read and validate the `IDENTIFY_SYSTEM` response under `deadline`: requires a
+/// DataRow with valid decimal `systemid`, `timeline >= 1`, and valid `xlogpos` LSN.
+fn read_and_validate_identify_system(
+    client: &mut RecvClient,
+    deadline: Instant,
+    stop: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> bool {
+    let mut valid_row = false;
     loop {
-        match client.read_frame(WALRECV_CONNECT_TIMEOUT, stop, shutdown) {
-            RecvFrame::Frame { tag: b'Z', .. } => return true,
+        match client.read_frame_until(deadline, stop, shutdown) {
+            RecvFrame::Frame { tag: b'D', body } => {
+                let mut raw = Vec::with_capacity(5 + body.len());
+                raw.push(b'D');
+                raw.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+                raw.extend_from_slice(&body);
+                if let Some(rows) = parse_data_rows(&raw)
+                    && let Some(row) = rows.first()
+                    && row.len() >= 3
+                {
+                    let sysid_ok = row[0]
+                        .as_deref()
+                        .is_some_and(|s| !s.is_empty() && s.parse::<u64>().is_ok());
+                    let tl_ok = row[1]
+                        .as_deref()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .is_some_and(|t| t >= 1);
+                    let lsn_ok = row[2].as_deref().and_then(parse_lsn_strict).is_some();
+                    valid_row = sysid_ok && tl_ok && lsn_ok;
+                }
+            }
+            RecvFrame::Frame { tag: b'Z', .. } => return valid_row,
             RecvFrame::Frame { tag: b'E', .. } => return false,
             RecvFrame::Frame { .. } => {}
             _ => return false,
@@ -2590,7 +3331,41 @@ fn build_param_query_pipeline(sql: &str, params: &[&str], max_rows: u32) -> Vec<
     out
 }
 
-fn build_walsender_handshake() -> Vec<u8> {
+fn random_backend_key_data() -> (i32, i32) {
+    let mut rand_bytes = [0u8; 8];
+    let _ = csprng_bytes(&mut rand_bytes);
+    let pid = (i32::from_be_bytes([rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3]])
+        & 0x7FFF_FFFF)
+        .max(1);
+    let secret = i32::from_be_bytes([rand_bytes[4], rand_bytes[5], rand_bytes[6], rand_bytes[7]]);
+    (pid, secret)
+}
+
+fn extract_backend_key_data(bytes: &[u8]) -> Option<(i32, i32)> {
+    let mut pos = 0usize;
+    while pos + 5 <= bytes.len() {
+        let tag = bytes[pos];
+        let len = u32::from_be_bytes([
+            bytes[pos + 1],
+            bytes[pos + 2],
+            bytes[pos + 3],
+            bytes[pos + 4],
+        ]) as usize;
+        if len < 4 || pos + 1 + len > bytes.len() {
+            return None;
+        }
+        if tag == b'K' && len == 12 {
+            let body = &bytes[pos + 5..pos + 13];
+            let pid = i32::from_be_bytes(body[0..4].try_into().ok()?);
+            let secret = i32::from_be_bytes(body[4..8].try_into().ok()?);
+            return Some((pid, secret));
+        }
+        pos += 1 + len;
+    }
+    None
+}
+
+fn build_walsender_handshake((pid, secret): (i32, i32)) -> Vec<u8> {
     let mut out = Vec::with_capacity(256);
     // AuthenticationOk
     out.extend_from_slice(&encode_frame(b'R', &0u32.to_be_bytes()));
@@ -2610,13 +3385,6 @@ fn build_walsender_handshake() -> Vec<u8> {
         body.push(0);
         out.extend_from_slice(&encode_frame(b'S', &body));
     }
-    let mut rand_bytes = [0u8; 8];
-    let _ = csprng_bytes(&mut rand_bytes);
-    let pid = (i32::from_be_bytes([rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3]])
-        & 0x7FFF_FFFF)
-        .max(1);
-    let secret =
-        i32::from_be_bytes([rand_bytes[4], rand_bytes[5], rand_bytes[6], rand_bytes[7]]);
     let mut bkd = [0u8; 8];
     bkd[0..4].copy_from_slice(&pid.to_be_bytes());
     bkd[4..8].copy_from_slice(&secret.to_be_bytes());
@@ -2756,19 +3524,25 @@ fn exchange_internal(
         if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
             return Ok(None);
         }
-        match session.feed(input, &mut scratch)? {
-            FeedStatus::Ok(written) => {
+        match session.feed_inner(input, &mut scratch)? {
+            (FeedStatus::Ok(written), _) => {
                 input = &[];
                 if written == 0 {
-                    return Ok(None);
+                    return Ok((!reply.is_empty()).then_some(reply));
                 }
                 reply.extend_from_slice(&scratch[..written]);
-                if frames_have_ready_for_query(&reply) {
+                if frames_have_ready_for_query(&reply) || extract_pg_error(&reply).is_some() {
                     return Ok(Some(reply));
                 }
             }
-            FeedStatus::NeedMore | FeedStatus::Terminated => return Ok(None),
-            FeedStatus::WouldBlock => {
+            (FeedStatus::NeedMore, _) => return Ok(None),
+            (FeedStatus::Terminated, written) => {
+                if written > 0 {
+                    reply.extend_from_slice(&scratch[..written]);
+                }
+                return Ok((!reply.is_empty()).then_some(reply));
+            }
+            (FeedStatus::WouldBlock, _) => {
                 input = &[];
                 if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
                     return Ok(None);
@@ -2922,10 +3696,7 @@ mod tests {
     #[test]
     fn startup_info_replication_modes_and_rejections() {
         let make = |rep: Option<&str>| build_startup_frame("postgres", "app", rep, None);
-        assert_eq!(
-            parse_startup_info(&make(None)).unwrap().replication,
-            None
-        );
+        assert_eq!(parse_startup_info(&make(None)).unwrap().replication, None);
         for v in ["true", "TRUE", "on", "ON", "yes", "1"] {
             assert_eq!(
                 parse_startup_info(&make(Some(v))).unwrap().replication,
@@ -2940,10 +3711,7 @@ mod tests {
             Some(ReplicationMode::Database)
         );
         for v in ["false", "off", "no", "0"] {
-            assert_eq!(
-                parse_startup_info(&make(Some(v))).unwrap().replication,
-                None
-            );
+            assert_eq!(parse_startup_info(&make(Some(v))).unwrap().replication, None);
         }
         assert!(matches!(
             parse_startup_info(&make(Some("bogus"))),
@@ -2952,7 +3720,7 @@ mod tests {
     }
 
     #[test]
-    fn primary_url_parsing_tcp_and_unix() {
+    fn primary_url_parsing_tls_fail_closed_and_ipv6() {
         let tcp = parse_primary_url("postgresql://alice:p%40ss@127.0.0.1:54321/app?sslmode=disable")
             .unwrap();
         assert_eq!(tcp.user, "alice");
@@ -2962,6 +3730,32 @@ mod tests {
             tcp.addr,
             PrimaryTransportAddr::Tcp { ref host, port: 54321 } if host == "127.0.0.1"
         ));
+
+        // Bracketed IPv6 accepted
+        let v6 = parse_primary_url("postgres://[::1]:54321/postgres?sslmode=disable").unwrap();
+        assert!(matches!(
+            v6.addr,
+            PrimaryTransportAddr::Tcp { ref host, port: 54321 } if host == "::1"
+        ));
+
+        // M5: Unbracketed IPv6 rejected
+        assert!(parse_primary_url("postgres://::1/postgres").is_err());
+        assert!(parse_primary_url("postgres://2001:db8::1/postgres").is_err());
+
+        // C1: TLS sslmode & channel_binding=require fail closed
+        for bad_tls in [
+            "postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=require",
+            "postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=verify-ca",
+            "postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=verify-full",
+            "postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=prefer",
+            "postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=disable&channel_binding=require",
+            "postgres://postgres:pw@127.0.0.1:5432/postgres?sslmode=bogus",
+        ] {
+            assert!(
+                parse_primary_url(bad_tls).is_err(),
+                "must fail closed on {bad_tls}"
+            );
+        }
 
         #[cfg(unix)]
         {
@@ -2980,6 +3774,35 @@ mod tests {
 
         assert!(parse_primary_url("http://127.0.0.1:5432").is_err());
         assert!(parse_primary_url("postgres://127.0.0.1:0/db").is_err());
+    }
+
+    #[test]
+    fn parse_bgrp_timeline_validates_trailing_trailer_and_ignores_embedded_magic() {
+        // Fake image with "BGRP" embedded inside body (does not end at body.len()) -> default 1
+        let mut img = vec![0u8; 40];
+        img[0..8].copy_from_slice(b"BGDB0001");
+        img.extend_from_slice(b"BGRP");
+        img.push(1);
+        img.extend_from_slice(&9u32.to_le_bytes());
+        img.extend_from_slice(&100u64.to_le_bytes());
+        img.extend_from_slice(&100u64.to_le_bytes());
+        img.push(0); // 0 slots
+        img.extend_from_slice(b"extra-row-bytes");
+        img.extend_from_slice(&0u32.to_le_bytes()); // crc
+        assert_eq!(parse_bgrp_timeline(&img), 1);
+
+        // Real trailing BGRP with timeline = 4 right before 4-byte CRC
+        let mut real = vec![0u8; 40];
+        real[0..8].copy_from_slice(b"BGDB0001");
+        real.extend_from_slice(b"some table data containing BGRP bytes");
+        real.extend_from_slice(b"BGRP");
+        real.push(1);
+        real.extend_from_slice(&4u32.to_le_bytes());
+        real.extend_from_slice(&512u64.to_le_bytes());
+        real.extend_from_slice(&256u64.to_le_bytes());
+        real.push(0); // 0 slots
+        real.extend_from_slice(&0u32.to_le_bytes()); // crc
+        assert_eq!(parse_bgrp_timeline(&real), 4);
     }
 
     #[test]

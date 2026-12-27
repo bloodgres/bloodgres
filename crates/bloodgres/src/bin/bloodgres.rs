@@ -254,6 +254,12 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     if archive_dir.is_some() && data_dir.is_none() {
         return Err("serve: --archive-dir requires --dir PATH".into());
     }
+    if replica_of.is_some() && !dbs.is_empty() {
+        return Err(
+            "serve: --db cannot be used with --replica-of (standby replicates databases from primary)"
+                .into(),
+        );
+    }
     if tls_cert.is_some() != tls_key.is_some() {
         return Err("serve: --tls-cert and --tls-key must be provided together".into());
     }
@@ -827,6 +833,15 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
             "restore: --pitr-xid, --pitr-time, and --exclusive require --wal-archive DIR".into(),
         );
     }
+    if exclusive && pitr_xid.is_none() && pitr_time.is_none() {
+        return Err("restore: --exclusive requires --pitr-xid or --pitr-time".into());
+    }
+    if wal_archive
+        .as_ref()
+        .is_some_and(|p| p.as_os_str().is_empty())
+    {
+        return Err("restore: --wal-archive DIR must not be empty".into());
+    }
     if wal_archive.is_some() && sql_input.is_some() {
         return Err("restore: --wal-archive requires --in FILE (incompatible with --sql)".into());
     }
@@ -873,9 +888,9 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Restore a base image + WAL archive into a sibling staging directory on the same filesystem,
-/// swapping into `dir` ONLY after complete PITR validation and replay succeed so `--force` never
-/// destroys an existing database on failure.
+/// Restore a base image + WAL archive into an isolated staging directory, swapping into `dir`
+/// ONLY after complete PITR validation and replay succeed so `--force` never destroys an existing
+/// database on failure and failed restores leave zero files or directories behind.
 fn restore_pitr_atomic(
     input: &Path,
     archive_dir: &Path,
@@ -884,12 +899,16 @@ fn restore_pitr_atomic(
     inclusive: bool,
     force: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let base_image = read_image_file(input)?;
+    if archive_dir.as_os_str().is_empty() {
+        return Err("restore: --wal-archive DIR must not be empty".into());
+    }
     let norm_dir: PathBuf = dir.components().collect();
     if norm_dir.as_os_str().is_empty() {
         return Err("restore: --dir PATH must not be empty".into());
     }
 
+    // L1: Validate destination & existing `owner.lock` BEFORE creating any `owner.lock` or parent
+    // directories so rejecting an unrelated non-empty directory leaves zero trace.
     let mut existed = false;
     let mut owner_lock: Option<File> = None;
     match fs::symlink_metadata(&norm_dir) {
@@ -908,8 +927,9 @@ fn restore_pitr_atomic(
                 )
                 .into());
             }
-            // Hold exclusive `owner.lock` while staging & swapping so no live server races us.
-            owner_lock = Some(open_and_lock_owner_lock(&norm_dir)?);
+            if path_exists_nofollow(&norm_dir.join("owner.lock"))? {
+                owner_lock = Some(open_and_lock_owner_lock(&norm_dir)?);
+            }
             if !force && dir_has_user_entries(&norm_dir)? {
                 return Err(format!(
                     "restore: destination directory {} is not empty (pass --force to overwrite)",
@@ -917,22 +937,30 @@ fn restore_pitr_atomic(
                 )
                 .into());
             }
+            if owner_lock.is_none() {
+                owner_lock = Some(open_and_lock_owner_lock(&norm_dir)?);
+            }
             existed = true;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
 
+    let base_image = read_image_file(input)?;
     let parent = norm_dir
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        fs::create_dir_all(parent)?;
-    }
 
-    // Create sibling staging dir on the same filesystem (atomic rename guaranteed).
-    let stage = TempDirGuard::create_in(parent, ".bloodgres-pitr-stage")?;
+    // L1: Only stage inside `parent` when `parent` already exists; otherwise stage in temp_dir
+    // first so a failed PITR never creates `parent` on disk!
+    let parent_existed = parent.is_dir();
+    let stage = if parent_existed {
+        TempDirGuard::create_in(parent, ".bloodgres-pitr-stage")?
+    } else {
+        TempDirGuard::create(".bloodgres-pitr-stage")?
+    };
+
     let recovered_lsn = Engine::restore_pitr_to_dir(
         &base_image,
         archive_dir,
@@ -942,8 +970,16 @@ fn restore_pitr_atomic(
     )?;
 
     if !existed {
-        // Atomic directory swap into the previously non-existent destination.
-        fs::rename(stage.path(), &norm_dir)?;
+        if !parent_existed {
+            fs::create_dir_all(parent)?;
+        }
+        // Try direct atomic rename first; if `stage` lived on a different filesystem (`EXDEV`),
+        // copy into a sibling temp dir inside `parent` and atomically rename that into `norm_dir`.
+        if fs::rename(stage.path(), &norm_dir).is_err() {
+            let sibling = TempDirGuard::create_in(parent, ".bloodgres-pitr-install")?;
+            copy_pitr_files(stage.path(), sibling.path())?;
+            fs::rename(sibling.path(), &norm_dir)?;
+        }
         #[cfg(unix)]
         {
             let _ = File::open(parent).and_then(|d| d.sync_all());
@@ -964,23 +1000,71 @@ fn restore_pitr_atomic(
     Ok(())
 }
 
+fn copy_pitr_files(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
+    const DB_FILES: [&str; 4] = ["db.bg", "wal.bg", "toast.bg", "pages.bg"];
+    for name in DB_FILES {
+        let src = src_dir.join(name);
+        if path_exists_nofollow(&src)? {
+            let mut f = File::open(&src)?;
+            let dst = dst_dir.join(name);
+            copy_to_private_file(&mut f, &dst)?;
+            File::open(&dst)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn unique_pitr_backup_path(dest_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let candidate = dest_dir.join(format!(
+            ".pitr-bak-{pid}-{}-{file_name}",
+            random_hex(16, attempt)?
+        ));
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Ok(_) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate unique PITR backup path",
+    ))
+}
+
 /// Swap all restored database files from `stage_dir` into an existing (locked) `dest_dir` with
 /// rollback if any rename fails before commit.
 fn swap_pitr_dir_contents(stage_dir: &Path, dest_dir: &Path) -> io::Result<()> {
     const DB_FILES: [&str; 4] = ["db.bg", "wal.bg", "toast.bg", "pages.bg"];
     const STALE_TMP_FILES: [&str; 4] = ["db.bg.tmp", "wal.bg.tmp", "toast.bg.tmp", "pages.bg.tmp"];
 
-    let pid = std::process::id();
-    let tag = random_hex(8, 0)?;
+    // M4: Pre-validate that none of `DB_FILES` or `STALE_TMP_FILES` are directories BEFORE
+    // renaming or modifying anything in `dest_dir`!
+    for name in DB_FILES.into_iter().chain(STALE_TMP_FILES) {
+        let path = dest_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is a directory", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+
     let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut installed: Vec<PathBuf> = Vec::new();
 
     let result = (|| -> io::Result<()> {
-        // 1. Move any existing DB files aside to backup names so rollback can restore them intact.
+        // 1. Move any existing DB files aside to unique non-colliding backup names.
         for name in DB_FILES {
             let dst = dest_dir.join(name);
             if path_exists_nofollow(&dst)? {
-                let bak = dest_dir.join(format!(".pitr-bak-{pid}-{tag}-{name}"));
+                let bak = unique_pitr_backup_path(dest_dir, name)?;
                 fs::rename(&dst, &bak)?;
                 backups.push((bak, dst));
             }

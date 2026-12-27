@@ -185,6 +185,7 @@ pub fn trigger_test_trap(trigger: i32) -> Result<()> {
 
 struct EngineInner {
     handle: u64,
+    in_memory: bool,
     poisoned: AtomicBool,
 }
 
@@ -266,6 +267,7 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 handle,
+                in_memory: path.is_empty() || path == ":memory:",
                 poisoned: AtomicBool::new(false),
             }),
         })
@@ -324,6 +326,7 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 handle: child_handle,
+                in_memory: true,
                 poisoned: AtomicBool::new(false),
             }),
         })
@@ -435,6 +438,7 @@ impl Engine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 handle,
+                in_memory: true,
                 poisoned: AtomicBool::new(false),
             }),
         })
@@ -484,9 +488,15 @@ impl Engine {
     /// `0700` directory if missing and enables archiving; `None` disables archiving).
     pub fn set_archive_dir(&self, path: Option<&Path>) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
         let owned = match path {
             Some(p) => {
+                if self.inner.in_memory {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot enable WAL archiving on an in-memory engine",
+                    )
+                    .into());
+                }
                 let dir = prepare_db_dir(p)?;
                 let utf8 = dir
                     .to_str()
@@ -508,6 +518,7 @@ impl Engine {
             }
             None => String::new(),
         };
+        ensure_blood_thread();
         let bytes = owned.as_bytes();
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_set_archive_dir(self.inner.handle, bytes.as_ptr(), bytes.len())
@@ -743,6 +754,17 @@ unsafe impl Send for Session {}
 impl Session {
     /// Feed PG v3.0 frontend bytes and collect all ready backend response bytes into `out`.
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<FeedStatus> {
+        let (status, _) = self.feed_inner(input, out)?;
+        Ok(status)
+    }
+
+    /// Internal variant that also returns the byte count written into `out` when Blood emits a
+    /// final `ErrorResponse` alongside `BLOODGRES_TERMINATED` (e.g. startup `28000` rejection).
+    pub(crate) fn feed_inner(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(FeedStatus, usize)> {
         self.engine.check_not_poisoned()?;
         ensure_blood_thread();
 
@@ -793,16 +815,22 @@ impl Session {
                 Err(read_thread_trap())
             }
             sys::BLOODGRES_OK => match usize::try_from(needed) {
-                Ok(written) if written <= out.len() => Ok(FeedStatus::Ok(written)),
+                Ok(written) if written <= out.len() => Ok((FeedStatus::Ok(written), written)),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "engine reported more response bytes than the buffer holds",
                 )
                 .into()),
             },
-            sys::BLOODGRES_NEED_MORE => Ok(FeedStatus::NeedMore),
-            sys::BLOODGRES_WOULD_BLOCK => Ok(FeedStatus::WouldBlock),
-            sys::BLOODGRES_TERMINATED => Ok(FeedStatus::Terminated),
+            sys::BLOODGRES_NEED_MORE => Ok((FeedStatus::NeedMore, 0)),
+            sys::BLOODGRES_WOULD_BLOCK => Ok((FeedStatus::WouldBlock, 0)),
+            sys::BLOODGRES_TERMINATED => {
+                let written = usize::try_from(needed)
+                    .ok()
+                    .filter(|&n| n <= out.len())
+                    .unwrap_or(0);
+                Ok((FeedStatus::Terminated, written))
+            }
             other => Err(Error::Abi(other)),
         }
     }
@@ -1033,7 +1061,10 @@ fn write_staged_file(dir: &Path, prefix: &str, payload: &[u8]) -> io::Result<Pat
 
 fn prepare_pitr_archive_dir(path: &Path) -> io::Result<String> {
     if path.as_os_str().is_empty() {
-        return Ok(String::new());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL archive directory path must not be empty",
+        ));
     }
     let norm: PathBuf = path.components().collect();
     let meta = fs::symlink_metadata(&norm)?;

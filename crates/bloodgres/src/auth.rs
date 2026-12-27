@@ -1893,6 +1893,42 @@ pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8;
     out
 }
 
+/// Interruptible variant of [`pbkdf2_hmac_sha256`] for client SCRAM auth: checks `stop`,
+/// `shutdown`, and `deadline` every 1,024 iterations so an adversarial server sending a high
+/// iteration count cannot stall failover promotion or server shutdown.
+pub(crate) fn pbkdf2_hmac_sha256_interruptible(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    deadline: Instant,
+    stop: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> Option<[u8; 32]> {
+    if iterations == 0 {
+        return None;
+    }
+    let hmac = HmacSha256State::new(password);
+    let mut u = hmac.mac_two(salt, &1u32.to_be_bytes());
+    let mut out = u;
+    for iter in 1..iterations {
+        if (iter & 0x3FF) == 0
+            && (stop.load(Ordering::Acquire)
+                || shutdown.load(Ordering::Acquire)
+                || Instant::now() >= deadline)
+        {
+            zeroize_bytes(&mut u);
+            zeroize_bytes(&mut out);
+            return None;
+        }
+        u = hmac.mac(&u);
+        for (dst, src) in out.iter_mut().zip(u) {
+            *dst ^= src;
+        }
+    }
+    zeroize_bytes(&mut u);
+    Some(out)
+}
+
 // --- Strict RFC 4648 Standard Base64 ---
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

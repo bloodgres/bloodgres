@@ -2239,11 +2239,39 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
     // 7. Load the EXACT `bloodgres dump` output into live PostgreSQL 16.16 via `psql`!
     if let Some(pg) = EphemeralPg16::start("psql-load").await {
         let admin = connect(&pg.url("postgres")).await;
+        let has_vector: bool = admin
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'vector')",
+                &[],
+            )
+            .await
+            .expect("check pg_available_extensions for vector")
+            .get(0);
         admin
             .batch_execute("CREATE DATABASE app")
             .await
             .expect("create app db on pg16");
         drop(admin);
+
+        let pg16_load_file = if has_vector {
+            dump_file.clone()
+        } else {
+            let novec_path = scratch.path("dump_pg16_novec.sql");
+            let filtered: String = sql1
+                .lines()
+                .filter(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.eq_ignore_ascii_case("CREATE EXTENSION IF NOT EXISTS \"vector\";")
+                        && !trimmed.eq_ignore_ascii_case("CREATE EXTENSION IF NOT EXISTS vector;")
+                        && !trimmed.contains("USING hnsw")
+                })
+                .map(|line| line.replace("\"emb\" vector(3)", "\"emb\" text"))
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(&novec_path, filtered).expect("write dump_pg16_novec.sql");
+            novec_path
+        };
 
         let psql_out = Command::new(&pg.bin.psql)
             .arg("-h")
@@ -2251,12 +2279,12 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
             .arg("-p")
             .arg(pg.port.to_string())
             .args(["-U", "postgres", "-d", "app", "-v", "ON_ERROR_STOP=1", "-f"])
-            .arg(&dump_file)
+            .arg(&pg16_load_file)
             .output()
             .expect("run psql on bloodgres dump");
         assert!(
             psql_out.status.success(),
-            "psql failed loading bloodgres dump into PostgreSQL 16.16!\nstderr:\n{}\nSQL:\n{sql1}",
+            "psql failed loading bloodgres dump into PostgreSQL 16.16 (has_vector={has_vector})!\nstderr:\n{}\nSQL:\n{sql1}",
             String::from_utf8_lossy(&psql_out.stderr)
         );
 

@@ -35,7 +35,7 @@ use crate::auth::{
 };
 use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot, prepare_db_dir};
 use crate::repl::{
-    self, ReplPrivResult, ReplicationMode, StartupParseError, WalsenderContext,
+    self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupParseError, WalsenderContext,
 };
 #[cfg(unix)]
 use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
@@ -80,6 +80,10 @@ const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
 /// disk-backed server runs with SCRAM authentication enabled).
 const SCRAM_MOCK_KEY_FILE: &str = "scram_mock.key";
 
+/// Persisted per-directory PostgreSQL cluster `systemid` filename (created mode `0600` on
+/// disk-backed servers so `IDENTIFY_SYSTEM` stays stable across restarts).
+const CLUSTER_ID_FILE: &str = "cluster.id";
+
 /// Configuration for a Bloodgres [`Server`] (authentication mode, TLS 1.3, role lookup, and
 /// connection limits).
 #[derive(Clone)]
@@ -96,6 +100,19 @@ pub struct ServerConfig {
     auth_timeout: Duration,
     archive_dir: Option<PathBuf>,
     replica_of: Option<String>,
+}
+
+impl Drop for ServerConfig {
+    fn drop(&mut self) {
+        if let Some(tok) = self.tcp_token.take() {
+            let mut bytes = tok.into_bytes();
+            zeroize_bytes(&mut bytes);
+        }
+        if let Some(url) = self.replica_of.take() {
+            let mut bytes = url.into_bytes();
+            zeroize_bytes(&mut bytes);
+        }
+    }
 }
 
 impl Default for ServerConfig {
@@ -542,8 +559,10 @@ impl Drop for TcpAuthConfig {
 pub struct Server {
     engine: Engine,
     shutdown: Arc<AtomicBool>,
-    standby: Arc<AtomicBool>,
+    was_standby: Arc<AtomicBool>,
     timeline: Arc<AtomicU32>,
+    promote_lock: Mutex<()>,
+    walrecv_endpoint: Option<PrimaryEndpoint>,
     walrecv_stop: Arc<AtomicBool>,
     walrecv_handle: Mutex<Option<thread::JoinHandle<()>>>,
     tcp_port: u16,
@@ -629,11 +648,13 @@ impl Server {
             None => None,
         };
         let is_standby = primary_endpoint.is_some() || repl::query_is_in_recovery(&engine);
-        let standby = Arc::new(AtomicBool::new(is_standby));
-        let timeline = Arc::new(AtomicU32::new(1));
+        let was_standby = Arc::new(AtomicBool::new(is_standby));
+        let timeline = Arc::new(AtomicU32::new(repl::query_engine_timeline(&engine)));
+        let system_id = load_or_create_cluster_id(data_dir)?;
         let repl_ctx = Arc::new(WalsenderContext {
-            system_id: repl::generate_system_id()?,
+            system_id,
             timeline: Arc::clone(&timeline),
+            was_standby: Arc::clone(&was_standby),
         });
 
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
@@ -694,8 +715,10 @@ impl Server {
         let mut server = Self {
             engine,
             shutdown: Arc::new(AtomicBool::new(false)),
-            standby,
+            was_standby,
             timeline,
+            promote_lock: Mutex::new(()),
+            walrecv_endpoint: primary_endpoint.clone(),
             walrecv_stop: Arc::new(AtomicBool::new(false)),
             walrecv_handle: Mutex::new(None),
             tcp_port,
@@ -771,12 +794,13 @@ impl Server {
 
     /// Whether this server is currently operating in read-only standby recovery mode.
     pub fn is_standby(&self) -> bool {
-        self.standby.load(Ordering::Acquire)
+        repl::query_is_in_recovery(&self.engine)
     }
 
     /// Stop any live WAL receiver cleanly and promote a read-only standby server to a writable
     /// primary (bumping its WAL timeline).
     pub fn promote(&self) -> Result<()> {
+        let _guard = self.promote_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Stop and join the WAL receiver thread BEFORE calling `engine.promote()` so no
         // concurrent `apply_wal_frames` call can race promotion.
         self.walrecv_stop.store(true, Ordering::Release);
@@ -788,11 +812,40 @@ impl Server {
         {
             let _ = handle.join();
         }
-        self.engine.promote()?;
-        if self.standby.swap(false, Ordering::AcqRel) {
-            self.timeline.fetch_add(1, Ordering::AcqRel);
+        match self.engine.promote() {
+            Ok(()) => {
+                let tl = repl::query_engine_timeline(&self.engine);
+                self.timeline.store(tl, Ordering::Release);
+                self.was_standby.store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                // If promotion failed while still in standby, restart walrecv so the standby is
+                // not left orphaned without a receiver.
+                if !self.shutdown.load(Ordering::Acquire)
+                    && !self.engine.is_poisoned()
+                    && repl::query_is_in_recovery(&self.engine)
+                    && let Some(ref endpoint) = self.walrecv_endpoint
+                {
+                    self.walrecv_stop.store(false, Ordering::Release);
+                    let eng = self.engine.clone();
+                    let ep = endpoint.clone();
+                    let recv_stop = Arc::clone(&self.walrecv_stop);
+                    let stop = Arc::clone(&self.shutdown);
+                    if let Ok(handle) = thread::Builder::new()
+                        .name("bloodgres-walrecv".into())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || repl::run_wal_receiver(eng, ep, recv_stop, stop))
+                    {
+                        *self
+                            .walrecv_handle
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                    }
+                }
+                Err(err)
+            }
         }
-        Ok(())
     }
 
     /// Capture a template snapshot of the current committed state.
@@ -940,6 +993,59 @@ fn load_or_create_mock_secret(data_dir: Option<&Path>) -> io::Result<[u8; 32]> {
     }
     written?;
     Ok(secret)
+}
+
+/// Load or atomically create `<dir>/cluster.id` (mode `0600`, 64-bit decimal PG cluster ID) so
+/// `IDENTIFY_SYSTEM` returns a stable `systemid` across restarts on disk-backed directories.
+fn load_or_create_cluster_id(data_dir: Option<&Path>) -> io::Result<Arc<str>> {
+    let Some(dir) = data_dir else {
+        return repl::generate_system_id();
+    };
+
+    let id_path = dir.join(CLUSTER_ID_FILE);
+    match fs::symlink_metadata(&id_path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", id_path.display()),
+            ));
+        }
+        Ok(_) => {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+            let f = opts.open(&id_path)?;
+            let mut text = String::new();
+            if f.take(64).read_to_string(&mut text).is_ok() {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && trimmed.parse::<u64>().is_ok_and(|v| v > 0) {
+                    return Ok(Arc::from(trimmed));
+                }
+            }
+            // Fall through to replace a truncated/empty file atomically.
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let id = repl::generate_system_id()?;
+    let tmp = dir.join(format!("{CLUSTER_ID_FILE}.tmp.{}", random_hex(8)?));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp)?;
+    let payload = format!("{id}\n");
+    let written = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, &id_path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    Ok(id)
 }
 
 fn percent_encode_uri_component(input: &str) -> String {
@@ -1762,6 +1868,10 @@ fn resolve_client_mode(
             user: info.user,
             database: info.database,
         }),
+        Ok(ReplPrivResult::CannotLogin) => {
+            reject(transport, "28000", "role is not permitted to log in", deadline);
+            None
+        }
         Ok(ReplPrivResult::Denied) => {
             reject(
                 transport,
