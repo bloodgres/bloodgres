@@ -3,7 +3,7 @@ title: Security, authentication and row-level security
 description: Roles, GRANT and REVOKE, SET ROLE, privilege functions, row-level security, cleartext and SCRAM login, TLS 1.3, Unix socket trust, files on disk and connection limits in Bloodgres.
 canonical_url: https://luis-silva.me/bloodgres/docs/security-auth-and-rls.md
 order: 7
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
 scope: Role statements and options, object privileges, membership, RLS policies, authentication modes, channel binding, TLS, socket trust, credential files, admission limits
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/engine.blood, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs
@@ -164,17 +164,22 @@ DROP POLICY [IF EXISTS] name ON t
 | `FOR SELECT` or `FOR DELETE` with `WITH CHECK` | `42601` |
 | Subqueries in a policy | Supported |
 | Row fails the check | `42501`, `new row violates row-level security policy for table "doc"` |
-| `COPY table TO` and `COPY table FROM` | Follow the policies |
+| `COPY table FROM` | Follows the policies |
+| `COPY table TO` | `0A000` when a policy applies to you. Use `COPY (SELECT …) TO`, which follows the policies |
 | Who bypasses | Superusers, `BYPASSRLS` roles, the table owner unless `FORCE` is set |
 | Views | Read as the view owner, so policies of the caller do not apply. `security_invoker` is not supported (`42601`) |
 | `SECURITY DEFINER` functions | Run as the function owner, so they can bypass policies |
-| `SET row_security = off` | Accepted and ignored |
+| `SET row_security = off` | See [below](#row-security-setting) |
 
 | Error | SQLSTATE |
 | --- | --- |
 | Policy exists already | `42710` |
 | Policy does not exist | `42704` |
 | Table does not exist | `42P01` |
+
+### The row_security setting {#row-security-setting}
+
+With `SET row_security = off`, a statement that a policy would filter fails with `42501` (`query would be affected by row-level security policy`) instead of leaving rows out. It **does not switch the policies off**. Roles that bypass the policies see no change. `pg_dump` uses it, so a dump is never partial without a message.
 
 ### Multi-tenant pattern {#tenant-pattern}
 
@@ -196,6 +201,10 @@ SET LOCAL app.tenant = '1';
 SELECT body FROM doc;                                      -- => one
 INSERT INTO doc VALUES (3, 2, 'other tenant');             -- ERROR 42501
 ROLLBACK;
+COPY doc TO STDOUT;                                        -- ERROR 0A000
+SET row_security = off;
+SELECT count(*) FROM doc;                                  -- ERROR 42501
+RESET row_security;
 RESET ROLE;
 SELECT policyname, permissive, cmd FROM pg_policies;       -- => tenant_only|PERMISSIVE|ALL
 ```

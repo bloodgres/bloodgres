@@ -3,10 +3,10 @@ title: Storage, durability, backup and point-in-time recovery
 description: Files of a Bloodgres database directory, WAL and page formats, checkpoints, group commit, TOAST, VACUUM, snapshots, images, WAL archiving and point-in-time recovery, with exact limits.
 canonical_url: https://luis-silva.me/bloodgres/docs/storage-durability-and-pitr.md
 order: 8
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13). Files and archiving need the native engine with a directory; snapshots and images work on every target
-scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, archive, PITR
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13). Files and archiving need the native engine with a directory; snapshots and images work on every target
+scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, pg_dump and pg_restore, archive, PITR
 related: [replication-and-cdc.md](replication-and-cdc.md), [rust-api-and-cli.md](rust-api-and-cli.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
-sources: blood/pkg/bloodgres/src/persist.blood, blood/pkg/bloodgres/src/pitr13.blood, blood/pkg/bloodgres/src/bufpool12.blood, blood/pkg/bloodgres/src/toast12.blood, blood/pkg/bloodgres/src/spill12.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/bin/bloodgres.rs
+sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/persist.blood, blood/pkg/bloodgres/src/pitr13.blood, blood/pkg/bloodgres/src/bufpool12.blood, blood/pkg/bloodgres/src/toast12.blood, blood/pkg/bloodgres/src/spill12.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/bin/bloodgres.rs
 ---
 
 # Storage, durability, backup and point-in-time recovery
@@ -79,7 +79,7 @@ This is not the PostgreSQL WAL format. PostgreSQL tools such as `pg_waldump` can
 | 5 | Catalog | 13 | TOAST value inline (archive and streaming) |
 | 6 | Functions and triggers | 14 | Compact update, tables of at most 32 columns |
 | 7 | Roles and privileges | 15 | Transaction boundary in a shared frame |
-| 8 | Partitions | | |
+| 8 | Partitions | 16 | Comments, and owner and state of sequences |
 
 ## Group commit {#group-commit}
 
@@ -98,6 +98,7 @@ More sessions that commit together give more commits per second. Many statements
 | `BGSC` | Roles, privileges and policies | Roles, grants or policies were used |
 | `BGPT` | Partitions | A partitioned table exists |
 | `BGPG` | Roots and counters of `pages.bg` | A table is paged |
+| `BGCM` | Comments (catalog, object, column, database, text), and owner and state of sequences | An object has a comment, or a sequence is owned or was set with `is_called` |
 | `BGRP` | Timeline, WAL LSN, archived LSN, replication slots | The engine is durable and has written WAL |
 
 An unknown section, a section twice or a wrong checksum gives `XX001`. An unknown section version gives `0A000`.
@@ -227,11 +228,49 @@ Images are portable between the native engine and WASM.
 | Need | Use |
 | --- | --- |
 | Copy of a stopped database | `bloodgres snapshot` |
-| Copy of a running database | `Engine::dump_image()` in the owner process |
-| Readable SQL, or a move to PostgreSQL | `bloodgres dump` (plain SQL with `COPY`) |
+| Copy of a running database | [`pg_dump`](#pg-dump), or `Engine::dump_image()` in the owner process |
+| Readable SQL, or a move to PostgreSQL | `pg_dump` with the server running, `bloodgres dump` with the server stopped |
+| Some tables only | `pg_dump -t name` |
 | Go back to any commit or time | Base image and [WAL archive](#archive) |
 | A second live copy | [Streaming replication](replication-and-cdc.md#standby) |
-| PostgreSQL `pg_dump` and `pg_restore` | Not supported at commit `8074e32`; see [Phase 13B](index.md#phase-13b). `pg_basebackup` is not supported |
+| `pg_basebackup`, `pg_dumpall` | Not supported |
+
+## pg_dump and pg_restore {#pg-dump}
+
+The PostgreSQL 16 programs work against a running server. Tested with version 16.16, over the Unix socket and TCP.
+
+```sh Back up a running database, then restore it into a new one
+URL="$(sed -n 's/^TCP_URL=//p' ./bloodgres.env)"          # postgres://postgres:TOKEN@127.0.0.1:PORT/app?sslmode=disable
+pg_dump --format=custom --file=app.dump "$URL"
+COPY_URL="$(printf %s "$URL" | sed 's#/app?#/app_copy?#')"  # connecting creates the database
+pg_restore --exit-on-error --no-owner --dbname="$COPY_URL" app.dump
+```
+
+| `pg_dump` option | Result |
+| --- | --- |
+| Plain SQL, `-Fc`, `-Ft`, `-Fd` | Works |
+| `-s`, `-a`, `--section`, `-t`, `-T`, `-n public` | Works |
+| `--no-owner`, `-x`, `--no-comments`, `--disable-triggers`, `--quote-all-identifiers`, `-Z` | Works |
+| `-c --if-exists`, `-C` | Works |
+| `--enable-row-security` | Works; without it a role that a policy limits gets `42501` instead of a partial dump |
+| `--inserts`, `--column-inserts`, `--rows-per-insert` | **Fails**: needs `DECLARE CURSOR` |
+| `-j N`, `--snapshot` | **Fails**: needs `SET TRANSACTION SNAPSHOT` |
+
+| Restore | Result |
+| --- | --- |
+| `pg_restore` of a custom or directory dump, `--exit-on-error`, `-1`, `-l` | Works |
+| `psql -f` and `psql -1 -f` of a plain dump | Works |
+| `pg_restore -c --if-exists` | Works, but not over an existing **partitioned** table (`DROP CONSTRAINT` is `0A000`). Restore into a new database |
+| `pg_restore -C` | Fails with `42P04` when the database exists |
+| `pg_restore -j N` | DO NOT use: foreign keys and partition indexes can run in the wrong order and fail |
+| `bloodgres restore --sql` | Reads a plain dump only after you remove the lines that begin with `\restrict` and `\unrestrict` |
+
+- **Roles are not in the dump**, and `pg_dumpall` fails. Create the roles first, or use `--no-owner` and `-x`. `bloodgres snapshot` keeps roles.
+- The dump holds tables, constraints, indexes, partitions, sequences, views, functions, triggers, policies, grants, enums, extensions and [comments](ddl-and-schema.md#comments).
+- An identity column is written as a sequence with a default.
+- **To PostgreSQL:** a dump loads into PostgreSQL 16. `CREATE EXTENSION vector` needs pgvector there.
+- **From PostgreSQL:** a `pg_dump` loads when it uses only [supported DDL](ddl-and-schema.md#migration-checklist). Identity columns (`ADD GENERATED`) fail with `0A000`.
+- `createdb`, `dropdb` and `pg_isready` work. `vacuumdb`, `reindexdb` and `clusterdb` fail.
 
 ## WAL archiving {#archive}
 
@@ -300,7 +339,7 @@ let lsn = Engine::restore_pitr_to_dir(
 | Symptom | SQLSTATE or message | What to do |
 | --- | --- | --- |
 | Directory in use | `is already owned by another running Bloodgres server (port N)` | Connect to that server, or stop it |
-| `snapshot` on a live directory | `is locked by a running Bloodgres server` | Stop the server, or call `dump_image()` in it |
+| `snapshot` or `dump` on a live directory | `is locked by a running Bloodgres server` | Use `pg_dump`, stop the server, or call `dump_image()` in it |
 | `db.bg`, `wal.bg`, `pages.bg` or `toast.bg` damaged | `XX001` | Restore from an image or archive. Keep the damaged files |
 | File from a newer version | `0A000` | Use the newer Bloodgres |
 | Disk full or I/O error | `58030` | Free space; the failed commit was rolled back |

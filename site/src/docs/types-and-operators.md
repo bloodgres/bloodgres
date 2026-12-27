@@ -3,7 +3,7 @@ title: Types and operators
 description: Every Bloodgres data type with OID, array OID, wire formats, literals and limits, plus every operator, vector distance, interval rule and time zone name.
 canonical_url: https://luis-silva.me/bloodgres/docs/types-and-operators.md
 order: 3
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Data types, OIDs, text and binary encodings, casts, literal formats, operators by type, vector distances, time zones, missing types and operators
 related: [functions-and-aggregates.md](functions-and-aggregates.md), [ddl-and-schema.md](ddl-and-schema.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md)
 sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood
@@ -52,7 +52,7 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 
 Result columns that hold text types report format 1 but carry the same bytes as format 0. `query_to_xml` returns OID 142; `xml` cannot be declared as a type.
 
-Array OIDs are not listed in `pg_type` (`typarray` is always 0), so a driver must know them itself. `vector` appears in `pg_type` only after `CREATE EXTENSION vector`, although the type works before that.
+`pg_type` lists the array types and `typarray` points to them, so a driver can look them up. Types with "None" in the array column have `typarray` 0. **`vector` appears in `pg_type` only after `CREATE EXTENSION vector`**, although the type works before that: run it when a driver looks up types, such as `asyncpg` or `sqlx`.
 
 ### Types that do not exist {#missing-types}
 
@@ -70,7 +70,7 @@ Using one fails with `42704`.
 | `int4multirange` and other multiranges | An array of ranges, or a child table |
 | `pg_lsn` | `text`, as returned by the WAL functions |
 | `jsonpath` | Text argument to `jsonb_path_query_array` |
-| `regrole`, `regnamespace` | Join `pg_roles` or `pg_namespace` |
+| `regrole`, `regnamespace` as a column type | `oid`. `'public'::regnamespace` works in a cast; for roles join `pg_roles` |
 | `float`, `float(n)`, `dec`, `national character` in a column | `float8`, `real`, `numeric`, `varchar`. `::float` works in a cast |
 | Composite types, domains, user ranges | See [enums](ddl-and-schema.md#enums) |
 
@@ -122,8 +122,9 @@ Where a length is enforced:
 | `cidr` | `10.0.0.0/8` | Same | Host bits set: `22P02` |
 | `vector` | `[1,2,3]` | `[1.0,2.0,3.0]` | `[]`, `NaN`, infinity, wrong dimension: `22P02` |
 | `tsvector`, `tsquery` | `a:1 b:2`, `a & (b \| !c) <-> d:*` | `'a':1 'b':2` | Malformed text is **not** reported: `'a &'::tsquery` is accepted. Use `to_tsquery`, `websearch_to_tsquery` |
-| `regclass` | Table name | **The OID number**, not the name | Unknown table: `42P01` |
-| `regtype`, `regproc` | `regtype`: a number only | Number; name | `'int4'::regtype`: `22P02` |
+| `regclass` | Table name | `'t'::regclass` shows **the OID number**; `tableoid::regclass`, `oid::regclass` and `'t'::regclass::text` show the name | Unknown table: `42P01` |
+| `regtype` | A number only | Number | `'int4'::regtype`: `22P02` |
+| `regproc`, `regprocedure` | Any text, **not checked** | The same text; `oid::regproc` shows the function name | Use `to_regprocedure` to check |
 
 **DO NOT** parse floats or vectors by comparing strings with PostgreSQL output: Bloodgres writes `1.0` where PostgreSQL writes `1`, and `1e20` where it writes `1e+20`.
 

@@ -3,7 +3,7 @@ title: JavaScript, WebAssembly and OPFS
 description: The npm and JSR package @bloodgres/bloodgres for Node, Deno, browsers and workers, with every export, type mapping, limit and error, OPFS persistence, the wire helpers and the raw WebAssembly ABI.
 canonical_url: https://luis-silva.me/bloodgres/docs/wasm-js-and-opfs.md
 order: 12
-applies_to: Package @bloodgres/bloodgres, manifest version 0.1.0 (v0.5.0 milestone, Phases 0-13), Node 18 or later, Deno, current browsers
+applies_to: Package @bloodgres/bloodgres, version 0.5.0 (Phases 0-13), Node 18 or later, Deno, current browsers
 scope: Install, Bloodgres, BloodgresSession, type decoding and parameters, transactions, branches, images, OPFS storage, wire module, WASM ABI, differences from the native engine
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wire.ts, js/dist/mod.d.ts, js/dist/opfs.d.ts, js/dist/wire.d.ts, blood/pkg/bloodgres_wasm/src, docs/PACKAGING.md
@@ -17,7 +17,7 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 | --- | --- |
 | A database inside the page, worker, Node or Deno process | `@bloodgres/bloodgres` (this page) |
 | Data that stays in the browser between visits | `@bloodgres/bloodgres/opfs` ([OPFS](#opfs)) |
-| A durable database in a directory, for Prisma, Drizzle, TypeORM, `pg` | Native `bloodgres serve` and its URL ([JS connector](c-abi-and-connectors.md#js-connector)) |
+| A durable database in a directory, for Drizzle, Knex, Prisma Client, `pg` | Native `bloodgres serve` and its URL ([JS connector](c-abi-and-connectors.md#js-connector)) |
 
 - The WASM engine is always in memory. DO NOT pass a directory: it cannot open one.
 - DO NOT give the WASM package to an ORM that wants a `postgres://` URL: it opens no port.
@@ -38,7 +38,7 @@ npm install ./js               # in your project, give the full path
 | Entry points | `@bloodgres/bloodgres`, `@bloodgres/bloodgres/opfs`, `@bloodgres/bloodgres/wire` |
 | Module format | ES modules only; `require()` of CommonJS is not provided |
 | Dependencies | None |
-| WASM file | `dist/bloodgres.oz.wasm`, 1.4 MB; 602 KiB with gzip; imports nothing |
+| WASM file | `dist/bloodgres.oz.wasm`, 2.44 MB; 1,015 KiB with gzip; imports nothing |
 | Where the file is searched | Beside the module, through `import.meta.url` |
 
 A bundler may move the module away from the WASM file. Then pass `wasmUrl`, `wasmBytes` or `wasmModule`.

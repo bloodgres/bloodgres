@@ -6,8 +6,9 @@ with Bloodgres.in_memory(db="app") as bg:
     with bg.connect() as conn:
         conn.execute("CREATE TABLE items (id BIGSERIAL PRIMARY KEY, name TEXT)")
 
-    # SQLAlchemy 2 on psycopg 3. Use bg.sqlalchemy_url("asyncpg") for an AsyncEngine.
-    engine = create_engine(bg.sqlalchemy_url("psycopg"))
+    # SQLAlchemy 2 on psycopg 3; there is no hstore type to look up. For an AsyncEngine,
+    # use bg.sqlalchemy_url("asyncpg").
+    engine = create_engine(bg.sqlalchemy_url("psycopg"), use_native_hstore=False)
     with engine.begin() as conn:
         conn.execute(text("INSERT INTO items (name) VALUES (:n)"), {"n": "espresso"})
         print(conn.execute(text("SELECT id, name FROM items")).all())

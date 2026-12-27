@@ -1,49 +1,60 @@
 ---
 title: System catalogs, settings and SQLSTATE codes
-description: Every pg_catalog and information_schema relation of Bloodgres with its exact columns and types, the relations that are missing, every setting with default and range, and every SQLSTATE the engine sends.
+description: Every pg_catalog and information_schema relation of Bloodgres with its exact columns and types, the relations that exist but are always empty, the relations that are missing, every setting with default and range, and every SQLSTATE the engine sends.
 canonical_url: https://luis-silva.me/bloodgres/docs/system-catalogs-and-gucs.md
 order: 10
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); all targets
-scope: Object, role, statistics and replication catalogs, information_schema, missing relations and what to use, SET, SHOW and RESET, planner settings, error codes with cause and fix
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets
+scope: Object, comment, role, statistics and replication catalogs, information_schema, empty and missing relations and what to use, SET, SHOW and RESET, planner settings, error codes with cause and fix
 related: [functions-and-aggregates.md](functions-and-aggregates.md), [ddl-and-schema.md](ddl-and-schema.md), [security-auth-and-rls.md](security-auth-and-rls.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md)
-sources: blood/pkg/bloodgres/src/catalog.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/access9.blood, blood/pkg/bloodgres/src/stats9.blood, blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/error.blood
+sources: blood/pkg/bloodgres/src/catalog.blood, blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/access9.blood, blood/pkg/bloodgres/src/stats9.blood, blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/error.blood
 ---
 
 # System catalogs, settings and SQLSTATE codes
 
 ## Rules {#rules}
 
-- A catalog has **fewer columns** than in PostgreSQL. A column that is not in these tables fails with `42703`.
+- The catalogs have the columns that `pg_dump` 16 reads, and more. A column that is not in these tables fails with `42703`.
 - A relation that is not in these tables fails with `42P01`.
+- **A relation can exist and always be empty.** `pg_settings`, `pg_operator` and `pg_cast` are examples: see [the list](#empty-relations). DO NOT read "no rows" there as an answer.
 - Catalogs are read-only and show the objects that your transaction sees.
 - DO NOT run queries copied from `psql`, pgAdmin or an ORM without checking each column here.
-- Name a table by OID with `'public.t'::regclass`; look up safely with `to_regclass('t')`.
+- Name a table by OID with `'public.t'::regclass`; look up safely with `to_regclass('t')`. Show the name of your table with `tableoid::regclass` or `oid::regclass::text`. A catalog itself shows its number.
+- To print a definition, use the [`pg_get_…` functions](functions-and-aggregates.md#definition-functions).
 
 ## Object catalogs (pg_catalog) {#object-catalogs}
 
 | Relation | Columns | Notes |
 | --- | --- | --- |
-| `pg_namespace` | `oid` oid, `nspname` name | 3 rows: `pg_catalog`, `public`, `information_schema` |
-| `pg_class` | `oid` oid, `relname` name, `relnamespace` oid, `reltype` oid, `reltuples` float8, `relkind` char, `relnatts` int2, `relhasindex` bool, `relpersistence` char, `relispartition` bool, `relowner` oid, `relrowsecurity` bool, `relforcerowsecurity` bool | `relkind`: `r` table, `i` index, `v` view, `m` materialized view, `p` partitioned table, `S` sequence made with `CREATE SEQUENCE`. Sequences of serial columns and the catalog tables themselves are not listed. `relpersistence` is always `p` |
-| `pg_attribute` | `attrelid` oid, `attname` name, `atttypid` oid, `attlen` int2, `attnum` int2, `atttypmod` int4, `attnotnull` bool, `atthasdef` bool, `attidentity` char, `attgenerated` char, `attisdropped` bool | `attidentity` is always empty, also for identity columns. `attgenerated`: `s` or empty. `atttypmod` as in PostgreSQL |
+| `pg_namespace` | `oid` oid, `nspname` name, `nspowner` oid, `nspacl` text[] | 3 rows: `pg_catalog`, `public`, `information_schema` |
+| `pg_class` | `oid` oid, `relname` name, `relnamespace` oid, `reltype` oid, `reltuples` float8, `relkind` char, `relnatts` int2, `relhasindex` bool, `relpersistence` char, `relispartition` bool, `relowner` oid, `relrowsecurity` bool, `relforcerowsecurity` bool, `relchecks` int2, `relhasrules` bool, `relpages` int4, `relhastriggers` bool, `reloftype` oid, `relacl` text[], `relfrozenxid` oid, `relminmxid` oid, `reltoastrelid` oid, `reloptions` text[], `reltablespace` oid, `relam` oid, `relreplident` char, `relispopulated` bool, `relpartbound` text, `relfilenode` oid, `relhassubclass` bool | `relkind`: `r` table, `i` index, `v` view, `m` materialized view, `p` partitioned table, `I` partitioned index, `S` sequence, also those of serial and identity columns. The catalog tables themselves are not listed. `relpersistence` is always `p`. `relam` is 2 (`heap`) or the index method. `relpartbound` is the text for `pg_get_expr` |
+| `pg_attribute` | `attrelid` oid, `attname` name, `atttypid` oid, `attlen` int2, `attnum` int2, `atttypmod` int4, `attnotnull` bool, `atthasdef` bool, `attidentity` char, `attgenerated` char, `attisdropped` bool, `attstattarget` int4, `attstorage` char, `attalign` char, `attislocal` bool, `attinhcount` int4, `attcollation` oid, `attcompression` char, `attoptions` text[], `attfdwoptions` text[], `attacl` text[], `attndims` int2, `atthasmissing` bool, `attmissingval` text, `attbyval` bool | `attidentity` is always empty, also for identity columns. They look like serial columns. `attgenerated`: `s` or empty. `atttypmod` as in PostgreSQL |
 | `pg_attrdef` | `oid` oid, `adrelid` oid, `adnum` int2, `adbin` text | `adbin` is SQL text, not a node tree |
-| `pg_index` | `indexrelid` oid, `indrelid` oid, `indnatts` int2, `indisunique` bool, `indisprimary` bool, `indkey` int2[] | `indkey` is an array; `0` stands for an expression |
-| `pg_constraint` | `oid` oid, `conname` name, `connamespace` oid, `contype` char, `conrelid` oid, `conindid` oid, `confrelid` oid, `conkey` int2[], `confkey` int2[], `condeferrable` bool, `condeferred` bool, `convalidated` bool, `confupdtype` char, `confdeltype` char | `contype`: `p`, `u`, `c`, `f`, `x`. `conkey` is `NULL` for `CHECK`. Text of the constraint: `pg_get_constraintdef(oid)` |
-| `pg_type` | `oid` oid, `typname` name, `typnamespace` oid, `typlen` int2, `typtype` char, `typelem` oid, `typbasetype` oid, `typrelid` oid, `typarray` oid, `typnotnull` bool, `typinput` text, `typoutput` text | Built-in base and range types, `vector`, and your enums. Array types are **not** listed and `typarray` is always 0. No row for `xid`, `void` or `trigger` |
+| `pg_index` | `indexrelid` oid, `indrelid` oid, `indnatts` int2, `indisunique` bool, `indisprimary` bool, `indkey` int2vector, `indnkeyatts` int2, `indisvalid` bool, `indisready` bool, `indislive` bool, `indisclustered` bool, `indisreplident` bool, `indisexclusion` bool, `indimmediate` bool, `indnullsnotdistinct` bool, `indoption` int2vector, `indexprs` text, `indpred` text | `indkey` is an `int2vector`: text such as `3 0`, first element `indkey[0]`; `0` stands for an expression. `indexprs` and `indpred` are always `NULL`, so read `pg_get_indexdef(indexrelid)`. `x = ANY (indkey)` fails with `22P02` |
+| `pg_constraint` | `oid` oid, `conname` name, `connamespace` oid, `contype` char, `conrelid` oid, `conindid` oid, `confrelid` oid, `conkey` int2[], `confkey` int2[], `condeferrable` bool, `condeferred` bool, `convalidated` bool, `confupdtype` char, `confdeltype` char, `contypid` oid, `conislocal` bool, `coninhcount` int4, `connoinherit` bool, `conparentid` oid, `confmatchtype` char, `conbin` text | `contype`: `p`, `u`, `c`, `f`, `x`. `conkey` is `NULL` for `CHECK`. Text of the constraint: `pg_get_constraintdef(oid)` |
+| `pg_type` | `oid` oid, `typname` name, `typnamespace` oid, `typlen` int2, `typtype` char, `typelem` oid, `typbasetype` oid, `typrelid` oid, `typarray` oid, `typnotnull` bool, `typinput` text, `typoutput` text, `typowner` oid, `typacl` text[], `typisdefined` bool, `typtypmod` int4, `typcollation` oid, `typstorage` char, `typalign` char, `typbyval` bool, `typdelim` char, `typcategory` char, `typispreferred` bool, `typdefault` text, `typdefaultbin` text, `typreceive` text, `typsend` text, `typmodin` text, `typmodout` text, `typanalyze` text, `typsubscript` text | Built-in base, array, range and pseudo types (`void`, `trigger`, `record`), and your enums. Array types are listed (`_int4`) and `typarray` points to them. `vector` appears after `CREATE EXTENSION vector`. No row for `xid` |
 | `pg_enum` | `oid` oid, `enumtypid` oid, `enumsortorder` float8, `enumlabel` name |  |
-| `pg_range` | `rngtypid` oid, `rngsubtype` oid | The 5 range types |
-| `pg_proc` | `oid` oid, `proname` name, `pronamespace` oid, `prokind` char, `prorettype` oid, `pronargs` int4, `pronargdefaults` int4, `proargtypes` text, `prosrc` text, `provolatile` char, `proisstrict` bool, `proretset` bool, `proowner` oid, `prosecdef` bool | Your functions, and 5 vector functions. Built-in functions are not listed. `proargtypes` is text such as `23 25` |
-| `pg_trigger` | `oid` oid, `tgrelid` oid, `tgname` name, `tgfoid` oid, `tgtype` int4, `tgenabled` char, `tgisinternal` bool, `tgconstraint` oid, `tgdeferrable` bool, `tginitdeferred` bool, `tgnargs` int4 | Your triggers. The internal ones of foreign keys are not listed |
-| `pg_depend` | `classid` oid, `objid` oid, `objsubid` int4, `refclassid` oid, `refobjid` oid, `refobjsubid` int4, `deptype` char | Only dependencies of extensions (`deptype` = `e`) |
-| `pg_extension` | `oid` oid, `extname` name, `extnamespace` oid, `extversion` text |  |
+| `pg_range` | `rngtypid` oid, `rngsubtype` oid, `rngmultitypid` oid, `rngcollation` oid, `rngsubopc` oid, `rngcanonical` text, `rngsubdiff` text | The 5 range types |
+| `pg_proc` | `oid` oid, `proname` name, `pronamespace` oid, `prokind` char, `prorettype` oid, `pronargs` int4, `pronargdefaults` int4, `proargtypes` text, `prosrc` text, `provolatile` char, `proisstrict` bool, `proretset` bool, `proowner` oid, `prosecdef` bool, `prolang` oid, `proacl` text[], `procost` float4, `prorows` float4, `prosupport` text, `proparallel` char, `proleakproof` bool, `probin` text, `proconfig` text[], `proallargtypes` oid[], `proargmodes` text[], `proargnames` text[], `proargdefaults` text, `prosqlbody` text, `proisagg` bool, `proiswindow` bool, `protrftypes` oid[] | Your functions, and 5 vector functions. Built-in functions are not listed. `proargtypes` is text such as `23 25`. `proargnames` and `proargdefaults` are `NULL`: use `pg_get_function_arguments(oid)` |
+| `pg_trigger` | `oid` oid, `tgrelid` oid, `tgname` name, `tgfoid` oid, `tgtype` int4, `tgenabled` char, `tgisinternal` bool, `tgconstraint` oid, `tgdeferrable` bool, `tginitdeferred` bool, `tgnargs` int4, `tgparentid` oid, `tgconstrrelid` oid, `tgconstrindid` oid, `tgattr` int2[], `tgargs` text, `tgqual` text, `tgoldtable` name, `tgnewtable` name | Your triggers. The internal ones of foreign keys are not listed |
+| `pg_depend` | `classid` oid, `objid` oid, `objsubid` int4, `refclassid` oid, `refobjid` oid, `refobjsubid` int4, `deptype` char | Extensions (`e`), an owned sequence on its column (`a`), a default on its sequence (`n`), and a view on the tables it reads (`n`, `i`) |
+| `pg_extension` | `oid` oid, `extname` name, `extnamespace` oid, `extversion` text, `extowner` oid, `extrelocatable` bool, `extconfig` oid[], `extcondition` text[] |  |
 | `pg_inherits` | `inhrelid` oid, `inhparent` oid, `inhseqno` int4, `inhdetachpending` bool | Partitions |
-| `pg_partitioned_table` | `partrelid` oid, `partstrat` char, `partnatts` int2, `partdefid` oid, `partattrs` int2[] | `partstrat`: `r`, `l`, `h` |
+| `pg_partitioned_table` | `partrelid` oid, `partstrat` char, `partnatts` int2, `partdefid` oid, `partattrs` int2[], `partclass` oid[], `partcollation` oid[], `partexprs` text | `partstrat`: `r`, `l`, `h` |
+| `pg_policy` | `oid` oid, `polname` name, `polrelid` oid, `polcmd` char, `polpermissive` bool, `polroles` oid[], `polqual` text, `polwithcheck` text | One row per policy; `pg_policies` is easier to read |
+| `pg_sequence` | `seqrelid` oid, `seqtypid` oid, `seqstart` int8, `seqincrement` int8, `seqmax` int8, `seqmin` int8, `seqcache` int8, `seqcycle` bool | All sequences, also those of serial columns. For the last value read the sequence itself: `SELECT last_value, is_called FROM name` |
+| `pg_description` | `objoid` oid, `classoid` oid, `objsubid` int4, `description` text | Comments on objects and columns, see [COMMENT ON](ddl-and-schema.md#comments). Read them with `obj_description` and `col_description` |
+| `pg_shdescription` | `objoid` oid, `classoid` oid, `description` text | Comments on databases, read with `shobj_description` |
+| `pg_rewrite` | `oid` oid, `rulename` name, `ev_class` oid, `ev_type` char, `ev_enabled` char, `is_instead` bool, `ev_qual` text, `ev_action` text | One `_RETURN` row per view and materialized view |
+| `pg_am` | `oid` oid, `amname` name, `amhandler` text, `amtype` char | 5 rows: `heap` 2, `btree` 403, `hash` 405, `gin` 2742, `hnsw` 783 |
+| `pg_language` | `oid` oid, `lanname` name, `lanowner` oid, `lanispl` bool, `lanpltrusted` bool, `lanplcallfoid` oid, `laninline` oid, `lanvalidator` oid, `lanacl` text[] | 4 rows: `internal`, `c`, `sql`, `plpgsql` |
+| `pg_tablespace` | `oid` oid, `spcname` name, `spcowner` oid, `spcacl` text[], `spcoptions` text[] | 2 rows: `pg_default`, `pg_global` |
+| `pg_collation` | `oid` oid, `collname` name, `collnamespace` oid, `collowner` oid, `collprovider` char, `collisdeterministic` bool, `collencoding` int4, `collcollate` text, `collctype` text, `colliculocale` text, `collicurules` text, `collversion` text | 3 rows: `default`, `C`, `POSIX`. `COLLATE` has [no effect](wire-protocol-and-troubleshooting.md#silent) |
 | `pg_policies` | `schemaname` name, `tablename` name, `policyname` name, `permissive` text, `roles` text[], `cmd` text, `qual` text, `with_check` text |  |
 | `pg_views` | `schemaname` name, `viewname` name, `viewowner` name, `definition` text | `definition` is the text you wrote |
 | `pg_matviews` | `schemaname` name, `matviewname` name, `matviewowner` name, `tablespace` name, `hasindexes` bool, `ispopulated` bool, `definition` text | `definition` is the text you wrote |
 | `pg_tables` | `schemaname` name, `tablename` name, `tableowner` name, `hasindexes` bool |  |
-| `pg_database` | `oid` oid, `datname` name, `datdba` oid, `encoding` int4, `datistemplate` bool, `datallowconn` bool | `encoding` 6 is UTF8. The databases `postgres` and `bloodgres` always exist |
-| `pg_timezone_names` | `name` text, `abbrev` text, `utc_offset` text, `is_dst` bool | The 19 zones that `AT TIME ZONE` knows. `utc_offset` is text |
+| `pg_database` | `oid` oid, `datname` name, `datdba` oid, `encoding` int4, `datistemplate` bool, `datallowconn` bool, `datcollate` text, `datctype` text, `datfrozenxid` oid, `datminmxid` oid, `datacl` text[], `datconnlimit` int4, `dattablespace` oid, `datlocprovider` char, `daticulocale` text, `daticurules` text, `datcollversion` text | `encoding` 6 is UTF8. The databases `postgres` and `bloodgres` always exist. `datcollate` says `en_US.UTF-8`, but text is ordered by bytes |
+| `pg_timezone_names` | `name` text, `abbrev` text, `utc_offset` text, `is_dst` bool | 19 of the zones that `AT TIME ZONE` [knows](types-and-operators.md#time-zones). `utc_offset` is text |
 
 Useful queries:
 
@@ -56,15 +67,22 @@ SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
   WHERE conrelid = 'item'::regclass ORDER BY conname; -- => item_pkey|PRIMARY KEY (id) / item_sku_key|UNIQUE (sku)
 SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
   WHERE i.indrelid = 'item'::regclass ORDER BY 1; -- => item_pkey / item_sku_key
+SELECT pg_get_indexdef('item_sku_key'::regclass); -- => CREATE UNIQUE INDEX item_sku_key ON public.item USING btree (sku)
+SELECT pg_get_serial_sequence('item', 'id'); -- => public.item_id_seq
+SELECT last_value, is_called FROM item_id_seq; -- => 1|f
+COMMENT ON COLUMN item.qty IS 'Pieces in stock';
+SELECT d.description FROM pg_description d
+  WHERE d.objoid = 'item'::regclass AND d.objsubid = 3; -- => Pieces in stock
+SELECT DISTINCT tableoid, tableoid::regclass FROM pg_class; -- => 1259|1259
 ```
 
 ## Role catalogs {#role-catalogs}
 
 | Relation | Columns | Notes |
 | --- | --- | --- |
-| `pg_roles` | `oid` oid, `rolname` name, `rolsuper` bool, `rolinherit` bool, `rolcreaterole` bool, `rolcreatedb` bool, `rolcanlogin` bool, `rolreplication` bool, `rolbypassrls` bool, `rolconnlimit` int4, `rolpassword` text | `rolpassword` is `NULL`. There is no `rolvaliduntil` |
-| `pg_authid` | `oid` oid, `rolname` name, `rolsuper` bool, `rolinherit` bool, `rolcreaterole` bool, `rolcreatedb` bool, `rolcanlogin` bool, `rolreplication` bool, `rolbypassrls` bool, `rolconnlimit` int4, `rolpassword` text | Superuser only (`42501`). `rolpassword` holds the SCRAM verifier |
-| `pg_auth_members` | `roleid` oid, `member` oid, `grantor` oid, `admin_option` bool |  |
+| `pg_roles` | `oid` oid, `rolname` name, `rolsuper` bool, `rolinherit` bool, `rolcreaterole` bool, `rolcreatedb` bool, `rolcanlogin` bool, `rolreplication` bool, `rolbypassrls` bool, `rolconnlimit` int4, `rolpassword` text, `rolvaliduntil` text, `rolconfig` text[] | `rolpassword`, `rolvaliduntil` and `rolconfig` are `NULL` |
+| `pg_authid` | `oid` oid, `rolname` name, `rolsuper` bool, `rolinherit` bool, `rolcreaterole` bool, `rolcreatedb` bool, `rolcanlogin` bool, `rolreplication` bool, `rolbypassrls` bool, `rolconnlimit` int4, `rolpassword` text, `rolvaliduntil` text, `rolconfig` text[] | Superuser only (`42501`). `rolpassword` holds the SCRAM verifier |
+| `pg_auth_members` | `roleid` oid, `member` oid, `grantor` oid, `admin_option` bool | No `inherit_option`, so `pg_dumpall` fails |
 
 ## Statistics and replication {#statistics}
 
@@ -100,28 +118,75 @@ SELECT column_name, data_type, is_nullable, character_maximum_length
   FROM information_schema.columns WHERE table_name = 'person' ORDER BY ordinal_position; -- => id|integer|NO|NULL / name|character varying|YES|20
 ```
 
+## Relations that are always empty {#empty-relations}
+
+These relations exist so that `pg_dump` and other tools can read them. A query succeeds and returns **no rows**, whatever you have done.
+
+| Relation | Columns |
+| --- | --- |
+| `pg_settings` | `name` text, `setting` text, `unit` text, `category` text, `short_desc` text, `extra_desc` text, `context` text, `vartype` text, `source` text, `min_val` text, `max_val` text, `enumvals` text[], `boot_val` text, `reset_val` text, `sourcefile` text, `sourceline` int4, `pending_restart` bool |
+| `pg_aggregate` | `aggfnoid` oid, `aggkind` char, `aggnumdirectargs` int2, `aggtransfn` text, `aggfinalfn` text, `aggcombinefn` text, `aggserialfn` text, `aggdeserialfn` text, `aggmtransfn` text, `aggminvtransfn` text, `aggmfinalfn` text, `aggfinalextra` bool, `aggmfinalextra` bool, `aggfinalmodify` char, `aggmfinalmodify` char, `aggsortop` oid, `aggtranstype` oid, `aggtransspace` int4, `aggmtranstype` oid, `aggmtransspace` int4, `agginitval` text, `aggminitval` text |
+| `pg_amop` | `oid` oid, `amopfamily` oid, `amoplefttype` oid, `amoprighttype` oid, `amopstrategy` int2, `amoppurpose` char, `amopopr` oid, `amopmethod` oid, `amopsortfamily` oid |
+| `pg_amproc` | `oid` oid, `amprocfamily` oid, `amproclefttype` oid, `amprocrighttype` oid, `amprocnum` int2, `amproc` text |
+| `pg_cast` | `oid` oid, `castsource` oid, `casttarget` oid, `castfunc` oid, `castcontext` char, `castmethod` char |
+| `pg_conversion` | `oid` oid, `conname` name, `connamespace` oid, `conowner` oid, `conforencoding` int4, `contoencoding` int4, `conproc` text, `condefault` bool |
+| `pg_db_role_setting` | `setdatabase` oid, `setrole` oid, `setconfig` text[] |
+| `pg_default_acl` | `oid` oid, `defaclrole` oid, `defaclnamespace` oid, `defaclobjtype` char, `defaclacl` text[] |
+| `pg_event_trigger` | `oid` oid, `evtname` name, `evtevent` name, `evtowner` oid, `evtfoid` oid, `evtenabled` char, `evttags` text[] |
+| `pg_foreign_data_wrapper` | `oid` oid, `fdwname` name, `fdwowner` oid, `fdwhandler` text, `fdwvalidator` text, `fdwacl` text[], `fdwoptions` text[] |
+| `pg_foreign_server` | `oid` oid, `srvname` name, `srvowner` oid, `srvfdw` oid, `srvtype` text, `srvversion` text, `srvacl` text[], `srvoptions` text[] |
+| `pg_foreign_table` | `ftrelid` oid, `ftserver` oid, `ftoptions` text[] |
+| `pg_init_privs` | `objoid` oid, `classoid` oid, `objsubid` int4, `privtype` char, `initprivs` text[] |
+| `pg_largeobject` | `loid` oid, `pageno` int4, `data` text |
+| `pg_largeobject_metadata` | `oid` oid, `lomowner` oid, `lomacl` text[] |
+| `pg_opclass` | `oid` oid, `opcmethod` oid, `opcname` name, `opcnamespace` oid, `opcowner` oid, `opcfamily` oid, `opcintype` oid, `opcdefault` bool, `opckeytype` oid |
+| `pg_operator` | `oid` oid, `oprname` name, `oprnamespace` oid, `oprowner` oid, `oprkind` char, `oprcanmerge` bool, `oprcanhash` bool, `oprleft` oid, `oprright` oid, `oprresult` oid, `oprcom` oid, `oprnegate` oid, `oprcode` text, `oprrest` text, `oprjoin` text |
+| `pg_opfamily` | `oid` oid, `opfmethod` oid, `opfname` name, `opfnamespace` oid, `opfowner` oid |
+| `pg_publication` | `oid` oid, `pubname` name, `pubowner` oid, `puballtables` bool, `pubinsert` bool, `pubupdate` bool, `pubdelete` bool, `pubtruncate` bool, `pubviaroot` bool |
+| `pg_publication_namespace` | `oid` oid, `pnpubid` oid, `pnnspid` oid |
+| `pg_publication_rel` | `oid` oid, `prpubid` oid, `prrelid` oid, `prqual` text, `prattrs` int2[] |
+| `pg_publication_tables` | `pubname` name, `schemaname` name, `tablename` name, `attnames` text[], `rowfilter` text |
+| `pg_seclabel` | `objoid` oid, `classoid` oid, `objsubid` int4, `provider` text, `label` text |
+| `pg_seclabels` | `objoid` oid, `classoid` oid, `objsubid` int4, `objtype` text, `objnamespace` oid, `objname` text, `provider` text, `label` text |
+| `pg_shdepend` | `dbid` oid, `classid` oid, `objid` oid, `objsubid` int4, `refclassid` oid, `refobjid` oid, `deptype` char |
+| `pg_shseclabel` | `objoid` oid, `classoid` oid, `provider` text, `label` text |
+| `pg_statistic_ext` | `oid` oid, `stxrelid` oid, `stxname` name, `stxnamespace` oid, `stxowner` oid, `stxstattarget` int4, `stxkeys` int2[], `stxkind` text[], `stxexprs` text |
+| `pg_subscription` | `oid` oid, `subdbid` oid, `subskiplsn` text, `subname` name, `subowner` oid, `subenabled` bool, `subbinary` bool, `substream` char, `subtwophasestate` char, `subdisableonerr` bool, `subpasswordrequired` bool, `subrunasowner` bool, `subconninfo` text, `subslotname` name, `subsynccommit` text, `subpublications` text[], `suborigin` text |
+| `pg_transform` | `oid` oid, `trftype` oid, `trflang` oid, `trffromsql` text, `trftosql` text |
+| `pg_ts_config` | `oid` oid, `cfgname` name, `cfgnamespace` oid, `cfgowner` oid, `cfgparser` oid |
+| `pg_ts_config_map` | `mapcfg` oid, `maptokentype` int4, `mapseqno` int4, `mapdict` oid |
+| `pg_ts_dict` | `oid` oid, `dictname` name, `dictnamespace` oid, `dictowner` oid, `dicttemplate` oid, `dictinitoption` text |
+| `pg_ts_parser` | `oid` oid, `prsname` name, `prsnamespace` oid, `prsstart` text, `prstoken` text, `prsend` text, `prsheadline` text, `prslextype` text |
+| `pg_ts_template` | `oid` oid, `tmplname` name, `tmplnamespace` oid, `tmplinit` text, `tmpllexize` text |
+| `pg_user_mappings` | `umid` oid, `srvid` oid, `srvname` name, `umuser` oid, `usename` name, `umoptions` text[] |
+
+```sql
+SELECT count(*) FROM pg_settings; -- => 0
+SELECT count(*) FROM pg_operator; -- => 0
+SELECT count(*) FROM pg_locks; -- ERROR 42P01
+```
+
 ## Missing relations {#missing-relations}
 
-All of these fail with `42P01` at commit `8074e32`. [Phase 13B](index.md#phase-13b) adds catalogs.
+All of these fail with `42P01`.
 
 | Schema | Relations |
 | --- | --- |
-| `pg_catalog` | `pg_policy`, `pg_locks`, `pg_stat_sys_tables`, `pg_stat_wal_receiver`, `pg_stat_statements`, `pg_stat_bgwriter`, `pg_stat_progress_vacuum`, `pg_statistic_ext`, `pg_settings`, `pg_indexes`, `pg_sequences`, `pg_sequence`, `pg_publication`, `pg_publication_tables`, `pg_publication_rel`, `pg_subscription`, `pg_user`, `pg_shadow`, `pg_group`, `pg_description`, `pg_shdescription`, `pg_collation`, `pg_language`, `pg_operator`, `pg_opclass`, `pg_opfamily`, `pg_am`, `pg_amop`, `pg_amproc`, `pg_aggregate`, `pg_cast`, `pg_conversion`, `pg_ts_config`, `pg_ts_dict`, `pg_ts_parser`, `pg_tablespace`, `pg_foreign_table`, `pg_foreign_server`, `pg_event_trigger`, `pg_rewrite`, `pg_rules`, `pg_cursors`, `pg_prepared_statements`, `pg_prepared_xacts`, `pg_available_extensions`, `pg_timezone_abbrevs`, `pg_default_acl`, `pg_init_privs`, `pg_largeobject`, `pg_seclabel`, `pg_hba_file_rules`, `pg_file_settings`, `pg_config`, `pg_user_mappings`, `pg_backend_memory_contexts` |
+| `pg_catalog` | `pg_locks`, `pg_stat_sys_tables`, `pg_stat_wal_receiver`, `pg_stat_statements`, `pg_stat_bgwriter`, `pg_stat_progress_vacuum`, `pg_indexes`, `pg_sequences`, `pg_user`, `pg_shadow`, `pg_group`, `pg_rules`, `pg_cursors`, `pg_prepared_statements`, `pg_prepared_xacts`, `pg_available_extensions`, `pg_timezone_abbrevs`, `pg_hba_file_rules`, `pg_file_settings`, `pg_config`, `pg_backend_memory_contexts` |
 | `information_schema` | `sequences`, `table_constraints`, `key_column_usage`, `constraint_column_usage`, `constraint_table_usage`, `referential_constraints`, `check_constraints`, `routines`, `parameters`, `triggers`, `role_table_grants`, `table_privileges`, `column_privileges`, `usage_privileges`, `enabled_roles`, `applicable_roles`, `domains`, `element_types`, `routine_privileges`, `information_schema_catalog_name`, `character_sets`, `collations`, `view_table_usage`, `column_udt_usage` |
 
 | You want | Use |
 | --- | --- |
-| `pg_indexes` | `pg_index` joined with `pg_class`; there is no `pg_get_indexdef` |
-| `pg_settings`, `SHOW ALL` | `SHOW name` or `current_setting('name', true)` for one setting |
+| `pg_indexes` | `pg_index` joined with `pg_class`, and `pg_get_indexdef(indexrelid)` |
+| `pg_settings` (empty), `SHOW ALL` (`42704`) | `SHOW name` or `current_setting('name', true)` for one setting |
 | `pg_locks` | `lock_timeout` and the error text of `55P03` and `40P01` |
-| `pg_sequences` | Nothing shows the last value. `SELECT … FROM sequence_name` fails with `0A000`, `currval` with `42883` |
+| `pg_sequences` | `pg_sequence`, and `SELECT last_value, log_cnt, is_called FROM sequence_name`. `currval` fails with `42883` |
 | `pg_user`, `pg_shadow` | `pg_roles`, `pg_authid` |
 | `information_schema.table_constraints`, `key_column_usage` | `pg_constraint` |
-| `pg_policy` | `pg_policies` |
-| `pg_description` | Nothing: comments are not stored ([Phase 13B](index.md#phase-13b)) |
+| `pg_prepared_statements` | Nothing lists them; keep the names in your program |
 | `pg_available_extensions` | [Extension list](ddl-and-schema.md) |
 
-These gaps make several tools fail. Tested results: [driver and ORM compatibility](c-abi-and-connectors.md#drivers).
+These gaps, and the empty relations, make some tools fail. Tested results: [driver and ORM compatibility](c-abi-and-connectors.md#drivers).
 
 ## Settings {#gucs}
 
@@ -142,18 +207,21 @@ These gaps make several tools fail. Tested results: [driver and ORM compatibilit
 | `archive_mode` | `off` | Read-only | `on` when archiving runs |
 | `archive_dir` | Empty | Read-only | Superuser to read. Set at [server start](rust-api-and-cli.md#serve) |
 | `application_name` | Empty | Text | Shown in `pg_stat_activity` |
-| `search_path` | `"$user", public` | Text | **No effect.** The one user schema is `public` |
+| `search_path` | `"$user", public` | Text | Names always resolve to `public`. An empty value makes `format_type` write `public.` before your own types, and `pg_get_expr` before sequences |
 | `timezone` | `UTC` | Text, not checked | **No effect.** Output is always in UTC; use `AT TIME ZONE` |
 | `client_encoding` | `UTF8` | Text, not checked | **No effect.** Always UTF-8 |
 | `standard_conforming_strings` | `on` | | No effect; always on |
 | `server_version` | `16.0` | DO NOT set it | `SET` is accepted and changes only what `SHOW` returns |
 | `server_encoding` | `UTF8` | DO NOT set it | Same |
+| `row_security` | `on` | Boolean, otherwise `22023` | `off`: a query that a policy would filter [fails with `42501`](security-auth-and-rls.md#row-security-setting) |
+| `idle_in_transaction_session_timeout`, `transaction_timeout` | `0` | Same as `statement_timeout` | **No effect.** The value is checked, but nothing is ever ended |
+| `client_min_messages`, `extra_float_digits`, `datestyle`, `intervalstyle`, `xmloption`, `check_function_bodies`, `synchronize_seqscans`, `escape_string_warning`, `quote_all_identifiers`, `default_tablespace`, `default_table_access_method`, `default_with_oids` | `notice`, `1`, `ISO, MDY`, `postgres`, `content`, `on`, `on`, `on`, `off`, empty, `heap`, `off` | | **No effect.** They exist because `pg_dump` and drivers set them |
 | `prefix.name` | Unset | Text | Your own values, for example for [row-level security](security-auth-and-rls.md#tenant-pattern) |
 
 | Behavior | Detail |
 | --- | --- |
 | `SET unknown = x` | **Accepted.** No error for a wrong name, and no effect |
-| `SHOW unknown` | `42704`. This includes `server_version_num`, `max_connections`, `is_superuser`, `transaction_read_only`, `enable_nestloop`, `hnsw.ef_search`, and `datestyle` before you set it |
+| `SHOW unknown` | `42704`. This includes `server_version_num`, `max_connections`, `is_superuser`, `transaction_read_only`, `deadlock_timeout`, `synchronous_commit`, `bytea_output`, `enable_nestloop`, `hnsw.ef_search`, and `ALL` |
 | Value out of range | `22023` |
 | `SET LOCAL` | Until the end of the transaction |
 | `SET` in a transaction that rolls back | Undone |
@@ -166,6 +234,7 @@ SET work_mem = '16MB';
 SHOW work_mem; -- => 16MB
 SET work_mem = '1kB'; -- ERROR 22023
 SHOW server_version_num; -- ERROR 42704
+SHOW datestyle; -- => ISO, MDY
 SELECT current_setting('app.tenant', true) IS NULL; -- => t
 SET app.tenant = '7';
 SELECT current_setting('app.tenant')::int + 1; -- => 8
@@ -184,7 +253,7 @@ Every code that the engine or the server sends. A code that is not here comes fr
 | `28P01` | Wrong password | Use the token of the ready file, or the role password |
 | `53300` | Too many sessions, or the role is over its connection limit | Close connections; use a pool; raise `max_sessions` |
 | `53200` | Reply does not fit in memory (server and WASM layer) | Fetch fewer rows |
-| `54000` | A limit: name, value, message, join result, `NOTIFY` payload over 8,000 bytes, transaction ID space | Make it smaller |
+| `54000` | A limit: name, value, message, join result, `NOTIFY` payload over 8,000 bytes, more than 256 `PREPARE` statements in a session, transaction ID space | Make it smaller |
 
 ### Statements and names {#sqlstates-syntax}
 
@@ -205,11 +274,12 @@ Every code that the engine or the server sends. A code that is not here comes fr
 | `42809` | Wrong kind of object, for example `COPY` from a view | |
 | `42830` | Foreign key does not point to a unique key | Add the unique constraint |
 | `42P02` | No such parameter `$n` | |
-| `26000` | Unknown prepared statement | Prepare again; it ends with the connection |
+| `26000` | Unknown prepared statement, also in `EXECUTE` and `DEALLOCATE` | Prepare again; it ends with the connection, `DISCARD ALL` or `DISCARD PLANS` |
+| `42P05` | `PREPARE` with a name that is in use | `DEALLOCATE` it first |
 | `34000` | Unknown cursor or portal | |
 | `42P03` | Cursor is already open | Close it first |
-| `3D000` | No such database in `DROP DATABASE` or a dump | |
-| `3F000` | No such schema in `GRANT` or a privilege function | Use `public`. A table name with another schema gives `42P01`, `CREATE TABLE other.t` gives `0A000` |
+| `3D000` | No such database in `DROP DATABASE`, `COMMENT ON DATABASE` or a dump | |
+| `3F000` | No such schema in `GRANT`, `COMMENT ON SCHEMA`, a privilege function or a cast to `regnamespace` | Use `public`. A table name with another schema gives `42P01`, `CREATE TABLE other.t` gives `0A000` |
 
 ### Definitions {#sqlstates-ddl}
 
@@ -224,9 +294,9 @@ Every code that the engine or the server sends. A code that is not here comes fr
 | `42P16` | Table definition is not valid, for example a partition with other columns | |
 | `42P17` | Definition of a generated column, index, policy or partition is not valid | |
 | `42939` | Reserved role name | Do not start with `pg_` |
-| `2BP01` | Other objects depend on it | `CASCADE`, or drop them first |
+| `2BP01` | Other objects depend on it, for example a default on its sequence | `CASCADE`, or drop them first |
 | `0LP01` | Role membership would be a circle, or bad grant options | |
-| `42501` | Missing privilege, or a row-level security check failed | `GRANT`; check the policy |
+| `42501` | Missing privilege, not the owner, a row-level security check failed, or a policy applies while `row_security` is `off` | `GRANT`; check the policy |
 
 ### Data {#sqlstates-data}
 
@@ -257,14 +327,14 @@ Every code that the engine or the server sends. A code that is not here comes fr
 | --- | --- | --- |
 | `40001` | Serialization failure | Run the whole transaction again |
 | `40P01` | Deadlock | Run the whole transaction again |
-| `55P03` | Lock not available: `NOWAIT`, `lock_timeout`, or schema change in progress | Try again |
+| `55P03` | Row or [table lock](transactions-mvcc-and-locking.md#lock-table) not available: `NOWAIT`, `lock_timeout`, or schema change in progress | Try again |
 | `57014` | Cancelled, `statement_timeout`, or the client ended a `COPY` | |
 | `25P02` | An earlier statement of this transaction failed | `ROLLBACK`, or `ROLLBACK TO` a savepoint |
-| `25P01` | No transaction is open | `BEGIN` |
-| `25001` | `VACUUM`, `CREATE DATABASE`, `DROP DATABASE`, `CREATE INDEX CONCURRENTLY` inside a transaction; `SET TRANSACTION ISOLATION LEVEL` after the first query | Run it alone, or first |
-| `25006` | Write on a standby | Write to the primary, or promote |
+| `25P01` | No transaction is open: `LOCK TABLE`, `pg_export_snapshot()`, `COMMIT AND CHAIN` | `BEGIN` |
+| `25001` | `VACUUM`, `CREATE DATABASE`, `DROP DATABASE`, `CREATE INDEX CONCURRENTLY`, `DISCARD` inside a transaction; `SET TRANSACTION ISOLATION LEVEL` after the first query | Run it alone, or first |
+| `25006` | Write on a standby, also `COMMENT ON` and `LOCK TABLE` in a mode of `ROW EXCLUSIVE` or stronger | Write to the primary, or promote |
 | `55006` | Table, role, database or slot is in use, or the table has waiting trigger events | End the other statement or session; try again |
-| `55000` | Wrong state: materialized view not filled, table changed during a `COPY`, slot of another database, cursor moved backward, record variable without a value | |
+| `55000` | Wrong state: materialized view not filled, table changed during a `COPY`, slot of another database, sequence and table with different owners in `OWNED BY`, cursor moved backward, record variable without a value | |
 | `27000` | A trigger changed the row that is being changed | Return the new row from the trigger |
 
 ### PL/pgSQL {#sqlstates-plpgsql}

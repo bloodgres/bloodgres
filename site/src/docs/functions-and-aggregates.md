@@ -3,10 +3,10 @@ title: Functions and aggregates
 description: Complete inventory of the built-in Bloodgres functions, aggregates, window functions and set-returning functions, with return types, and the PostgreSQL functions that are absent.
 canonical_url: https://luis-silva.me/bloodgres/docs/functions-and-aggregates.md
 order: 4
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Text, regex, math, date, JSON, array, range, network, full-text, trigram, vector, hash, XML, catalog, privilege, advisory and replication functions; aggregates; window functions; absent functions
 related: [types-and-operators.md](types-and-operators.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [replication-and-cdc.md](replication-and-cdc.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md)
-sources: blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/fns6b.blood, blood/pkg/bloodgres/src/fromfn.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood, blood/pkg/bloodgres/src/row6b.blood, blood/pkg/bloodgres/src/window6b.blood, blood/pkg/bloodgres/src/xml6b.blood
+sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/fns6b.blood, blood/pkg/bloodgres/src/fromfn.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood, blood/pkg/bloodgres/src/row6b.blood, blood/pkg/bloodgres/src/window6b.blood, blood/pkg/bloodgres/src/xml6b.blood
 ---
 
 # Functions and aggregates
@@ -40,6 +40,7 @@ sources: blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, b
 | `concat(any, ...)` | `text` | Skips `NULL` |
 | `concat_ws(sep, any, ...)` | `text` | Skips `NULL` |
 | `format(fmt, any, ...)` | `text` | `%s`, `%I`, `%L`, `%%`, `%2$s`, `%-5s`. Other letters or missing arguments: `22023` |
+| `quote_literal(any)`, `quote_nullable(any)` | `text` | `quote_literal(5)` is `'5'`. For `NULL`, `quote_nullable` gives the text `NULL` |
 | `quote_ident(text)` | `text` | Always adds quotes: `quote_ident('abc')` is `"abc"` |
 | `md5(text)` | `text` | |
 | `unaccent([dictionary,] text)` | `text` | Removes accents; no extension needed |
@@ -48,6 +49,8 @@ sources: blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, b
 ```sql
 SELECT left('abc', -1), lpad('7', 3, '0'), strpos('abc', 'c');       -- => ab|007|3
 SELECT concat('a', NULL, 1), concat_ws('-', 'a', NULL, 'b');          -- => a1|a-b
+SELECT quote_literal('it''s'), quote_nullable(NULL::text);            -- => 'it''s'|NULL
+SELECT array_upper(ARRAY[4,5], 1), array_upper(ARRAY[4,5], 2);        -- => 2|NULL
 SELECT format('INSERT INTO %I VALUES (%L)', 'my table', 'it''s');     -- => INSERT INTO "my table" VALUES ('it''s')
 SELECT unaccent('José Ação'), lower('ÁB'), length('é');               -- => Jose Acao|áb|1
 SELECT position('b' IN 'abc');                                        -- ERROR 42601
@@ -163,6 +166,7 @@ SELECT jsonb_strip_nulls('{"a":null}');                                     -- E
 | Signature | Returns | Notes |
 | --- | --- | --- |
 | `array_length(array, dimension)` | `int4` | `NULL` for an empty array and for a dimension other than 1 |
+| `array_upper(array, 1)` | `int4` | Last index. `NULL` for an empty array and for another dimension. There is no `array_lower` |
 | `cardinality(array)` | `int4` | 0 for an empty array |
 | `array_remove(array, value)` | Array | |
 | `array_to_string(array, sep [, null_text])` | `text` | |
@@ -232,7 +236,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.1.0)` |
+| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.1.0)`. **The engine text was not raised with release 0.5.0.** For the release, use `bloodgres --version` |
 | `current_database()`, `current_catalog` | `text` | |
 | `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | Always `public`; `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |
@@ -252,10 +256,42 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | --- | --- |
 | `to_regclass(text)`, `to_regprocedure(text)` | `oid`, or `NULL` when missing |
 | `format_type(type_oid, typmod)` | `text`, for example `numeric(10,2)` |
-| `pg_get_constraintdef(oid)` | `text` |
-| `pg_get_expr(expr, relation_oid)` | `text` |
-| `pg_get_function_identity_arguments(oid)` | `text` |
-| `col_description(oid, n)`, `obj_description(oid [, catalog])` | Always `NULL`; comments are not stored (see [Phase 13B](index.md#phase-13b)) |
+| `obj_description(oid [, catalog])`, `col_description(oid, n)` | The [comment](ddl-and-schema.md#comments), or `NULL` |
+| `shobj_description(oid, catalog)` | The comment of a database, or `NULL` |
+| `pg_get_userbyid(oid)` | Role name, or `unknown (OID=n)` |
+| `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | `boolean` |
+| `pg_encoding_to_char(int)` | `UTF8` for 6, `SQL_ASCII` for 0, `LATIN1` for 8, otherwise empty |
+| `acldefault(char, owner_oid)` | `text[]` |
+| `pg_options_to_table(text[])` | Set of `option_name`, `option_value`; in `FROM` only |
+| `pg_export_snapshot()` | Always the same text; it **cannot be imported**. Outside a transaction `25P01` |
+
+### Functions that print a definition {#definition-functions}
+
+| Signature | Prints |
+| --- | --- |
+| `pg_get_indexdef(oid [, column [, pretty]])` | The `CREATE INDEX`, or one key |
+| `pg_get_viewdef(oid [, pretty])` | The query of a view, as one line in lower case. A view name in place of the OID fails with `22P02`: write `'v'::regclass` |
+| `pg_get_constraintdef(oid [, pretty])` | The constraint, without its name |
+| `pg_get_triggerdef(oid [, pretty])` | The `CREATE TRIGGER` |
+| `pg_get_expr(expr, relation_oid [, pretty])` | A default, a policy or the bounds of a partition |
+| `pg_get_partkeydef(oid)` | The partition key, such as `RANGE (day)` |
+| `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)` | Arguments with defaults, arguments without them, result type |
+| `pg_get_serial_sequence(table, column)` | `public.<table>_<column>_seq`, or `NULL` |
+| `pg_get_ruledef`, `pg_get_statisticsobjdef`, `pg_get_function_sqlbody` | Always `NULL` |
+
+`pg_get_functiondef` does not exist: read `pg_proc.prosrc`.
+
+```sql
+CREATE TABLE doc (id serial PRIMARY KEY, n int CHECK (n > 0));
+CREATE INDEX doc_n ON doc (n) WHERE n > 1;
+CREATE VIEW doc_v AS SELECT id FROM doc WHERE n > 1;
+SELECT pg_get_indexdef('doc_n'::regclass);           -- => CREATE INDEX doc_n ON public.doc USING btree (n) WHERE (n > 1)
+SELECT pg_get_viewdef('doc_v'::regclass);            -- => select id from doc where n > 1;
+SELECT pg_get_serial_sequence('doc', 'id');          -- => public.doc_id_seq
+SELECT pg_get_userbyid(relowner), pg_table_is_visible(oid) FROM pg_class WHERE relname = 'doc';  -- => postgres|t
+SELECT * FROM pg_options_to_table(ARRAY['a=1']);     -- => a|1
+SELECT pg_export_snapshot();                         -- ERROR 25P01
+```
 
 ## Sequence functions {#sequences}
 
@@ -363,7 +399,6 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `position(a IN b)`, `overlay` | `strpos(b, a)`; `left`, `right` and `\|\|` |
 | `initcap`, `reverse`, `translate`, `ascii`, `chr`, `starts_with` | `s LIKE 'x%'` for `starts_with`; the rest in the application |
 | `octet_length`, `bit_length`, `encode`, `decode`, `sha256`, `digest` | Application code |
-| `quote_literal`, `quote_nullable` | `format('%L', x)` |
 | `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `substring(x FROM pattern)` | `regexp_replace(s, '^.*(pattern).*$', '\1')`, `string_to_array` |
 | `mod`, `div`, `sign`, `sqrt`, `ln`, `log`, `exp`, `pi`, `gcd`, `width_bucket` | `%`, `/`, `CASE`, `power(x, 0.5)` |
 | `random`, `setseed`, `uuidv7` | `hashtext(gen_random_uuid()::text)`; generate UUIDv7 in the client |
@@ -376,7 +411,7 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `jsonb_path_query`, `jsonb_path_query_first`, `jsonb_path_exists`, `jsonb_path_match` | `jsonb_path_query_array(...) -> 0` |
 | `json_array_length` | `jsonb_array_length(x::jsonb)` |
 | `array_append`, `array_prepend`, `array_cat` | `\|\|` |
-| `array_position`, `array_positions`, `array_replace`, `array_upper`, `array_lower`, `array_dims`, `array_ndims`, `array_fill`, `trim_array`, `generate_subscripts` | `unnest(...) WITH ORDINALITY`, `cardinality` |
+| `array_position`, `array_positions`, `array_replace`, `array_lower`, `array_dims`, `array_ndims`, `array_fill`, `trim_array`, `generate_subscripts` | `unnest(...) WITH ORDINALITY`, `cardinality` |
 | `string_to_table` | `unnest(string_to_array(...))` |
 | `range_merge`, `range_agg`, multirange functions | `min(lower(r))`, `max(upper(r))` |
 | `broadcast`, `netmask`, `hostmask`, `set_masklen` | None |
@@ -386,7 +421,9 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `stddev`, `variance`, `corr`, `covar_pop`, `percentile_cont`, `percentile_disc`, `mode`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
 | `currval`, `lastval` | `INSERT ... RETURNING` |
 | `pg_typeof` | The type OID in the result description |
-| `pg_get_indexdef`, `pg_get_viewdef`, `pg_get_functiondef`, `pg_get_serial_sequence`, `pg_get_userbyid`, `pg_table_is_visible`, `pg_encoding_to_char` | `pg_views.definition`, `pg_proc.prosrc`, `<table>_<column>_seq` |
+| `pg_get_functiondef`, `pg_get_keywords` | `pg_proc.prosrc` |
+| `to_regtype`, `to_regproc` | `SELECT oid FROM pg_type WHERE typname = …`, `to_regprocedure` |
+| `pg_collation_is_visible`, `pg_opclass_is_visible`, `pg_operator_is_visible`, `pg_ts_config_is_visible`, `pg_tablespace_location`, `pg_partition_ancestors`, `getdatabaseencoding` | None |
 | `pg_relation_size`, `pg_total_relation_size`, `pg_table_size`, `pg_database_size`, `pg_size_pretty` | File sizes in the data directory |
 | `pg_cancel_backend`, `pg_terminate_backend` | The protocol's CancelRequest |
 | `pg_postmaster_start_time`, `inet_server_addr`, `inet_client_addr`, `pg_wal_lsn_diff` | None |

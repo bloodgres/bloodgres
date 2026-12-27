@@ -4,5 +4,5 @@ while [ ! -s /tmp/bg.env ]; do sleep 0.05; done
 
 # Connect with anything that speaks PostgreSQL.
 export DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /tmp/bg.env)"
-psql "$DATABASE_URL" -c "SELECT version()"
-#  PostgreSQL 16.0 (Bloodgres 0.1.0)
+psql "$DATABASE_URL" -Atc "SHOW server_version"
+#  16.0
