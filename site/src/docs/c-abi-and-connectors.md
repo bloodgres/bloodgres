@@ -3,7 +3,7 @@ title: C ABI, packaging and language connectors
 description: The 25 functions of Bloodgres C ABI version 1, build and platform rules, the C, C++, Python, Go, Java, Kotlin and JavaScript connectors, recipes for other languages, and tested driver and ORM compatibility.
 canonical_url: https://luis-silva.me/bloodgres/docs/c-abi-and-connectors.md
 order: 13
-applies_to: C ABI version 1, engine and connector manifests 0.1.0 (v0.5.0 milestone, Phases 0-13)
+applies_to: C ABI version 1, engine and connectors 0.5.0 (Phases 0-13)
 scope: Status codes, ownership and threading rules, function signatures, trap handling, library lookup, platforms, connector APIs, driver settings that are needed, drivers that fail
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [security-auth-and-rls.md](security-auth-and-rls.md)
 sources: blood/pkg/bloodgres_cabi/src/abi.blood, crates/bloodgres-sys/src/lib.rs, crates/bloodgres-sys/build.rs, docs/PACKAGING.md, connectors/README.md, connectors/c/bloodgres_client.h, connectors/cpp/bloodgres.hpp, connectors/python/bloodgres, connectors/go/bloodgres.go, connectors/java/src, connectors/kotlin/src, connectors/js-frameworks/pg_wire_client.mjs, scripts/test-connectors.sh
@@ -23,31 +23,34 @@ sources: blood/pkg/bloodgres_cabi/src/abi.blood, crates/bloodgres-sys/src/lib.rs
 
 ## Driver and ORM compatibility {#drivers}
 
-Tested with real drivers against commit `8074e32`. Failures come from catalog columns and functions that this version does not have ([list](system-catalogs-and-gucs.md#missing-relations)). [Phase 13B](index.md#phase-13b) changes the catalogs: with a newer build, test the failing rows again.
+Tested with real drivers against version 0.5.0. Failures come from functions, settings and catalogs that this version does not have ([list](system-catalogs-and-gucs.md#missing-relations)).
 
 | Driver or ORM | Result | What to do |
 | --- | --- | --- |
 | `tokio-postgres` | Works | |
-| `sqlx` 0.8 | Works with built-in types | `vector` and enum columns fail (`typcategory`): cast to `text` in SQL |
+| `sqlx` 0.8 | Works, also arrays, ranges and its migrations | `vector` needs `CREATE EXTENSION vector` first. Enum columns fail (`22P02`): cast to `text` in SQL |
 | `psycopg2` | Works | |
-| `psycopg` 3 | Works | |
-| `asyncpg` | Works with common types | `int[]`, `vector` and ranges fail (`rngmultitypid`): cast to `text`. `text[]` works |
-| SQLAlchemy 2 with `psycopg` | Fails at connect by default | `create_engine(url, use_native_hstore=False)` |
+| `psycopg` 3 | Works | Named (server-side) cursors fail: `DECLARE` is `0A000` |
+| `asyncpg` | Works, also arrays, ranges, enums and `jsonb` | `vector` needs `CREATE EXTENSION vector` first |
+| SQLAlchemy 2 with `psycopg` | Fails at connect by default (`to_regtype`) | `create_engine(url, use_native_hstore=False)` |
 | SQLAlchemy 2 with `psycopg2` or `asyncpg` | Works | |
-| SQLAlchemy `create_all()` | Fails (`pg_table_is_visible`) | `create_all(engine, checkfirst=False)` on an empty database |
-| SQLAlchemy `inspect()`, Alembic autogenerate | Reflection fails | Write migrations by hand |
-| Django 6: models, `atomic()`, `JSONField` | Works | |
-| Django `migrate`, `inspectdb` | Fails (`pg_table_is_visible`) | Create tables with SQL or `schema_editor()` |
+| SQLAlchemy `create_all()`, `drop_all()` | Works, also when repeated | |
+| SQLAlchemy `inspect()` | Names of tables, views, schemas and enums, foreign keys, checks and comments work. Columns, primary keys and indexes fail | |
+| SQLAlchemy `reflect()`, Alembic autogenerate | Fails (`pg_collation_is_visible`, `unnest(int2vector)`) | Write migrations by hand |
+| Django 6: `migrate`, models, `atomic()`, `JSONField` | Works | |
+| Django `inspectdb` | Runs, but cannot read the tables | Write the models by hand |
 | Django `.iterator()` | Fails (`pg_cursors`) | Set `DISABLE_SERVER_SIDE_CURSORS` to `True` |
 | Node `pg` 8 | Works | |
 | Drizzle with `pg` | Queries and transactions work | Create tables with SQL |
-| Knex 3 | Works, with schema builder, `hasTable` and migrations | |
-| `postgres` 3 (postgres.js) | Fails at the first query by default (`typcategory`) | `postgres(url, { fetch_types: false })` |
-| TypeORM 0.3 | **Cannot connect** (`current_schema()`) | None; use another library |
-| Prisma 6 `migrate deploy` | **Fails** (`server_version_num`) | None for Prisma Migrate. Prisma Client was not tested |
-| PostgreSQL JDBC 42.7 | Queries, batches, generated keys and `setFetchSize` work | |
-| JDBC `DatabaseMetaData` (`getTables`, `getColumns`, `getPrimaryKeys`, `getIndexInfo`, `getSchemas`) | Fails | Tools that read metadata, such as Hibernate `ddl-auto=update` or `validate`, cannot be used |
-| `psql` 16 | SQL works | `\d` and the other listing commands fail |
+| Knex 3 | Works, with schema builder, `hasTable`, `columnInfo` and migrations | |
+| `postgres` 3 (postgres.js) | Works with its defaults, also cursors and transactions | |
+| TypeORM 1.1 | **Cannot connect** (`SELECT * FROM current_schema()`) | None; use another library |
+| Prisma Client 6 | Works: create, find, upsert, `$transaction`, raw SQL | Create tables with SQL |
+| Prisma 6 `migrate deploy`, `db push`, `db pull` | **Fails** (`server_version_num`) | None |
+| PostgreSQL JDBC 42.7 | Queries, batches, arrays, generated keys and `setFetchSize` work | |
+| JDBC `DatabaseMetaData` | `getTables`, `getColumns`, `getFunctions`, `getCatalogs` work. `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`, `getSchemas`, `getTypeInfo` fail | DO NOT use Hibernate `ddl-auto=update` or `validate` |
+| `psql` 16 | SQL and most listing commands work | [Which commands](#psql) |
+| `pg_dump`, `pg_restore` 16 | Work | [Options and limits](storage-durability-and-pitr.md#pg-dump) |
 | pgx, Npgsql, `pdo_pgsql`, `pg` gem, Postgrex | Not tested here | Recipes: [other languages](#other-languages) |
 
 For every driver:
@@ -55,6 +58,20 @@ For every driver:
 - Turn TLS off with `sslmode=disable`, unless the server has TLS.
 - Prefer `text` casts for values of type `vector` when the driver has no codec for OID 16385.
 - DO NOT depend on read-only transactions: `READ ONLY` is accepted and not enforced.
+
+### psql commands {#psql}
+
+| Result | Commands of `psql` 16 |
+| --- | --- |
+| Work | `\d` without a name, `\dt`, `\di`, `\ds`, `\dv`, `\dm`, `\dP`, `\df`, `\dn`, `\du`, `\dg`, `\l`, `\dT`, `\dx`, `\dp`, `\ddp`, `\dy`, `\dA`, `\drds`; `\d name` for a view, a sequence or an index |
+| Work, but always empty | `\dC`, `\da`, `\dL`, `\dconfig` |
+| Fail | **`\d table`**, `\d+ table`, `\dt+`, `\dd`, `\sf`, `\sv`, `\dO`, `\db`, `\do`, `\dF` |
+
+To see one table, read its columns, or print its definition from the shell:
+
+```sh
+pg_dump --schema-only --table=person "$DATABASE_URL"
+```
 
 ## C ABI version 1 {#c-abi}
 
@@ -156,7 +173,7 @@ int32_t     bloodgres_test_trap(int32_t trigger);
 
 ## Packaging {#packaging}
 
-**Nothing is published** on crates.io, npm, JSR, PyPI, Maven Central or as binaries at this point. All manifests say `0.1.0`. Install from the repository.
+**Nothing is published** on crates.io, npm, JSR, PyPI, Maven Central or as binaries at this point. All manifests say `0.5.0`. Install from the repository.
 
 ### How the Rust build finds the library {#library-lookup}
 
@@ -378,7 +395,7 @@ func TestInsert(t *testing.T) {
 
 ### Java and Spring Boot {#java}
 
-Java 11; `dev.bloodgres:bloodgres-java:0.1.0` (install `connectors/java` in your local Maven repository); JDK only.
+Java 11; `dev.bloodgres:bloodgres-java:0.5.0` (install `connectors/java` in your local Maven repository); JDK only.
 
 ```java
 import dev.bloodgres.BloodgresConnection;
@@ -453,7 +470,7 @@ await server.close();
 | Result | `columns`, `columnTypeOids`, `rows`, `rowObjects`, `commandTag`, `rowCount`, `scalar()` |
 | `BloodgresError` | `code`, `sqlstate`, `serverMessage`, `detail`, `hint`, `severity`, `routine` |
 
-The Prisma and NestJS/TypeORM recipes in `connectors/js-frameworks/README.md` do not work with this engine; see [compatibility](#drivers).
+In `connectors/js-frameworks/README.md`, the NestJS/TypeORM recipe does not work with this engine, and Prisma works without Prisma Migrate; see [compatibility](#drivers).
 
 ## Other languages {#other-languages}
 

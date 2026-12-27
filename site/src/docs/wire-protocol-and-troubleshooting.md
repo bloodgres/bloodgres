@@ -3,7 +3,7 @@ title: Wire protocol, compatibility boundaries and error recovery
 description: PostgreSQL v3 protocol messages that Bloodgres accepts and sends, parameter type inference, binary formats, COPY framing, cancel, limits, every unsupported feature with its error code, and a playbook from error to fix.
 canonical_url: https://luis-silva.me/bloodgres/docs/wire-protocol-and-troubleshooting.md
 order: 14
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); protocol version 3.0
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); protocol version 3.0
 scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, Phases 14 to 18, silent differences, error recovery
 related: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [security-auth-and-rls.md](security-auth-and-rls.md), [replication-and-cdc.md](replication-and-cdc.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/query.blood, crates/bloodgres/src/server.rs, crates/bloodgres/src/repl.rs, README.md
@@ -76,7 +76,7 @@ Error fields: `S` and `V` severity, `C` SQLSTATE, `M` message, `R` routine. Ther
 
 - After an error, messages are ignored until `Sync`.
 - When the schema changes, a named statement is planned again at `Bind`. If the result types changed: `0A000`, message `cached plan must not change result type`, routine `RevalidateCachedQuery`. Prepare it again.
-- `PREPARE`, `EXECUTE` and `DECLARE CURSOR` as SQL text give `0A000`. Prepared statements exist only at the protocol level.
+- [`PREPARE`, `EXECUTE` and `DEALLOCATE`](sql-syntax-and-dml.md#sql-prepare) work as SQL text too. `DECLARE CURSOR` gives `0A000`.
 
 ## Parameter types (OID 0) {#inference}
 
@@ -166,20 +166,21 @@ A cancel request is accepted without TLS, also with `--require-tls`. In process,
 
 ## What is not supported {#boundaries}
 
-Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table gives the answer of commit `8074e32`.
+Version 0.5.0 contains Phases 0 to 13. Phases 14 to 18 are planned and lead to `v1.0`. Each table gives the answer of version 0.5.0.
 
 ### Phase 14: schemas and DDL {#phase-14}
 
 | Feature | Today | Instead |
 | --- | --- | --- |
 | `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA` | `0A000` | One schema `public`; a database for each tenant, or a tenant column with RLS |
-| `search_path` | Accepted, no effect | |
+| `search_path` | Accepted; names still resolve to `public` | |
 | `GRANT` on columns | `0A000` | A view |
 | `ALTER ROLE … SET` | `0A000` | `SET` after connecting |
 | `CREATE TABLE (LIKE t)` | `0A000` | Write the columns |
 | `ALTER COLUMN … TYPE … USING` | `0A000` | New column, `UPDATE`, drop the old one. Without `USING` it works for allowed casts |
 | `ALTER TYPE … ADD VALUE … BEFORE` or `AFTER` | `0A000` | Add at the end |
-| Sequence `INCREMENT` other than 1, `MINVALUE` other than 1, `MAXVALUE`, `CYCLE` | `0A000` | |
+| Sequence `INCREMENT` other than 1, `MINVALUE` other than 1, `CYCLE` | `0A000` | |
+| Sequence `MAXVALUE`, `AS type`; `OWNED BY` in `CREATE SEQUENCE` | **Accepted, no effect** | `CHECK` on the column; `ALTER SEQUENCE … OWNED BY` |
 | `INHERITS` | **Accepted, no effect** | Partitions |
 | `CREATE RULE` | `0A000` | Triggers |
 
@@ -204,7 +205,7 @@ Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table give
 | Composite types, range types of your own | `0A000` | Columns, `jsonb` |
 | `CREATE DOMAIN` | `0A000` | `CHECK` on the column |
 | Multiranges, `money`, `bit`, `macaddr`, `point` and other geometric types | `42704` | `numeric`, `text`, two columns |
-| `COLLATE` | `42601` | `lower()`; the order is by bytes |
+| `COLLATE` | **Accepted, no effect** | `lower()`; the order is by bytes |
 | `hash` and `brin` indexes | `0A000` | `btree` |
 | `gist`, `spgist`, `ivfflat` indexes, `INCLUDE`, operator classes of B-trees | **Accepted** as another index or ignored; see [indexes](ddl-and-schema.md#indexes) | |
 
@@ -227,7 +228,7 @@ Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table give
 | --- | --- | --- |
 | Foreign data wrappers | `0A000` | `COPY` |
 | Large objects `lo_*` | `42883` | `bytea` |
-| `PREPARE TRANSACTION` | `0A000` | Outbox table |
+| `PREPARE TRANSACTION` | `42601` | Outbox table |
 | `COMMIT PREPARED`, `ROLLBACK PREPARED` | **Read as `COMMIT`, `ROLLBACK`** | DO NOT send them |
 | Frozen formats of files, ABI and wire | Not promised before `v1.0` | Keep SQL dumps for upgrades |
 
@@ -237,14 +238,16 @@ Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table give
 | --- | --- | --- |
 | `FETCH FIRST n ROWS`, `WITH TIES`, `TABLESAMPLE`, `SIMILAR TO` | `42601` | `LIMIT`; `~` |
 | `ROLLUP`, `CUBE`, `GROUPING SETS` | `42883`, `42703` | `UNION ALL` |
-| `PREPARE`, `EXECUTE`, `DECLARE CURSOR` | `0A000` | Driver statements; `LIMIT` with a key |
+| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` as SQL | `0A000` | `LIMIT` with a key; a portal with a row limit |
+| Expressions as arguments of [`EXECUTE`](sql-syntax-and-dml.md#sql-prepare) | `42601` | Constants; driver parameters |
+| `SET TRANSACTION SNAPSHOT`, so `pg_dump -j` | `42601` | `pg_dump` without `-j` |
 | `CREATE TABLE AS` | `0A000` | `CREATE TABLE`, then `INSERT … SELECT` |
-| `LOCK TABLE`, `REINDEX`, `CLUSTER`, `TABLE t` | `0A000` | |
+| `REINDEX`, `CLUSTER`, `TABLE t` | `0A000` | |
 | `CREATE PUBLICATION`, `SUBSCRIPTION`, `AGGREGATE`, `OPERATOR`, `CAST`, `COLLATION`, `STATISTICS`, `TABLESPACE`, `EVENT TRIGGER`, `LANGUAGE` | `0A000` | |
 | `INSERT` or `UPDATE` through a view | `42809` | Write to the table |
 | `JSON_TABLE`, `jsonb_path_query` | `42883` | `jsonb_array_elements`, `->`, `#>>` |
 
-`LOCK TABLE`, `PREPARE`, `EXECUTE`, `pg_dump` and `pg_restore` belong to [Phase 13B](index.md#phase-13b) of v0.5.0, which this reference does not cover. Until then, `pg_dump` fails on missing catalogs. Use the [`dump`](rust-api-and-cli.md#dump) command.
+These work since version 0.5.0: [`LOCK TABLE`](transactions-mvcc-and-locking.md#lock-table), [`PREPARE` and `EXECUTE`](sql-syntax-and-dml.md#sql-prepare), stored [comments](ddl-and-schema.md#comments), and [`pg_dump` and `pg_restore`](storage-durability-and-pitr.md#pg-dump).
 
 ## Silent differences {#silent}
 
@@ -263,6 +266,13 @@ No error tells you about these. Check for them when you move an application from
 | Too few parameters in Bind | `NULL` |
 | `ORDER BY name` | Order by bytes: `Z` comes before `a` |
 | `CREATE TABLE … INHERITS (p)` | No columns, no inheritance |
+| `COLLATE "x"` anywhere, also with a name that does not exist | Order by bytes |
+| `CREATE SEQUENCE … MAXVALUE n`, `AS int`, `OWNED BY t.c` | No limit, `bigint`, no owner |
+| `COMMENT ON FUNCTION f(int)` when there is no such function | Nothing is stored |
+| `SET idle_in_transaction_session_timeout`, `SET transaction_timeout` | Nothing is ever ended |
+| `SELECT * FROM pg_settings`, `pg_operator`, `pg_cast`, … | [Always no rows](system-catalogs-and-gucs.md#empty-relations) |
+| `'f(int)'::regprocedure`, `'f'::regproc` | The text comes back without a check. Use `to_regprocedure` |
+| Open transaction that has only read a table | Does not stop `LOCK TABLE … ACCESS EXCLUSIVE` of another session |
 
 > A function `LANGUAGE sql … RETURNS void` crashes the engine when it is called. DO NOT create one. Use `RETURNS int` with `SELECT 1` at the end, or PL/pgSQL.
 
@@ -292,9 +302,12 @@ Read the code first, then the message. All codes: [SQLSTATE table](system-catalo
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `42P01` for `pg_am`, `pg_description` or another catalog | The tool reads catalogs that do not exist | [Driver table](c-abi-and-connectors.md#drivers), [replacements](system-catalogs-and-gucs.md#missing-relations) |
-| `42883 … pg_table_is_visible` | Reflection of an ORM | Turn reflection off; write migrations in SQL |
-| `42703 … typcategory`, `typdelim`, `rngmultitypid` | The driver looks up a type | Turn type loading off, or cast the column to `text` |
+| `42P01` for `pg_locks`, `pg_indexes`, `pg_cursors` or another catalog | The tool reads catalogs that do not exist | [Driver table](c-abi-and-connectors.md#drivers), [replacements](system-catalogs-and-gucs.md#missing-relations) |
+| `42883 … pg_collation_is_visible`, `unnest(int2vector)` | Reflection of an ORM reads columns or indexes | Turn reflection off; write migrations in SQL |
+| `42883 … to_regtype`, or `22P02 invalid integer` for `'name'::regtype` | The driver looks up a type by name | Turn the type lookup off, or cast the column to `text` |
+| `42883 … current_schema()` | `SELECT * FROM current_schema()`, as TypeORM sends it | Another library; `SELECT current_schema()` works |
+| `pg_restore -j` fails with `no unique constraint matching` or `relation … does not exist` | Parallel restore in the wrong order | [Restore without `-j`](storage-durability-and-pitr.md#pg-dump) |
+| `42704 … server_version_num` | Prisma Migrate and some tools | `server_version`; Prisma Client works |
 | `42704 unrecognized configuration parameter` | The tool reads a setting that does not exist | Ask for `server_version` in place of `server_version_num` |
 | `42883` with `text` in the argument list | Parameter without a type | Add `::int`, `::uuid`, … |
 | `42P10` at `ON CONFLICT` | No matching unique index | `CREATE UNIQUE INDEX` with the same columns and `WHERE` |
@@ -302,7 +315,7 @@ Read the code first, then the message. All codes: [SQLSTATE table](system-catalo
 | Lower-case names in results, `42P01` for `"User"` | Quoted names keep their case | Use the same quotes everywhere |
 | Data is gone after a restart | `--memory`, or OPFS without `save()` | `--dir`; [OPFS](wasm-js-and-opfs.md#opfs) |
 | `… is already owned by another running Bloodgres server` | Lock of the directory | Connect to the running server, or stop it |
-| `… is locked by a running Bloodgres server` | `dump` or `snapshot` while it runs | Stop it, or use [archiving](storage-durability-and-pitr.md#archive) |
+| `… is locked by a running Bloodgres server` | `dump` or `snapshot` while it runs | Use [`pg_dump`](storage-durability-and-pitr.md#pg-dump), stop it, or use [archiving](storage-durability-and-pitr.md#archive) |
 | Commits were lost, or `XX001`, after two programs used one directory | `Server::open` or the C ABI without a lock | Use [`shared()`](rust-api-and-cli.md#shared) or `serve` |
 | All connections end at once | The owner process ended, or the engine crashed | Start again; the WAL is replayed. Read standard error |
 | `Bloodgres engine is poisoned` | A crash inside the engine | Close it, open it again, report the statement |
@@ -314,4 +327,4 @@ Read the code first, then the message. All codes: [SQLSTATE table](system-catalo
 
 ### Report a problem {#report}
 
-Give the statement, the SQLSTATE and message, the text after `Blood runtime trap`, the output of `SELECT version()`, and whether the engine was native or WASM. A trap names the source file and line.
+Give the statement, the SQLSTATE and message, the text after `Blood runtime trap`, the output of `bloodgres --version`, and whether the engine was native or WASM. A trap names the source file and line.

@@ -3,7 +3,7 @@ title: Rust API and command-line tool
 description: Every public item of the bloodgres and bloodgres-sys crates with signatures, limits and errors, Laravel for Rust 0.5.0 wiring, and every subcommand, flag, output line and exit code of the bloodgres CLI.
 canonical_url: https://luis-silva.me/bloodgres/docs/rust-api-and-cli.md
 order: 11
-applies_to: Crates bloodgres and bloodgres-sys, manifest version 0.1.0 (v0.5.0 milestone, Phases 0-13), Rust edition 2024, rustc 1.88 or later
+applies_to: Crates bloodgres and bloodgres-sys, version 0.5.0 (Phases 0-13), Rust edition 2024, rustc 1.88 or later
 scope: Cargo setup, Server, ServerBuilder, ServerConfig, shared, Engine, Session, Snapshot, PITR, auth and TLS types, errors, raw FFI, Laravel wiring, CLI serve, snapshot, dump, restore, verify
 related: [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [replication-and-cdc.md](replication-and-cdc.md), [security-auth-and-rls.md](security-auth-and-rls.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/bin/bloodgres.rs, crates/bloodgres-sys/src/lib.rs, docs/PACKAGING.md
@@ -421,7 +421,7 @@ Build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `
 | Any error | Exit code 1, one line on standard error: `bloodgres: MESSAGE` |
 | No subcommand, or an unknown one | Prints the help, exit code 1 |
 | `--help`, `-h` | Prints the help |
-| `--version`, `-V` | Prints `bloodgres 0.1.0` |
+| `--version`, `-V` | Prints `bloodgres 0.5.0`. `SELECT version()` still says `Bloodgres 0.1.0` |
 | Largest image or SQL file | 256 MiB |
 | Symbolic links | Not followed for databases, images and archives |
 
@@ -506,7 +506,7 @@ bloodgres restore --in base.bg --wal-archive ./arch --pitr-time 2026-05-01T12:00
 | --- | --- | --- |
 | `--dir PATH` | Required | Target. Must be empty or missing without `--force` |
 | `--in FILE` | None | Image from `snapshot` or `dump_image`. Not with `--sql` |
-| `--sql FILE` | None | SQL file from `dump` |
+| `--sql FILE` | None | SQL file from `dump`. A plain file of `pg_dump` works after you remove its `\restrict` and `\unrestrict` lines |
 | `--db NAME` | `postgres` | Target database. Only with `--sql` |
 | `--force` | Off | Replace an existing database |
 | `--wal-archive DIR` | None | Apply this archive to the image |
@@ -530,7 +530,7 @@ Checks the checksum and the schema of an image; `--in FILE` works too. Output: `
 
 | Missing | Use |
 | --- | --- |
-| Interactive SQL shell | `psql "$DATABASE_URL"` for SQL. The listing commands (`\d`, `\dt`, `\di`, `\du`, `\dn`, `\df`, `\l`) fail, see [catalogs](system-catalogs-and-gucs.md#missing-relations) |
+| Interactive SQL shell | `psql "$DATABASE_URL"` for SQL. Most listing commands work, `\d table` does not: [list](c-abi-and-connectors.md#psql) |
 | Promote a standby | `Server::promote()` in Rust |
-| Backup of a running server | WAL archive with a base image, or `dump_image()` in the owner process |
-| `pg_dump` and `pg_restore` | `bloodgres dump` and `restore --sql`. Full catalog support for the PostgreSQL tools is [Phase 13B](index.md#phase-13b) of the same v0.5.0 milestone, which this reference does not cover |
+| Backup of a running server | [`pg_dump`](storage-durability-and-pitr.md#pg-dump), a WAL archive with a base image, or `dump_image()` in the owner process |
+| Parts of a database, compressed dumps | [`pg_dump` and `pg_restore`](storage-durability-and-pitr.md#pg-dump) of PostgreSQL 16 |

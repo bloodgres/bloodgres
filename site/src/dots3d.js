@@ -729,12 +729,13 @@
       }
     }
 
-    // Orbits. The outer one carries a bead for every roadmap phase: 0 to 12 shipped, 13 in progress.
-    var PHASES = 14, SHIPPED = 13;
+    // Orbits. The outer one carries a bead for every roadmap phase: 0 to 13 shipped, 14 next, up to 18.
+    // Its dot count must be a multiple of PHASES.
+    var PHASES = 19, SHIPPED = 14;
     var orbits = [
       { R: 0.82, n: 80, tx: 1.32, tz: 0.3, speed: 0.3, beads: 0 },
       { R: 1.08, n: 104, tx: 1.62, tz: -0.5, speed: -0.2, beads: 0 },
-      { R: 1.36, n: 126, tx: 1.22, tz: 0.72, speed: 0.11, beads: PHASES }
+      { R: 1.36, n: 133, tx: 1.22, tz: 0.72, speed: 0.11, beads: PHASES }
     ];
     var orbiters = [], next = -1;
     orbits.forEach(function (o, oi) {
@@ -766,7 +767,7 @@
       animate: function (t) {
         place(t);
         orbit(t);
-        // The phase in progress blinks.
+        // The next phase blinks.
         m.pts[next].e = 0.75 + 0.75 * Math.sin(t * 3.2);
         state.lsn = Math.floor(t * 8192);
       },

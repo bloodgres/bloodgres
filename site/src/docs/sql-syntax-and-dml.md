@@ -3,10 +3,10 @@ title: SQL syntax and DML
 description: Every SQL statement, clause and expression form the Bloodgres parser accepts, what it accepts but ignores, and the SQLSTATE of everything it rejects.
 canonical_url: https://luis-silva.me/bloodgres/docs/sql-syntax-and-dml.md
 order: 1
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); all targets (native, WASM, C ABI)
-scope: Lexical rules, SELECT, INSERT, UPDATE, DELETE, MERGE, COPY, EXPLAIN, utility statements, hard limits, unsupported grammar
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
+scope: Lexical rules, SELECT, INSERT, UPDATE, DELETE, MERGE, COPY, EXPLAIN, PREPARE and EXECUTE, utility statements, hard limits, unsupported grammar
 related: [ddl-and-schema.md](ddl-and-schema.md), [types-and-operators.md](types-and-operators.md), [functions-and-aggregates.md](functions-and-aggregates.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
-sources: blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/query.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/dml6b.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/explain6b.blood, blood/pkg/bloodgres/src/join9.blood, blood/pkg/bloodgres/src/notify10.blood
+sources: blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/query.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/dml6b.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/explain6b.blood, blood/pkg/bloodgres/src/join9.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/session_state.blood
 ---
 
 # SQL syntax and DML
@@ -28,11 +28,12 @@ Reading rule for this page: **Supported** means the statement does what PostgreS
 | `SET`, `SHOW`, `RESET` | Supported | [Session settings](#session-settings) |
 | `LISTEN`, `NOTIFY`, `UNLISTEN` | Supported | [LISTEN and NOTIFY](#listen-notify) |
 | `VACUUM`, `ANALYZE`, `CHECKPOINT` | Supported | [Maintenance](#maintenance) |
-| `DISCARD`, `DEALLOCATE` | Partial | [Session cleanup](#session-cleanup) |
-| `PREPARE`, `EXECUTE` (SQL level) | Rejected `0A000` | Use the wire-protocol Parse/Bind/Execute messages; see [Phase 13B](index.md#phase-13b) |
-| `PREPARE TRANSACTION` | Rejected `0A000` | No two-phase commit. **`COMMIT PREPARED 'x'` and `ROLLBACK PREPARED 'x'` are read as plain `COMMIT` and `ROLLBACK`** |
+| `PREPARE`, `EXECUTE`, `DEALLOCATE` | Supported; `EXECUTE` takes constants only | [Prepared statements in SQL](#sql-prepare) |
+| `DISCARD` | Supported | [Session cleanup](#session-cleanup) |
+| `LOCK [TABLE]` | Supported | [Table locks](transactions-mvcc-and-locking.md#lock-table) |
+| `PREPARE TRANSACTION` | Rejected `42601` | No two-phase commit. **`COMMIT PREPARED 'x'` and `ROLLBACK PREPARED 'x'` are read as plain `COMMIT` and `ROLLBACK`** |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (SQL level) | Rejected `0A000` | Cursors exist only inside PL/pgSQL |
-| `CALL`, `LOCK`, `CLUSTER`, `REINDEX`, `LOAD`, `SECURITY LABEL`, `IMPORT FOREIGN SCHEMA`, `REASSIGN OWNED`, `TABLE name` | Rejected `0A000` | Message: `unsupported SQL statement '<word>'` |
+| `CALL`, `CLUSTER`, `REINDEX`, `LOAD`, `SECURITY LABEL`, `IMPORT FOREIGN SCHEMA`, `REASSIGN OWNED`, `TABLE name` | Rejected `0A000` | Message: `unsupported SQL statement '<word>'` |
 
 ### Several statements in one query string {#multi-statement}
 
@@ -103,7 +104,7 @@ SELECT [ ALL | DISTINCT [ ON ( expr, ... ) ] ] [ target [ [ AS ] alias ], ... ]
 | `WINDOW w AS (...)`, `OVER w` | Rejected `0A000` | Repeat the definition in each `OVER (...)` |
 | Window frame `ROWS/RANGE/GROUPS ...` | Rejected `0A000` | Only the default frame exists |
 | `TABLESAMPLE` | Rejected `42601` | |
-| `SELECT ... INTO table` | Rejected `0A000` | `CREATE TABLE`, then `INSERT ... SELECT` |
+| `SELECT ... INTO table` | Rejected `42601` | `CREATE TABLE`, then `INSERT ... SELECT` |
 | `TABLE name` | Rejected `0A000` | `SELECT * FROM name` |
 
 ### FROM items {#from-items}
@@ -111,7 +112,7 @@ SELECT [ ALL | DISTINCT [ ON ( expr, ... ) ] ] [ target [ [ AS ] alias ], ... ]
 | Item | Status |
 | --- | --- |
 | `table [ [AS] alias [ (col, ...) ] ]` | Supported |
-| `ONLY table` | Accepted, but `ONLY` is ignored: a partitioned table still returns the rows of its partitions |
+| `ONLY table` | Accepted, but `ONLY` is ignored: a partitioned table still returns the rows of its partitions. (`LOCK TABLE ONLY` and `COPY ONLY` do respect it) |
 | `(query) [AS] alias`, `(VALUES ...) AS v(a, b)` | Supported |
 | `LATERAL (query)`, `LATERAL function(...)` | Supported |
 | `function(...) [ WITH ORDINALITY ] [AS] alias (cols)` | Supported for the set-returning functions listed in [functions-and-aggregates.md](functions-and-aggregates.md#set-returning) and user functions |
@@ -166,11 +167,12 @@ SELECT * FROM emp a NATURAL JOIN emp b;     -- ERROR 0A000
 | Row comparison `(a, b) = (1, 2)`, `(a, b) < (...)`, `(a, b) IN (...)` | Supported |
 | `ROW(1, 2)` as a value, `(a, b) OVERLAPS (c, d)` | Rejected `0A000` |
 | `ARRAY[1, 2]`, `arr[1]`, `jsonb['key']` | Supported |
+| `ARRAY(query)` | Supported; more than one column fails with `42601`, no rows give `{}` |
 | `ARRAY[[1],[2]]` | Rejected `42601` |
 | Slice `arr[1:2]` | Rejected `0A000` |
 | `x::type`, `CAST(x AS type)` | Supported; a length such as `::varchar(3)` is **not** applied, see [types](types-and-operators.md#typmod) |
-| `expr COLLATE "C"` | Rejected `42601`. All text compares by bytes, like the `C` collation |
-| `x OPERATOR(pg_catalog.=) y` | Supported for comparison operators, otherwise `0A000` |
+| `expr COLLATE "C"` | **Ignored**, with any collation name. All text compares by bytes, like the `C` collation |
+| `x OPERATOR(pg_catalog.=) y` | Supported for comparison and regular expression operators (`~`, `~*`, `!~`, `!~*`), otherwise `0A000` |
 | `f(name => value)` | Only for `make_interval`, otherwise `0A000` |
 | `ts AT TIME ZONE 'America/Sao_Paulo'` | Supported for [the listed zones](types-and-operators.md#time-zones) |
 
@@ -179,6 +181,8 @@ Operator precedence, lowest to highest: `OR`, `AND`, `NOT`, `IS`, comparison (`=
 ```sql
 SELECT id FROM emp WHERE (dept, id) IN (('a', 1), ('b', 4)) ORDER BY id;  -- => 1 / 4
 SELECT id FROM emp WHERE id = ANY ('{2,3}'::int[]) ORDER BY id;           -- => 2 / 3
+SELECT ARRAY(SELECT id FROM emp WHERE dept = 'a' ORDER BY id);            -- => {1,2}
+SELECT x FROM (VALUES ('b'), ('A')) v(x) ORDER BY x COLLATE "en_US";      -- => A / b
 SELECT ROW(1, 2);              -- ERROR 0A000
 SELECT 'a' SIMILAR TO 'a';     -- ERROR 42601
 ```
@@ -206,7 +210,15 @@ SELECT 'a' SIMILAR TO 'a';     -- ERROR 42601
 | `OVERRIDING ... VALUE` | Ignored |
 | Explicit value for a `serial` or identity column | Accepted, even for `GENERATED ALWAYS`; the sequence also moves on. PostgreSQL rejects or leaves the sequence alone |
 
-`EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden column `xmin` (as `int8`); `ctid`, `xmax`, `cmin` and `tableoid` do not exist (`42703`).
+`EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden column `xmin` (as `int8`), but not `tableoid`.
+
+### Hidden columns {#system-columns}
+
+| Column | Where it works |
+| --- | --- |
+| `tableoid` | In `SELECT` on tables, partitions and catalogs. `tableoid::regclass` gives the name; for a partitioned table it is the partition of the row. In `RETURNING` and in the `WHERE` of an `UPDATE` it fails with `42703` |
+| `xmin` | On tables, as `int8`. Not on catalogs |
+| `ctid`, `xmax`, `cmin`, `cmax` | Do not exist (`42703`) |
 
 ```sql
 CREATE TABLE kv (k text PRIMARY KEY, v int NOT NULL DEFAULT 0, hits int NOT NULL DEFAULT 1);
@@ -216,6 +228,8 @@ INSERT INTO kv AS t (k, v) VALUES ('a', 5)
   WHERE t.v < EXCLUDED.v RETURNING v, hits;  -- => 5|2
 INSERT INTO kv (k) VALUES ('a') ON CONFLICT DO NOTHING RETURNING k;  -- =>
 INSERT INTO kv (k) VALUES ('a');  -- ERROR 23505
+SELECT DISTINCT tableoid::regclass FROM kv;  -- => kv
+INSERT INTO kv (k) VALUES ('z') RETURNING tableoid;  -- ERROR 42703
 INSERT INTO kv (k) VALUES ('a') ON CONFLICT (v) DO NOTHING;  -- ERROR 42P10
 ```
 
@@ -307,12 +321,19 @@ The old style `COPY t TO STDOUT CSV HEADER DELIMITER ';'` works too.
 | `COPY (UPDATE ...)` without `RETURNING` | `0A000` |
 | `COPY` inside PL/pgSQL | `0A000` |
 | Client sends CopyFail | `57014` |
+| `COPY parent TO` on a partitioned table | `0A000`; use `COPY (SELECT * FROM parent) TO`. `COPY ONLY parent TO` gives no rows |
+| `COPY table TO` when a row-level security policy applies to you | `0A000`; use `COPY (SELECT ...) TO`, which returns the rows you may see |
+| Either direction with `SET row_security = off` when a policy applies to you | `42501` |
 
 `COPY FROM` buffers all data and then applies it as one statement: either every row is stored or none. It fires row triggers and checks constraints and RLS like `INSERT`. Message framing: [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md#copy-framing).
 
 ```sql
 COPY (SELECT k, v FROM kv ORDER BY k) TO STDOUT WITH (FORMAT csv, HEADER);
 COPY kv (k, v) TO STDOUT CSV DELIMITER ';' NULL 'nil';
+CREATE TABLE part (id int) PARTITION BY RANGE (id);
+CREATE TABLE part_1 PARTITION OF part FOR VALUES FROM (0) TO (10);
+COPY part TO STDOUT;                  -- ERROR 0A000
+COPY (SELECT * FROM part) TO STDOUT;
 COPY kv FROM '/tmp/kv.csv';  -- ERROR 0A000
 COPY kv TO STDOUT (FORMAT csv, FORCE_QUOTE *);  -- ERROR 0A000
 ```
@@ -371,9 +392,49 @@ Notifications reach all sessions of the same engine and database, across process
 
 Unknown `VACUUM` options fail with `42601`.
 
+## Prepared statements in SQL {#sql-prepare}
+
+```sql Template: PREPARE grammar
+PREPARE name [ ( type [, ...] ) ] AS { SELECT | VALUES | INSERT | UPDATE | DELETE | MERGE | WITH ... }
+EXECUTE name [ ( constant [, ...] ) ]
+DEALLOCATE [ PREPARE ] { name | ALL }
+```
+
+| Rule | Detail |
+| --- | --- |
+| Lifetime | The session. `ROLLBACK` does not remove a prepared statement |
+| Name | Folded to lower case, **also in quotes**: `"Q1"` and `q1` are the same |
+| Name in use | `42P05`; `DEALLOCATE` it first |
+| Unknown name in `EXECUTE` or `DEALLOCATE` | `26000` |
+| More than 256 in one session | `54000` |
+| Another kind of statement after `AS` | `0A000` |
+| Arguments of `EXECUTE` | **Constants only**: strings, numbers, `true`, `false`, `NULL`, each with an optional `::type`. An expression, a function call or `ARRAY[...]` fails with `42601` |
+| Wrong number of arguments | `42601` |
+| `EXPLAIN EXECUTE` | `42601` |
+| `CREATE TABLE ... AS EXECUTE` | `0A000` |
+
+A driver should use the Parse, Bind and Execute messages of the [wire protocol](wire-protocol-and-troubleshooting.md), which take any value. In the JavaScript package, send a `PREPARE` that has parameters with `db.exec`, not `db.query`.
+
+```sql
+PREPARE by_key (text) AS SELECT v FROM kv WHERE k = $1;
+EXECUTE by_key('a');              -- => 7
+EXECUTE by_key('a' || 'b');       -- ERROR 42601
+EXECUTE by_key;                   -- ERROR 42601
+PREPARE by_key AS SELECT 1;       -- ERROR 42P05
+DEALLOCATE by_key;
+EXECUTE by_key('a');              -- ERROR 26000
+```
+
 ## Session cleanup {#session-cleanup}
 
-`DISCARD ALL`, `DISCARD PLANS`, `DISCARD SEQUENCES` and `DISCARD TEMP` all do the same: they reset settings and drop `LISTEN` registrations, and all return the command tag `DISCARD ALL`. `DEALLOCATE name` and `DEALLOCATE ALL` are accepted and do nothing; close a prepared statement with the protocol's Close message.
+| Statement | Effect |
+| --- | --- |
+| `DISCARD ALL` | Resets settings, ends `LISTEN`, removes all prepared statements |
+| `DISCARD PLANS` | Removes all prepared statements, those of the wire protocol too. Settings stay |
+| `DISCARD SEQUENCES`, `DISCARD TEMP`, `DISCARD TEMPORARY` | Accepted, no effect |
+| `DEALLOCATE ALL` | Removes all prepared statements |
+
+`DISCARD` fails with `25001` in a transaction block. Each form returns its own command tag, such as `DISCARD PLANS`.
 
 ## Hard limits {#limits}
 

@@ -1,10 +1,10 @@
 ---
 title: Transactions, MVCC and locking
-description: Isolation levels, snapshots, savepoints, row locks, advisory locks, deadlocks, timeouts and notifications in Bloodgres, with the retry rule for every concurrency SQLSTATE.
+description: Isolation levels, snapshots, savepoints, row locks, LOCK TABLE, advisory locks, deadlocks, timeouts and notifications in Bloodgres, with the retry rule for every concurrency SQLSTATE.
 canonical_url: https://luis-silva.me/bloodgres/docs/transactions-mvcc-and-locking.md
 order: 6
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); native server and in-process sessions. WASM runs one engine per instance
-scope: Transaction statements, isolation, serializable conflicts, savepoints, transactional DDL, deferred constraints, row and advisory locks, deadlocks, timeouts, cancellation, retry rules
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); native server and in-process sessions. WASM runs one engine per instance
+scope: Transaction statements, isolation, serializable conflicts, savepoints, transactional DDL, deferred constraints, row, table and advisory locks, deadlocks, timeouts, cancellation, retry rules
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [rust-api-and-cli.md](rust-api-and-cli.md)
 sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/ssi10.blood, blood/pkg/bloodgres/src/lock6b.blood, blood/pkg/bloodgres/src/storage.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/server.rs
 ---
@@ -30,8 +30,8 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 | `SET TRANSACTION ISOLATION LEVEL ...` | Before the first query, otherwise `25001` |
 | `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...` | Default for the session; same as `default_transaction_isolation` |
 | `SET CONSTRAINTS { ALL \| name, ... } { DEFERRED \| IMMEDIATE }` | Unknown constraint: `42704`; not deferrable: `42809` |
-| `PREPARE TRANSACTION` | `0A000` |
-| `LOCK TABLE` | `0A000`; see [Phase 13B](index.md#phase-13b) |
+| `LOCK [TABLE] name IN mode MODE` | Supported; see [table locks](#lock-table) |
+| `PREPARE TRANSACTION` | `42601` |
 | `COMMIT PREPARED 'x'`, `ROLLBACK PREPARED 'x'` | **Read as plain `COMMIT` and `ROLLBACK`**, without an error. DO NOT send them |
 | `SET TRANSACTION SNAPSHOT` | `42601` |
 
@@ -71,7 +71,7 @@ SELECT holder FROM seat WHERE id = 1;                       -- => ana
 
 All DDL can be rolled back, except `CREATE DATABASE` and `DROP DATABASE`, which fail with `25001` inside a transaction block. So do `VACUUM` and `CREATE INDEX CONCURRENTLY`.
 
-`ALTER TABLE` and `DROP TABLE` in an open transaction block **both readers and writers** of that table until the transaction ends. Keep such transactions short and set `lock_timeout` first.
+`ALTER TABLE` and `DROP TABLE` in an open transaction block **both readers and writers** of that table until the transaction ends. Keep such transactions short and set `lock_timeout` first. They also wait for every [table lock](#lock-table) of another session.
 
 ## Deferred constraints {#deferred}
 
@@ -120,6 +120,67 @@ UPDATE job SET done = true WHERE id = 1;
 COMMIT;
 ```
 
+## Table locks {#lock-table}
+
+```sql Template: LOCK grammar
+LOCK [ TABLE ] [ ONLY ] name [, ...] [ IN mode MODE ] [ NOWAIT ]
+```
+
+Eight modes with the conflicts of PostgreSQL. Without a mode it is `ACCESS EXCLUSIVE`. An `X` means that the second session waits:
+
+| Requested | `ACCESS SHARE` | `ROW SHARE` | `ROW EXCLUSIVE` | `SHARE UPDATE EXCLUSIVE` | `SHARE` | `SHARE ROW EXCLUSIVE` | `EXCLUSIVE` | `ACCESS EXCLUSIVE` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ACCESS SHARE` | | | | | | | | X |
+| `ROW SHARE` | | | | | | | X | X |
+| `ROW EXCLUSIVE` | | | | | X | X | X | X |
+| `SHARE UPDATE EXCLUSIVE` | | | | X | X | X | X | X |
+| `SHARE` | | | X | X | | X | X | X |
+| `SHARE ROW EXCLUSIVE` | | | X | X | X | X | X | X |
+| `EXCLUSIVE` | | X | X | X | X | X | X | X |
+| `ACCESS EXCLUSIVE` | X | X | X | X | X | X | X | X |
+
+| Statement of another session | Waits for a held |
+| --- | --- |
+| `SELECT` | `ACCESS EXCLUSIVE` |
+| `SELECT ... FOR UPDATE` | `EXCLUSIVE` and stronger |
+| `INSERT`, `UPDATE`, `DELETE` | `SHARE` and stronger |
+| `ALTER TABLE`, `CREATE INDEX`, `ANALYZE` | Any mode, also `ACCESS SHARE` |
+
+| Rule | Detail |
+| --- | --- |
+| Outside a transaction | `25P01` |
+| Ends | At `COMMIT` or `ROLLBACK`, or at `ROLLBACK TO` a savepoint made before the lock. A failed transaction keeps it until you send `ROLLBACK` |
+| `NOWAIT` | `55P03`, `could not obtain lock on relation` |
+| `lock_timeout` | `55P03` |
+| Deadlock | `40P01` |
+| Unknown mode, unknown table | `42601`, `42P01` |
+| Partitioned table | Locks its partitions too; with `ONLY` it does not |
+| Views, materialized views, sequences | Can be locked |
+| In a function or `DO` | `0A000` |
+| Privileges | `ACCESS SHARE` and `ROW SHARE` need `SELECT`; `ROW EXCLUSIVE` needs `INSERT`, `UPDATE`, `DELETE` or `TRUNCATE`; the others need `UPDATE`, `DELETE` or `TRUNCATE`. Otherwise `42501` |
+| On a standby | Only `ACCESS SHARE` and `ROW SHARE`; the others `25006` |
+
+**Different from PostgreSQL:** a plain `SELECT` holds no table lock after it ends. An open transaction that has only read a table does not stop another session from taking `ACCESS EXCLUSIVE`. Lock with `ACCESS SHARE` when you need that. Rows held by `FOR UPDATE` block `SHARE` and stronger; in PostgreSQL they block only `EXCLUSIVE` and stronger.
+
+```sql
+BEGIN;
+LOCK TABLE seat IN SHARE ROW EXCLUSIVE MODE NOWAIT;
+UPDATE seat SET holder = 'bia' WHERE id = 2;
+COMMIT;
+LOCK TABLE seat;                                            -- ERROR 25P01
+BEGIN;
+LOCK TABLE seat IN NO SUCH MODE;                            -- ERROR 42601
+ROLLBACK;
+```
+
+```sql Template: one writer at a time, readers go on
+SET lock_timeout = '2s';
+BEGIN;
+LOCK TABLE account IN SHARE ROW EXCLUSIVE MODE;   -- 55P03 when another session keeps it
+-- read, decide, write
+COMMIT;
+```
+
 ## Advisory locks {#advisory-locks}
 
 | Function | Scope | Result |
@@ -146,7 +207,7 @@ A lock request that closes a cycle fails at once with `40P01`; there is no `dead
 | CancelRequest message | `57014` | With the process ID and key of BackendKeyData; see [wire protocol](wire-protocol-and-troubleshooting.md#cancel) |
 | Too much work | `54000` | [Hard limits](sql-syntax-and-dml.md#limits) |
 
-`idle_in_transaction_session_timeout` and `deadlock_timeout` do not exist. `SET` accepts the names and does nothing.
+`idle_in_transaction_session_timeout` and `transaction_timeout` can be set and shown, but **they never end anything**. `deadlock_timeout` does not exist; `SET` accepts the name and does nothing.
 
 ## Retry table {#retry}
 

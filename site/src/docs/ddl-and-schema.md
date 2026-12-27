@@ -3,10 +3,10 @@ title: DDL and schema
 description: Every CREATE, ALTER, DROP, TRUNCATE and COMMENT form in Bloodgres, with constraint rules, index methods, partitioning, ignored options and exact SQLSTATEs.
 canonical_url: https://luis-silva.me/bloodgres/docs/ddl-and-schema.md
 order: 2
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Databases, tables, columns, constraints, sequences, indexes (B-tree, GIN, HNSW), views, materialized views, enums, extensions, partitioning, ALTER, DROP, TRUNCATE, COMMENT
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [security-auth-and-rls.md](security-auth-and-rls.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
-sources: blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/ddl.blood, blood/pkg/bloodgres/src/constraints.blood, blood/pkg/bloodgres/src/fk.blood, blood/pkg/bloodgres/src/fk_ddl.blood, blood/pkg/bloodgres/src/secindex.blood, blood/pkg/bloodgres/src/partition11.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/hnsw.blood, blood/pkg/bloodgres/src/gin9.blood, blood/pkg/bloodgres/src/range_net10.blood
+sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/ddl.blood, blood/pkg/bloodgres/src/constraints.blood, blood/pkg/bloodgres/src/fk.blood, blood/pkg/bloodgres/src/fk_ddl.blood, blood/pkg/bloodgres/src/secindex.blood, blood/pkg/bloodgres/src/partition11.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/hnsw.blood, blood/pkg/bloodgres/src/gin9.blood, blood/pkg/bloodgres/src/range_net10.blood
 ---
 
 # DDL and schema
@@ -20,7 +20,7 @@ DDL is transactional: `ROLLBACK` undoes any statement on this page except `CREAT
 | `DATABASE` | [Yes](#databases) | `OWNER TO` only | Yes |
 | `SCHEMA` | Only `public` (a no-op), others `0A000` | `OWNER TO` only | `0A000` |
 | `TABLE` | [Yes](#create-table) | [Yes](#alter-table) | Yes |
-| `INDEX` | [Yes](#indexes) | `RENAME TO` only | Yes |
+| `INDEX` | [Yes](#indexes) | `RENAME TO`, `ATTACH PARTITION` | Yes |
 | `SEQUENCE` | [Yes](#sequences) | `RESTART`, `OWNER TO`, `OWNED BY` | Yes |
 | `VIEW` | [Yes](#views) | `OWNER TO` only | Yes |
 | `MATERIALIZED VIEW` | [Yes](#materialized-views) | `OWNER TO` only | Yes |
@@ -47,8 +47,9 @@ No error tells you about these. Check generated migrations for them.
 | `WITH (m = ..., ef_construction = ...)` on an HNSW index | Ignored; see [HNSW](#hnsw) |
 | `CHECK (...) NO INHERIT` | Behaves as a plain `CHECK` |
 | `GENERATED ALWAYS AS IDENTITY` | Behaves as `BY DEFAULT`: explicit values are accepted |
-| `COMMENT ON ... IS '...'` | The text is not stored; `obj_description` returns `NULL` |
-| Sequence `CACHE`, `AS type` | Ignored; sequences are `bigint` |
+| Sequence `CACHE`, `AS type`, `MAXVALUE n` | Ignored; sequences are `bigint` and go on past `n` |
+| `CREATE SEQUENCE ... OWNED BY t.c` | Ignored. `ALTER SEQUENCE ... OWNED BY t.c` does work |
+| `COMMENT ON FUNCTION f()` for a function that does not exist | No error, nothing is stored |
 | Options after `CREATE DATABASE name` | Ignored |
 
 ## Databases {#databases}
@@ -76,7 +77,7 @@ CREATE TABLE name PARTITION OF parent [ ( { column NOT NULL | column DEFAULT exp
 | --- | --- |
 | Name exists | `42P07`, or nothing with `IF NOT EXISTS` |
 | Column named twice, or two primary keys | `42601` |
-| `CREATE TABLE ... AS query`, `SELECT ... INTO` | `0A000`: create the table, then `INSERT INTO ... SELECT` |
+| `CREATE TABLE ... AS query` (`0A000`), `SELECT ... INTO` (`42601`) | Not supported: create the table, then `INSERT INTO ... SELECT` |
 | `(LIKE other)` | `0A000`: write the columns out |
 | `CREATE TABLE t ()` | Supported |
 | Column types | [types-and-operators.md](types-and-operators.md). Unknown type: `42704` |
@@ -169,11 +170,31 @@ INSERT INTO booking VALUES (1, '[2026-01-01 10:30Z,2026-01-01 10:45Z)');  -- ERR
 | --- | --- |
 | `START [WITH] n` | `n >= 1`, otherwise `22023` |
 | `INCREMENT [BY] 1`, `MINVALUE 1` | Only the value 1; others `0A000` |
-| `MAXVALUE n`, `CYCLE` | `0A000` |
-| `NO MINVALUE`, `NO MAXVALUE`, `NO CYCLE`, `OWNED BY` | Accepted |
-| `ALTER SEQUENCE ... RESTART [WITH n]` | Supported; any other option change is `0A000` |
+| `CYCLE` | `0A000` |
+| `NO MINVALUE`, `NO MAXVALUE`, `NO CYCLE` | Accepted, the default |
+| `MAXVALUE n`, `AS type`, `CACHE n`, `OWNED BY` in `CREATE SEQUENCE` | **Accepted, no effect** |
+| `ALTER SEQUENCE ... RESTART [WITH n]` | Supported; a change of `MAXVALUE`, `INCREMENT`, `START` or `CACHE` is `0A000` |
+| `ALTER SEQUENCE [IF EXISTS] s OWNED BY t.c` | Dropping the column or the table drops the sequence too. Unknown table `42P01`, unknown column `42703`, other owner `55000` |
+| `ALTER SEQUENCE s OWNED BY NONE` | Ends the ownership |
+| `DROP SEQUENCE s` while a column default uses it | `2BP01` |
+
+The sequence of a `serial` or identity column is called `<table>_<column>_seq`. `nextval`, `setval`, `ALTER SEQUENCE ... RESTART`, `GRANT` and `SELECT` accept that name. `DROP SEQUENCE`, `COMMENT ON SEQUENCE` and a default in another table do not (`42P01`).
+
+Read the state of a sequence with `SELECT last_value, log_cnt, is_called FROM name`.
 
 Use `nextval('name')` and `setval('name', n [, is_called])`. **`currval` and `lastval` do not exist** (`42883`): read a generated key with `RETURNING`. Sequence changes are not undone by `ROLLBACK`.
+
+```sql
+CREATE TABLE ticket (id serial PRIMARY KEY, no bigint);
+CREATE SEQUENCE ticket_no START 100;
+ALTER TABLE ticket ALTER no SET DEFAULT nextval('ticket_no');
+ALTER SEQUENCE ticket_no OWNED BY ticket.no;
+INSERT INTO ticket DEFAULT VALUES RETURNING id, no;  -- => 1|100
+SELECT last_value, is_called FROM ticket_no;         -- => 100|t
+DROP SEQUENCE ticket_no;                             -- ERROR 2BP01
+DROP TABLE ticket;
+SELECT last_value FROM ticket_no;                    -- ERROR 42P01
+```
 
 ## Indexes {#indexes}
 
@@ -324,12 +345,13 @@ Enum values compare in label order. Replace a domain by a `CHECK` constraint.
 | `UPDATE` that changes the key | Moves the row to the right partition |
 | `PRIMARY KEY` and `UNIQUE` | Must include every partition column of every level (`0A000`); not possible with an expression key (`0A000`) |
 | `CREATE INDEX` on the parent | Creates it on all partitions, present and future |
+| `CREATE INDEX i ON ONLY parent`, then `ALTER INDEX i ATTACH PARTITION child_index` | Supported, as `pg_dump` writes it. Unknown index: `42704`. **The columns are not compared**: attach only an index with the same definition |
 | `ATTACH PARTITION` | Column count `42P16`, column type `42804`, row outside the bounds `23514` |
 | `DETACH PARTITION [CONCURRENTLY \| FINALIZE]` | Supported; not a partition: `42P17` |
 | Inside `PARTITION OF (...)` | `NOT NULL`, `DEFAULT`, `CHECK`; other constraints `0A000` |
 | Pruning | Yes, visible in `EXPLAIN` |
 
-Rejected on a partitioned table or a partition with `0A000`: `ADD`, `DROP`, `RENAME` and retype of columns, `SET NOT NULL`, `DROP CONSTRAINT`, `EXCLUDE`, `FOR EACH ROW` triggers. A foreign key cannot reference a partitioned table (`42809`); a partitioned table can reference others. `tableoid` does not exist (`42703`) and `ONLY parent` still reads all partitions.
+Rejected on a partitioned table or a partition with `0A000`: `ADD`, `DROP`, `RENAME` and retype of columns, `SET NOT NULL`, `DROP CONSTRAINT`, `EXCLUDE`, `FOR EACH ROW` triggers. A foreign key cannot reference a partitioned table (`42809`); a partitioned table can reference others. `tableoid::regclass` shows the partition of a row. `SELECT ... FROM ONLY parent` still reads all partitions.
 
 ```sql
 CREATE TABLE ev (id bigint, day date, kind text, PRIMARY KEY (id, day)) PARTITION BY RANGE (day);
@@ -337,6 +359,8 @@ CREATE TABLE ev_jan PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-02-
 CREATE TABLE ev_rest PARTITION OF ev DEFAULT;
 INSERT INTO ev VALUES (1, '2026-01-31', 'a'), (2, '2026-07-01', 'b');
 SELECT count(*) FROM ev_jan;                 -- => 1
+SELECT tableoid::regclass, id FROM ev ORDER BY id;  -- => ev_jan|1 / ev_rest|2
+SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'ev_jan';  -- => FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')
 UPDATE ev SET day = '2026-01-02' WHERE id = 2;
 SELECT count(*) FROM ev_jan;                 -- => 2
 CREATE TABLE ev_x PARTITION OF ev FOR VALUES FROM ('2026-01-15') TO ('2026-03-01');  -- ERROR 42P17
@@ -381,7 +405,7 @@ ALTER TABLE a ALTER n TYPE text USING n::text;        -- ERROR 0A000
 ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 ```
 
-## DROP, TRUNCATE and COMMENT {#drop-truncate}
+## DROP and TRUNCATE {#drop-truncate}
 
 | Statement | Rule |
 | --- | --- |
@@ -390,7 +414,46 @@ ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 | `DROP ROUTINE` | Same as `DROP FUNCTION` |
 | `DROP SCHEMA`, `DROP OWNED` | `0A000` |
 | `TRUNCATE [TABLE] t [, ...] [RESTART IDENTITY \| CONTINUE IDENTITY] [CASCADE]` | Another table references it: `0A000` without `CASCADE`. Can be rolled back. Tag `TRUNCATE TABLE` |
-| `COMMENT ON object IS 'text'` | Checked for tables and columns (`42P01`), but the text is not stored; see [Phase 13B](index.md#phase-13b) |
+| `COMMENT ON object IS 'text'` | See [comments](#comments) |
+
+## Comments {#comments}
+
+`COMMENT ON kind name IS { 'text' | NULL }` stores the text. It is part of the transaction, and it survives a restart, a crash, a branch, an image and `pg_dump`. A standby receives it.
+
+| Kind | Read it with |
+| --- | --- |
+| `TABLE`, `VIEW`, `MATERIALIZED VIEW`, `INDEX`, `SEQUENCE` | `obj_description('name'::regclass)` |
+| `COLUMN table.column` | `col_description('table'::regclass, attnum)` |
+| `FUNCTION f(types)`, `PROCEDURE`, `ROUTINE` | `obj_description(oid, 'pg_proc')` |
+| `CONSTRAINT name ON table`, `TRIGGER name ON table` | `obj_description(oid, 'pg_constraint')`, `obj_description(oid, 'pg_trigger')` |
+| `TYPE`, `EXTENSION`, `SCHEMA` | `obj_description(oid, 'pg_type')`, `… 'pg_extension'`, `… 'pg_namespace'` |
+| `DATABASE` | `shobj_description(oid, 'pg_database')` |
+| `ROLE`, `POLICY`, `DOMAIN`, `LANGUAGE`, `AGGREGATE` | Not supported (`0A000`) |
+
+| Case | Result |
+| --- | --- |
+| `IS NULL` | Removes the comment. `IS ''` stores an empty text; PostgreSQL removes the comment |
+| Object is dropped or renamed | The comment goes with it |
+| Not the owner | `42501` |
+| Unknown table, view or sequence; column | `42P01`; `42703` |
+| Unknown index, type, constraint or extension | `42704` |
+| Unknown schema; database | `3F000`; `3D000` |
+| Unknown **function** | **No error**, nothing is stored. Check the argument types |
+| Sequence of a `serial` column | `42P01`; comment on the column |
+| Kind does not fit, such as `COMMENT ON VIEW` for a table | Accepted, stored for the table |
+
+```sql
+CREATE TABLE car (id int PRIMARY KEY, plate text);
+COMMENT ON TABLE car IS 'Company cars';
+COMMENT ON COLUMN car.plate IS 'With hyphen';
+SELECT obj_description('car'::regclass), col_description('car'::regclass, 2);  -- => Company cars|With hyphen
+BEGIN;
+COMMENT ON TABLE car IS NULL;
+ROLLBACK;
+SELECT obj_description('car'::regclass, 'pg_class');  -- => Company cars
+COMMENT ON COLUMN car.color IS 'x';                   -- ERROR 42703
+COMMENT ON ROLE postgres IS 'x';                      -- ERROR 0A000
+```
 
 ## Migration tool checklist {#migration-checklist}
 
@@ -404,4 +467,6 @@ ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 | `CREATE PROCEDURE`, `CALL` | `CREATE FUNCTION ... LANGUAGE plpgsql`, then `SELECT f()` |
 | `currval`, `lastval` | `INSERT ... RETURNING` |
 | `CREATE INDEX ... USING brin` or `hash` | `btree` |
+| `CREATE SEQUENCE ... OWNED BY`, `MAXVALUE` | `ALTER SEQUENCE ... OWNED BY`; check a limit with `CHECK` |
+| `GENERATED ... AS IDENTITY` added with `ALTER COLUMN`, as `pg_dump` of PostgreSQL writes it | `0A000`: use `bigserial` or put the identity in `CREATE TABLE` |
 | `CREATE PUBLICATION` | Not needed for `pgoutput` slots; see [replication-and-cdc.md](replication-and-cdc.md) |

@@ -8,5 +8,5 @@ with Bloodgres.in_memory(db="app") as bg:
         print(conn.query("SELECT id, body FROM notes").dicts())
 
     # The same server, through the drivers you already use:
-    engine_url = bg.sqlalchemy_url("psycopg")  # SQLAlchemy 2
+    engine_url = bg.sqlalchemy_url("psycopg")  # SQLAlchemy 2: use_native_hstore=False
     django_db = bg.django_db_config()          # Django DATABASES["default"]

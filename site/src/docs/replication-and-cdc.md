@@ -3,7 +3,7 @@ title: Replication, standbys and change data capture
 description: Physical streaming to read-only Bloodgres standbys, promotion, replication slots, test_decoding and pgoutput change streams, the walsender protocol, and what differs from PostgreSQL.
 canonical_url: https://luis-silva.me/bloodgres/docs/replication-and-cdc.md
 order: 9
-applies_to: Bloodgres engine 0.1.0 manifests (v0.5.0 milestone, Phase 13). Streaming needs the native Rust server or CLI; slot functions work in every engine
+applies_to: Bloodgres engine 0.5.0 (Phase 13). Streaming needs the native Rust server or CLI; slot functions work in every engine
 scope: Standby setup, promotion, read-only errors, slots, logical decoding by SQL and by protocol, replication commands, message layouts, limits
 related: [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [security-auth-and-rls.md](security-auth-and-rls.md)
 sources: blood/pkg/bloodgres/src/repl13.blood, crates/bloodgres/src/repl.rs, crates/bloodgres/src/server.rs, crates/bloodgres/tests/phase13_repl_pitr.rs
@@ -87,7 +87,7 @@ bloodgres serve --dir ./standby --replica-of "$TCP_URL" --ready-file ./standby.e
 
 | Statement | Result on a standby |
 | --- | --- |
-| `SELECT`, `COPY TO`, `EXPLAIN`, `SET`, `BEGIN`, `LISTEN`, `CHECKPOINT`, advisory locks | Work |
+| `SELECT`, `COPY TO`, `EXPLAIN`, `SET`, `BEGIN`, `LISTEN`, `CHECKPOINT`, `PREPARE`, advisory locks, `LOCK TABLE` in `ACCESS SHARE` or `ROW SHARE` mode, `pg_dump` | Work |
 | `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, DDL | `25006` |
 | `SELECT ... FOR UPDATE` or `FOR SHARE` | `25006` |
 | `nextval()`, `NOTIFY`, `DO`, `VACUUM`, `ANALYZE` | `25006` |

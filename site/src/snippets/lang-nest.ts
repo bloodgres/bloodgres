@@ -1,24 +1,27 @@
 import { Test } from "@nestjs/testing";
-import { TypeOrmModule } from "@nestjs/typeorm";
+import { Pool } from "pg";
 import { BloodgresServer } from "./connectors/js-frameworks/pg_wire_client.mjs";
-import { UserEntity } from "./user.entity";
+import { UsersService } from "./users.service"; // constructor(private readonly pool: Pool)
 
 describe("UsersService (e2e)", () => {
   let bg: BloodgresServer;
+  let pool: Pool;
 
   beforeAll(async () => {
     bg = await BloodgresServer.inMemory("nestjs_test"); // replaces a PostgreSQL container
+    pool = new Pool({ connectionString: bg.tcpUrl });
+    await pool.query("CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE)");
   });
-  afterAll(() => bg.close());
+  afterAll(async () => {
+    await pool.end();
+    await bg.close();
+  });
 
-  it("persists entities through TypeORM", async () => {
+  it("persists users", async () => {
     const moduleRef = await Test.createTestingModule({
-      imports: [
-        TypeOrmModule.forRoot({ type: "postgres", url: bg.tcpUrl, entities: [UserEntity] }),
-        TypeOrmModule.forFeature([UserEntity]),
-      ],
+      providers: [UsersService, { provide: Pool, useValue: pool }],
     }).compile();
-    // ... exercise your services ...
+    // ... exercise moduleRef.get(UsersService) ...
     await moduleRef.close();
   });
 });

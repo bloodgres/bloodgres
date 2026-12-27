@@ -6,7 +6,8 @@ try (BloodgresServer bg = BloodgresServer.inMemory("app");
     System.out.println(conn.query("SELECT name FROM items").scalar());
 }
 
-// Spring Boot tests: no Testcontainers. Works with Spring Data JPA, Hibernate and Flyway.
+// Spring Boot tests: no Testcontainers. With Spring Data JPA,
+// set spring.jpa.hibernate.ddl-auto=none and create the tables with SQL.
 @DynamicPropertySource
 static void bloodgresProperties(DynamicPropertyRegistry registry) {
     BloodgresSpringSupport.registerDynamicProperties(BLOODGRES, registry::add);
