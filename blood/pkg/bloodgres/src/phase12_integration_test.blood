@@ -363,3 +363,336 @@ test "Phase 12 integration: all 5 db.bg sections together + duplicate/unknown ta
         assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
     }
 }
+
+// ============================================================================
+// 3. Unification Audit Regression Suite: C1 & C2
+// ============================================================================
+
+test "Phase 12 audit C1 & C2: shadowed cold TOAST recovery + stripped BGTS / deleted or corrupt toast.bg" {
+    provide { std.sys.MemFs } {
+        p12i_clean()
+        let st = p12i_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "SET toast_tuple_target = 512",
+            "SET autovacuum = off",
+            "CREATE TABLE c1t (id BIGINT PRIMARY KEY, pad TEXT, big TEXT, arr INT[])",
+        ])?
+        for i in 1u64..=260u64 {
+            let pad = p12i_noise(i + 1000u64, 400u64)
+            let big = p12i_noise(i + 3000u64, 4500u64)
+            let _ = t_run(mut st, mut tx, P1_DB, "INSERT INTO c1t VALUES (${i}, '${pad}', '${big}', ARRAY[1, 2])")?
+        }
+        p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+        let ti = find_table_idx(st, engine_take_snapshot_in(st, 0u64, P1_DB), "c1t").to_u64()
+        assert table_is_paged(st, ti) && bp_cold_row_count(st, ti) == 260u64
+
+        // C1a (2-session RR snapshot): Session B holds active snapshot while Session A replaces
+        // cold external toasted row 10 with tiny text, checkpoints (purging stale cold copy before
+        // toast_prune/toast_pack!), commits Session B, deletes row 10 in WAL, and reopens!
+        let rr: Option<TxnState> = .None
+        p1_ok(mut st, mut rr, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+        p1_eq(mut st, mut rr, "SELECT count(*) FROM c1t", "260")?
+        p1_ok(mut st, mut tx, [
+            "UPDATE c1t SET big = 'tiny-10' WHERE id = 10",
+            "DELETE FROM c1t WHERE id > 150",
+            "CHECKPOINT",
+        ])?
+        // Session B still sees the pre-update snapshot via row 10's undo chain!
+        p1_eq(mut st, mut rr, "SELECT length(big) FROM c1t WHERE id = 10", "4500")?
+        p1_ok(mut st, mut rr, ["COMMIT"])?
+        // Now delete row 10 in WAL (no checkpoint) and reopen: recovery MUST succeed cleanly!
+        p1_ok(mut st, mut tx, ["DELETE FROM c1t WHERE id = 10"])?
+        let st_r1 = p12i_open()?
+        let tx_r1: Option<TxnState> = .None
+        p1_eq(mut st_r1, mut tx_r1, "SELECT count(*), count(*) FILTER (WHERE id = 10) FROM c1t", "149|0")?
+
+        // C1b (1-session unspillable >8000 B row shadowing cold external toasted row):
+        // Update row 20 with an unspillable 2100-int array (Val.Array is never toasted -> stays in RAM overlay!),
+        // delete enough rows to trigger toast_pack on CHECKPOINT, delete row 20 in WAL, and reopen!
+        let big_arr_nums: Vec<str> = Vec.filled(2100u64, "123456")
+        let big_arr = "ARRAY[${std.text.join(big_arr_nums, ",")}]"
+        p1_ok(mut st_r1, mut tx_r1, [
+            "SET shared_buffers = '128kB'",
+            "SET toast_tuple_target = 512",
+            "SET autovacuum = off",
+            "UPDATE c1t SET big = 'tiny-20', arr = ${big_arr} WHERE id = 20",
+            "DELETE FROM c1t WHERE id > 60",
+            "CHECKPOINT",
+        ])?
+        let ti_r1 = find_table_idx(st_r1, engine_take_snapshot_in(st_r1, 0u64, P1_DB), "c1t").to_u64()
+        // Row 20 MUST have been purged from cold pages.bg during CHECKPOINT even though the live row stayed in RAM!
+        assert !bp_table_has_row_ro(st_r1, ti_r1, 20i64)?
+        p1_ok(mut st_r1, mut tx_r1, ["DELETE FROM c1t WHERE id = 20"])?
+        let st_r2 = p12i_open()?
+        let tx_r2: Option<TxnState> = .None
+        p1_eq(mut st_r2, mut tx_r2, "SELECT count(*), count(*) FILTER (WHERE id = 20) FROM c1t", "58|0")?
+
+        // C2: Stripped BGTS + deleted toast.bg OR corrupt toast.bg header MUST fail XX001 immediately on open!
+        p1_ok(mut st_r2, mut tx_r2, ["CHECKPOINT"])?
+        let saved_db = std.sys.Fs.read(P12I_DB)?
+        let saved_toast = std.sys.Fs.read(P12I_TOAST)?
+        let st_strip = p12i_open()?
+        st_strip.toast_spots = []
+        let stripped_db = std.bytes.Bytes.into_vec(encode_image(st_strip, st_strip.wal_last_xid, true)?)
+        for mi in 0u64..st_strip.bufpool.tables.len() { st_strip.bufpool.tables[mi].has_ext_toast = false }
+        let stripped_nobit = std.bytes.Bytes.into_vec(encode_image(st_strip, st_strip.wal_last_xid, true)?)
+
+        // C2a: Stripped BGTS + deleted toast.bg -> rejected XX001 on open!
+        std.sys.Fs.write(P12I_DB, stripped_db.clone())?
+        std.sys.Fs.remove(P12I_TOAST)?
+        assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+        // C2b: Stripped BGTS + BGPG has_ext_toast bit cleared + deleted toast.bg -> root_page PAGE_HAS_EXT_TOAST still rejects XX001!
+        std.sys.Fs.write(P12I_DB, stripped_nobit)?
+        assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+        // C2c: Stripped BGTS + corrupted toast.bg header -> rejected XX001 on open!
+        std.sys.Fs.write(P12I_DB, stripped_db)?
+        std.sys.Fs.write(P12I_TOAST, Vec.filled(64u64, 0xABu8))?
+        assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+        // Restore valid files and verify open succeeds cleanly.
+        std.sys.Fs.write(P12I_DB, saved_db)?
+        std.sys.Fs.write(P12I_TOAST, saved_toast)?
+        let st_ok = p12i_open()?
+        let tx_ok: Option<TxnState> = .None
+        p1_eq(mut st_ok, mut tx_ok, "SELECT count(*) FROM c1t", "58")?
+    }
+}
+
+// ============================================================================
+// 4. Unification Audit Regression Suite: C3 (Cluster GUCs)
+// ============================================================================
+
+test "Phase 12 audit C3: shared_buffers & autovacuum superuser-only, no SET LOCAL, cross-session SHOW, DISCARD ALL, rollback safety" {
+    provide { std.sys.MemFs } {
+        p12i_clean()
+        let st = p12i_open()?
+        let s1 = session_new(21u32)
+        let s2 = session_new(22u32)
+        w_connect(mut s1, mut st, P1_DB)
+        w_connect(mut s2, mut st, P1_DB)
+
+        let r0 = w_exchange(mut s1, mut st, w_query("CREATE ROLE app_user LOGIN; SET shared_buffers = '256kB'; SET autovacuum = off"))
+        assert r0.errors.len() == 0u64
+        assert bp_target_frames(st) == 32u64 && st.bufpool.max_frames == 32u64
+
+        // Cross-session SHOW consistency (Session 2 immediately sees cluster-wide settings!).
+        let sh2 = w_exchange(mut s2, mut st, w_query("SHOW shared_buffers"))
+        assert sh2.errors.len() == 0u64 && sh2.rows.len() == 1u64 && sh2.rows[0u64] == "256kB"
+        let av2 = w_exchange(mut s2, mut st, w_query("SHOW autovacuum"))
+        assert av2.errors.len() == 0u64 && av2.rows.len() == 1u64 && av2.rows[0u64] == "off"
+
+        // DISCARD ALL & RESET ALL preserve cluster-wide shared_buffers & autovacuum!
+        let d1 = w_exchange(mut s1, mut st, w_query("DISCARD ALL"))
+        assert d1.errors.len() == 0u64
+        let sh1 = w_exchange(mut s1, mut st, w_query("SHOW shared_buffers"))
+        assert sh1.rows.len() == 1u64 && sh1.rows[0u64] == "256kB"
+        let ra1 = w_exchange(mut s1, mut st, w_query("RESET ALL"))
+        assert ra1.errors.len() == 0u64
+        let av1 = w_exchange(mut s1, mut st, w_query("SHOW autovacuum"))
+        assert av1.rows.len() == 1u64 && av1.rows[0u64] == "off"
+
+        // SET LOCAL and set_config(..., true) rejected with 0A000!
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["BEGIN"])?
+        assert t_state(mut st, mut tx, P1_DB, "SET LOCAL shared_buffers = '128kB'") == "0A000"
+        p1_ok(mut st, mut tx, ["ROLLBACK"])?
+        p1_ok(mut st, mut tx, ["BEGIN"])?
+        assert t_state(mut st, mut tx, P1_DB, "SET LOCAL autovacuum = on") == "0A000"
+        p1_ok(mut st, mut tx, ["ROLLBACK"])?
+        assert t_state(mut st, mut tx, P1_DB, "SELECT set_config('shared_buffers', '128kB', true)") == "0A000"
+        assert t_state(mut st, mut tx, P1_DB, "SELECT set_config('autovacuum', 'on', true)") == "0A000"
+
+        // Uncommitted BEGIN; SET shared_buffers = '128kB'; ROLLBACK MUST NOT shrink live pool!
+        let r_beg = w_exchange(mut s1, mut st, w_query("BEGIN; SET shared_buffers = '128kB'; SELECT 1"))
+        assert r_beg.errors.len() == 0u64
+        assert bp_target_frames(st) == 32u64 && st.bufpool.max_frames == 32u64
+        let r_rb = w_exchange(mut s1, mut st, w_query("ROLLBACK"))
+        assert r_rb.errors.len() == 0u64
+        assert bp_target_frames(st) == 32u64 && st.bufpool.max_frames == 32u64
+        let sh_after_rb = w_exchange(mut s1, mut st, w_query("SHOW shared_buffers"))
+        assert sh_after_rb.rows.len() == 1u64 && sh_after_rb.rows[0u64] == "256kB"
+
+        // Committed BEGIN; SET shared_buffers = '128kB'; COMMIT updates live pool & Session 2 SHOW!
+        let r_cmt = w_exchange(mut s1, mut st, w_query("BEGIN; SET shared_buffers = '128kB'; COMMIT"))
+        assert r_cmt.errors.len() == 0u64
+        assert bp_target_frames(st) == 16u64 && st.bufpool.max_frames == 16u64
+        let sh2_b = w_exchange(mut s2, mut st, w_query("SHOW shared_buffers"))
+        assert sh2_b.rows.len() == 1u64 && sh2_b.rows[0u64] == "128kB"
+
+        // Non-superuser MUST get 42501 on SET, RESET, and set_config for shared_buffers & autovacuum!
+        p1_ok(mut st, mut tx, ["SET ROLE app_user"])?
+        assert t_state(mut st, mut tx, P1_DB, "SET shared_buffers = '512kB'") == "42501"
+        assert t_state(mut st, mut tx, P1_DB, "RESET shared_buffers") == "42501"
+        assert t_state(mut st, mut tx, P1_DB, "SET autovacuum = on") == "42501"
+        assert t_state(mut st, mut tx, P1_DB, "RESET autovacuum") == "42501"
+        assert t_state(mut st, mut tx, P1_DB, "SELECT set_config('shared_buffers', '512kB', false)") == "42501"
+        assert t_state(mut st, mut tx, P1_DB, "SELECT set_config('autovacuum', 'on', false)") == "42501"
+        // Non-superuser RESET ALL still works and does not alter cluster GUCs!
+        p1_ok(mut st, mut tx, ["RESET ALL", "RESET ROLE"])?
+        assert bp_target_frames(st) == 16u64 && !active_autovacuum(st, [])
+        // Superuser RESET restores defaults!
+        p1_ok(mut st, mut tx, ["RESET shared_buffers", "RESET autovacuum"])?
+        assert active_shared_buffers(st, []) == SHARED_BUFFERS_DEFAULT && active_autovacuum(st, [])
+    }
+}
+
+// ============================================================================
+// 5. Unification Audit Regression Suite: H1, H2, H3, M1, M2
+// ============================================================================
+
+test "Phase 12 audit H1, H2, H3, M1, M2: undeclared-dim HNSW, torn free-list, EIO atomicity, paged CREATE INDEX spill, execute_point CLOCK" {
+    // Part A: H1 (undeclared-dim VECTOR HNSW on paged table) + M1 (CREATE INDEX spill on paged table) + M2 (execute_point CLOCK & statio) + H2 (torn free_list_head)
+    provide { std.sys.MemFs } {
+        p12i_clean()
+        let st = p12i_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE EXTENSION vector",
+            "SET shared_buffers = '128kB'",
+            "SET work_mem = '64kB'",
+            "SET toast_tuple_target = 1024",
+            "SET autovacuum = off",
+            "CREATE TABLE mix (id BIGINT PRIMARY KEY, sk TEXT, pad TEXT, big TEXT, emb VECTOR)",
+            "CREATE INDEX mix_hnsw ON mix USING hnsw (emb vector_cosine_ops)",
+        ])?
+        let big42 = p12i_noise(4242u64, 4200u64)
+        for i in 1u64..=260u64 {
+            let pad = p12i_noise(i + 4000u64, 520u64)
+            let sk = "key-${(i * 37u64) % 1000u64}-${p12i_noise(i + 7000u64, 180u64)}"
+            let big = if i == 42u64 { big42.clone() } else { "small-${i}" }
+            let vec = if i == 42u64 { "[1,0,0,0]" } else if i == 43u64 { "[0.9,0.1,0,0]" } else { "[0,1,0,0]" }
+            let _ = t_run(mut st, mut tx, P1_DB, "INSERT INTO mix VALUES (${i}, '${sk}', '${pad}', '${big}', '${vec}')")?
+        }
+        p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+        let ti = find_table_idx(st, engine_take_snapshot_in(st, 0u64, P1_DB), "mix").to_u64()
+        assert table_is_paged(st, ti) && st.tables[ti].rows.len() == 0u64 && bp_cold_row_count(st, ti) == 260u64
+
+        // H1: Inserting a mismatched 3-dim vector into an undeclared-dim VECTOR column with HNSW on a paged table
+        // MUST reject with 22P02 and preserve the existing 4-dim HNSW index!
+        assert t_state(mut st, mut tx, P1_DB, "INSERT INTO mix VALUES (999, 'bad', 'p', 'b', '[1,2,3]')") == "22P02"
+        p1_eq(mut st, mut tx, "SELECT id FROM mix ORDER BY emb <=> '[1,0,0,0]'::vector LIMIT 2", "42;43")?
+
+        // M1: CREATE INDEX on a paged table with 0 RAM rows and > 64kB cold rows exercises spill_index_sort over pages.bg!
+        p1_ok(mut st, mut tx, ["CREATE INDEX mix_sk_idx ON mix (sk)"])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM mix WHERE sk LIKE 'key-%'", "260")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM (SELECT id FROM mix ORDER BY sk ASC) s", "260")?
+
+        // M2: Reopen with empty CLOCK pool, then run prepared PK point lookup (execute_point) TWICE on cold toasted row 42:
+        // 1st call admits page into CLOCK & increments heap_blks_read; 2nd call hits CLOCK & increments heap_blks_hit!
+        let st2 = p12i_open()?
+        assert st2.bufpool.metas.len() == 0u64
+        let sess = session_new(30u32)
+        w_connect(mut sess, mut st2, P1_DB)
+        let rep1 = w_exchange(mut sess, mut st2, p12i_point_i64("SELECT id, big FROM mix WHERE id = $1", 42i64))
+        assert rep1.errors.len() == 0u64 && rep1.rows.len() == 1u64 && rep1.rows[0u64] == "42|${big42}"
+        assert st2.bufpool.metas.len() > 0u64
+        let (hr1, hh1, _, _) = p12b_statio_row(mut st2, "mix")?
+        assert hr1 > 0i64
+        let rep2 = w_exchange(mut sess, mut st2, p12i_point_i64("SELECT id, big FROM mix WHERE id = $1", 42i64))
+        assert rep2.errors.len() == 0u64 && rep2.rows.len() == 1u64 && rep2.rows[0u64] == "42|${big42}"
+        let (hr2, hh2, _, _) = p12b_statio_row(mut st2, "mix")?
+        assert hr2 == hr1 && hh2 > hh1
+
+        // H2: Corrupt free_list_head page on disk (simulating torn free-list write) -> reopen -> next spill & CHECKPOINT succeed!
+        let tx2: Option<TxnState> = .None
+        p1_ok(mut st2, mut tx2, [
+            "SET shared_buffers = '128kB'",
+            "SET autovacuum = off",
+            "DELETE FROM mix WHERE id > 100",
+            "VACUUM mix",
+            "CHECKPOINT",
+        ])?
+        assert st2.bufpool.free_list_head != 0u64
+        let torn_pid = st2.bufpool.free_list_head
+        let raw_pages = std.sys.Fs.read(P12I_PAGES)?
+        let off = torn_pid * PAGE_SIZE
+        for b in 0u64..64u64 { raw_pages[off + b] = 0xFFu8 }
+        std.sys.Fs.write(P12I_PAGES, raw_pages)?
+
+        let st3 = p12i_open()?
+        let tx3: Option<TxnState> = .None
+        p1_ok(mut st3, mut tx3, ["SET shared_buffers = '128kB'", "SET autovacuum = off"])?
+        let fill_h2 = p12i_noise(8888u64, 650u64)
+        for i in 301u64..=420u64 {
+            let _ = t_run(mut st3, mut tx3, P1_DB, "INSERT INTO mix VALUES (${i}, 'new-${i}', '${fill_h2}', 's', '[0,1,0,0]')")?
+        }
+        p1_ok(mut st3, mut tx3, ["CHECKPOINT"])?
+        let st4 = p12i_open()?
+        let tx4: Option<TxnState> = .None
+        p1_eq(mut st4, mut tx4, "SELECT count(*) FROM mix", "220")?
+        p1_eq(mut st4, mut tx4, "SELECT big = '${big42}' FROM mix WHERE id = 42", "t")?
+    }
+
+    // Part B: H3 — VACUUM FULL failed bounce checkpoint restores total_pages >= durable_pages & clean frames,
+    // and current-cycle split EIO leaves the live B-tree 100% intact!
+    let vf_failed: u64 = 0u64
+    for at in 1u64..=55u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let st = p12i_open()?
+            let tx: Option<TxnState> = .None
+            let fill = "h".repeat(750u64)
+            p1_ok(mut st, mut tx, [
+                "SET shared_buffers = '128kB'",
+                "SET autovacuum = off",
+                "CREATE TABLE h3t (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO h3t SELECT g, '${fill}' FROM generate_series(1, 220) g",
+                "CHECKPOINT",
+                "DELETE FROM h3t WHERE id <= 160",
+            ])?
+            let ops = pt_cut_state()?.0
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: ops + at, space: std.u64.MAX })
+            if t_state(mut st, mut tx, P1_DB, "VACUUM FULL h3t") != "ok" {
+                vf_failed = vf_failed + 1u64
+                // Live invariant: failed bounce MUST NEVER leave total_pages < durable_pages!
+                assert st.bufpool.total_pages >= st.bufpool.durable_pages
+            }
+            std.sim.Disk.faults(PT_ROOM)
+            p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id) FROM h3t", "60|161|220")?
+            p1_ok(mut st, mut tx, ["VACUUM FULL h3t"])?
+            p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id) FROM h3t", "60|161|220")?
+        }
+    }
+    assert vf_failed > 0u64
+
+    // Current-cycle leaf split EIO: spill into a current-cycle leaf, then trigger EIO directly inside
+    // bp_spill_table while splitting that cycle leaf -> live engine retains every row cleanly with zero corruption!
+    let split_failed: u64 = 0u64
+    for at in 1u64..=12u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let st = p12i_open()?
+            let tx: Option<TxnState> = .None
+            let fill = "s".repeat(700u64)
+            p1_ok(mut st, mut tx, [
+                "SET shared_buffers = '128kB'",
+                "SET autovacuum = off",
+                "CREATE TABLE sp (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO sp SELECT g * 2, '${fill}' FROM generate_series(1, 180) g",
+                "CHECKPOINT",
+                // Spill a current-cycle batch (rows 362..720) without checkpointing so CLOCK fills with dirty cycle leaves!
+                "INSERT INTO sp SELECT g * 2, '${fill}' FROM generate_series(181, 360) g",
+            ])?
+            // Raise shared_buffers temporarily so the odd-key batch commits cleanly to RAM overlay first,
+            // then force bp_spill_table under EIO so dirty CLOCK evictions fail right inside current-cycle leaf splits!
+            p1_ok(mut st, mut tx, [
+                "SET shared_buffers = '4MB'",
+                "INSERT INTO sp SELECT g * 2 - 1, '${fill}' FROM generate_series(181, 360) g",
+                "SET shared_buffers = '128kB'",
+            ])?
+            assert st.tables[0u64].rows.len() == 180u64
+            let ops = pt_cut_state()?.0
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: ops + at, space: std.u64.MAX })
+            if (try bp_spill_table(mut st, 0u64, 0u64)).is_err() { split_failed = split_failed + 1u64 }
+            std.sim.Disk.faults(PT_ROOM)
+            p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id) FROM sp", "540|2|720")?
+            p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+            let back = p12i_open()?
+            let btx: Option<TxnState> = .None
+            p1_eq(mut back, mut btx, "SELECT count(*), min(id), max(id) FROM sp", "540|2|720")?
+        }
+    }
+    assert split_failed > 0u64
+}

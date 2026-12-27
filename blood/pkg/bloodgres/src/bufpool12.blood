@@ -22,6 +22,7 @@ pub const PAGE_HEAP_LEAF: u8 = 1u8
 pub const PAGE_BTREE_INNER: u8 = 2u8
 pub const PAGE_FREE: u8 = 3u8
 pub const PAGE_ALL_VISIBLE: u8 = 1u8
+pub const PAGE_HAS_EXT_TOAST: u8 = 2u8
 
 pub const CKPT_IDLE: u8 = 0u8
 pub const CKPT_FLUSH_PAGES: u8 = 1u8
@@ -65,6 +66,7 @@ pub struct PagedTableMeta {
     pub row_count: u64 = 0u64
     pub max_row_id: i64 = 0i64
     pub height: u8 = 1u8
+    pub has_ext_toast: bool = false
 }
 
 @derive(Copy)
@@ -121,6 +123,7 @@ pub struct BufferPool {
     pub expected_paged: Vec<u32> = []
     pub shared_buffers_bytes: u64 = 0u64       // engine-wide mirror of SET shared_buffers (0 = default)
     pub autovacuum_state: u8 = 0u8             // engine-wide mirror of SET autovacuum (0=default/on, 1=off, 2=on)
+    pub db_writes: u64 = 0u64                  // incremented each time CKPT_FINALIZE commits db.bg
 }
 
 // --- Fast Table Queries ---
@@ -138,6 +141,12 @@ pub fn table_is_paged(st: EngineState, ti: u64) -> bool {
     if st.bufpool.tables.len() == 0u64 { return false }
     let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
     idx >= 0i64 && st.bufpool.tables[idx.to_u64()].root_page != 0u64
+}
+
+pub fn bp_table_has_ext_toast(st: EngineState, ti: u64) -> bool {
+    if st.bufpool.tables.len() == 0u64 { return false }
+    let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
+    idx >= 0i64 && st.bufpool.tables[idx.to_u64()].has_ext_toast
 }
 
 pub fn bp_cold_row_count(st: EngineState, ti: u64) -> u64 {
@@ -746,7 +755,14 @@ priv fn bp_alloc_page(mut st: EngineState, table_oid: u32, lsn_xid: u64, page_ty
             if cur >= st.bufpool.total_pages || steps >= st.bufpool.total_pages || loaded.contains(cur) {
                 fail corrupted("pages.bg invalid free list")
             }
-            let page = bp_read_page_disk(st.path, cur, st.bufpool.total_pages, 0u32)?
+            let page_res = try bp_read_page_disk(st.path, cur, st.bufpool.total_pages, 0u32)
+            let page = match move page_res {
+                .Ok(p) => move p,
+                .Err(PgError { state, message }) => {
+                    if state == SqlState.DataCorrupted { break }
+                    fail PgError { state, message: move message }
+                },
+            }
             if page[28u64] != PAGE_FREE || std.bytes.load_u32_le(page.view_of(), 16u64) != 0u32 { break }
             loaded.push(cur)
             cur = std.bytes.load_u64_le(page.view_of(), 20u64)
@@ -1092,10 +1108,12 @@ priv fn bp_btree_propagate_up(
         lvl = lvl - 1u64
         let (ipid, slot_idx) = path[lvl]
         let (cur_ipid, fi) = bp_pin_writable(mut st, table_oid, ipid, lsn_xid, true, mut defer_free)?
+        let old_min: i64 = 0i64
         let entries: Vec<(i64, u64)> = []
         {
             let page: view Vec<u8> = st.bufpool.data[fi]
             let n = std.bytes.load_u16_le(page.view_of(), 30u64).to_u64()
+            if n > 0u64 { old_min = bp_inner_entry(page.view_of(), 0u64).0 }
             let i: u64 = 0u64
             while i < n {
                 if i == slot_idx {
@@ -1113,33 +1131,39 @@ priv fn bp_btree_propagate_up(
             continue
         }
         if entries.len() <= PAGE_INNER_MAX_ENTRIES {
-            bp_inner_write_entries(mut st.bufpool.data[fi], entries)
             let min_k = entries[0u64].0
-            bp_unpin_page(mut st, fi, true, lsn_xid)
-            repl = [(min_k, cur_ipid)]
+            if cur_ipid == ipid && lvl > 0u64 && min_k != old_min {
+                // H3: Propagating a changed separator key upward may still fail on EIO; write to a fresh inner page.
+                bp_unpin_page(mut st, fi, false, lsn_xid)
+                if !defer_free.contains(cur_ipid) { defer_free.push(cur_ipid) }
+                let (npid, nfi) = bp_alloc_page(mut st, table_oid, lsn_xid, PAGE_BTREE_INNER, 0u8)?
+                bp_inner_write_entries(mut st.bufpool.data[nfi], entries)
+                bp_unpin_page(mut st, nfi, true, lsn_xid)
+                repl = [(min_k, npid)]
+            } else {
+                bp_inner_write_entries(mut st.bufpool.data[fi], entries)
+                bp_unpin_page(mut st, fi, true, lsn_xid)
+                if cur_ipid == ipid && min_k == old_min { return }
+                repl = [(min_k, cur_ipid)]
+            }
         } else {
-            // Split overflowing inner page into as many <= PAGE_INNER_MAX_ENTRIES pages as needed.
+            // H3: Never overwrite a live current-cycle inner page in place before split propagation succeeds.
+            bp_unpin_page(mut st, fi, false, lsn_xid)
+            if !defer_free.contains(cur_ipid) { defer_free.push(cur_ipid) }
+            // Split overflowing inner page into as many <= PAGE_INNER_MAX_ENTRIES fresh pages as needed.
             let next_repl: Vec<(i64, u64)> = []
             let chunk_sz = PAGE_INNER_MAX_ENTRIES / 2u64
             let pos: u64 = 0u64
-            let first = true
             while pos < entries.len() {
                 let end = pos + chunk_sz
                 if entries.len() - pos <= PAGE_INNER_MAX_ENTRIES { end = entries.len() }
                 let part: Vec<(i64, u64)> = []
                 for k in pos..end { part.push(entries[k]) }
                 let min_k = part[0u64].0
-                if first {
-                    bp_inner_write_entries(mut st.bufpool.data[fi], part)
-                    bp_unpin_page(mut st, fi, true, lsn_xid)
-                    next_repl.push((min_k, cur_ipid))
-                    first = false
-                } else {
-                    let (rpid, rfi) = bp_alloc_page(mut st, table_oid, lsn_xid, PAGE_BTREE_INNER, 0u8)?
-                    bp_inner_write_entries(mut st.bufpool.data[rfi], part)
-                    bp_unpin_page(mut st, rfi, true, lsn_xid)
-                    next_repl.push((min_k, rpid))
-                }
+                let (rpid, rfi) = bp_alloc_page(mut st, table_oid, lsn_xid, PAGE_BTREE_INNER, 0u8)?
+                bp_inner_write_entries(mut st.bufpool.data[rfi], part)
+                bp_unpin_page(mut st, rfi, true, lsn_xid)
+                next_repl.push((min_k, rpid))
                 pos = end
             }
             repl = move next_repl
@@ -1201,6 +1225,56 @@ pub fn bp_table_get_row_ro(st: EngineState, ti: u64, row_id: i64) -> Option<RowR
         if page[28u64] == PAGE_HEAP_LEAF { return bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)? }
         if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
         let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
+        pid = child
+        depth = depth + 1u8
+    }
+    fail corrupted("pages.bg bad btree")
+}
+
+/// Fast key-presence check in `pages.bg` without decoding tuple columns or checking TOAST spots (C1).
+pub fn bp_table_has_row_ro(st: EngineState, ti: u64, row_id: i64) -> bool needs { std.sys.Fs } fails { PgError } {
+    let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
+    if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return false }
+    let meta = st.bufpool.tables[idx.to_u64()]
+    let pid = meta.root_page
+    let depth: u8 = 0u8
+    while depth < 16u8 {
+        let page = bp_read_page_ro(st, pid, meta.table_oid)?
+        if page[28u64] == PAGE_HEAP_LEAF {
+            let slots = std.bytes.load_u16_le(page.view_of(), 30u64).to_u64()
+            let pos = bp_leaf_lower_bound(page.view_of(), row_id)
+            return pos < slots && bp_slot_row_id(page.view_of(), pos) == row_id
+        }
+        if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
+        let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
+        pid = child
+        depth = depth + 1u8
+    }
+    fail corrupted("pages.bg bad btree")
+}
+
+/// Buffer-pool-pinned point lookup for `execute_point` (M2): admits missed pages into CLOCK and
+/// records `pg_statio_user_tables` hits/reads, guaranteeing unpin on any error.
+pub fn bp_table_get_row_mut(mut st: EngineState, ti: u64, row_id: i64) -> Option<RowRecord> needs { std.sys.Fs } fails { PgError } {
+    let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
+    if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return .None }
+    let meta = st.bufpool.tables[idx.to_u64()]
+    let pid = meta.root_page
+    let depth: u8 = 0u8
+    while depth < 16u8 {
+        let fi = bp_pin_page(mut st, meta.table_oid, pid, depth + 1u8 < meta.height)?
+        let ptype = st.bufpool.data[fi][28u64]
+        if ptype == PAGE_HEAP_LEAF {
+            let res = try bp_leaf_find_row(st, st.bufpool.data[fi].view_of(), row_id, st.tables[ti].cols)
+            bp_unpin_page(mut st, fi, false, 0u64)
+            return res?
+        }
+        if ptype != PAGE_BTREE_INNER {
+            bp_unpin_page(mut st, fi, false, 0u64)
+            fail corrupted("pages.bg bad btree")
+        }
+        let (_, child) = bp_inner_entry(st.bufpool.data[fi].view_of(), bp_inner_find_slot(st.bufpool.data[fi].view_of(), row_id))
+        bp_unpin_page(mut st, fi, false, 0u64)
         pid = child
         depth = depth + 1u8
     }
@@ -1643,6 +1717,17 @@ pub fn bp_oldest_active_xid(st: EngineState) -> u64 {
     oldest
 }
 
+priv fn bp_release_deferred(mut st: EngineState, defer_free: Vec<u64>) {
+    for pid in defer_free {
+        if pid >= st.bufpool.durable_pages || st.bufpool.cycle_pages.contains(pid) {
+            bp_drop_frame_of(mut st, pid)
+            if !st.bufpool.free_cache.contains(pid) { st.bufpool.free_cache.push(pid) }
+        } else if !st.bufpool.pending_free.contains(pid) {
+            st.bufpool.pending_free.push(pid)
+        }
+    }
+}
+
 /// Upsert or delete one settled row in table `ti`'s B-tree in `pages.bg`.
 /// Rollback-safe frees (C8), guaranteed unpins on error (M5), multi-leaf splits (C5), cycle tracking (M2).
 @overflow(wrap)
@@ -1689,13 +1774,10 @@ priv fn bp_apply_cold_op(mut st: EngineState, ti: u64, row_id: i64, tuple_opt: O
         bp_unpin_page(mut st, ro_fi, false, 0u64)
         if !present { return }
 
-        let (cur_pid, fi) = bp_pin_writable(mut st, table_oid, leaf_pid, lsn_xid, false, mut defer_free)?
-        let _ = bp_leaf_delete(mut st.bufpool.data[fi], row_id)
-        let rem = std.bytes.load_u16_le(st.bufpool.data[fi].view_of(), 30u64).to_u64()
         if meta.row_count > 0u64 { meta.row_count = meta.row_count - 1u64 }
-        if rem == 0u64 {
-            bp_unpin_page(mut st, fi, false, lsn_xid)
-            if !defer_free.contains(cur_pid) { defer_free.push(cur_pid) }
+        if slots == 1u64 {
+            // H3: Emptying a leaf never mutates the live leaf in place; defer freeing until propagation succeeds.
+            if !defer_free.contains(leaf_pid) { defer_free.push(leaf_pid) }
             if meta.page_count > 0u64 { meta.page_count = meta.page_count - 1u64 }
             bp_btree_propagate_up(mut st, table_oid, lsn_xid, path, [], mut meta, mut defer_free)?
             if meta.root_page == 0u64 {
@@ -1708,6 +1790,19 @@ priv fn bp_apply_cold_op(mut st: EngineState, ti: u64, row_id: i64, tuple_opt: O
                 meta.last_leaf = ll
             }
         } else {
+            let (cur_pid, fi) = bp_pin_writable(mut st, table_oid, leaf_pid, lsn_xid, false, mut defer_free)?
+            if cur_pid == leaf_pid && pos == 0u64 && path.len() > 0u64 {
+                // H3: Changing min_row_id requires parent propagation; clone onto a fresh leaf before mutating.
+                let copy = st.bufpool.data[fi].clone()
+                bp_unpin_page(mut st, fi, false, lsn_xid)
+                if !defer_free.contains(cur_pid) { defer_free.push(cur_pid) }
+                let (npid, nfi) = bp_alloc_page(mut st, table_oid, lsn_xid, PAGE_HEAP_LEAF, PAGE_ALL_VISIBLE)?
+                st.bufpool.data[nfi] = move copy
+                store_u64_le(mut st.bufpool.data[nfi], 0u64, npid)
+                cur_pid = npid
+                fi = nfi
+            }
+            let _ = bp_leaf_delete(mut st.bufpool.data[fi], row_id)
             let new_min = bp_slot_row_id(st.bufpool.data[fi].view_of(), 0u64)
             bp_unpin_page(mut st, fi, true, lsn_xid)
             if cur_pid != leaf_pid || pos == 0u64 {
@@ -1717,24 +1812,39 @@ priv fn bp_apply_cold_op(mut st: EngineState, ti: u64, row_id: i64, tuple_opt: O
             }
         }
         st.bufpool.tables[mi] = meta
-        for pid in defer_free { if !st.bufpool.pending_free.contains(pid) { st.bufpool.pending_free.push(pid) } }
+        bp_release_deferred(mut st, defer_free)
         return
     }
 
     // Upsert (update existing or insert out-of-order).
     let .Some(tup) = tuple_opt else { return }
     let (cur_pid, fi) = bp_pin_writable(mut st, table_oid, leaf_pid, lsn_xid, false, mut defer_free)?
+    let slots_before = std.bytes.load_u16_le(st.bufpool.data[fi].view_of(), 30u64).to_u64()
+    let old_min = if slots_before > 0u64 { bp_slot_row_id(st.bufpool.data[fi].view_of(), 0u64) } else { row_id }
+    if cur_pid == leaf_pid && path.len() > 0u64 && row_id < old_min {
+        // H3: Inserting a smaller min_row_id requires parent propagation; clone onto a fresh leaf first.
+        let copy = st.bufpool.data[fi].clone()
+        bp_unpin_page(mut st, fi, false, lsn_xid)
+        if !defer_free.contains(cur_pid) { defer_free.push(cur_pid) }
+        let (npid, nfi) = bp_alloc_page(mut st, table_oid, lsn_xid, PAGE_HEAP_LEAF, PAGE_ALL_VISIBLE)?
+        st.bufpool.data[nfi] = move copy
+        store_u64_le(mut st.bufpool.data[nfi], 0u64, npid)
+        cur_pid = npid
+        fi = nfi
+    }
     let (ok, existed) = bp_leaf_upsert(mut st.bufpool.data[fi], row_id, tup.view_of())
     if ok {
         let new_min = bp_slot_row_id(st.bufpool.data[fi].view_of(), 0u64)
         bp_unpin_page(mut st, fi, true, lsn_xid)
         if !existed { meta.row_count = meta.row_count + 1u64 }
         if row_id > meta.max_row_id { meta.max_row_id = row_id }
-        bp_btree_propagate_up(mut st, table_oid, lsn_xid, path, [(new_min, cur_pid)], mut meta, mut defer_free)?
-        if meta.first_leaf == leaf_pid { meta.first_leaf = cur_pid }
-        if meta.last_leaf == leaf_pid { meta.last_leaf = cur_pid }
+        if cur_pid != leaf_pid || new_min != old_min {
+            bp_btree_propagate_up(mut st, table_oid, lsn_xid, path, [(new_min, cur_pid)], mut meta, mut defer_free)?
+            if meta.first_leaf == leaf_pid { meta.first_leaf = cur_pid }
+            if meta.last_leaf == leaf_pid { meta.last_leaf = cur_pid }
+        }
         st.bufpool.tables[mi] = meta
-        for pid in defer_free { if !st.bufpool.pending_free.contains(pid) { st.bufpool.pending_free.push(pid) } }
+        bp_release_deferred(mut st, defer_free)
         return
     }
 
@@ -1787,14 +1897,16 @@ priv fn bp_apply_cold_op(mut st: EngineState, ti: u64, row_id: i64, tuple_opt: O
         ci = cj
     }
 
-    let pids: Vec<u64> = [cur_pid]
-    let ci2: u64 = 1u64
+    // H3: Allocate fresh pages for ALL split chunks (never overwrite live cur_pid in place before propagation!).
+    let pids: Vec<u64> = []
+    let ci2: u64 = 0u64
     while ci2 < c_from.len() {
         let (npid, nfi) = bp_alloc_page(mut st, table_oid, lsn_xid, PAGE_HEAP_LEAF, PAGE_ALL_VISIBLE)?
         bp_unpin_page(mut st, nfi, true, lsn_xid)
         pids.push(npid)
         ci2 = ci2 + 1u64
     }
+    if !defer_free.contains(cur_pid) { defer_free.push(cur_pid) }
     let repl: Vec<(i64, u64)> = []
     let k: u64 = 0u64
     while k < c_from.len() {
@@ -1817,15 +1929,16 @@ priv fn bp_apply_cold_op(mut st: EngineState, ti: u64, row_id: i64, tuple_opt: O
         repl.push((t_rids[a], lpid))
         k = k + 1u64
     }
+    let first_new = pids[0u64]
     let last_new = pids[pids.len() - 1u64]
     if !replaced { meta.row_count = meta.row_count + 1u64 }
     if row_id > meta.max_row_id { meta.max_row_id = row_id }
     meta.page_count = meta.page_count + (c_from.len() - 1u64)
     bp_btree_propagate_up(mut st, table_oid, lsn_xid, path, repl, mut meta, mut defer_free)?
-    if meta.first_leaf == leaf_pid { meta.first_leaf = cur_pid }
+    if meta.first_leaf == leaf_pid { meta.first_leaf = first_new }
     if meta.last_leaf == leaf_pid { meta.last_leaf = last_new }
     st.bufpool.tables[mi] = meta
-    for pid in defer_free { if !st.bufpool.pending_free.contains(pid) { st.bufpool.pending_free.push(pid) } }
+    bp_release_deferred(mut st, defer_free)
 }
 
 /// Spill up to `max_rows` (0 = unlimited) settled committed rows from `st.tables[ti].rows` into `pages.bg`.
@@ -1882,10 +1995,17 @@ pub fn bp_spill_table(mut st: EngineState, ti: u64, max_rows: u64) -> u64 needs 
         if can_spill {
             if live_idx >= 0i64 {
                 let li = live_idx.to_u64()
+                let has_ext = holds_external(rows[li].cols)
                 if bp_encode_tuple(rows[li]) is .Some(tup) {
                     let res = try bp_apply_cold_op(mut st, ti, rid, .Some(move tup), lsn)
                     match move res {
-                        .Ok(_) => { spilled = spilled + 1u64; i = j; continue },
+                        .Ok(_) => {
+                            if has_ext {
+                                let mi = bp_table_idx(st.bufpool, st.tables[ti].oid)
+                                if mi >= 0i64 { st.bufpool.tables[mi.to_u64()].has_ext_toast = true }
+                            }
+                            spilled = spilled + 1u64; i = j; continue
+                        },
                         .Err(e) => { fail_err = .Some(move e) },
                     }
                 }
@@ -1976,7 +2096,7 @@ pub fn put_bgpg_section(st: EngineState, mut out: std.bytes.Bytes) {
         out.push_u64_le(m.page_count)
         out.push_u64_le(m.row_count)
         put_iv(mut out, m.max_row_id)
-        out.push_byte(m.height)
+        out.push_byte(m.height | (if m.has_ext_toast { 128u8 } else { 0u8 }))
     }
 }
 
@@ -2010,7 +2130,9 @@ pub fn apply_bgpg_section(mut st: EngineState, mut r: std.bytes.Reader) fails { 
         let page_count = get_u64(mut r)?
         let row_count = get_u64(mut r)?
         let max_row_id = get_iv(mut r)?
-        let height = get_u8(mut r)?
+        let raw_h = get_u8(mut r)?
+        let has_ext_toast = (raw_h & 128u8) != 0u8
+        let height = raw_h & 127u8
         // H5: Bound page_count and row_count against total_pages so crafted BGPG never OOMs or overflows.
         if root_page == 0u64 {
             if page_count != 0u64 || row_count != 0u64 { fail corrupted("BGPG bad empty table") }
@@ -2023,7 +2145,7 @@ pub fn apply_bgpg_section(mut st: EngineState, mut r: std.bytes.Reader) fails { 
                 fail corrupted("BGPG bad page pointer or row count")
             }
         }
-        tables.push(PagedTableMeta { table_oid: oid, root_page, first_leaf, last_leaf, page_count, row_count, max_row_id, height })
+        tables.push(PagedTableMeta { table_oid: oid, root_page, first_leaf, last_leaf, page_count, row_count, max_row_id, height, has_ext_toast })
     }
     st.bufpool.total_pages = total_pages
     st.bufpool.durable_pages = total_pages
@@ -2067,9 +2189,11 @@ pub fn bp_open_verify(mut st: EngineState) needs { std.sys.Fs } fails { PgError 
     }
     st.bufpool.initialized = true
     st.bufpool.max_frames = bp_target_frames(st)
-    for m in st.bufpool.tables {
+    for i in 0u64..st.bufpool.tables.len() {
+        let m = st.bufpool.tables[i]
         if m.root_page != 0u64 {
-            let _ = bp_read_page_disk(st.path, m.root_page, st.bufpool.total_pages, m.table_oid)?
+            let root = bp_read_page_disk(st.path, m.root_page, st.bufpool.total_pages, m.table_oid)?
+            if (root[29u64] & PAGE_HAS_EXT_TOAST) != 0u8 { st.bufpool.tables[i].has_ext_toast = true }
         }
     }
 }
@@ -2197,11 +2321,21 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
                         if r.xmax != 0u64 && is_xid_committed(st, r.xmax) { any_del = true }
                         rk = rk + 1u64
                     }
-                    if !any_live && any_del { purge_rids.push(rid) }
+                    if any_live || any_del { purge_rids.push(rid) }
                     ri = rj
                 }
                 for rid in purge_rids {
                     bp_apply_cold_op(mut st, ti, rid, .None, st.wal_durable_lsn)?
+                }
+            }
+            // C2: Stamp PAGE_HAS_EXT_TOAST on root_page of any paged table carrying external TOAST pointers.
+            for mi in 0u64..st.bufpool.tables.len() {
+                let m = st.bufpool.tables[mi]
+                if m.root_page != 0u64 && m.has_ext_toast {
+                    let rfi = bp_pin_page(mut st, m.table_oid, m.root_page, m.height > 1u8)?
+                    let need_set = (st.bufpool.data[rfi][29u64] & PAGE_HAS_EXT_TOAST) == 0u8
+                    if need_set { st.bufpool.data[rfi][29u64] = st.bufpool.data[rfi][29u64] | PAGE_HAS_EXT_TOAST }
+                    bp_unpin_page(mut st, rfi, need_set, st.wal_durable_lsn)
                 }
             }
             // C4: Flush ALL dirty pages; refuse to finalize if any dirty frame remains!
@@ -2243,6 +2377,7 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
             try {
                 prepare_files(mut st)?
                 write_db_file(mut st, image.view_of())?
+                st.bufpool.db_writes = st.bufpool.db_writes + 1u64
                 st.bufpool.durable_pages = st.bufpool.total_pages
                 st.bufpool.cycle_pages.truncate(0u64)
                 let freed = std.mem.take(mut st.bufpool.pending_free)
@@ -2453,8 +2588,16 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
                             table_oid: meta.table_oid, root_page: root_pid,
                             first_leaf: new_leaves[0u64].1, last_leaf: new_leaves[new_leaves.len() - 1u64].1,
                             page_count: new_leaves.len(), row_count: meta.row_count, max_row_id: meta.max_row_id, height,
+                            has_ext_toast: meta.has_ext_toast,
                         })
                     }
+                    // H3: Save buffer pool metadata so a failed bounce before db.bg commit restores cleanly.
+                    let old_db_writes = st.bufpool.db_writes
+                    let old_tables = st.bufpool.tables.clone()
+                    let old_total = st.bufpool.total_pages
+                    let old_pfree = st.bufpool.pending_free.clone()
+                    let old_fhead = st.bufpool.free_list_head
+                    let old_fcache = st.bufpool.free_cache.clone()
                     st.bufpool.tables = move new_metas
                     if bounce == 1u64 {
                         st.bufpool.total_pages = cur_pid
@@ -2465,7 +2608,19 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
                     st.bufpool.gen = st.bufpool.gen + 1u64
                     st.bufpool.free_list_head = 0u64
                     st.bufpool.free_cache.truncate(0u64)
-                    bp_checkpoint_step(mut st, true)?
+                    let ck_res = try bp_checkpoint_step(mut st, true)
+                    if move ck_res is .Err(PgError { state, message }) {
+                        if st.bufpool.db_writes == old_db_writes {
+                            bp_clear_frames(mut st.bufpool)
+                            st.bufpool.tables = move old_tables
+                            st.bufpool.total_pages = old_total
+                            st.bufpool.pending_free = move old_pfree
+                            st.bufpool.free_list_head = old_fhead
+                            st.bufpool.free_cache = move old_fcache
+                            st.bufpool.gen = st.bufpool.gen + 1u64
+                        }
+                        fail PgError { state, message: move message }
+                    }
                     if bounce == 1u64 {
                         bp_truncate_pages(st.path, cur_pid * PAGE_SIZE, false) catch { std.sys.IoError { kind, path } => fail io_error(kind, path) }
                     }
@@ -2709,6 +2864,7 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
                 row_count: total_rows,
                 max_row_id: max_rid,
                 height: new_h,
+                has_ext_toast: meta.has_ext_toast,
             }
         }
     }

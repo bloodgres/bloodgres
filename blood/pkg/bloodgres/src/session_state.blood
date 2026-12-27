@@ -402,28 +402,26 @@ pub fn active_toast_tuple_target(st: EngineState, pending: Vec<TxnGuc>) -> u64 {
     parse_pg_size_bytes("toast_tuple_target", raw, 1u64, TOAST_TUPLE_TARGET_MIN, TOAST_TUPLE_TARGET_MAX) catch { PgError { .. } => TOAST_TUPLE_TARGET_DEFAULT }
 }
 
-priv fn has_explicit_setting(st: EngineState, pending: Vec<TxnGuc>, name: str) -> bool {
-    if layer_setting(pending, name) is .Some(_) { return true }
-    if layer_setting(st.running_gucs, name) is .Some(_) { return true }
-    for g in st.session_gucs { if g.0 == name { return true } }
-    false
+pub fn is_cluster_guc(name: str) -> bool {
+    text_is(name, "shared_buffers") || text_is(name, "autovacuum")
 }
 
-/// Active `shared_buffers` setting in bytes (defaults to 32MB).
-pub fn active_shared_buffers(st: EngineState, pending: Vec<TxnGuc>) -> u64 {
-    if has_explicit_setting(st, pending, "shared_buffers") {
-        let raw = read_setting(st, pending, "shared_buffers", st.running_iso) ?? "32MB"
-        return parse_pg_memory_bytes("shared_buffers", raw, SHARED_BUFFERS_MIN, SHARED_BUFFERS_MAX) catch { PgError { .. } => SHARED_BUFFERS_DEFAULT }
+/// Gate cluster-wide buffer-pool / autovacuum GUCs behind superuser and forbid SET LOCAL (C3).
+pub fn check_cluster_guc(st: EngineState, snap: Snapshot, name: str, local: bool) fails { PgError } {
+    if !is_cluster_guc(name) { return }
+    need_superuser(st, snap, "set parameter \"${name}\"")?
+    if local {
+        fail pg_err_of(SqlState.FeatureNotSupported, "parameter \"%\" cannot be changed with SET LOCAL", name)
     }
+}
+
+/// Active `shared_buffers` setting in bytes (cluster-wide on `st.bufpool`, defaults to 32MB).
+pub fn active_shared_buffers(st: EngineState, _pending: Vec<TxnGuc>) -> u64 {
     if st.bufpool.shared_buffers_bytes > 0u64 { st.bufpool.shared_buffers_bytes } else { SHARED_BUFFERS_DEFAULT }
 }
 
-/// Active `autovacuum` setting (defaults to on/true).
-pub fn active_autovacuum(st: EngineState, pending: Vec<TxnGuc>) -> bool {
-    if has_explicit_setting(st, pending, "autovacuum") {
-        let raw = read_setting(st, pending, "autovacuum", st.running_iso) ?? "on"
-        return parse_pg_bool_guc("autovacuum", raw) catch { PgError { .. } => true }
-    }
+/// Active `autovacuum` setting (cluster-wide on `st.bufpool`, defaults to on/true).
+pub fn active_autovacuum(st: EngineState, _pending: Vec<TxnGuc>) -> bool {
     st.bufpool.autovacuum_state != 1u8
 }
 
@@ -553,27 +551,37 @@ pub fn read_setting(st: EngineState, pending: Vec<TxnGuc>, name: str, iso: Isola
         if value is .Some(v) { return .Some(v.clone()) }
         return default_setting(name, iso)
     }
+    if is_cluster_guc(name) {
+        if text_is(name, "shared_buffers") {
+            return .Some(format_pg_memory_bytes(if st.bufpool.shared_buffers_bytes > 0u64 { st.bufpool.shared_buffers_bytes } else { SHARED_BUFFERS_DEFAULT }))
+        }
+        return .Some(if st.bufpool.autovacuum_state == 1u8 { "off" } else { "on" })
+    }
     for g in st.session_gucs { if g.0 == name { return .Some(g.1.clone()) } }
     default_setting(name, iso)
 }
 
-/// Set or reset a setting of the session itself, outside any transaction.
+/// Set or reset a setting of the session itself (or cluster-wide for `shared_buffers`/`autovacuum`).
 pub fn set_session_guc(mut st: EngineState, name: str, value: Option<str>) {
+    if is_cluster_guc(name) {
+        if text_is(name, "shared_buffers") {
+            st.bufpool.shared_buffers_bytes = match value {
+                .Some(v) => parse_pg_memory_bytes("shared_buffers", v, SHARED_BUFFERS_MIN, SHARED_BUFFERS_MAX) catch { PgError { .. } => SHARED_BUFFERS_DEFAULT },
+                .None => 0u64,
+            }
+            st.bufpool.max_frames = bp_target_frames(st)
+        } else {
+            st.bufpool.autovacuum_state = match value {
+                .Some(v) => if (parse_pg_bool_guc("autovacuum", v) catch { PgError { .. } => true }) { 2u8 } else { 1u8 },
+                .None => 0u8,
+            }
+        }
+        return
+    }
     let kept: Vec<(str, str)> = []
     for g in st.session_gucs { if g.0 != name { kept.push((g.0.clone(), g.1.clone())) } }
     if value is .Some(v) { kept.push((name.clone(), v.clone())) }
     st.session_gucs = move kept
-    if text_is(name, "shared_buffers") {
-        st.bufpool.shared_buffers_bytes = match value {
-            .Some(v) => parse_pg_memory_bytes("shared_buffers", v, SHARED_BUFFERS_MIN, SHARED_BUFFERS_MAX) catch { PgError { .. } => SHARED_BUFFERS_DEFAULT },
-            .None => 0u64,
-        }
-    } else if text_is(name, "autovacuum") {
-        st.bufpool.autovacuum_state = match value {
-            .Some(v) => if (parse_pg_bool_guc("autovacuum", v) catch { PgError { .. } => true }) { 2u8 } else { 1u8 },
-            .None => 0u8,
-        }
-    }
 }
 
 /// Keep what a committed transaction set for its session.
@@ -693,7 +701,10 @@ pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEn
         if is_role_setting(name) {
             value = check_role_setting(st, env.snap, name, raw_value)?
             if !text_is(name, "role") { cx.gucs.push(TxnGuc { name: "role", value: .None, local }) }
-        } else { value = normalize_guc_value(name, move raw_value)? }
+        } else {
+            check_cluster_guc(st, env.snap, name, local)?
+            value = normalize_guc_value(name, move raw_value)?
+        }
         cx.gucs.push(TxnGuc { name: name.clone(), value: move value, local })
         return Val.Text(read_setting(st, cx.gucs, name, st.running_iso) ?? "")
     }
