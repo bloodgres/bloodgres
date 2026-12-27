@@ -1071,7 +1071,7 @@ pub fn execute_tokens_watched(
         }
     }
     // Its record lists the catalog as committed, so nothing else may be on its way to the log.
-    if st.group_commit && (text_is(first, "checkpoint") || text_is(first, "vacuum") || (txn is .None && changes_catalog(first))) { return exec_exclusive(mut st) }
+    if st.group_commit && (text_is(first, "checkpoint") || text_is(first, "vacuum") || (txn is .None && changes_catalog(first)) || has_switch_wal_tok(toks)) { return exec_exclusive(mut st) }
     if text_is(first, "checkpoint") {
         let snap = acting_snapshot(mut st, txn)
         need_superuser(st, snap, "do CHECKPOINT")?
@@ -1114,6 +1114,7 @@ pub fn execute_tokens_watched(
     if session_id != 0u32 && !st.xid_sessions.contains((tx.xid, session_id)) { st.xid_sessions.push((tx.xid, session_id)) }
     st.seq_marks.truncate(0u64)
     st.seq_restarts.truncate(0u64)
+    st.pending_repl_ops.truncate(0u64)
     st.running_gucs = std.mem.take(mut tx.local_gucs)
     let guc_mark = st.running_gucs.len()
     st.call_depth = 0u64
@@ -1123,6 +1124,7 @@ pub fn execute_tokens_watched(
     st.guard_allowed = !implicit
     st.tables_in_use.truncate(0u64)
     let wal_mark = tx.pending_wal.len()
+    let logical_mark = tx.logical_ops.len()
     let checks_mark = tx.pending_checks.len()
     let prev_deadline = arm_stmt_deadline(mut st)
     st.running_reads = []
@@ -1142,6 +1144,8 @@ pub fn execute_tokens_watched(
             undo_sequence_moves(mut st)
             toast_undo_ops(mut st, tx.pending_wal, wal_mark)
             tx.pending_wal.truncate(wal_mark)
+            tx.logical_ops.truncate(logical_mark)
+            st.pending_repl_ops.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
             fail pg_err(SqlState.LockNotAvailable, "canceling statement due to lock timeout")
@@ -1152,10 +1156,13 @@ pub fn execute_tokens_watched(
             undo_sequence_moves(mut st)
             toast_undo_ops(mut st, tx.pending_wal, wal_mark)
             tx.pending_wal.truncate(wal_mark)
+            tx.logical_ops.truncate(logical_mark)
+            st.pending_repl_ops.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
             if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) { count_in_database(mut st, db_name, COUNT_DEADLOCK); fail deadlock_error() }
         } else {
+            apply_pending_repl_ops(mut st, mut tx)?
             wal_sequences(st, mut tx)
             ssi_statement(mut st, tx, wal_mark)?
         }
@@ -1216,7 +1223,7 @@ fn changes_catalog(head: str) -> bool {
 /// a chain. And the record of a change to the catalog lists all of it as committed.
 fn must_commit_alone(st: EngineState, tx: TxnState, chain: bool) -> bool {
     if !st.group_commit || tx.pending_wal.len() == 0u64 { return false }
-    if chain || has_catalog_change(tx.pending_wal) { return true }
+    if chain || has_catalog_change(tx.pending_wal) || has_repl_slot_op(tx.pending_wal) { return true }
     for g in tx.local_gucs { if !g.local { return true } }
     false
 }
@@ -1254,8 +1261,11 @@ fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.F
     if ops > 0u32 {
         ssi_commit(mut st, tx.xid)
         st.committing.push(tx.xid)
-        st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops })
+        st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops, commit_ts_pg_us: st.now_pg_us })
         return
+    }
+    if tx.logical_ops.len() > 0u64 {
+        repl_commit_logical(mut st, st.wal_lsn, tx.xid, tx.snapshot.db_name.clone(), std.mem.take(mut tx.logical_ops))
     }
     let gucs = std.mem.take(mut tx.local_gucs)
     apply_committed_gucs(mut st, gucs)
@@ -1301,6 +1311,7 @@ fn push_savepoint(mut st: EngineState, mut tx: TxnState, move name: str) fails {
         deferred_len: tx.deferred_triggers.len(),
         fired_len: tx.fired_triggers.len(),
         sub_xid: prev_sub,
+        logical_len: tx.logical_ops.len(),
     })
     if !is_guard {
         let fresh = st.next_xid
@@ -1333,12 +1344,14 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
     forget_waits(mut st, tx.xid)
     restore_savepoint(mut st, mut tx, idx)
     tx.pending_wal.truncate(tx.savepoints[idx].wal_len)
+    tx.logical_ops.truncate(tx.savepoints[idx].logical_len)
     release_locks_since(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     tx.local_gucs.truncate(tx.savepoints[idx].guc_len)
     tx.pending_checks.truncate(tx.savepoints[idx].checks_len)
     tx.constraint_modes.truncate(tx.savepoints[idx].modes_len)
     tx.deferred_triggers.truncate(tx.savepoints[idx].deferred_len)
     tx.fired_triggers.truncate(tx.savepoints[idx].fired_len)
+    undo_repl_slots(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     undo_routines(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     undo_stats(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     maintain_partitions(mut st, 0u8, tx.xid, tx.savepoints[idx].lock_mark, [], 0u64)
@@ -1390,17 +1403,17 @@ fn dispatch_statement_at(
     }
     if text_is(first, "show") { return exec_show(st, toks, tx.iso, session_isolation(st, session_id), false)? }
     if text_is(first, "explain") { return exec_explain(mut st, mut tx, toks, params)? }
-    if text_is(first, "analyze") || text_is(first, "analyse") { return exec_analyze(mut st, tx, toks)? }
-    if text_is(first, "create") { return exec_create(mut st, mut tx, std.mem.take(mut toks), implicit_tx)? }
-    if text_is(first, "alter") { return exec_alter(mut st, mut tx, std.mem.take(mut toks))? }
-    if text_is(first, "drop") { return exec_drop(mut st, mut tx, std.mem.take(mut toks), implicit_tx)? }
-    if text_is(first, "grant") || text_is(first, "revoke") { return exec_grant(mut st, mut tx, std.mem.take(mut toks))? }
-    if text_is(first, "truncate") { return exec_truncate(mut st, mut tx, std.mem.take(mut toks))? }
-    if text_is(first, "refresh") { return exec_refresh_matview(mut st, mut tx, std.mem.take(mut toks))? }
-    if text_is(first, "do") { return exec_do(mut st, mut tx, toks)? }
+    if text_is(first, "analyze") || text_is(first, "analyse") { check_not_standby(st, "ANALYZE")?; return exec_analyze(mut st, tx, toks)? }
+    if text_is(first, "create") { check_not_standby(st, "CREATE")?; return exec_create(mut st, mut tx, std.mem.take(mut toks), implicit_tx)? }
+    if text_is(first, "alter") { check_not_standby(st, "ALTER")?; return exec_alter(mut st, mut tx, std.mem.take(mut toks))? }
+    if text_is(first, "drop") { check_not_standby(st, "DROP")?; return exec_drop(mut st, mut tx, std.mem.take(mut toks), implicit_tx)? }
+    if text_is(first, "grant") || text_is(first, "revoke") { check_not_standby(st, "GRANT/REVOKE")?; return exec_grant(mut st, mut tx, std.mem.take(mut toks))? }
+    if text_is(first, "truncate") { check_not_standby(st, "TRUNCATE")?; return exec_truncate(mut st, mut tx, std.mem.take(mut toks))? }
+    if text_is(first, "refresh") { check_not_standby(st, "REFRESH MATERIALIZED VIEW")?; return exec_refresh_matview(mut st, mut tx, std.mem.take(mut toks))? }
+    if text_is(first, "do") { check_not_standby(st, "DO")?; return exec_do(mut st, mut tx, toks)? }
     if text_is(first, "listen") || text_is(first, "unlisten") || text_is(first, "notify") { return exec_notify(mut st, toks, session_id)? }
     if text_is(first, "copy") { return exec_copy(mut st, mut tx, toks, params, stmt_clock)? }
-    if text_is(first, "comment") { return exec_comment(st, tx, std.mem.take(mut toks))? }
+    if text_is(first, "comment") { check_not_standby(st, "COMMENT")?; return exec_comment(st, tx, std.mem.take(mut toks))? }
     let what = toks[0u64].text.clone()
     fail pg_err_of(SqlState.FeatureNotSupported, "unsupported SQL statement '%'", what)
 }
@@ -2329,6 +2342,7 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
         if bp_max_row_id(st, ti) is .Some(cmax) && cmax >= row_id { row_id = checked_i64_add(cmax, 1i64)? }
     }
     index_insert_row(mut st, ti, row_id, row)?
+    repl_record_dml(st, mut tx, ti, 73u8, row)
     toast_table_row(mut st, mut tx, ti, mut row)
     wal_insert(mut tx, st.tables[ti].oid, row_id, row)?
     note_unique_checks(st, mut tx, ti, row)?
@@ -2355,6 +2369,7 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
     let rid = st.tables[ti].rows[ri].row_id
     let table_oid = st.tables[ti].oid
     if pk >= 0i32 && val_as_i64(new_cols[pk.to_u64()]) != rid {
+        repl_record_dml(st, mut tx, ti, 68u8, st.tables[ti].rows[ri].cols)
         wal_delete(mut tx, table_oid, rid)
         st.tables[ti].rows[ri].xmax = tx.xid
         index_delete_row(mut st, ti)
@@ -2362,6 +2377,7 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
         return
     }
     index_insert_row(mut st, ti, rid, new_cols)?
+    repl_record_dml(st, mut tx, ti, 85u8, new_cols)
     if holds_external(st.tables[ti].rows[ri].cols) { toast_keep_same(st, st.tables[ti].rows[ri].cols, column_oids(st.tables[ti].cols), mut new_cols)? }
     toast_table_row(mut st, mut tx, ti, mut new_cols)
     wal_update(mut tx, table_oid, rid, toast_changed(st.tables[ti].rows[ri].cols, new_cols, changed), new_cols)
@@ -2707,7 +2723,8 @@ fn journaled_rewrite(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, mo
 }
 
 /// Delete record `ri`, noting how to undo it.
-fn journaled_delete(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, mut done: Vec<RowUndo>) {
+fn journaled_delete(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, mut done: Vec<RowUndo>) needs { std.sys.Fs } {
+    repl_record_dml(st, mut tx, ti, 68u8, st.tables[ti].rows[ri].cols)
     done.push(RowUndo { ti, at: ri, prior: .Some(st.tables[ti].rows[ri].clone()) })
     wal_delete(mut tx, st.tables[ti].oid, st.tables[ti].rows[ri].row_id)
     st.tables[ti].rows[ri].xmax = tx.xid

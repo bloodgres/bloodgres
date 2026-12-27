@@ -34,8 +34,17 @@ pub linear struct WalWriter {
     pub path: str
     pub end: WalEnd
     pub db_last_xid: u64
+    pub lsn: u64 = 0u64
     pub closed: bool = false        // the engine's handle is gone: leave nothing open
     pub sync_ns: u64 = 0u64         // what the last group cost
+}
+
+pub struct GroupWrite {
+    pub xid: u64
+    pub len: u64
+    pub lsn: u64
+    pub ts: i64
+    pub frame: Vec<u8>
 }
 
 pub linear struct WalQueue {
@@ -54,7 +63,7 @@ pub linear struct Seat {
 }
 
 pub fn wal_writer_new(st: EngineState) -> WalWriter {
-    WalWriter { fd: .None, path: st.path.clone(), end: wal_end(st), db_last_xid: st.db_last_xid }
+    WalWriter { fd: .None, path: st.path.clone(), end: wal_end(st), db_last_xid: st.db_last_xid, lsn: st.wal_lsn }
 }
 
 pub fn wal_queue_new() -> WalQueue {
@@ -139,21 +148,47 @@ pub fn next_group(mut commits: Vec<StagedCommit>, max: u64) -> Vec<StagedCommit>
     move group
 }
 
-/// Write one frame for all of `group`. Returns its XID and its length.
+/// Length of leading OP_TOAST_PUT prefix in a staged commit's body (each is 21 bytes).
+@overflow(wrap)
+priv fn leading_toast_put_bytes(body: [u8], ops: u32) -> u64 {
+    let pos: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < ops && pos + 21u64 <= body.len() && body[pos] == OP_TOAST_PUT {
+        pos = pos + 21u64
+        seen = seen + 1u32
+    }
+    pos
+}
+
+/// Write one frame for all of `group`. Returns its XID, length, LSN, timestamp, and raw frame bytes.
 ///
 /// They must not get a frame each. The disk may keep a later one of them and tear an earlier one, and
 /// recovery would take that for damage to a commit that had been acknowledged.
-pub fn write_group(mut w: WalWriter, mut group: Vec<StagedCommit>) -> (u64, u64) needs { std.sys.Fs } fails { PgError } {
-    let frame = std.mem.take(mut group[0u64].frame)
-    let ops = group[0u64].ops
-    let xid = group[0u64].tx.xid
-    for i in 1u64..group.len() {
-        frame.push_bytes(group[i].frame.view_of()[FRAME_HEADER_BYTES..group[i].frame.len()])
+pub fn write_group(mut w: WalWriter, mut group: Vec<StagedCommit>) -> GroupWrite needs { std.sys.Fs } fails { PgError } {
+    let frame = std.bytes.Bytes.new()
+    frame.resize(FRAME_HEADER_BYTES, 0u8)
+    let ops: u32 = 0u32
+    let xid: u64 = 0u64
+    let ts: i64 = group[0u64].commit_ts_pg_us
+    // Place all OP_TOAST_PUT ops first so every WAL v3 frame (single or grouped) preserves leading-toast invariant.
+    let splits: Vec<u64> = []
+    for i in 0u64..group.len() {
+        let body = group[i].frame.view_of()[FRAME_HEADER_BYTES..group[i].frame.len()]
+        let sp = leading_toast_put_bytes(body, group[i].ops)
+        splits.push(sp)
+        if sp > 0u64 { frame.push_bytes(body[0u64..sp]) }
         ops = ops + group[i].ops
         if group[i].tx.xid > xid { xid = group[i].tx.xid }
+        if group[i].commit_ts_pg_us > ts { ts = group[i].commit_ts_pg_us }
     }
-    seal_frame(mut frame, ops, xid, w.end.salt, w.end.bytes)
-    let len = frame.len()
+    for i in 0u64..group.len() {
+        let body = group[i].frame.view_of()[FRAME_HEADER_BYTES..group[i].frame.len()]
+        let sp = splits[i]
+        if sp < body.len() { frame.push_bytes(body[sp..body.len()]) }
+    }
+    let len = frame.len() + 4u64
+    let lsn = w.lsn + len
+    seal_frame(mut frame, ops, xid, w.end.salt, w.end.bytes, lsn, ts)
     append_open(mut w, mut frame) catch {
         std.sys.IoError { kind, path } => {
             // After a failed sync only what is read from the disk again can be relied on.
@@ -166,8 +201,10 @@ pub fn write_group(mut w: WalWriter, mut group: Vec<StagedCommit>) -> (u64, u64)
             fail pg_err(state, move reason)
         },
     }
+    frame.truncate(len)
+    w.lsn = lsn
     if w.closed { close_writer(mut w) }
-    (xid, len)
+    GroupWrite { xid, len, lsn, ts, frame: std.bytes.Bytes.into_vec(move frame) }
 }
 
 priv fn append_open(mut w: WalWriter, mut frame: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
@@ -204,20 +241,30 @@ priv fn release_none(move fd: Option<std.os.Fd>) {
 }
 
 /// End the transactions of `group`, whose write came out as `wrote`. Returns those that failed.
-pub fn finish_group(mut st: EngineState, mut w: WalWriter, move group: Vec<StagedCommit>, move wrote: Result<(u64, u64), PgError>) -> Vec<(u64, PgError)> needs { std.sys.Fs } {
+pub fn finish_group(mut st: EngineState, mut w: WalWriter, move group: Vec<StagedCommit>, move wrote: Result<GroupWrite, PgError>) -> Vec<(u64, PgError)> needs { std.sys.Fs } {
     provide { QueryWatch.None } { finish_group_watched(mut st, mut w, move group, move wrote) }
 }
 
-pub fn finish_group_watched(mut st: EngineState, mut w: WalWriter, move group: Vec<StagedCommit>, move wrote: Result<(u64, u64), PgError>) -> Vec<(u64, PgError)> needs { std.sys.Fs, QueryWatch } {
+pub fn finish_group_watched(mut st: EngineState, mut w: WalWriter, move group: Vec<StagedCommit>, move wrote: Result<GroupWrite, PgError>) -> Vec<(u64, PgError)> needs { std.sys.Fs, QueryWatch } {
     set_wal_end(mut st, w.end)
     let failures: Vec<(u64, PgError)> = []
     match move wrote {
-        .Ok(frame) => {
-            st.wal_last_xid = frame.0
+        .Ok(gw) => {
+            let n_commits = group.len()
+            st.wal_last_xid = gw.xid
+            st.wal_lsn = gw.lsn
             st.wal_durable_lsn = st.wal_durable_lsn + 1u64
-            st.wal_bytes_written = st.wal_bytes_written + frame.1
-            st.wal_commits = st.wal_commits + group.len()
-            for c in group { finish_commit_watched(mut st, c.tx.xid) }
+            st.wal_bytes_written = st.wal_bytes_written + gw.len
+            st.wal_commits = st.wal_commits + n_commits
+            repl_ring_push(mut st, gw.lsn, gw.frame.view_of())
+            for c in move group {
+                let StagedCommit { tx, .. } = move c
+                let cxid = tx.xid
+                if tx.logical_ops.len() > 0u64 {
+                    repl_commit_logical(mut st, gw.lsn, cxid, tx.snapshot.db_name.clone(), std.mem.take(mut tx.logical_ops))
+                }
+                finish_commit_watched(mut st, cxid)
+            }
             bp_maybe_spill(mut st)
             if checkpoint_due(st) {
                 // Always close WalWriter before any checkpoint step and re-sync afterwards.
@@ -240,6 +287,7 @@ pub fn finish_group_watched(mut st: EngineState, mut w: WalWriter, move group: V
 priv fn follow_state(mut w: WalWriter, st: EngineState) {
     w.end = wal_end(st)
     w.db_last_xid = st.db_last_xid
+    w.lsn = st.wal_lsn
 }
 
 // --- Being alone ---
