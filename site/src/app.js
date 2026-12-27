@@ -282,21 +282,23 @@
   doc.addEventListener("click", function (ev) {
     var button = ev.target && ev.target.closest ? ev.target.closest("[data-copy]") : null;
     if (!button) return;
-    var card = button.closest(".code-card");
-    var code = card ? card.querySelector("pre code") : null;
+    var from = button.getAttribute("data-copy-from");
+    var card = from ? null : button.closest(".code-card");
+    var code = from ? doc.getElementById(from) : card ? card.querySelector("pre code") : null;
     var label = button.querySelector(".copy-label");
     if (!code || !label) return;
+    var idle = button._idle || (button._idle = label.textContent);
     function flash(text, ok) {
       label.textContent = text;
       button.classList.toggle("is-copied", ok);
       live.textContent = ok ? "Copied to the clipboard" : "Copy failed. Select the code and copy it manually.";
       clearTimeout(button._reset);
       button._reset = setTimeout(function () {
-        label.textContent = "COPY";
+        label.textContent = idle;
         button.classList.remove("is-copied");
       }, 1700);
     }
-    copyText(code.textContent).then(
+    copyText(from ? code.value : code.textContent).then(
       function () { flash("COPIED", true); },
       function () { flash("FAILED", false); }
     );
