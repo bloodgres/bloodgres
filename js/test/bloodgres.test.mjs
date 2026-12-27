@@ -5,10 +5,12 @@ import { test } from "node:test";
 
 import * as bloodgres from "../dist/mod.mjs";
 import * as opfsSubpath from "../dist/opfs.mjs";
-import { cases } from "./cases.mjs";
+import * as wire from "../dist/wire.mjs";
+import { cases, wireCases } from "./cases.mjs";
 import { opfsCases } from "./opfs.cases.mjs";
 
 for (const [name, run] of Object.entries(cases(bloodgres, readFile))) test(name, run);
+for (const [name, run] of Object.entries(wireCases(wire))) test(name, run);
 for (const [name, run] of Object.entries(opfsCases(bloodgres, readFile))) test(name, run);
 
 test("subpath export dist/opfs.mjs re-exports OPFS symbols", () => {

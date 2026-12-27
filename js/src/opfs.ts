@@ -24,7 +24,7 @@ import {
   type BloodgresSession,
   type QueryResult,
 } from "./mod.ts";
-import { BloodgresError } from "./wire.ts";
+import { BloodgresError, type PgNotification } from "./wire.ts";
 
 /** Narrow structural subset of a browser `File` / `Blob`. */
 export interface OpfsFileLike {
@@ -770,6 +770,18 @@ export class OpfsBloodgres {
   query<T = Record<string, unknown>>(sql: string, params: readonly unknown[] = []): QueryResult<T> {
     this.#checkOpen();
     return this.db.query<T>(sql, params);
+  }
+
+  /** See {@link Bloodgres.onNotification}. */
+  onNotification(listener: (notification: PgNotification) => void): () => void {
+    this.#checkOpen();
+    return this.db.onNotification(listener);
+  }
+
+  /** See {@link Bloodgres.pollNotifications}. */
+  pollNotifications(): PgNotification[] {
+    this.#checkOpen();
+    return this.db.pollNotifications();
   }
 
   /** See {@link Bloodgres.transaction}. */

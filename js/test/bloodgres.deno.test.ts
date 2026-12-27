@@ -6,13 +6,16 @@ import {
   openOpfs,
   type OpfsBloodgres,
   type OpfsDirectoryLike,
+  type PgNotification,
   type QueryResult,
 } from "../src/mod.ts";
-import { cases } from "./cases.mjs";
+import * as wire from "../src/wire.ts";
+import { cases, wireCases } from "./cases.mjs";
 import { createAsyncOpfsDirectory, opfsCases } from "./opfs.cases.mjs";
 
-const all: Record<string, () => Promise<void>> = {
+const all: Record<string, () => void | Promise<void>> = {
   ...cases(bloodgres, Deno.readFile),
+  ...wireCases(wire),
   ...opfsCases(bloodgres, Deno.readFile),
 };
 for (const [name, run] of Object.entries(all)) Deno.test(name, run);
@@ -37,5 +40,26 @@ Deno.test("OPFS API is strongly typed", async () => {
   if (res.rows[0].v !== 42) throw new Error(String(res.rows[0].v));
   const bytes: number = await opfs.save();
   if (bytes <= 0) throw new Error(`expected positive byte count, got ${bytes}`);
+  const unsub: () => void = opfs.onNotification((_n: PgNotification) => {});
+  const polled: PgNotification[] = opfs.pollNotifications();
+  if (polled.length !== 0) throw new Error(`expected 0 notifications, got ${polled.length}`);
+  unsub();
   await opfs.close({ save: true });
+});
+
+Deno.test("notifications and wire exports are strongly typed", async () => {
+  const db = await Bloodgres.create();
+  const seen: PgNotification[] = [];
+  const unsub: () => void = db.onNotification((n: PgNotification) => {
+    const _pid: number = n.pid;
+    const _ch: string = n.channel;
+    const _pl: string = n.payload;
+    seen.push({ pid: _pid, channel: _ch, payload: _pl });
+  });
+  const empty: PgNotification[] = db.pollNotifications();
+  if (empty.length !== 0 || seen.length !== 0) throw new Error("unexpected notification");
+  unsub();
+  const oid: number = wire.Oid.INT4RANGE;
+  if (oid !== 3904) throw new Error(`unexpected oid ${oid}`);
+  db.close();
 });

@@ -18,6 +18,7 @@
  * @module
  */
 import { Bloodgres, type BloodgresOptions, type BloodgresSession, type QueryResult } from "./mod.js";
+import { type PgNotification } from "./wire.js";
 /** Narrow structural subset of a browser `File` / `Blob`. */
 export interface OpfsFileLike {
     readonly size?: number;
@@ -169,6 +170,10 @@ export declare class OpfsBloodgres {
     exec(sql: string): void;
     /** See {@link Bloodgres.query}. */
     query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): QueryResult<T>;
+    /** See {@link Bloodgres.onNotification}. */
+    onNotification(listener: (notification: PgNotification) => void): () => void;
+    /** See {@link Bloodgres.pollNotifications}. */
+    pollNotifications(): PgNotification[];
     /** See {@link Bloodgres.transaction}. */
     transaction<T>(fn: (tx: BloodgresSession) => T | Promise<T>): Promise<T>;
     /** See {@link Bloodgres.openSession}. */

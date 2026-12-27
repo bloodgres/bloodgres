@@ -618,6 +618,16 @@ export class OpfsBloodgres {
         this.#checkOpen();
         return this.db.query(sql, params);
     }
+    /** See {@link Bloodgres.onNotification}. */
+    onNotification(listener) {
+        this.#checkOpen();
+        return this.db.onNotification(listener);
+    }
+    /** See {@link Bloodgres.pollNotifications}. */
+    pollNotifications() {
+        this.#checkOpen();
+        return this.db.pollNotifications();
+    }
     /** See {@link Bloodgres.transaction}. */
     transaction(fn) {
         this.#checkOpen();

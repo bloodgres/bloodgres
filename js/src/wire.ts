@@ -18,8 +18,10 @@ export const Oid = {
   TEXT: 25,
   OID: 26,
   JSON: 114,
+  CIDR: 650,
   FLOAT4: 700,
   FLOAT8: 701,
+  INET: 869,
   DATE: 1082,
   TIME: 1083,
   TIMESTAMP: 1114,
@@ -27,11 +29,18 @@ export const Oid = {
   NUMERIC: 1700,
   UUID: 2950,
   JSONB: 3802,
+  INT4RANGE: 3904,
+  NUMRANGE: 3906,
+  TSTZRANGE: 3910,
+  DATERANGE: 3912,
+  INT8RANGE: 3926,
   VECTOR: 16385,
 } as const;
 
 /** Array types and the types of their elements. */
 const ARRAY_ELEMENT: ReadonlyMap<number, number> = new Map([
+  [199, Oid.JSON],
+  [651, Oid.CIDR],
   [1000, Oid.BOOL],
   [1001, Oid.BYTEA],
   [1003, 19],
@@ -43,14 +52,28 @@ const ARRAY_ELEMENT: ReadonlyMap<number, number> = new Map([
   [1021, Oid.FLOAT4],
   [1022, Oid.FLOAT8],
   [1028, Oid.OID],
+  [1041, Oid.INET],
   [1115, Oid.TIMESTAMP],
   [1182, Oid.DATE],
   [1183, Oid.TIME],
   [1185, Oid.TIMESTAMPTZ],
   [1231, Oid.NUMERIC],
   [2951, Oid.UUID],
-  [199, Oid.JSON],
   [3807, Oid.JSONB],
+  [3905, Oid.INT4RANGE],
+  [3907, Oid.NUMRANGE],
+  [3911, Oid.TSTZRANGE],
+  [3913, Oid.DATERANGE],
+  [3927, Oid.INT8RANGE],
+]);
+
+/** Range types and the types of their bounds. */
+const RANGE_SUBTYPE: ReadonlyMap<number, number> = new Map([
+  [Oid.INT4RANGE, Oid.INT4],
+  [Oid.INT8RANGE, Oid.INT8],
+  [Oid.NUMRANGE, Oid.NUMERIC],
+  [Oid.DATERANGE, Oid.DATE],
+  [Oid.TSTZRANGE, Oid.TIMESTAMPTZ],
 ]);
 
 /** 2000-01-01, where PostgreSQL's dates and timestamps start, in Unix milliseconds. */
@@ -243,6 +266,18 @@ export interface FieldInfo {
   name: string;
   /** OID of the column's type. */
   dataTypeID: number;
+  /** Wire format code: `0` for text, `1` for binary. */
+  format?: 0 | 1;
+}
+
+/** An asynchronous notification received from `LISTEN` / `NOTIFY` (`NotificationResponse`, `'A'`). */
+export interface PgNotification {
+  /** Backend process ID of the notifying session. */
+  pid: number;
+  /** Notification channel name. */
+  channel: string;
+  /** Notification payload string (empty string if none was sent). */
+  payload: string;
 }
 
 class BodyReader {
@@ -257,6 +292,10 @@ class BodyReader {
 
   get done(): boolean {
     return this.#at >= this.#bytes.length;
+  }
+
+  get remaining(): number {
+    return this.#bytes.length - this.#at;
   }
 
   u8(): number {
@@ -307,8 +346,10 @@ export function readFields(body: Uint8Array): FieldInfo[] {
   for (let n = r.u16(); n > 0; n--) {
     const name = r.cstr();
     r.take(6); // table and column number
-    out.push({ name, dataTypeID: r.i32() >>> 0 });
-    r.take(8); // size, modifier and format
+    const dataTypeID = r.i32() >>> 0;
+    r.take(6); // size and modifier
+    const format: 0 | 1 = r.u16() === 0 ? 0 : 1;
+    out.push({ name, dataTypeID, format });
   }
   return out;
 }
@@ -321,14 +362,15 @@ export function readParameterTypes(body: Uint8Array): number[] {
   return out;
 }
 
-/** Read the body of a DataRow (`D`) whose cells are in binary form. */
+/** Read the body of a DataRow (`D`), decoding each cell according to its field format (binary by default). */
 export function readRow(body: Uint8Array, fields: readonly FieldInfo[]): Record<string, unknown> {
   const r = new BodyReader(body);
   const row: Record<string, unknown> = {};
   const n = r.u16();
   for (let i = 0; i < n; i++) {
     const len = r.i32();
-    const value = len < 0 ? null : decodeValue(r.take(len), fields[i].dataTypeID);
+    const format = fields[i].format ?? 1;
+    const value = len < 0 ? null : decodeValue(r.take(len), fields[i].dataTypeID, format);
     // Assigning to this name would set the prototype instead.
     if (fields[i].name === "__proto__") {
       Object.defineProperty(row, "__proto__", { value, enumerable: true, configurable: true, writable: true });
@@ -344,6 +386,17 @@ export function readCommandTag(body: Uint8Array): string {
   return new BodyReader(body).cstr();
 }
 
+/** Read the body of a NotificationResponse (`A`). */
+export function readNotification(body: Uint8Array): PgNotification {
+  if (body.length < 6) throw new RangeError("truncated NotificationResponse message");
+  const r = new BodyReader(body);
+  const pid = r.i32();
+  const channel = r.cstr();
+  const payload = r.cstr();
+  if (!r.done) throw new RangeError("trailing bytes in NotificationResponse message");
+  return { pid, channel, payload };
+}
+
 // --- Values from the server ---
 
 /** A number if it can be one without loss. */
@@ -354,7 +407,9 @@ function exactNumber(v: bigint): number | bigint {
 
 /** The exact decimal text of a binary `numeric`: groups of four digits, the first worth 10000^weight. */
 function decodeNumeric(view: DataView): string {
+  if (view.byteLength < 8) throw new RangeError("truncated binary numeric");
   const count = view.getUint16(0);
+  if (view.byteLength < 8 + count * 2) throw new RangeError("truncated binary numeric digits");
   const weight = view.getInt16(2);
   const sign = view.getUint16(4);
   const scale = view.getUint16(6);
@@ -368,6 +423,215 @@ function decodeNumeric(view: DataView): string {
   for (let i = weight + 1; fraction.length < scale; i++) fraction += group(i);
   const text = whole.replace(/^0+(?=\d)/, "") || "0";
   return (sign === 0x4000 ? "-" : "") + text + (scale > 0 ? `.${fraction.slice(0, scale)}` : "");
+}
+
+const MICROS_PER_DAY = 86_400_000_000n;
+const RANGE_EMPTY = 0x01;
+const RANGE_LB_INC = 0x02;
+const RANGE_UB_INC = 0x04;
+const RANGE_LB_INF = 0x08;
+const RANGE_UB_INF = 0x10;
+
+function floorDiv(a: bigint, b: bigint): bigint {
+  const q = a / b;
+  return a % b < 0n ? q - 1n : q;
+}
+
+function floorMod(a: bigint, b: bigint): bigint {
+  const r = a % b;
+  return r < 0n ? r + b : r;
+}
+
+function formatCivilDate(days: bigint): { text: string; bc: boolean } {
+  const z = days + 10957n + 719468n; // days since 0000-03-01
+  const era = floorDiv(z, 146097n);
+  const doe = z - era * 146097n;
+  const yoe = (doe - doe / 1460n + doe / 36524n - doe / 146096n) / 365n;
+  const doy = doe - (365n * yoe + yoe / 4n - yoe / 100n);
+  const mp = (5n * doy + 2n) / 153n;
+  const month = mp < 10n ? mp + 3n : mp - 9n;
+  const year = yoe + era * 400n + (month <= 2n ? 1n : 0n);
+  const day = doy - (153n * mp + 2n) / 5n + 1n;
+  const bc = year <= 0n;
+  const displayYear = bc ? 1n - year : year;
+  const y = String(displayYear).padStart(4, "0");
+  const m = String(month).padStart(2, "0");
+  const d = String(day).padStart(2, "0");
+  return { text: `${y}-${m}-${d}`, bc };
+}
+
+function formatDateText(days: number): string {
+  if (days === 0x7fffffff) return "infinity";
+  if (days === -0x80000000) return "-infinity";
+  const { text, bc } = formatCivilDate(BigInt(days));
+  return bc ? `${text} BC` : text;
+}
+
+function formatTimestamptzText(us: bigint): string {
+  if (us === 0x7fffffffffffffffn) return "infinity";
+  if (us === -0x8000000000000000n) return "-infinity";
+  const { text: date, bc } = formatCivilDate(floorDiv(us, MICROS_PER_DAY));
+  const time = decodeTime(floorMod(us, MICROS_PER_DAY));
+  return `${date} ${time}+00${bc ? " BC" : ""}`;
+}
+
+function quoteRangeBound(s: string): string {
+  if (s.length === 0 || /[ ,"\\()[\]]/.test(s)) {
+    return `"${s.replace(/["\\]/g, "$&$&")}"`;
+  }
+  return s;
+}
+
+function decodeRangeBound(bytes: Uint8Array, subtype: number): string {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  switch (subtype) {
+    case Oid.INT4:
+      if (bytes.length !== 4) throw new RangeError("invalid binary int4 range bound");
+      return String(view.getInt32(0));
+    case Oid.INT8:
+      if (bytes.length !== 8) throw new RangeError("invalid binary int8 range bound");
+      return String(view.getBigInt64(0));
+    case Oid.NUMERIC:
+      return decodeNumeric(view);
+    case Oid.DATE:
+      if (bytes.length !== 4) throw new RangeError("invalid binary date range bound");
+      return formatDateText(view.getInt32(0));
+    case Oid.TIMESTAMPTZ:
+      if (bytes.length !== 8) throw new RangeError("invalid binary timestamptz range bound");
+      return formatTimestamptzText(view.getBigInt64(0));
+    default:
+      return decoder.decode(bytes);
+  }
+}
+
+function decodeRange(bytes: Uint8Array, subtype: number): string {
+  if (bytes.length < 1) throw new RangeError("invalid binary range");
+  const flags = bytes[0];
+  if ((flags & 0xe0) !== 0) throw new RangeError("invalid binary range flags");
+  if ((flags & RANGE_EMPTY) !== 0) {
+    if (flags !== RANGE_EMPTY || bytes.length !== 1) throw new RangeError("invalid binary empty range");
+    return "empty";
+  }
+  const loInf = (flags & RANGE_LB_INF) !== 0;
+  const hiInf = (flags & RANGE_UB_INF) !== 0;
+  const loInc = (flags & RANGE_LB_INC) !== 0;
+  const hiInc = (flags & RANGE_UB_INC) !== 0;
+  if ((loInf && loInc) || (hiInf && hiInc)) {
+    throw new RangeError("invalid binary range bound flags");
+  }
+  const r = new BodyReader(bytes);
+  r.u8(); // flags
+  let lo = "";
+  if (!loInf) {
+    if (r.remaining < 4) throw new RangeError("truncated binary range lower bound");
+    const len = r.i32();
+    if (len < 0 || r.remaining < len) throw new RangeError("invalid binary range lower bound");
+    lo = quoteRangeBound(decodeRangeBound(r.take(len), subtype));
+  }
+  let hi = "";
+  if (!hiInf) {
+    if (r.remaining < 4) throw new RangeError("truncated binary range upper bound");
+    const len = r.i32();
+    if (len < 0 || r.remaining < len) throw new RangeError("invalid binary range upper bound");
+    hi = quoteRangeBound(decodeRangeBound(r.take(len), subtype));
+  }
+  if (!r.done) throw new RangeError("trailing bytes in binary range");
+  return `${loInc ? "[" : "("}${lo},${hi}${hiInc ? "]" : ")"}`;
+}
+
+function decodeInet(bytes: Uint8Array, forceCidr: boolean): string {
+  if (bytes.length < 4) throw new RangeError("truncated binary inet");
+  const family = bytes[0];
+  const bits = bytes[1];
+  const isCidr = forceCidr || bytes[2] !== 0;
+  const addrLen = bytes[3];
+  if (family === 2) {
+    if (addrLen !== 4 || bytes.length !== 8 || bits > 32) {
+      throw new RangeError("invalid binary IPv4 inet");
+    }
+    const host = `${bytes[4]}.${bytes[5]}.${bytes[6]}.${bytes[7]}`;
+    return isCidr || bits !== 32 ? `${host}/${bits}` : host;
+  }
+  if (family === 3) {
+    if (addrLen !== 16 || bytes.length !== 20 || bits > 128) {
+      throw new RangeError("invalid binary IPv6 inet");
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const groups: number[] = [];
+    for (let i = 0; i < 8; i++) groups.push(view.getUint16(4 + i * 2));
+    let bestStart = 8;
+    let bestLen = 0;
+    let curStart = 0;
+    let curLen = 0;
+    for (let i = 0; i < 8; i++) {
+      if (groups[i] === 0) {
+        if (curLen === 0) curStart = i;
+        curLen++;
+        if (curLen > bestLen) {
+          bestLen = curLen;
+          bestStart = curStart;
+        }
+      } else {
+        curLen = 0;
+      }
+    }
+    if (bestLen < 2) {
+      bestStart = 8;
+      bestLen = 0;
+    }
+    let host = "";
+    for (let i = 0; i < 8;) {
+      if (i === bestStart) {
+        host += "::";
+        i += bestLen;
+        continue;
+      }
+      if (i > 0 && i !== bestStart + bestLen) host += ":";
+      host += groups[i].toString(16);
+      i++;
+    }
+    return isCidr || bits !== 128 ? `${host}/${bits}` : host;
+  }
+  throw new RangeError(`unknown binary inet family ${family}`);
+}
+
+function decodeHexBytea(text: string): Uint8Array {
+  const body = text.slice(2);
+  if (body.length % 2 !== 0) throw new RangeError("invalid hex bytea length");
+  const out = new Uint8Array(body.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const v = Number.parseInt(body.slice(i * 2, i * 2 + 2), 16);
+    if (Number.isNaN(v)) throw new RangeError("invalid hex bytea digit");
+    out[i] = v;
+  }
+  return out;
+}
+
+function decodeTextValue(bytes: Uint8Array, oid: number): unknown {
+  const text = decoder.decode(bytes);
+  switch (oid) {
+    case Oid.BOOL:
+      return text === "t" || text === "true";
+    case Oid.INT2:
+    case Oid.INT4:
+    case Oid.OID:
+    case Oid.FLOAT4:
+    case Oid.FLOAT8:
+      return Number(text);
+    case Oid.INT8:
+      return exactNumber(BigInt(text));
+    case Oid.JSON:
+    case Oid.JSONB:
+      return JSON.parse(text);
+    case Oid.BYTEA:
+      return text.startsWith("\\x") ? decodeHexBytea(text) : bytes.slice();
+    case Oid.VECTOR: {
+      const inner = text.trim().slice(1, -1).trim();
+      return inner.length === 0 ? new Float32Array(0) : Float32Array.from(inner.split(",").map(Number));
+    }
+    default:
+      return text;
+  }
 }
 
 function decodeArray(bytes: Uint8Array): unknown[] {
@@ -402,21 +666,22 @@ function decodeTime(us: bigint): string {
 }
 
 /**
- * Convert a value in binary form.
+ * Convert a value in wire form (`format = 1` binary by default, or `format = 0` text).
  *
  * | PostgreSQL | JavaScript |
  * |---|---|
  * | `bool` | `boolean` |
  * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` |
  * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` |
- * | `numeric`, `uuid`, `text`, `time`, everything else | `string` |
+ * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` |
  * | `json`, `jsonb` | the parsed value |
  * | `bytea` | `Uint8Array` |
  * | `vector` | `Float32Array` |
  * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` |
  * | arrays | `Array` |
  */
-export function decodeValue(bytes: Uint8Array, oid: number): unknown {
+export function decodeValue(bytes: Uint8Array, oid: number, format: 0 | 1 = 1): unknown {
+  if (format === 0) return decodeTextValue(bytes, oid);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   switch (oid) {
     case Oid.BOOL:
@@ -443,6 +708,10 @@ export function decodeValue(bytes: Uint8Array, oid: number): unknown {
       return JSON.parse(decoder.decode(bytes));
     case Oid.JSONB:
       return JSON.parse(decoder.decode(bytes.subarray(1))); // after the version
+    case Oid.INET:
+      return decodeInet(bytes, false);
+    case Oid.CIDR:
+      return decodeInet(bytes, true);
     case Oid.DATE: {
       const days = view.getInt32(0);
       if (days === 0x7fffffff) return Infinity;
@@ -464,6 +733,8 @@ export function decodeValue(bytes: Uint8Array, oid: number): unknown {
       return out;
     }
   }
+  const rangeSubtype = RANGE_SUBTYPE.get(oid);
+  if (rangeSubtype !== undefined) return decodeRange(bytes, rangeSubtype);
   return ARRAY_ELEMENT.has(oid) ? decodeArray(bytes) : decoder.decode(bytes);
 }
 

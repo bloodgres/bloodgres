@@ -35,7 +35,7 @@ const tags = (bytes) => {
 };
 const plain = (bytes) => new TextDecoder("latin1").decode(bytes);
 
-export function cases({ Bloodgres, BloodgresError }, readFile) {
+export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile) {
   const throwsCode = (code, f) =>
     assert.throws(f, (e) => {
       assert.ok(e instanceof BloodgresError, String(e));
@@ -412,5 +412,412 @@ export function cases({ Bloodgres, BloodgresError }, readFile) {
       db.exec("INSERT INTO t VALUES (1)");
       assert.ok(db.walBytesWritten() > before);
     }),
+
+    "Phase 10B: range types, inet/cidr and EXCLUDE constraints": withDb((db) => {
+      db.exec(`
+        CREATE TABLE ranges_net (
+          id SERIAL PRIMARY KEY,
+          r4 INT4RANGE,
+          r8 INT8RANGE,
+          rn NUMRANGE,
+          rd DATERANGE,
+          rt TSTZRANGE,
+          ip INET,
+          net CIDR,
+          r4s INT4RANGE[],
+          ips INET[],
+          nets CIDR[]
+        );
+      `);
+      const ins = db.query(
+        `INSERT INTO ranges_net (r4, r8, rn, rd, rt, ip, net, r4s, ips, nets)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING r4, r8, rn, rd, rt, ip, net, r4s, ips, nets`,
+        [
+          "[1,5]",
+          "[9007199254740993,9007199254740999)",
+          "[1.25,9.75]",
+          "[2024-01-01,2024-02-29]",
+          '["2024-01-01 00:00:00+00","2024-01-02 12:30:00.5+00")',
+          "192.168.1.5/24",
+          "2001:db8::/32",
+          ["[1,4)", "empty"],
+          ["10.0.0.1", "fe80::1/64"],
+          ["192.168.0.0/16", "2001:db8::/32"],
+        ],
+      );
+      assert.deepEqual(ins.fields.map((f) => f.dataTypeID), [3904, 3926, 3906, 3912, 3910, 869, 650, 3905, 1041, 651]);
+      assert.deepEqual(ins.rows, [{
+        r4: "[1,6)",
+        r8: "[9007199254740993,9007199254740999)",
+        rn: "[1.25,9.75]",
+        rd: "[2024-01-01,2024-03-01)",
+        rt: '["2024-01-01 00:00:00+00","2024-01-02 12:30:00.5+00")',
+        ip: "192.168.1.5/24",
+        net: "2001:db8::/32",
+        r4s: ["[1,4)", "empty"],
+        ips: ["10.0.0.1", "fe80::1/64"],
+        nets: ["192.168.0.0/16", "2001:db8::/32"],
+      }]);
+
+      // Empty & unbounded ranges, host IPv4/IPv6 inet & /32 cidr
+      assert.deepEqual(
+        rows(
+          db,
+          `SELECT 'empty'::int4range AS r_empty, '(,10)'::int4range AS r_lo, '[1,)'::int4range AS r_hi,
+                  '(,)'::numrange AS r_unb, '10.1.2.3'::inet AS ip4, '::1'::inet AS ip6,
+                  '10.1.2.3/32'::cidr AS c32,
+                  host('192.168.1.5/24'::inet) AS h, network('192.168.1.5/24'::inet) AS net,
+                  masklen('2001:db8::/32'::cidr) AS mlen, family('2001:db8::/32'::cidr) AS fam`,
+        ),
+        [["empty", "(,10)", "[1,)", "(,)", "10.1.2.3", "::1", "10.1.2.3/32", "192.168.1.5", "192.168.1.0/24", 32, 6]],
+      );
+      assert.deepEqual(
+        rows(
+          db,
+          `SELECT '[1,10)'::int4range @> 5 AS c_elem,
+                  '[1,5)'::int4range && '[4,9)'::int4range AS ov,
+                  '192.168.1.5/32'::inet << '192.168.1.0/24'::cidr AS subnet`,
+        ),
+        [[true, true, true]],
+      );
+
+      // EXCLUDE constraint raises 23P01 on overlapping reservation
+      db.exec(`
+        CREATE TABLE bookings (
+          room INT4,
+          during INT4RANGE,
+          EXCLUDE USING gist (room WITH =, during WITH &&)
+        );
+        INSERT INTO bookings VALUES (1, '[10,20)'), (1, '[20,30)'), (2, '[10,20)');
+      `);
+      throwsCode("23P01", () => db.exec("INSERT INTO bookings VALUES (1, '[15,25)')"));
+      assert.deepEqual(rows(db, "SELECT count(*) FROM bookings"), [[3]]);
+    }),
+
+    "Phase 10B: MERGE INTO, MATERIALIZED VIEW and PL/pgSQL cursors/OUT/FOREACH": withDb((db) => {
+      // MERGE INTO
+      db.exec(`
+        CREATE TABLE inv (id INT4 PRIMARY KEY, qty INT4);
+        CREATE TABLE delta (id INT4, qty INT4);
+        INSERT INTO inv VALUES (1, 10), (2, 5);
+        INSERT INTO delta VALUES (1, 3), (2, -5), (3, 7);
+      `);
+      const merged = db.query(`
+        MERGE INTO inv t
+        USING delta s ON t.id = s.id
+        WHEN MATCHED AND t.qty + s.qty <= 0 THEN DELETE
+        WHEN MATCHED THEN UPDATE SET qty = t.qty + s.qty
+        WHEN NOT MATCHED THEN INSERT (id, qty) VALUES (s.id, s.qty)
+      `);
+      assert.equal(merged.command, "MERGE 3");
+      assert.equal(merged.affectedRows, 3);
+      assert.deepEqual(rows(db, "SELECT id, qty FROM inv ORDER BY id"), [[1, 13], [3, 7]]);
+
+      // MATERIALIZED VIEW
+      db.exec("CREATE MATERIALIZED VIEW mv_inv AS SELECT id, qty * 2 AS doubled FROM inv ORDER BY id");
+      assert.deepEqual(rows(db, "SELECT id, doubled FROM mv_inv ORDER BY id"), [[1, 26], [3, 14]]);
+      db.exec("INSERT INTO inv VALUES (4, 20)");
+      assert.deepEqual(rows(db, "SELECT count(*) FROM mv_inv"), [[2]]);
+      db.exec("REFRESH MATERIALIZED VIEW mv_inv");
+      assert.deepEqual(rows(db, "SELECT id, doubled FROM mv_inv ORDER BY id"), [[1, 26], [3, 14], [4, 40]]);
+      db.exec("DROP MATERIALIZED VIEW mv_inv");
+
+      // PL/pgSQL OUT params, FOREACH IN ARRAY, and explicit cursor OPEN/FETCH/CLOSE
+      db.exec(`
+        CREATE FUNCTION sum_stats(vals INT4[], OUT total INT4, OUT cnt INT4) AS $$
+        DECLARE
+          x INT4;
+        BEGIN
+          total := 0;
+          cnt := 0;
+          FOREACH x IN ARRAY vals LOOP
+            total := total + x;
+            cnt := cnt + 1;
+          END LOOP;
+        END;
+        $$ LANGUAGE plpgsql;
+
+        CREATE FUNCTION cursor_sum() RETURNS INT4 AS $$
+        DECLARE
+          cur CURSOR FOR SELECT qty FROM inv ORDER BY id;
+          v INT4;
+          acc INT4 := 0;
+        BEGIN
+          OPEN cur;
+          LOOP
+            FETCH cur INTO v;
+            EXIT WHEN NOT FOUND;
+            acc := acc + v;
+          END LOOP;
+          CLOSE cur;
+          RETURN acc;
+        END;
+        $$ LANGUAGE plpgsql;
+      `);
+      assert.deepEqual(db.query("SELECT * FROM sum_stats($1::int4[])", [[10, 20, 30]]).rows, [{ total: 60, cnt: 3 }]);
+      assert.deepEqual(rows(db, "SELECT cursor_sum()"), [[40]]);
+    }),
+
+    "onNotification and pollNotifications on Bloodgres and BloodgresSession": withDb((db) => {
+      assert.deepEqual(db.pollNotifications(), []);
+      const received = [];
+      const unsub = db.onNotification((n) => received.push(n));
+      assert.deepEqual(db.pollNotifications(), []);
+      unsub();
+      unsub(); // idempotent
+      assert.throws(() => db.onNotification(null), TypeError);
+
+      const session = db.openSession();
+      assert.deepEqual(session.pollNotifications(), []);
+      const sUnsub = session.onNotification((n) => received.push(n));
+      sUnsub();
+      session.close();
+      assert.throws(() => session.pollNotifications(), /closed/);
+      assert.deepEqual(received, []);
+
+      // Verify BloodgresSession handles piggybacked 'A' frames, empty-feed pollNotifications(),
+      // unsubscribe, error replies with preceding 'A' frames, and TERMINATED cleanup.
+      const notifMsg = (pid, ch, payload) => {
+        const chB = text.encode(ch);
+        const plB = text.encode(payload);
+        const body = new Uint8Array(4 + chB.length + 1 + plB.length + 1);
+        new DataView(body.buffer).setInt32(0, pid);
+        body.set(chB, 4);
+        body.set(plB, 4 + chB.length + 1);
+        return message("A", body);
+      };
+      const concat = (...parts) => {
+        const total = parts.reduce((n, p) => n + p.length, 0);
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const p of parts) {
+          out.set(p, off);
+          off += p.length;
+        }
+        return out;
+      };
+      const readyI = message("Z", "I");
+      const cmdComplete = (tag) => message("C", `${tag}\0`);
+      const errFrame = message("E", "SERROR\0VERROR\0C42000\0Mboom\0\0");
+
+      const feedInputs = [];
+      const replies = [
+        // 1. startup
+        { status: 1, output: readyI },
+        // 2. exec('SELECT 1') with two piggybacked 'A' frames while no listener is registered
+        { status: 1, output: concat(notifMsg(101, "ch1", "queued-1"), cmdComplete("SELECT 1"), notifMsg(102, "ch2", ""), readyI) },
+        // 3. pollNotifications() empty feed returning one more flushed 'A' frame
+        { status: 1, output: notifMsg(103, "ch1", "flushed-3") },
+        // 4. exec('SELECT 2') with listener registered -> dispatched immediately, not queued
+        { status: 1, output: concat(notifMsg(104, "events", "live-4"), cmdComplete("SELECT 1"), readyI) },
+        // 5. pollNotifications() empty feed with listener registered -> dispatches AND returns
+        { status: 1, output: notifMsg(105, "events", "polled-5") },
+        // 6. exec('FAIL') with 'A' frame before ErrorResponse 'E' -> notification still dispatched
+        { status: 1, output: concat(notifMsg(106, "alerts", "before-err"), errFrame, readyI) },
+        // 7. pollNotifications() with TERMINATED status -> closes session and still delivers final 'A'
+        { status: 5, output: notifMsg(107, "bye", "last-words") },
+      ];
+      let closedCount = 0;
+      const mockInstance = {
+        catalogVersion: 0,
+        feed(_handle, input) {
+          feedInputs.push(input);
+          return replies.shift();
+        },
+        closeSession() {
+          closedCount++;
+        },
+      };
+      const fake = new BloodgresSession(mockInstance, 1n, "postgres", () => {});
+
+      // No listener yet: 'A' frames during exec() are buffered for pollNotifications(), never dropped.
+      fake.exec("SELECT 1");
+      const polled1 = fake.pollNotifications();
+      assert.equal(feedInputs.at(-1).length, 0); // pollNotifications invokes empty feed([])
+      assert.deepEqual(polled1, [
+        { pid: 101, channel: "ch1", payload: "queued-1" },
+        { pid: 102, channel: "ch2", payload: "" },
+        { pid: 103, channel: "ch1", payload: "flushed-3" },
+      ]);
+
+      // Register listener
+      const live = [];
+      const stop = fake.onNotification((n) => live.push(n));
+      fake.exec("SELECT 2");
+      assert.deepEqual(live, [{ pid: 104, channel: "events", payload: "live-4" }]);
+
+      const polled2 = fake.pollNotifications();
+      assert.equal(feedInputs.at(-1).length, 0);
+      assert.deepEqual(polled2, [{ pid: 105, channel: "events", payload: "polled-5" }]);
+      assert.deepEqual(live, [
+        { pid: 104, channel: "events", payload: "live-4" },
+        { pid: 105, channel: "events", payload: "polled-5" },
+      ]);
+
+      // Error reply still delivers preceding 'A' frame
+      throwsCode("42000", () => fake.exec("FAIL"));
+      assert.deepEqual(live.at(-1), { pid: 106, channel: "alerts", payload: "before-err" });
+
+      // Unsubscribe prevents receiving further callbacks, but a second listener still fires
+      stop();
+      const tail = [];
+      fake.onNotification((n) => tail.push(n));
+      assert.throws(() => fake.pollNotifications(), /terminated/);
+      assert.equal(fake.closed, true);
+      assert.equal(closedCount, 1);
+      assert.equal(live.length, 3);
+      assert.deepEqual(tail, [{ pid: 107, channel: "bye", payload: "last-words" }]);
+    }),
+  };
+}
+
+export function wireCases(wire) {
+  const { Oid, decodeValue, readFields, readMessages, readNotification, readRow } = wire;
+  const concat = (...parts) => {
+    const total = parts.reduce((n, p) => n + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  };
+  const i32 = (v) => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setInt32(0, v);
+    return b;
+  };
+  const i64 = (v) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigInt64(0, v);
+    return b;
+  };
+  const u16 = (v) => {
+    const b = new Uint8Array(2);
+    new DataView(b.buffer).setUint16(0, v);
+    return b;
+  };
+  const notifBody = (pid, channel, payload) => concat(i32(pid), text.encode(`${channel}\0${payload}\0`));
+  const rangeBin = (flags, lo, hi) => {
+    const parts = [Uint8Array.of(flags)];
+    if (lo !== undefined) parts.push(i32(lo.length), lo);
+    if (hi !== undefined) parts.push(i32(hi.length), hi);
+    return concat(...parts);
+  };
+
+  return {
+    "wire: Phase 10 OID constants": () => {
+      assert.equal(Oid.CIDR, 650);
+      assert.equal(Oid.INET, 869);
+      assert.equal(Oid.INT4RANGE, 3904);
+      assert.equal(Oid.NUMRANGE, 3906);
+      assert.equal(Oid.TSTZRANGE, 3910);
+      assert.equal(Oid.DATERANGE, 3912);
+      assert.equal(Oid.INT8RANGE, 3926);
+    },
+
+    "wire: NotificationResponse ('A') frame decoding": () => {
+      const n1 = message("A", notifBody(42, "orders", '{"id":1}'));
+      const n2 = message("A", notifBody(0, "empty_payload", ""));
+      const n3 = message("A", notifBody(2147483647, "uni_ch", "héllo 🐘"));
+      const stream = concat(n1, message("C", "SELECT 1\0"), n2, n3, message("Z", "I"));
+      const frames = [...readMessages(stream)];
+      assert.deepEqual(frames.map((f) => f.tag), ["A", "C", "A", "A", "Z"]);
+      assert.deepEqual(readNotification(frames[0].body), { pid: 42, channel: "orders", payload: '{"id":1}' });
+      assert.deepEqual(readNotification(frames[2].body), { pid: 0, channel: "empty_payload", payload: "" });
+      assert.deepEqual(readNotification(frames[3].body), { pid: 2147483647, channel: "uni_ch", payload: "héllo 🐘" });
+
+      // Malformed 'A' bodies throw RangeError
+      assert.throws(() => readNotification(new Uint8Array(5)), RangeError);
+      assert.throws(() => readNotification(concat(i32(1), text.encode("no_nul_at_all"))), RangeError);
+      assert.throws(() => readNotification(concat(i32(1), text.encode("ch\0unterminated"))), RangeError);
+      assert.throws(() => readNotification(concat(notifBody(1, "ch", "ok"), Uint8Array.of(99))), RangeError);
+    },
+
+    "wire: inet & cidr binary and text decoding": () => {
+      // IPv4 inet host (/32 omits prefix) & subnet
+      assert.equal(decodeValue(Uint8Array.of(2, 32, 0, 4, 192, 168, 1, 5), Oid.INET), "192.168.1.5");
+      assert.equal(decodeValue(Uint8Array.of(2, 24, 0, 4, 192, 168, 1, 5), Oid.INET), "192.168.1.5/24");
+      // IPv4 cidr always includes prefix
+      assert.equal(decodeValue(Uint8Array.of(2, 24, 1, 4, 192, 168, 1, 0), Oid.CIDR), "192.168.1.0/24");
+      assert.equal(decodeValue(Uint8Array.of(2, 32, 1, 4, 10, 0, 0, 1), Oid.CIDR), "10.0.0.1/32");
+      // IPv6 inet & cidr with RFC 5952 zero compression
+      assert.equal(
+        decodeValue(Uint8Array.of(3, 128, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), Oid.INET),
+        "::1",
+      );
+      assert.equal(
+        decodeValue(Uint8Array.of(3, 32, 1, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Oid.CIDR),
+        "2001:db8::/32",
+      );
+      assert.equal(
+        decodeValue(Uint8Array.of(3, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), Oid.CIDR),
+        "::/0",
+      );
+      // Single zero group is NOT compressed per RFC 5952
+      assert.equal(
+        decodeValue(Uint8Array.of(3, 128, 0, 16, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5), Oid.INET),
+        "2001:db8:0:1:2:3:4:5",
+      );
+      // Text format (format = 0)
+      assert.equal(decodeValue(text.encode("192.168.1.5/24"), Oid.INET, 0), "192.168.1.5/24");
+      assert.equal(decodeValue(text.encode("2001:db8::/32"), Oid.CIDR, 0), "2001:db8::/32");
+      // Malformed binary inet
+      assert.throws(() => decodeValue(Uint8Array.of(2, 32), Oid.INET), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(9, 32, 0, 4, 1, 2, 3, 4), Oid.INET), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(2, 33, 0, 4, 1, 2, 3, 4), Oid.INET), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(3, 129, 0, 16, ...new Uint8Array(16)), Oid.INET), RangeError);
+    },
+
+    "wire: range types binary and text decoding": () => {
+      // empty, unbounded, one-sided, bounded
+      assert.equal(decodeValue(Uint8Array.of(0x01), Oid.INT4RANGE), "empty");
+      assert.equal(decodeValue(Uint8Array.of(0x18), Oid.INT4RANGE), "(,)");
+      assert.equal(decodeValue(rangeBin(0x02, i32(1), i32(10)), Oid.INT4RANGE), "[1,10)");
+      assert.equal(decodeValue(rangeBin(0x04 | 0x08, undefined, i32(10)), Oid.INT4RANGE), "(,10]");
+      assert.equal(decodeValue(rangeBin(0x02 | 0x10, i32(-5), undefined), Oid.INT4RANGE), "[-5,)");
+      // int8range with > MAX_SAFE_INTEGER bounds
+      assert.equal(
+        decodeValue(rangeBin(0x02, i64(9007199254740993n), i64(9007199254740999n)), Oid.INT8RANGE),
+        "[9007199254740993,9007199254740999)",
+      );
+      // numrange: binary numeric for 1.5 (count=2, weight=0, sign=0, scale=1, digits=[1, 5000])
+      const num15 = concat(u16(2), u16(0), u16(0), u16(1), u16(1), u16(5000));
+      const num25 = concat(u16(2), u16(0), u16(0), u16(1), u16(2), u16(5000));
+      assert.equal(decodeValue(rangeBin(0x06, num15, num25), Oid.NUMRANGE), "[1.5,2.5]");
+      // daterange: 0 = 2000-01-01, 31 = 2000-02-01, infinity
+      assert.equal(decodeValue(rangeBin(0x02, i32(0), i32(31)), Oid.DATERANGE), "[2000-01-01,2000-02-01)");
+      assert.equal(decodeValue(rangeBin(0x06, i32(-0x80000000), i32(0x7fffffff)), Oid.DATERANGE), "[-infinity,infinity]");
+      // tstzrange: 0 = 2000-01-01 00:00:00+00, 123456us = 2000-01-01 00:00:00.123456+00
+      assert.equal(
+        decodeValue(rangeBin(0x02, i64(0n), i64(123_456n)), Oid.TSTZRANGE),
+        '["2000-01-01 00:00:00+00","2000-01-01 00:00:00.123456+00")',
+      );
+      // Text format (format = 0) via decodeValue and readFields/readRow
+      assert.equal(decodeValue(text.encode("[1,10)"), Oid.INT4RANGE, 0), "[1,10)");
+      assert.equal(decodeValue(text.encode("[2024-01-01,2024-02-01)"), Oid.DATERANGE, 0), "[2024-01-01,2024-02-01)");
+      // Build a RowDescription ('T') with format=0 (text) and format=1 (binary) columns
+      const fieldDesc = (name, oid, fmt) => concat(text.encode(`${name}\0`), new Uint8Array(6), i32(oid), new Uint8Array(6), u16(fmt));
+      const fields = readFields(concat(u16(2), fieldDesc("r_txt", Oid.INT4RANGE, 0), fieldDesc("ip_bin", Oid.INET, 1)));
+      assert.deepEqual(fields, [
+        { name: "r_txt", dataTypeID: Oid.INT4RANGE, format: 0 },
+        { name: "ip_bin", dataTypeID: Oid.INET, format: 1 },
+      ]);
+      const cell0 = text.encode("[1,10)");
+      const cell1 = Uint8Array.of(2, 24, 0, 4, 10, 0, 0, 5);
+      const row = readRow(concat(u16(2), i32(cell0.length), cell0, i32(cell1.length), cell1), fields);
+      assert.deepEqual(row, { r_txt: "[1,10)", ip_bin: "10.0.0.5/24" });
+
+      // Malformed binary ranges
+      assert.throws(() => decodeValue(new Uint8Array(0), Oid.INT4RANGE), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(0x20), Oid.INT4RANGE), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(0x03), Oid.INT4RANGE), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(0x01, 0x00), Oid.INT4RANGE), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(0x0a), Oid.INT4RANGE), RangeError);
+      assert.throws(() => decodeValue(Uint8Array.of(0x14), Oid.INT4RANGE), RangeError);
+      assert.throws(() => decodeValue(concat(rangeBin(0x02, i32(1), i32(2)), Uint8Array.of(0)), Oid.INT4RANGE), RangeError);
+    },
   };
 }

@@ -17,7 +17,7 @@
  *
  * @module
  */
-import { BloodgresError, encodeParam, MessageWriter, readCommandTag, readError, readFields, readMessages, readParameterTypes, readRow, } from "./wire.mjs";
+import { BloodgresError, encodeParam, MessageWriter, readCommandTag, readError, readFields, readMessages, readNotification, readParameterTypes, readRow, } from "./wire.mjs";
 export { BloodgresError };
 export { openOpfs, OpfsBloodgres, OpfsPersistence, } from "./opfs.mjs";
 const ABI_VERSION = 1;
@@ -271,7 +271,7 @@ function loadModule(options) {
 /** Statements a session keeps prepared. */
 const MAX_STATEMENTS = 100;
 /** Command tags of statements that change no definition of a table or type. */
-const PLAIN_COMMAND = /^(?:SELECT|INSERT|UPDATE|DELETE|MERGE|BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET|SHOW)\b/;
+const PLAIN_COMMAND = /^(?:SELECT|INSERT|UPDATE|DELETE|MERGE|BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET|SHOW|LISTEN|UNLISTEN|NOTIFY)\b/;
 /**
  * A connection to a database, with a transaction and settings of its own. Sessions of one database
  * see each other's changes when they are committed, as in PostgreSQL.
@@ -283,6 +283,8 @@ export class BloodgresSession {
     #handle;
     #onClose;
     #statements = new Map();
+    #listeners = new Set();
+    #pendingNotifications = [];
     #statementCount = 0;
     #state = "new";
     /** The reply to {@link execProtocolRaw} was empty because a statement waits for a lock. */
@@ -350,11 +352,61 @@ export class BloodgresSession {
             result.affectedRows = Number(changed[1]);
         return result;
     }
+    /**
+     * Register a listener for `LISTEN` / `NOTIFY` notifications (`NotificationResponse`, `'A'`)
+     * received on this session. Returns an unsubscribe function.
+     */
+    onNotification(listener) {
+        if (typeof listener !== "function")
+            throw new TypeError("onNotification listener must be a function");
+        this.#listeners.add(listener);
+        return () => {
+            this.#listeners.delete(listener);
+        };
+    }
+    /**
+     * Flush pending cross-session notifications by feeding an empty buffer to the WASM engine and
+     * return any received `NotificationResponse` (`'A'`) frames. Registered listeners are also
+     * notified of newly flushed frames.
+     */
+    pollNotifications() {
+        this.#connect();
+        const drained = this.#pendingNotifications.length > 0 ? this.#pendingNotifications.splice(0) : [];
+        const { status, output } = this.#feed(EMPTY);
+        const flushed = [];
+        let error;
+        for (const { tag, body } of readMessages(output)) {
+            if (tag === "A") {
+                flushed.push(readNotification(body));
+            }
+            else if (tag === "E") {
+                error ??= readError(body);
+            }
+        }
+        const listeners = flushed.length > 0 && this.#listeners.size > 0 ? [...this.#listeners] : [];
+        if (status === TERMINATED) {
+            this.close();
+            for (const notification of flushed)
+                for (const listener of listeners)
+                    listener(notification);
+            if (error)
+                throw error;
+            throw new Error("the session has been terminated");
+        }
+        for (const notification of flushed)
+            for (const listener of listeners)
+                listener(notification);
+        if (error)
+            throw error;
+        return drained.length > 0 ? [...drained, ...flushed] : flushed;
+    }
     /** Roll back what is not committed and end the session. */
     close() {
         if (this.#state === "closed")
             return;
         this.#state = "closed";
+        this.#listeners.clear();
+        this.#pendingNotifications.length = 0;
         this.#onClose(this);
         this.#instance.closeSession(this.#handle);
     }
@@ -415,10 +467,14 @@ export class BloodgresSession {
         while (status === WOULD_BLOCK)
             ({ status, output } = this.#feed(null));
         const reply = { fields: [], rows: [], paramTypes: [], command: "" };
+        const notifications = [];
         let error;
         let ready = false;
         for (const { tag, body } of readMessages(output)) {
             switch (tag) {
+                case "A":
+                    notifications.push(readNotification(body));
+                    break;
                 case "T":
                     reply.fields = readFields(body);
                     break;
@@ -447,11 +503,25 @@ export class BloodgresSession {
                     break;
             }
         }
+        const listeners = notifications.length > 0 && this.#listeners.size > 0 ? [...this.#listeners] : [];
         if (status === TERMINATED) {
             this.close();
+            for (const notification of notifications)
+                for (const listener of listeners)
+                    listener(notification);
             if (error)
                 throw error;
             throw new Error("the session has been terminated");
+        }
+        if (notifications.length > 0) {
+            if (listeners.length > 0) {
+                for (const notification of notifications)
+                    for (const listener of listeners)
+                        listener(notification);
+            }
+            else {
+                this.#pendingNotifications.push(...notifications);
+            }
         }
         if (error)
             throw error;
@@ -515,6 +585,14 @@ export class Bloodgres {
     /** See {@link BloodgresSession.query}. */
     query(sql, params = []) {
         return this.#activeMain().query(sql, params);
+    }
+    /** See {@link BloodgresSession.onNotification}. */
+    onNotification(listener) {
+        return this.#activeMain().onNotification(listener);
+    }
+    /** See {@link BloodgresSession.pollNotifications}. */
+    pollNotifications() {
+        return this.#activeMain().pollNotifications();
     }
     /**
      * Run `fn` in a transaction, which is committed if it returns and rolled back if it throws.

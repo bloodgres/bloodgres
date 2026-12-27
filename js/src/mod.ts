@@ -23,15 +23,17 @@ import {
   encodeParam,
   type FieldInfo,
   MessageWriter,
+  type PgNotification,
   readCommandTag,
   readError,
   readFields,
   readMessages,
+  readNotification,
   readParameterTypes,
   readRow,
 } from "./wire.ts";
 
-export { BloodgresError, type FieldInfo };
+export { BloodgresError, type FieldInfo, type PgNotification };
 export {
   openOpfs,
   OpfsBloodgres,
@@ -383,7 +385,7 @@ interface Statement {
 }
 
 /** Command tags of statements that change no definition of a table or type. */
-const PLAIN_COMMAND = /^(?:SELECT|INSERT|UPDATE|DELETE|MERGE|BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET|SHOW)\b/;
+const PLAIN_COMMAND = /^(?:SELECT|INSERT|UPDATE|DELETE|MERGE|BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET|SHOW|LISTEN|UNLISTEN|NOTIFY)\b/;
 
 /** What a series of messages came to. */
 interface Reply {
@@ -404,6 +406,8 @@ export class BloodgresSession {
   readonly #handle: bigint;
   readonly #onClose: (session: BloodgresSession) => void;
   readonly #statements: Map<string, Statement> = new Map();
+  readonly #listeners: Set<(notification: PgNotification) => void> = new Set();
+  readonly #pendingNotifications: PgNotification[] = [];
   #statementCount = 0;
   #state: "new" | "connecting" | "ready" | "closed" = "new";
   /** The reply to {@link execProtocolRaw} was empty because a statement waits for a lock. */
@@ -472,10 +476,54 @@ export class BloodgresSession {
     return result;
   }
 
+  /**
+   * Register a listener for `LISTEN` / `NOTIFY` notifications (`NotificationResponse`, `'A'`)
+   * received on this session. Returns an unsubscribe function.
+   */
+  onNotification(listener: (notification: PgNotification) => void): () => void {
+    if (typeof listener !== "function") throw new TypeError("onNotification listener must be a function");
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  /**
+   * Flush pending cross-session notifications by feeding an empty buffer to the WASM engine and
+   * return any received `NotificationResponse` (`'A'`) frames. Registered listeners are also
+   * notified of newly flushed frames.
+   */
+  pollNotifications(): PgNotification[] {
+    this.#connect();
+    const drained = this.#pendingNotifications.length > 0 ? this.#pendingNotifications.splice(0) : [];
+    const { status, output } = this.#feed(EMPTY);
+    const flushed: PgNotification[] = [];
+    let error: BloodgresError | undefined;
+    for (const { tag, body } of readMessages(output)) {
+      if (tag === "A") {
+        flushed.push(readNotification(body));
+      } else if (tag === "E") {
+        error ??= readError(body);
+      }
+    }
+    const listeners = flushed.length > 0 && this.#listeners.size > 0 ? [...this.#listeners] : [];
+    if (status === TERMINATED) {
+      this.close();
+      for (const notification of flushed) for (const listener of listeners) listener(notification);
+      if (error) throw error;
+      throw new Error("the session has been terminated");
+    }
+    for (const notification of flushed) for (const listener of listeners) listener(notification);
+    if (error) throw error;
+    return drained.length > 0 ? [...drained, ...flushed] : flushed;
+  }
+
   /** Roll back what is not committed and end the session. */
   close(): void {
     if (this.#state === "closed") return;
     this.#state = "closed";
+    this.#listeners.clear();
+    this.#pendingNotifications.length = 0;
     this.#onClose(this);
     this.#instance.closeSession(this.#handle);
   }
@@ -531,10 +579,14 @@ export class BloodgresSession {
     // Nobody else can run and give up a lock while this call lasts.
     while (status === WOULD_BLOCK) ({ status, output } = this.#feed(null));
     const reply: Reply = { fields: [], rows: [], paramTypes: [], command: "" };
+    const notifications: PgNotification[] = [];
     let error: BloodgresError | undefined;
     let ready = false;
     for (const { tag, body } of readMessages(output)) {
       switch (tag) {
+        case "A":
+          notifications.push(readNotification(body));
+          break;
         case "T":
           reply.fields = readFields(body);
           break;
@@ -559,10 +611,19 @@ export class BloodgresSession {
           break;
       }
     }
+    const listeners = notifications.length > 0 && this.#listeners.size > 0 ? [...this.#listeners] : [];
     if (status === TERMINATED) {
       this.close();
+      for (const notification of notifications) for (const listener of listeners) listener(notification);
       if (error) throw error;
       throw new Error("the session has been terminated");
+    }
+    if (notifications.length > 0) {
+      if (listeners.length > 0) {
+        for (const notification of notifications) for (const listener of listeners) listener(notification);
+      } else {
+        this.#pendingNotifications.push(...notifications);
+      }
     }
     if (error) throw error;
     if (!ready) throw new Error("incomplete PostgreSQL wire reply (missing ReadyForQuery)");
@@ -632,6 +693,16 @@ export class Bloodgres {
   /** See {@link BloodgresSession.query}. */
   query<T = Record<string, unknown>>(sql: string, params: readonly unknown[] = []): QueryResult<T> {
     return this.#activeMain().query<T>(sql, params);
+  }
+
+  /** See {@link BloodgresSession.onNotification}. */
+  onNotification(listener: (notification: PgNotification) => void): () => void {
+    return this.#activeMain().onNotification(listener);
+  }
+
+  /** See {@link BloodgresSession.pollNotifications}. */
+  pollNotifications(): PgNotification[] {
+    return this.#activeMain().pollNotifications();
   }
 
   /**

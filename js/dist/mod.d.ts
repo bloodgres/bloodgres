@@ -17,8 +17,8 @@
  *
  * @module
  */
-import { BloodgresError, type FieldInfo } from "./wire.js";
-export { BloodgresError, type FieldInfo };
+import { BloodgresError, type FieldInfo, type PgNotification } from "./wire.js";
+export { BloodgresError, type FieldInfo, type PgNotification };
 export { openOpfs, OpfsBloodgres, OpfsPersistence, type OpfsCloseOptions, type OpfsDirectoryLike, type OpfsFileHandleLike, type OpfsFileLike, type OpfsMode, type OpfsOptions, type OpfsPersistenceOptions, type OpfsReadWriteOptions, type OpfsResolvedMode, type OpfsSyncAccessHandleLike, type OpfsWasmOption, type OpfsWritableStreamLike, } from "./opfs.js";
 /** Options of {@link Bloodgres.create}. */
 export interface BloodgresOptions {
@@ -69,6 +69,17 @@ export declare class BloodgresSession {
      * See `decodeValue` in `wire.ts` for how types are converted.
      */
     query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): QueryResult<T>;
+    /**
+     * Register a listener for `LISTEN` / `NOTIFY` notifications (`NotificationResponse`, `'A'`)
+     * received on this session. Returns an unsubscribe function.
+     */
+    onNotification(listener: (notification: PgNotification) => void): () => void;
+    /**
+     * Flush pending cross-session notifications by feeding an empty buffer to the WASM engine and
+     * return any received `NotificationResponse` (`'A'`) frames. Registered listeners are also
+     * notified of newly flushed frames.
+     */
+    pollNotifications(): PgNotification[];
     /** Roll back what is not committed and end the session. */
     close(): void;
 }
@@ -92,6 +103,10 @@ export declare class Bloodgres {
     exec(sql: string): void;
     /** See {@link BloodgresSession.query}. */
     query<T = Record<string, unknown>>(sql: string, params?: readonly unknown[]): QueryResult<T>;
+    /** See {@link BloodgresSession.onNotification}. */
+    onNotification(listener: (notification: PgNotification) => void): () => void;
+    /** See {@link BloodgresSession.pollNotifications}. */
+    pollNotifications(): PgNotification[];
     /**
      * Run `fn` in a transaction, which is committed if it returns and rolled back if it throws.
      *

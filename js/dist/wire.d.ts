@@ -14,8 +14,10 @@ export declare const Oid: {
     readonly TEXT: 25;
     readonly OID: 26;
     readonly JSON: 114;
+    readonly CIDR: 650;
     readonly FLOAT4: 700;
     readonly FLOAT8: 701;
+    readonly INET: 869;
     readonly DATE: 1082;
     readonly TIME: 1083;
     readonly TIMESTAMP: 1114;
@@ -23,6 +25,11 @@ export declare const Oid: {
     readonly NUMERIC: 1700;
     readonly UUID: 2950;
     readonly JSONB: 3802;
+    readonly INT4RANGE: 3904;
+    readonly NUMRANGE: 3906;
+    readonly TSTZRANGE: 3910;
+    readonly DATERANGE: 3912;
+    readonly INT8RANGE: 3926;
     readonly VECTOR: 16385;
 };
 /** An error reported by the database. */
@@ -69,6 +76,17 @@ export interface FieldInfo {
     name: string;
     /** OID of the column's type. */
     dataTypeID: number;
+    /** Wire format code: `0` for text, `1` for binary. */
+    format?: 0 | 1;
+}
+/** An asynchronous notification received from `LISTEN` / `NOTIFY` (`NotificationResponse`, `'A'`). */
+export interface PgNotification {
+    /** Backend process ID of the notifying session. */
+    pid: number;
+    /** Notification channel name. */
+    channel: string;
+    /** Notification payload string (empty string if none was sent). */
+    payload: string;
 }
 /** Read the body of an ErrorResponse (`E`). */
 export declare function readError(body: Uint8Array): BloodgresError;
@@ -76,26 +94,28 @@ export declare function readError(body: Uint8Array): BloodgresError;
 export declare function readFields(body: Uint8Array): FieldInfo[];
 /** Read the body of a ParameterDescription (`t`). */
 export declare function readParameterTypes(body: Uint8Array): number[];
-/** Read the body of a DataRow (`D`) whose cells are in binary form. */
+/** Read the body of a DataRow (`D`), decoding each cell according to its field format (binary by default). */
 export declare function readRow(body: Uint8Array, fields: readonly FieldInfo[]): Record<string, unknown>;
 /** Read the body of a CommandComplete (`C`), such as `"INSERT 0 1"`. */
 export declare function readCommandTag(body: Uint8Array): string;
+/** Read the body of a NotificationResponse (`A`). */
+export declare function readNotification(body: Uint8Array): PgNotification;
 /**
- * Convert a value in binary form.
+ * Convert a value in wire form (`format = 1` binary by default, or `format = 0` text).
  *
  * | PostgreSQL | JavaScript |
  * |---|---|
  * | `bool` | `boolean` |
  * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` |
  * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` |
- * | `numeric`, `uuid`, `text`, `time`, everything else | `string` |
+ * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` |
  * | `json`, `jsonb` | the parsed value |
  * | `bytea` | `Uint8Array` |
  * | `vector` | `Float32Array` |
  * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` |
  * | arrays | `Array` |
  */
-export declare function decodeValue(bytes: Uint8Array, oid: number): unknown;
+export declare function decodeValue(bytes: Uint8Array, oid: number, format?: 0 | 1): unknown;
 /** A parameter in wire form; `null` is SQL's NULL. */
 export type EncodedParam = {
     data: Uint8Array;
