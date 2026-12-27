@@ -978,6 +978,9 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
     if relation_name_taken(st, tx.snapshot, idx_name) {
         return skip_or_fail(if_not_exists, "CREATE INDEX", pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", idx_name))?
     }
+    if unique && st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        validate_part_unique(st, tx.snapshot, st.tables[ti].cols, PartitionRec {}, ti.to_i64(), idx_cols, expr_toks)?
+    }
     let holder = foreign_writer(st, ti, tx.xid)
     if holder != 0u64 { return exec_would_block(holder) }
     refuse_committed_dropped_table(st, ti)?
@@ -1147,7 +1150,11 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     validate_generated(st, tx.snapshot, tbl_name, cols)?
     let has_part = p_eat_kw(mut p, "partition")
     let part_spec = if has_part { parse_partition_by(mut p, st, tx.snapshot, tbl_name, cols)? } else { PartitionRec {} }
-    if has_part { expect_statement_end(p)? }
+    if has_part {
+        expect_statement_end(p)?
+        if excludes.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "EXCLUDE constraints are not supported on partitioned tables") }
+        for ucols in unique_cols { validate_part_unique(st, tx.snapshot, cols, part_spec, -1i64, ucols, [])? }
+    }
 
     ensure_ddl_backup(mut st, mut tx)
     let rkind = if has_part { REL_PARTITIONED_TABLE } else { REL_TABLE }
@@ -1323,39 +1330,129 @@ fn drop_types(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
     }
     let (doomed_fns, doomed_indexes, fn_holder) = check_drop_type_functions(st, tx, doomed, cascade)?
     if fn_holder != 0u64 { return exec_would_block(fn_holder) }
+    let db = tx.snapshot.db_name.clone()
+    let drop_part_tables: Vec<u32> = Vec.new()
     for ti in 0u64..st.tables.len() {
-        if st.tables[ti].db_name != tx.snapshot.db_name || !relation_visible(st, tx.snapshot, st.tables[ti]) { continue }
-        for c in st.tables[ti].cols {
-            if doomed.contains(c.oid) && cascade && is_table_rel(st.tables[ti].relkind) {
-                refuse_table_in_use(st, tx, st.tables[ti].oid, "DROP TYPE")?
+        if st.tables[ti].db_name != db || !relation_visible(st, tx.snapshot, st.tables[ti]) { continue }
+        for ci in 0u64..st.tables[ti].cols.len() {
+            if !doomed.contains(st.tables[ti].cols[ci].oid) { continue }
+            if !cascade || !is_table_rel(st.tables[ti].relkind) {
+                let table = st.tables[ti].name.clone()
+                fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop type because a column of '%' depends on it", table)
+            }
+            refuse_table_in_use(st, tx, st.tables[ti].oid, "DROP TYPE")?
+            if is_partition_key_col(st, tx.snapshot, ti, ci) {
+                let roid = st.tables[ti].oid
+                let _ = part_ancestor_info(st, tx.snapshot, roid, 0u32, mut roid) catch { PgError { .. } => 0u64 }
+                if !drop_part_tables.contains(roid) {
+                    drop_part_tables.push(roid)
+                    for ri in 0u64..st.tables.len() {
+                        if st.tables[ri].oid == roid && st.tables[ri].db_name == db {
+                            let _t: Vec<u64> = Vec.new()
+                            collect_part_tree(st, tx.snapshot, ri, false, mut _t, mut drop_part_tables)
+                            break
+                        }
+                    }
+                }
             }
         }
+    }
+    if drop_part_tables.len() > 0u64 {
+        let h = drop_relation_oids(mut st, mut tx, mut drop_part_tables, true, "DROP TYPE")?
+        if h != 0u64 { return exec_would_block(h) }
     }
     ensure_ddl_backup(mut st, mut tx)
     if doomed_fns.len() + doomed_indexes.len() > 0u64 {
         drop_table_routines(mut st, mut tx, [], doomed_fns, doomed_indexes)
     }
+    let dropped_ixs: Vec<u32> = Vec.new()
     for ti in 0u64..st.tables.len() {
-        if st.tables[ti].db_name != tx.snapshot.db_name || !relation_visible(st, tx.snapshot, st.tables[ti]) { continue }
+        if st.tables[ti].db_name != db || !relation_visible(st, tx.snapshot, st.tables[ti]) || drop_part_tables.contains(st.tables[ti].oid) { continue }
         let ci: u64 = 0u64
         while ci < st.tables[ti].cols.len() {
             if !doomed.contains(st.tables[ti].cols[ci].oid) {
                 ci = ci + 1u64
                 continue
             }
-            if !cascade || !is_table_rel(st.tables[ti].relkind) {
-                let table = st.tables[ti].name.clone()
-                fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop type because a column of '%' depends on it", table)
-            }
             begin_alter(mut st, mut tx, ti)
+            if st.tables[ti].relkind == REL_PARTITIONED_TABLE { maintain_partitions(mut st, 5u8, tx.xid, ci, [st.tables[ti].oid], 0u64) }
             drop_column(mut st, mut tx, ti, ci, cascade)?
         }
+        for ix in st.indexes { if ix.table_oid == st.tables[ti].oid && ix.dropped_xid == tx.xid && !dropped_ixs.contains(ix.oid) { dropped_ixs.push(ix.oid) } }
     }
+    part_manage_drop_indexes(mut st, tx.snapshot, tx.xid, mut dropped_ixs, true)?
     for i in 0u64..st.types.len() {
         if doomed.contains(st.types[i].oid) && st.types[i].dropped_xid == 0u64 { st.types[i].dropped_xid = tx.xid }
     }
     catalog_changed(mut st, mut tx)
     exec_tag_only("DROP TYPE")
+}
+
+/// Shared relation drop execution (used by DROP TABLE/VIEW/SEQUENCE and DROP TYPE CASCADE on partitioned keys).
+/// Returns 0 on success, or the blocking XID to wait for.
+fn drop_relation_oids(mut st: EngineState, mut tx: TxnState, mut doomed: Vec<u32>, cascade: bool, op: str) -> u64 fails { PgError } {
+    let db = tx.snapshot.db_name.clone()
+    let i: u64 = 0u64
+    while i < doomed.len() {
+        for t in st.tables {
+            if t.db_name == db && (t.relkind == REL_VIEW || t.relkind == REL_MATVIEW) && relation_visible(st, tx.snapshot, t) && t.view_deps.contains(doomed[i]) && !doomed.contains(t.oid) {
+                if !cascade {
+                    let dep = t.name.clone()
+                    let what = if t.relkind == REL_MATVIEW { "materialized view" } else { "view" }
+                    fail pg_err(SqlState.DependentObjectsStillExist, "cannot drop because ${what} '${dep}' depends on it")
+                }
+                doomed.push(t.oid)
+            }
+            if !cascade && t.db_name == db && !doomed.contains(t.oid) && relation_visible(st, tx.snapshot, t) {
+                for c in t.cols {
+                    if c.default_seq == doomed[i] { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop because a default of table '%' depends on it", t.name) }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    let orphans: Vec<FkRef> = []
+    for oid in doomed {
+        for key in keys_referencing(st, oid, tx.xid) {
+            if doomed.contains(st.tables[key.ti].oid) || st.tables[key.ti].db_name != db { continue }
+            if !cascade { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop because a foreign key of table '%' depends on it", st.tables[key.ti].name) }
+            let holder = foreign_writer(st, key.ti, tx.xid)
+            if holder != 0u64 { return holder }
+            orphans.push(key)
+        }
+    }
+    for ti in 0u64..st.tables.len() {
+        if doomed.contains(st.tables[ti].oid) {
+            if st.tables[ti].dropped_xid != 0u64 && st.tables[ti].dropped_xid != tx.xid && st.active_xids.contains(st.tables[ti].dropped_xid) {
+                return st.tables[ti].dropped_xid
+            }
+            let holder = foreign_writer(st, ti, tx.xid)
+            if holder == 0u64 { holder = triggers_held_by_other(st, st.tables[ti].oid, tx.xid) }
+            if holder == 0u64 { holder = part_held_by_other(st, st.tables[ti].oid, tx.xid) }
+            if holder != 0u64 { return holder }
+            refuse_committed_dropped_table(st, ti)?
+            let oid = st.tables[ti].oid
+            for lock in st.locks { if lock.table_oid == oid && lock.owner_xid != tx.xid { return lock.owner_xid } }
+            refuse_table_in_use(st, tx, oid, op)?
+        }
+    }
+    let (doomed_fns, doomed_indexes, fn_holder) = check_drop_table_functions(st, tx, doomed, cascade)?
+    if fn_holder != 0u64 { return fn_holder }
+
+    ensure_ddl_backup(mut st, mut tx)
+    for key in orphans { remove_foreign_key(mut st, mut tx, key)? }
+    drop_table_routines(mut st, mut tx, doomed, doomed_fns, doomed_indexes)
+    maintain_partitions(mut st, 3u8, tx.xid, 0u64, doomed, 0u64)
+    let ti: u64 = 0u64
+    while ti < st.tables.len() {
+        if st.tables[ti].db_name == db && doomed.contains(st.tables[ti].oid) && relation_visible(st, tx.snapshot, st.tables[ti]) {
+            st.tables[ti].dropped_xid = tx.xid
+            wal_catalog_change(mut tx)
+        }
+        ti = ti + 1u64
+    }
+    st.catalog_epoch = st.catalog_epoch + 1u64
+    0u64
 }
 
 fn drop_relations(mut st: EngineState, mut tx: TxnState, mut p: Parser, kind: u8, tag: str) -> ExecOutput fails { PgError } {
@@ -1386,73 +1483,8 @@ fn drop_relations(mut st: EngineState, mut tx: TxnState, mut p: Parser, kind: u8
     let cascade = parse_drop_behavior(mut p)
     expect_statement_end(p)?
     if doomed.len() == 0u64 { return exec_tag_only(tag.clone()) }
-
-    // Views reading a dropped relation must be dropped too (CASCADE) or block the drop.
-    let db = tx.snapshot.db_name.clone()
-    let i: u64 = 0u64
-    while i < doomed.len() {
-        for t in st.tables {
-            if t.db_name == db && (t.relkind == REL_VIEW || t.relkind == REL_MATVIEW) && relation_visible(st, tx.snapshot, t) && t.view_deps.contains(doomed[i]) && !doomed.contains(t.oid) {
-                if !cascade {
-                    let dep = t.name.clone()
-                    let what = if t.relkind == REL_MATVIEW { "materialized view" } else { "view" }
-                    fail pg_err(SqlState.DependentObjectsStillExist, "cannot drop because ${what} '${dep}' depends on it")
-                }
-                doomed.push(t.oid)
-            }
-            if !cascade && t.db_name == db && !doomed.contains(t.oid) && relation_visible(st, tx.snapshot, t) {
-                for c in t.cols {
-                    if c.default_seq == doomed[i] { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop because a default of table '%' depends on it", t.name) }
-                }
-            }
-        }
-        i = i + 1u64
-    }
-    // Foreign keys of tables that stay must be dropped first, by CASCADE.
-    let orphans: Vec<FkRef> = []
-    for oid in doomed {
-        for key in keys_referencing(st, oid, tx.xid) {
-            if doomed.contains(st.tables[key.ti].oid) || st.tables[key.ti].db_name != db { continue }
-            if !cascade { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop because a foreign key of table '%' depends on it", st.tables[key.ti].name) }
-            let holder = foreign_writer(st, key.ti, tx.xid)
-            if holder != 0u64 { return exec_would_block(holder) }
-            orphans.push(key)
-        }
-    }
-    for ti in 0u64..st.tables.len() {
-        if doomed.contains(st.tables[ti].oid) {
-            if st.tables[ti].dropped_xid != 0u64 && st.tables[ti].dropped_xid != tx.xid && st.active_xids.contains(st.tables[ti].dropped_xid) {
-                return exec_would_block(st.tables[ti].dropped_xid)
-            }
-            let holder = foreign_writer(st, ti, tx.xid)
-            if holder == 0u64 { holder = triggers_held_by_other(st, st.tables[ti].oid, tx.xid) }
-            if holder == 0u64 { holder = part_held_by_other(st, st.tables[ti].oid, tx.xid) }
-            if holder != 0u64 { return exec_would_block(holder) }
-            refuse_committed_dropped_table(st, ti)?
-            let oid = st.tables[ti].oid
-            for lock in st.locks {
-                if lock.table_oid == oid && lock.owner_xid != tx.xid { return exec_would_block(lock.owner_xid) }
-            }
-            refuse_table_in_use(st, tx, oid, "DROP TABLE")?
-        }
-    }
-
-    let (doomed_fns, doomed_indexes, fn_holder) = check_drop_table_functions(st, tx, doomed, cascade)?
-    if fn_holder != 0u64 { return exec_would_block(fn_holder) }
-
-    ensure_ddl_backup(mut st, mut tx)
-    for key in orphans { remove_foreign_key(mut st, mut tx, key)? }
-    drop_table_routines(mut st, mut tx, doomed, doomed_fns, doomed_indexes)
-    maintain_partitions(mut st, 3u8, tx.xid, 0u64, doomed, 0u64)
-    let ti: u64 = 0u64
-    while ti < st.tables.len() {
-        if st.tables[ti].db_name == db && doomed.contains(st.tables[ti].oid) && relation_visible(st, tx.snapshot, st.tables[ti]) {
-            st.tables[ti].dropped_xid = tx.xid
-            wal_catalog_change(mut tx)
-        }
-        ti = ti + 1u64
-    }
-    st.catalog_epoch = st.catalog_epoch + 1u64
+    let holder = drop_relation_oids(mut st, mut tx, mut doomed, cascade, "DROP TABLE")?
+    if holder != 0u64 { return exec_would_block(holder) }
     exec_tag_only(tag.clone())
 }
 
@@ -1479,6 +1511,7 @@ fn drop_indexes(mut st: EngineState, mut tx: TxnState, mut p: Parser, implicit_t
     }
     let cascade = parse_drop_behavior(mut p)
     expect_statement_end(p)?
+    part_manage_drop_indexes(mut st, tx.snapshot, tx.xid, mut doomed, false)?
 
     for i in 0u64..st.indexes.len() {
         if !doomed.contains(st.indexes[i].oid) { continue }
@@ -1498,6 +1531,7 @@ fn drop_indexes(mut st: EngineState, mut tx: TxnState, mut p: Parser, implicit_t
         st.indexes[i].dropped_xid = tx.xid
         catalog_changed(mut st, mut tx)
     }
+    part_manage_drop_indexes(mut st, tx.snapshot, tx.xid, mut doomed, true)?
     exec_tag_only("DROP INDEX")
 }
 
@@ -1704,6 +1738,9 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
     let holder = foreign_writer(st, ti, tx.xid)
     if holder == 0u64 { holder = triggers_held_by_other(st, st.tables[ti].oid, tx.xid) }
     if holder == 0u64 { holder = referenced_writer(st, tx.snapshot, p.toks, tx.xid) }
+    if holder == 0u64 && st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        holder = part_handle_index(mut st, mut tx, ti, -1i64)?
+    }
     if holder != 0u64 { return exec_would_block(holder) }
     refuse_committed_dropped_table(st, ti)?
     refuse_table_in_use(st, tx, st.tables[ti].oid, "ALTER TABLE")?
@@ -1793,13 +1830,20 @@ fn alter_index(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutp
     exec_tag_only("ALTER INDEX")
 }
 
+fn no_part_alter(st: EngineState, snap: Snapshot, ti: u64) fails { PgError } {
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE || find_part_rec(st, snap, st.tables[ti].oid, true) is .Some(_) {
+        fail pg_err(SqlState.FeatureNotSupported, "ALTER TABLE action is not supported on partitioned tables or partitions")
+    }
+}
+
 fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) needs { QueryWatch } fails { PgError } {
     let table = st.tables[ti].name.clone()
     if p_eat_kw(mut p, "add") {
         if at_table_constraint(p) {
             let con = parse_table_constraint(mut p, table)?
-            add_constraint(mut st, tx, ti, con)?
+            add_constraint(mut st, mut tx, ti, con)?
         } else {
+            no_part_alter(st, tx.snapshot, ti)?
             let _ = p_eat_kw(mut p, "column")
             let if_not_exists = parse_if_not_exists(mut p)
             let cname = p_expect_ident(mut p)?
@@ -1811,8 +1855,10 @@ fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) n
         }
     } else if p_eat_kw(mut p, "drop") {
         if p_eat_kw(mut p, "constraint") {
+            no_part_alter(st, tx.snapshot, ti)?
             drop_constraint(mut st, mut tx, ti, mut p)?
         } else {
+            no_part_alter(st, tx.snapshot, ti)?
             let _ = p_eat_kw(mut p, "column")
             let if_exists = parse_if_exists(mut p)
             let cname = p_expect_ident(mut p)?
@@ -1870,6 +1916,7 @@ fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) n
             }
             fail pg_err_of(SqlState.UndefinedObject, "constraint '%' does not exist", old)
         } else {
+            no_part_alter(st, tx.snapshot, ti)?
             let _ = p_eat_kw(mut p, "column")
             let old = p_expect_ident(mut p)?
             p_require_kw(mut p, "to")?
@@ -1896,12 +1943,23 @@ fn uncluster(mut st: EngineState, ti: u64) needs { QueryWatch } {
     }
 }
 
-fn add_constraint(mut st: EngineState, tx: TxnState, ti: u64, con: TableConstraint) needs { QueryWatch } fails { PgError } {
+fn add_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableConstraint) needs { QueryWatch } fails { PgError } {
+    let is_part_parent = st.tables[ti].relkind == REL_PARTITIONED_TABLE
     if con.kind == CON_FOREIGN {
-        for fk in con.fk { add_foreign_key(mut st, tx, ti, fk, !(con.not_valid || fk.not_valid))? }
+        let targets: Vec<u64> = if is_part_parent { part_target_tis(st, tx, ti, true) } else { [ti] }
+        for fk in con.fk {
+            let val_fk = !(con.not_valid || fk.not_valid)
+            for dti in targets {
+                if dti != ti { begin_alter(mut st, mut tx, dti) }
+                let spec = fk.clone()
+                if dti != ti && spec.name.len() > 0u64 && constraint_name_used(st, dti, spec.name) { spec.name = "" }
+                add_foreign_key(mut st, tx, dti, spec, val_fk && st.tables[dti].relkind == REL_TABLE)?
+            }
+        }
         return
     }
     if con.kind == CON_EXCLUDE {
+        if is_part_parent { fail pg_err(SqlState.FeatureNotSupported, "EXCLUDE constraints are not supported on partitioned tables") }
         if con.not_valid { fail pg_err(SqlState.FeatureNotSupported, "EXCLUDE constraints cannot be marked NOT VALID") }
         for ex_in in con.exclude {
             let ex = ex_in.clone()
@@ -1917,30 +1975,41 @@ fn add_constraint(mut st: EngineState, tx: TxnState, ti: u64, con: TableConstrai
         return
     }
     if con.kind == CON_CHECK {
+        let targets: Vec<u64> = if is_part_parent { part_target_tis(st, tx, ti, true) } else { [ti] }
         let table = st.tables[ti].name.clone()
         validate_check(st, tx.snapshot, table, st.tables[ti].cols, con.check)?
-        let pl = planner_new(st, tx.snapshot, Vec.new(), false)
+        let fresh = if is_part_parent { engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name) } else { tx.snapshot.clone() }
+        let pl = planner_new(st, fresh, Vec.new(), false)
         pl.scopes.push(scope_of_columns(table, st.tables[ti].cols))
         let p = Parser { toks: con.check.clone(), pos: 0u64 }
         let prog = compile_expr(mut p, mut pl, st)?
         let cx = exec_cx_for(st)
         let cname = if con.name.len() > 0u64 { con.name.clone() } else { free_constraint_name(st, ti, pg_make_object_name(table, "", "check")) }
-        for row in st.tables[ti].rows {
-            // NOT VALID leaves the rows there are alone; new ones are checked.
-            if con.not_valid { break }
-            tick_cx(mut cx)?
-            if row_visible_cols(st, tx.snapshot, row) is .Some(values) {
-                let v = eval_prog(prog, values, st, pl.env, mut cx)?
-                if !val_is_null(v) && !val_is_true(v) {
-                    fail pg_err(SqlState.CheckViolation, "check constraint \"${cname}\" of relation \"${table}\" is violated by some row")
+        for dti in targets {
+            if !con.not_valid && st.tables[dti].relkind == REL_TABLE {
+                for row in st.tables[dti].rows {
+                    tick_cx(mut cx)?
+                    if row_visible_cols(st, fresh, row) is .Some(values) {
+                        let v = eval_prog(prog, values, st, pl.env, mut cx)?
+                        if !val_is_null(v) && !val_is_true(v) {
+                            fail pg_err(SqlState.CheckViolation, "check constraint \"${cname}\" of relation \"${st.tables[dti].name}\" is violated by some row")
+                        }
+                    }
                 }
+            }
+            let dup = false
+            if dti != ti { for ex in st.tables[dti].checks { if same_expression(con.check, ex) { dup = true; break } } }
+            if !dup {
+                if dti != ti { begin_alter(mut st, mut tx, dti) }
+                let nm = if dti == ti { con.name.clone() } else if cname.len() > 0u64 && !constraint_name_used(st, dti, cname) { cname.clone() } else { "" }
+                push_check(mut st, dti, con.check, nm, "")?
             }
         }
         flush_reads(mut st, mut cx)
-        push_check(mut st, ti, con.check, con.name, "")?
         return
     }
     let positions = column_positions(st.tables[ti].cols, con.cols)?
+    if is_part_parent { validate_part_unique(st, tx.snapshot, st.tables[ti].cols, PartitionRec {}, ti.to_i64(), con.cols, [])? }
     let index_name = if con.name_auto { free_relation_name(st, tx.snapshot, [], con.name.clone()) } else { con.name.clone() }
     if relation_name_taken(st, tx.snapshot, index_name) { fail pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", index_name) }
     if con.kind == CON_PRIMARY {
@@ -1949,22 +2018,30 @@ fn add_constraint(mut st: EngineState, tx: TxnState, ti: u64, con: TableConstrai
                 fail pg_err(SqlState.SyntaxError, "multiple primary keys are not allowed")
             }
         }
-        for c in positions {
-            for row in st.tables[ti].rows {
-                if row_visible_cols(st, tx.snapshot, row) is .Some(values) {
-                    if val_is_null(values[c]) { fail pg_err(SqlState.NotNullViolation, "primary key column contains null values") }
+        let targets: Vec<u64> = if is_part_parent { part_target_tis(st, tx, ti, true) } else { [ti] }
+        let fresh = if is_part_parent { engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name) } else { tx.snapshot.clone() }
+        for dti in targets {
+            if st.tables[dti].relkind == REL_TABLE {
+                for c in positions {
+                    for row in st.tables[dti].rows {
+                        if row_visible_cols(st, fresh, row) is .Some(values) {
+                            if val_is_null(values[c]) { fail pg_err(SqlState.NotNullViolation, "primary key column contains null values") }
+                        }
+                    }
                 }
             }
-        }
-    }
-    if con.kind == CON_PRIMARY {
-        for c in positions {
-            st.tables[ti].cols[c].is_pk = true
-            st.tables[ti].cols[c].not_null = true
+            if dti != ti { begin_alter(mut st, mut tx, dti) }
+            for c in positions {
+                st.tables[dti].cols[c].is_pk = true
+                st.tables[dti].cols[c].not_null = true
+            }
         }
     }
     let table_oid = st.tables[ti].oid
     add_unique_index(mut st, tx.xid, table_oid, move index_name, con.cols.clone(), con.opts)?
+    if is_part_parent {
+        let _ = part_handle_index(mut st, mut tx, ti, (st.indexes.len() - 1u64).to_i64())?
+    }
 }
 
 fn add_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, move cname: str) needs { QueryWatch } fails { PgError } {
@@ -2110,12 +2187,6 @@ fn view_uses_column(toks: Vec<Token>, tbl_lower: str, lower_name: str) -> bool {
 fn drop_column(mut st: EngineState, mut tx: TxnState, ti: u64, col: u64, cascade: bool) needs { QueryWatch } fails { PgError } {
     let ci = col
     let oid = st.tables[ti].oid
-    if is_partition_key_col(st, tx.snapshot, ti, ci) {
-        fail pg_err(SqlState.InvalidObjectDefinition, "cannot drop column used in partition key")
-    }
-    if find_part_rec(st, tx.snapshot, oid, true) is .Some(_) {
-        fail pg_err(SqlState.InvalidObjectDefinition, "cannot drop inherited column of partition")
-    }
     let tbl_lower = ascii_lower(st.tables[ti].name)
     let lower_name = ascii_lower(st.tables[ti].cols[ci].name)
     for t in st.tables {
@@ -2239,6 +2310,7 @@ fn alter_column(mut st: EngineState, tx: TxnState, mut p: Parser, ti: u64, ci: u
     let set_data = p_kw_at(p, p.pos, "set") && p_kw_at(p, p.pos + 1u64, "data")
     if set_data { p.pos = p.pos + 2u64 }
     if p_eat_kw(mut p, "type") {
+        no_part_alter(st, tx.snapshot, ti)?
         let (new_oid, _, new_typmod) = parse_column_type(mut p, st, tx.snapshot)?
         if p_eat_kw(mut p, "collate") { let _ = p_parse_qualified_name(mut p)? }
         if p_is_kw(p, "using") { fail pg_err(SqlState.FeatureNotSupported, "ALTER COLUMN ... USING is not supported") }
@@ -2277,6 +2349,7 @@ fn alter_column(mut st: EngineState, tx: TxnState, mut p: Parser, ti: u64, ci: u
         }
     } else if p_eat_kw(mut p, "set") {
         if p_eat_kw(mut p, "not") {
+            no_part_alter(st, tx.snapshot, ti)?
             p_require_kw(mut p, "null")?
             for row in st.tables[ti].rows {
                 if row_visible_cols(st, tx.snapshot, row) is .Some(values) {
@@ -2292,6 +2365,7 @@ fn alter_column(mut st: EngineState, tx: TxnState, mut p: Parser, ti: u64, ci: u
         }
     } else if p_eat_kw(mut p, "drop") {
         if p_eat_kw(mut p, "not") {
+            no_part_alter(st, tx.snapshot, ti)?
             p_require_kw(mut p, "null")?
             st.tables[ti].cols[ci].not_null = false
         } else if p_eat_kw(mut p, "default") {
