@@ -563,7 +563,7 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
         rcols.push(col_desc_new(move advisory_label, advisory_result_oid(advisory)))
     } else if text_is(head, "show") {
         has_rows = true
-        let out = exec_show(st, p.toks, IsolationLevel.ReadCommitted, IsolationLevel.ReadCommitted, true)?
+        let out = exec_show(st, p.toks, IsolationLevel.ReadCommitted, IsolationLevel.ReadCommitted, true, engine_take_snapshot(st, 0u64))?
         rcols = out.cols.clone()
     } else if is_query_head(head) {
         has_rows = true
@@ -954,6 +954,10 @@ pub fn execute_tokens_watched(
                 if tx.aborted {
                     engine_rollback_txn_watched(mut st, move tx)
                 } else {
+                    if st.standby && (tx.pending_wal.len() > 0u64 || tx.logical_ops.len() > 0u64 || tx.touched_tables.len() > 0u64 || tx.ddl_backup is .Some(_)) {
+                        engine_rollback_txn_watched(mut st, move tx)
+                        fail readonly_err("COMMIT")
+                    }
                     // Deferred constraints are due. A violation ends the transaction.
                     st.running_reads = []
                     let mark = tx.pending_wal.len()
@@ -1131,6 +1135,9 @@ pub fn execute_tokens_watched(
     if tx.iso == IsolationLevel.Serializable { ssi_begin(mut st, tx.xid) }
     let res: Result<ExecOutput, PgError> = try {
         check_interrupt(st.stmt_deadline_ns)?
+        if st.standby_conflict_xids.contains(tx.xid) {
+            fail pg_err(SqlState.SerializationFailure, "canceling statement due to conflict with recovery")
+        }
         ssi_check(st, tx.xid)?
         let out = waiting_output(try dispatch_statement_at(mut st, mut tx, mut toks, params, implicit, session_id, stmt_clock))?
         // An autocommit statement ends its transaction: deferred constraints are due.
@@ -1138,7 +1145,7 @@ pub fn execute_tokens_watched(
             let wait = finish_deferred(mut st, mut tx, true)?
             if wait != 0u64 { out = exec_would_block(wait) }
         }
-        if out.would_block && st.lock_timeout_fired {
+        if out.would_block && out.wait_xid != EXCLUSIVE_WAIT_XID && st.lock_timeout_fired {
             st.lock_timeout_fired = false
             end_guard(mut st, mut tx, true)?
             undo_sequence_moves(mut st)
@@ -1160,7 +1167,12 @@ pub fn execute_tokens_watched(
             st.pending_repl_ops.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
-            if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) { count_in_database(mut st, db_name, COUNT_DEADLOCK); fail deadlock_error() }
+            if out.wait_xid == EXCLUSIVE_WAIT_XID {
+                st.wants_exclusive = true
+            } else if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) {
+                count_in_database(mut st, db_name, COUNT_DEADLOCK)
+                fail deadlock_error()
+            }
         } else {
             apply_pending_repl_ops(mut st, mut tx)?
             wal_sequences(st, mut tx)
@@ -1244,6 +1256,12 @@ fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.F
     let ops: u32 = 0u32
     // All that can fail comes before ssi_commit, which makes others fail on account of this commit.
     try {
+        if st.standby && (tx.pending_wal.len() > 0u64 || tx.logical_ops.len() > 0u64 || tx.touched_tables.len() > 0u64 || tx.ddl_backup is .Some(_)) {
+            fail readonly_err("COMMIT")
+        }
+        if st.standby_conflict_xids.contains(tx.xid) {
+            fail pg_err(SqlState.SerializationFailure, "canceling statement due to conflict with recovery")
+        }
         ssi_check(st, tx.xid)?
         if st.group_commit {
             toast_flush(mut st, tx.pending_wal, tx.xid)?
@@ -1312,6 +1330,7 @@ fn push_savepoint(mut st: EngineState, mut tx: TxnState, move name: str) fails {
         fired_len: tx.fired_triggers.len(),
         sub_xid: prev_sub,
         logical_len: tx.logical_ops.len(),
+        pending_repl_len: st.pending_repl_ops.len(),
     })
     if !is_guard {
         let fresh = st.next_xid
@@ -1345,6 +1364,7 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
     restore_savepoint(mut st, mut tx, idx)
     tx.pending_wal.truncate(tx.savepoints[idx].wal_len)
     tx.logical_ops.truncate(tx.savepoints[idx].logical_len)
+    st.pending_repl_ops.truncate(tx.savepoints[idx].pending_repl_len)
     release_locks_since(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     tx.local_gucs.truncate(tx.savepoints[idx].guc_len)
     tx.pending_checks.truncate(tx.savepoints[idx].checks_len)
@@ -1401,7 +1421,7 @@ fn dispatch_statement_at(
         }
         return exec_select_at(mut st, mut tx, mut toks, params, stmt_clock)?
     }
-    if text_is(first, "show") { return exec_show(st, toks, tx.iso, session_isolation(st, session_id), false)? }
+    if text_is(first, "show") { return exec_show(st, toks, tx.iso, session_isolation(st, session_id), false, tx.snapshot)? }
     if text_is(first, "explain") { return exec_explain(mut st, mut tx, toks, params)? }
     if text_is(first, "analyze") || text_is(first, "analyse") { check_not_standby(st, "ANALYZE")?; return exec_analyze(mut st, tx, toks)? }
     if text_is(first, "create") { check_not_standby(st, "CREATE")?; return exec_create(mut st, mut tx, std.mem.take(mut toks), implicit_tx)? }
@@ -1429,7 +1449,7 @@ fn parse_guc_name(mut p: Parser) -> str fails { PgError } {
 }
 
 /// `SHOW name`. Describing a statement must not depend on what is set at that moment.
-fn exec_show(st: EngineState, toks: Vec<Token>, txn_iso: IsolationLevel, default_iso: IsolationLevel, describe: bool) -> ExecOutput fails { PgError } {
+fn exec_show(st: EngineState, toks: Vec<Token>, txn_iso: IsolationLevel, default_iso: IsolationLevel, describe: bool, snap: Snapshot) -> ExecOutput fails { PgError } {
     let p = Parser { toks: toks.clone(), pos: 1u64 }
     let iso = txn_iso
     let label = if p.pos < p.toks.len() { p.toks[p.pos].text.clone() } else { "" }
@@ -1446,6 +1466,9 @@ fn exec_show(st: EngineState, toks: Vec<Token>, txn_iso: IsolationLevel, default
     if text_is(name, "default_transaction_isolation") { iso = default_iso }
     expect_statement_end(p)?
     if name.contains(".") { label = name.clone() }
+    if !describe && text_is(name, "archive_dir") {
+        need_superuser(st, snap, "examine \"archive_dir\"")?
+    }
     let value: str = ""
     let none: Vec<TxnGuc> = []
     match read_setting(st, none, name, iso) {

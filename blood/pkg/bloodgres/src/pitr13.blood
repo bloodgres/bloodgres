@@ -4,22 +4,43 @@ namespace bloodgres
 //
 // Archive segment names: `<timeline:08X>-<first_lsn:016X>-<last_lsn:016X>.bgwal`
 // Written atomically via `.tmp-...` + SyncMode.Stable + rename + sync_dir (mode 0600).
-// Archived frames materialize external TOAST pointers into OP_TOAST_INLINE so segments
-// are self-contained across directories and after primary toast.bg compaction.
+// Archived/streamed frames materialize ALL external TOAST pointers (both newly written
+// OP_TOAST_PUT ops and pre-base external Val.Toast references) into OP_TOAST_INLINE
+// (`[13][flags:u8][id:u64][stored:u32][raw:stored]`) so segments are self-contained.
 
 pub const FRAME_LSN_AT: u64 = 32u64
 pub const FRAME_TS_AT: u64 = 40u64
 pub const OP_REPL_SLOT: u8 = 12u8
 pub const OP_TOAST_INLINE: u8 = 13u8
+pub const OP_TX_MARKER: u8 = 15u8
 
 pub const PITR_TARGET_LATEST: i32 = 0i32
 pub const PITR_TARGET_XID: i32 = 1i32
 pub const PITR_TARGET_TIME_US: i32 = 2i32
 
+const PITR_PATH_MAX: u64 = 4096u64
+const MAX_TIMELINE: u32 = 0x7FFFFFFFu32
+
 const HEX_UPPER: [u8; 16] = [
     48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
     56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
 ]
+
+// --- Checked LSN & Timeline Arithmetic (H1: never overflow/wrap) ---
+
+pub fn checked_next_lsn(cur: u64, delta: u64) -> u64 fails { PgError } {
+    if cur >= XID_LIMIT || delta > XID_LIMIT - cur {
+        fail pg_err(SqlState.ProgramLimitExceeded, "WAL LSN limit exceeded")
+    }
+    cur + delta
+}
+
+pub fn checked_next_timeline(tl: u32) -> u32 fails { PgError } {
+    if tl == 0u32 || tl >= MAX_TIMELINE {
+        fail pg_err(SqlState.ProgramLimitExceeded, "WAL timeline limit exceeded")
+    }
+    tl + 1u32
+}
 
 // --- PG LSN formatting & parsing ("X/Y" uppercase hex) ---
 
@@ -97,20 +118,33 @@ pub fn parse_lsn(raw: str) -> u64 fails { PgError } {
     (hi.to_u64() << 32u64) | lo.to_u64()
 }
 
-// --- Path & Archive Directory Safety (rejects symlinks & bad paths with 58030) ---
+// --- Path & Archive Directory Safety (rejects symlinks, NUL, `.`/`..`, oversize with 58030) ---
 
 @overflow(wrap)
 fn pitr_clean_path(raw: str) -> str fails { PgError } {
     let n = raw.len()
     if n == 0u64 { return "" }
+    if n > PITR_PATH_MAX { fail pg_err(SqlState.IoError, "directory path exceeds maximum length") }
     let i: u64 = 0u64
     while i < n {
-        if raw.byte(i) == 0u8 { fail pg_err(SqlState.IoError, "archive path contains NUL byte") }
+        if raw.byte(i) == 0u8 { fail pg_err(SqlState.IoError, "directory path contains NUL byte") }
         i = i + 1u64
     }
     // Strip trailing '/' (except root "/") so lstat does not traverse a trailing-slash symlink.
     let end = n
     while end > 1u64 && raw.byte(end - 1u64) == 47u8 { end = end - 1u64 }
+    // Reject any "." or ".." component (prevents "/symlink/." bypassing lstat!).
+    let start: u64 = 0u64
+    while start < end {
+        while start < end && raw.byte(start) == 47u8 { start = start + 1u64 }
+        let seg_end = start
+        while seg_end < end && raw.byte(seg_end) != 47u8 { seg_end = seg_end + 1u64 }
+        let clen = seg_end - start
+        if (clen == 1u64 && raw.byte(start) == 46u8) || (clen == 2u64 && raw.byte(start) == 46u8 && raw.byte(start + 1u64) == 46u8) {
+            fail pg_err(SqlState.IoError, "directory path must not contain '.' or '..' components")
+        }
+        start = seg_end
+    }
     raw[0u64..end].clone()
 }
 
@@ -140,6 +174,20 @@ fn pitr_ensure_real_dir(raw: str, create: bool) -> str needs { std.sys.Fs } fail
     move path
 }
 
+/// Verify an archive segment file is a real regular file (not a symlink) and read it.
+pub fn pitr_read_regular_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+    try {
+        let meta = std.sys.Fs.lstat(path)?
+        if !(meta.kind is std.sys.FileKind.File) {
+            fail pg_err_of(SqlState.IoError, "% is not a regular archive file", path)
+        }
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail io_error(kind, ep),
+        _ => ?,
+    }
+}
+
 /// Configure `st.archive_dir` (empty string disables archiving). Rejects symlinks / invalid dirs with 58030.
 pub fn pitr_set_archive_dir(mut st: EngineState, raw: str) needs { std.sys.Fs } fails { PgError } {
     if raw.len() == 0u64 {
@@ -155,11 +203,19 @@ pub fn pitr_set_archive_dir(mut st: EngineState, raw: str) needs { std.sys.Fs } 
 
 // --- Self-Contained TOAST Materialization for Streamed & Archived WAL v3 Frames ---
 
-/// Replace any leading OP_TOAST_PUT ops in a valid WAL v3 frame with OP_TOAST_INLINE carrying the raw bytes.
-/// Fast path: O(1) when the first op is not OP_TOAST_PUT (returns frame bytes untouched).
+/// Replace leading OP_TOAST_PUT ops (flags=0) AND materialize any pre-base external Val.Toast
+/// pointers referenced anywhere inside `frame` (flags=1) into OP_TOAST_INLINE ops at the front.
+/// Fast path: O(1) copy when `!is_durable(st)` or `st.toast_spots.len() == 0` and no leading OP_TOAST_PUT.
 @overflow(wrap)
 pub fn pitr_inline_toast_frame(st: EngineState, frame: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
-    if frame.len() < FRAME_MIN_BYTES || frame[FRAME_HEADER_BYTES] != OP_TOAST_PUT {
+    if frame.len() < FRAME_MIN_BYTES {
+        let out = std.bytes.Bytes.with_capacity(frame.len())
+        out.push_bytes(frame)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let has_leading_put = frame[FRAME_HEADER_BYTES] == OP_TOAST_PUT
+    let scan_refs = is_durable(st) && st.toast_spots.len() > 0u64
+    if !has_leading_put && !scan_refs {
         let out = std.bytes.Bytes.with_capacity(frame.len())
         out.push_bytes(frame)
         return std.bytes.Bytes.into_vec(move out)
@@ -167,24 +223,68 @@ pub fn pitr_inline_toast_frame(st: EngineState, frame: [u8]) -> Vec<u8> needs { 
     let op_count = std.bytes.load_u32_le(frame, 12u64)
     let end = frame.len() - 4u64
     let pos = FRAME_HEADER_BYTES
-    let out = std.bytes.Bytes.with_capacity(frame.len() + 256u64)
-    out.push_bytes(frame[0u64..FRAME_HEADER_BYTES])
-    let seen: u32 = 0u32
-    while seen < op_count && pos < end && frame[pos] == OP_TOAST_PUT {
+    let prefix = std.bytes.Bytes.new()
+    let emitted: Vec<u64> = []
+    let replaced: u32 = 0u32
+    while replaced < op_count && pos < end && frame[pos] == OP_TOAST_PUT {
         if end - pos < 21u64 { fail corrupted("truncated OP_TOAST_PUT in WAL frame") }
         let id = std.bytes.load_u64_le(frame, pos + 1u64)
         let at = std.bytes.load_u64_le(frame, pos + 9u64)
         let stored = std.bytes.load_u32_le(frame, pos + 17u64)
         let raw = toast_read_raw_spot(st.path, id, at, stored)?
-        out.push_byte(OP_TOAST_INLINE)
-        out.push_u64_le(id)
-        out.push_u32_le(stored)
-        out.push_bytes(raw.view_of())
+        prefix.push_byte(OP_TOAST_INLINE)
+        prefix.push_byte(0u8) // flags=0: replaced 21-byte OP_TOAST_PUT
+        prefix.push_u64_le(id)
+        prefix.push_u32_le(stored)
+        prefix.push_bytes(raw.view_of())
+        emitted.push(id)
         pos = pos + 21u64
-        seen = seen + 1u32
+        replaced = replaced + 1u32
     }
+    // C2: Also materialize any pre-base external Val.Toast pointers reused by UPDATE / PK-change / ALTER TABLE.
+    let extra_ops: u32 = 0u32
+    if scan_refs {
+        let i = pos
+        while i + 23u64 <= end {
+            if frame[i] == TAG_TOAST_PTR && frame[i + 2u64] == 20u8 {
+                let fl = frame[i + 1u64]
+                let kind = fl & 15u8
+                if (fl & TOAST_EXTERNAL) != 0u8 && (fl & 192u8) == 0u8 && (kind == 5u8 || kind == 6u8 || kind == 10u8 || kind == 11u8) {
+                    let id = std.bytes.load_u64_le(frame, i + 3u64)
+                    let stored = std.bytes.load_u32_le(frame, i + 15u64)
+                    if !emitted.contains(id) {
+                        if toast_find(st.toast_spots, id) is .Some(spot) && spot.at >= TOAST_HEADER_BYTES && spot.stored == stored {
+                            let raw = toast_read_raw_spot(st.path, spot.id, spot.at, spot.stored)?
+                            prefix.push_byte(OP_TOAST_INLINE)
+                            prefix.push_byte(1u8) // flags=1: added for pre-base external TOAST ref
+                            prefix.push_u64_le(spot.id)
+                            prefix.push_u32_le(spot.stored)
+                            prefix.push_bytes(raw.view_of())
+                            emitted.push(id)
+                            extra_ops = extra_ops + 1u32
+                            i = i + 23u64
+                            continue
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    if replaced == 0u32 && extra_ops == 0u32 {
+        let out = std.bytes.Bytes.with_capacity(frame.len())
+        out.push_bytes(frame)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES + prefix.len() + (end - pos) + 4u64)
+    out.push_bytes(frame[0u64..FRAME_HEADER_BYTES])
+    out.push_bytes(prefix.view_of())
     out.push_bytes(frame[pos..end])
+    if out.len() + 4u64 > FRAME_MAX_BYTES {
+        fail pg_err(SqlState.ProgramLimitExceeded, "inlined WAL frame exceeds maximum frame size")
+    }
     out.put_u32_le(0u64, (out.len() + 4u64).to_u32())
+    out.put_u32_le(12u64, op_count + extra_ops)
     out.push_u32_le(crc32c(out.view_of()))
     std.bytes.Bytes.into_vec(move out)
 }
@@ -200,17 +300,64 @@ pub fn pitr_orig_frame_len(frame: [u8]) -> u64 fails { PgError } {
     let pos = FRAME_HEADER_BYTES
     let extra: u64 = 0u64
     let seen: u32 = 0u32
+    let replaced_puts: u64 = 0u64
     while seen < op_count && pos < end && frame[pos] == OP_TOAST_INLINE {
-        if end - pos < 13u64 { fail corrupted("truncated OP_TOAST_INLINE in WAL frame") }
-        let stored = std.bytes.load_u32_le(frame, pos + 9u64).to_u64()
-        if stored == 0u64 || end - pos < 13u64 + stored { fail corrupted("invalid OP_TOAST_INLINE length") }
-        // OP_TOAST_INLINE (13 + stored) replaced OP_TOAST_PUT (21) -> delta = stored - 8 (can be negative if stored < 8).
-        extra = extra + 13u64 + stored
-        pos = pos + 13u64 + stored
+        if end - pos < 14u64 { fail corrupted("truncated OP_TOAST_INLINE in WAL frame") }
+        let fl = frame[pos + 1u64]
+        if fl > 1u8 { fail corrupted("invalid OP_TOAST_INLINE flags") }
+        let stored = std.bytes.load_u32_le(frame, pos + 10u64).to_u64()
+        if stored == 0u64 || end - pos < 14u64 + stored { fail corrupted("invalid OP_TOAST_INLINE length") }
+        extra = extra + 14u64 + stored
+        if fl == 0u8 { replaced_puts = replaced_puts + 1u64 }
+        pos = pos + 14u64 + stored
         seen = seen + 1u32
     }
-    let replaced = seen.to_u64() * 21u64
-    frame.len() + replaced - extra
+    let replaced_bytes = replaced_puts * 21u64
+    if frame.len() + replaced_bytes < extra + FRAME_MIN_BYTES {
+        fail corrupted("inconsistent OP_TOAST_INLINE original length")
+    }
+    frame.len() + replaced_bytes - extra
+}
+
+/// Rewrite leading OP_TOAST_INLINE ops in a standby WAL frame into compact OP_TOAST_PUT ops pointing
+/// to local `toast.bg` spots, and re-seal for standby's own `wal.bg` (M2: zero TOAST duplication on reopen).
+@overflow(wrap)
+pub fn pitr_rewrite_inline_to_put(st: EngineState, frame: [u8], salt: u64, offset: u64) -> std.bytes.Bytes fails { PgError } {
+    if frame.len() < FRAME_MIN_BYTES { fail corrupted("truncated WAL frame") }
+    let end = frame.len() - 4u64
+    if frame[FRAME_HEADER_BYTES] != OP_TOAST_INLINE {
+        let local = std.bytes.Bytes.with_capacity(frame.len())
+        local.push_bytes(frame[0u64..end])
+        local.put_u64_le(FRAME_SALT_AT, salt)
+        local.put_u64_le(FRAME_OFFSET_AT, offset)
+        local.push_u32_le(crc32c(local.view_of()))
+        return move local
+    }
+    let op_count = std.bytes.load_u32_le(frame, 12u64)
+    let pos = FRAME_HEADER_BYTES
+    let local = std.bytes.Bytes.with_capacity(frame.len())
+    local.push_bytes(frame[0u64..FRAME_HEADER_BYTES])
+    let seen: u32 = 0u32
+    while seen < op_count && pos < end && frame[pos] == OP_TOAST_INLINE {
+        if end - pos < 14u64 { fail corrupted("truncated OP_TOAST_INLINE in WAL frame") }
+        let id = std.bytes.load_u64_le(frame, pos + 2u64)
+        let stored = std.bytes.load_u32_le(frame, pos + 10u64)
+        if stored == 0u32 || end - pos < 14u64 + stored.to_u64() { fail corrupted("invalid OP_TOAST_INLINE length") }
+        let .Some(spot) = toast_find(st.toast_spots, id) else { fail corrupted("missing local TOAST spot for standby WAL") }
+        if spot.at < TOAST_HEADER_BYTES { fail corrupted("unpersisted local TOAST spot for standby WAL") }
+        local.push_byte(OP_TOAST_PUT)
+        local.push_u64_le(spot.id)
+        local.push_u64_le(spot.at)
+        local.push_u32_le(spot.stored)
+        pos = pos + 14u64 + stored.to_u64()
+        seen = seen + 1u32
+    }
+    local.push_bytes(frame[pos..end])
+    local.put_u32_le(0u64, (local.len() + 4u64).to_u32())
+    local.put_u64_le(FRAME_SALT_AT, salt)
+    local.put_u64_le(FRAME_OFFSET_AT, offset)
+    local.push_u32_le(crc32c(local.view_of()))
+    move local
 }
 
 // --- Archive Segment Naming & Atomic Archiving ---
@@ -239,15 +386,15 @@ pub fn pitr_parse_segment_name(name: str) -> Option<ArchiveSeg> {
     let .Some(tl) = parse_hex_u64_exact(name, 0u64, 8u64) else { return .None }
     let .Some(first) = parse_hex_u64_exact(name, 9u64, 16u64) else { return .None }
     let .Some(last) = parse_hex_u64_exact(name, 26u64, 16u64) else { return .None }
-    if tl == 0u64 || first == 0u64 || first > last { return .None }
+    if tl == 0u64 || tl >= MAX_TIMELINE.to_u64() || first == 0u64 || first > last { return .None }
     .Some(ArchiveSeg { timeline: tl.to_u32(), first_lsn: first, last_lsn: last })
 }
 
-/// Atomically archive all committed WAL v3 frames in `<st.path>/wal.bg` into `<st.archive_dir>`
-/// BEFORE `wal.bg` is truncated/reset. Does nothing if `archive_dir` is empty or `wal.bg` has 0 frames.
+/// Atomically archive all committed unarchived WAL v3 frames in `<st.path>/wal.bg` into `<st.archive_dir>`
+/// BEFORE `wal.bg` is truncated/reset. Skips frames already `<= st.archived_through_lsn` (M5).
 @overflow(wrap)
 pub fn pitr_archive_current_wal(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
-    if st.archive_dir.len() == 0u64 || !is_durable(st) || st.wal_file_bytes <= WAL_HEADER_BYTES { return }
+    if st.wal_upgrading || st.archive_dir.len() == 0u64 || !is_durable(st) || st.wal_file_bytes <= WAL_HEADER_BYTES { return }
     let adir = pitr_ensure_real_dir(st.archive_dir, false)?
     let wal_data = try {
         let fd = open_file(wal_file(st.path), std.sys.OpenHow.Read)?
@@ -273,11 +420,15 @@ pub fn pitr_archive_current_wal(mut st: EngineState) needs { std.sys.Fs } fails 
         let .Some(f) = frame_at_ver(view, at, salt, WAL_VERSION) else {
             fail corrupted("wal.bg contains a damaged frame during archive")
         }
+        if f.lsn <= st.archived_through_lsn {
+            at = at + f.len
+            continue
+        }
         let raw_slice = view[f.start..f.start + f.len]
         let inlined = pitr_inline_toast_frame(st, raw_slice)?
         let new_off = out.len()
         if new_off != f.start {
-            // Re-stamp frame offset and CRC32C when an earlier frame grew from TOAST inlining.
+            // Re-stamp frame offset and CRC32C when offset changed.
             let b = std.bytes.Bytes.from_vec(move inlined)
             let body_end = b.len() - 4u64
             b.put_u64_le(FRAME_OFFSET_AT, new_off)
@@ -309,6 +460,7 @@ pub fn pitr_archive_current_wal(mut st: EngineState) needs { std.sys.Fs } fails 
 /// Switch WAL cleanly: checkpoint + atomically archive & rotate `wal.bg` (if durable).
 pub fn pitr_switch_wal(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
     if !is_durable(st) { return }
+    if st.group_commit { fail pg_err(SqlState.InternalError, "pg_switch_wal requires exclusive WAL access") }
     engine_checkpoint(mut st)?
 }
 
@@ -347,7 +499,40 @@ pub fn pitr_list_segments(archive_dir: str, timeline: u32) -> Vec<(ArchiveSeg, s
     move found
 }
 
-// --- PITR Replay Engine ---
+// --- PITR Replay Engine (Atomic: validates & replays completely in RAM before writing target_dir!) ---
+
+/// Does a frame body contain intra-frame OP_TX_MARKER boundaries (multi-tx group-commit frame)?
+@overflow(wrap)
+fn frame_has_tx_markers(body: [u8], op_count: u32) -> bool {
+    let pos: u64 = 0u64
+    let seen: u32 = 0u32
+    while seen < op_count && pos < body.len() {
+        let tag = body[pos]
+        if tag == OP_TOAST_PUT {
+            if body.len() - pos < 21u64 { return false }
+            pos = pos + 21u64
+            seen = seen + 1u32
+            continue
+        }
+        if tag == OP_TOAST_INLINE {
+            if body.len() - pos < 14u64 { return false }
+            let stored = std.bytes.load_u32_le(body, pos + 10u64).to_u64()
+            if body.len() - pos < 14u64 + stored { return false }
+            pos = pos + 14u64 + stored
+            seen = seen + 1u32
+            continue
+        }
+        return tag == OP_TX_MARKER
+    }
+    false
+}
+
+/// Remove any partial DB files written during a failed final PITR checkpoint.
+fn pitr_cleanup_dir(tdir: str) needs { std.sys.Fs } {
+    for f in [db_file(tdir), tmp_file(tdir), wal_file(tdir), wal_tmp_file(tdir), toast_file(tdir), toast_tmp_file(tdir), pages_file(tdir)] {
+        let _ = try { if std.sys.Fs.exists(f)? { std.sys.Fs.remove(f)? } }
+    }
+}
 
 /// Restore a base backup image + archived WAL segments in `archive_dir` into `target_dir`,
 /// stopping cleanly at `(target_kind, target_val, inclusive)`. Bumps `timeline = timeline + 1`,
@@ -382,45 +567,59 @@ pub fn pitr_restore_dir_watched(
         fail pg_err(SqlState.InvalidArgument, "invalid negative PITR target XID")
     }
     let adir_checked = if archive_dir.len() > 0u64 { pitr_ensure_real_dir(archive_dir, false)? } else { "" }
-    let tdir = pitr_ensure_real_dir(target_dir, true)?
-    // Refuse to overwrite an existing database directory.
+    let tdir = pitr_clean_path(target_dir)?
+    if tdir.len() == 0u64 || text_is(tdir, ":memory:") {
+        fail pg_err(SqlState.IoError, "invalid PITR target directory path")
+    }
+    // M1 + M3: Verify target_dir does not exist or is a real EMPTY directory BEFORE creating or writing anything!
+    let tdir_existed = false
     try {
-        for existing in [db_file(tdir), wal_file(tdir), toast_file(tdir), pages_file(tdir)] {
-            if std.sys.Fs.exists(existing)? {
-                fail pg_err_of(SqlState.IoError, "PITR target directory already contains database file %", existing)
-            }
+        let meta_res = try std.sys.Fs.lstat(tdir)
+        match move meta_res {
+            .Ok(meta) => {
+                if !(meta.kind is std.sys.FileKind.Dir) {
+                    fail pg_err_of(SqlState.IoError, "% is not a real directory (symlink or non-directory rejected)", tdir)
+                }
+                let entries = std.sys.Fs.list(tdir)?
+                if entries.len() > 0u64 {
+                    fail pg_err_of(SqlState.IoError, "PITR target directory % is not empty", tdir)
+                }
+                tdir_existed = true
+            },
+            .Err(std.sys.IoError { kind, path: ep }) => {
+                if !(kind is std.sys.IoKind.NotFound) { fail io_error(kind, ep) }
+            },
         }
     } catch {
         std.sys.IoError { kind, path } => fail io_error(kind, path),
         _ => ?,
     }
 
-    let st = engine_state_new(tdir.clone())
+    // Perform ALL validation & replay in memory first so ANY corrupt archive, LSN gap, overlap conflict,
+    // missing TOAST, or unreached target leaves `target_dir` 100% untouched (M3)!
+    let st = engine_state_new(":memory:")
     load_db(mut st, base_image)?
     let base_lsn = st.wal_lsn
     let base_tl = st.timeline
+    let base_xid = st.wal_last_xid
+    let next_tl = checked_next_timeline(base_tl)?
 
     let timeline_segs = pitr_list_segments(adir_checked, base_tl)?
     let expected_prev_lsn = base_lsn
-    let reached_target = false
+    let stop_replay = target_kind == PITR_TARGET_XID && inclusive && base_xid == target_val.to_u64()
+    let target_satisfied = target_kind == PITR_TARGET_LATEST || stop_replay
+    let ts_hit = false
+    let seen_lsns: Vec<u64> = []
+    let seen_sigs: Vec<(u32, u64, u32, i64)> = []
+    let dummy_staged: Vec<(u64, Vec<u8>)> = []
 
     for item in timeline_segs {
-        if reached_target { break }
+        if stop_replay { break }
         let seg = item.0
         let seg_path = item.1.clone()
         if seg.last_lsn <= base_lsn { continue }
 
-        // Reject symlinked archive files cleanly.
-        let data = try {
-            let meta = std.sys.Fs.lstat(seg_path)?
-            if !(meta.kind is std.sys.FileKind.File) {
-                fail pg_err_of(SqlState.IoError, "% is not a regular archive file", seg_path)
-            }
-            std.sys.Fs.read(seg_path)?
-        } catch {
-            std.sys.IoError { kind, path } => fail io_error(kind, path),
-            _ => ?,
-        }
+        let data = pitr_read_regular_file(seg_path)?
         let view = data.view_of()
         if view.len() < WAL_HEADER_BYTES { fail corrupted("archived WAL segment is too short") }
         starts_with_header(view, WAL_MAGIC, WAL_VERSION, "wal archive")?
@@ -438,7 +637,7 @@ pub fn pitr_restore_dir_watched(
             let .Some(f) = frame_at_ver(view, at, salt, WAL_VERSION) else {
                 fail corrupted("archived WAL segment is corrupt or truncated")
             }
-            if f.lsn <= prev_in_seg { fail corrupted("archived WAL segment has non-monotonic LSN") }
+            if f.lsn <= prev_in_seg || f.lsn >= XID_LIMIT { fail corrupted("archived WAL segment has invalid LSN") }
             prev_in_seg = f.lsn
             frames.push(f)
             at = at + f.len
@@ -448,26 +647,72 @@ pub fn pitr_restore_dir_watched(
         }
 
         for f in frames {
-            if f.lsn <= base_lsn { continue }
-            if f.lsn <= st.wal_lsn { continue }
+            let body = view[f.start + FRAME_HEADER_BYTES..f.start + f.len - 4u64]
+            // M5: Verify overlapping archive segments carry byte-identical frame content for shared LSNs.
+            let sig = (crc32c(body), f.xid, f.op_count, f.commit_ts_pg_us)
+            let dup = false
+            for si in 0u64..seen_lsns.len() {
+                if seen_lsns[si] == f.lsn {
+                    if seen_sigs[si].0 != sig.0 || seen_sigs[si].1 != sig.1 || seen_sigs[si].2 != sig.2 || seen_sigs[si].3 != sig.3 {
+                        fail corrupted("conflicting overlapping WAL archive frame at LSN ${format_lsn(f.lsn)}")
+                    }
+                    dup = true
+                    break
+                }
+            }
+            if !dup { seen_lsns.push(f.lsn); seen_sigs.push(sig) }
+            if f.lsn <= base_lsn || f.lsn <= st.wal_lsn { continue }
+
             let orig_len = pitr_orig_frame_len(view[f.start..f.start + f.len])?
             if expected_prev_lsn + orig_len != f.lsn {
                 fail corrupted("gap detected in WAL archive between LSN ${format_lsn(expected_prev_lsn)} and ${format_lsn(f.lsn)}")
             }
-            // Stop cleanly BEFORE any frame exceeding the PITR target!
+
+            if frame_has_tx_markers(body, f.op_count) {
+                // C8: Group-commit frame with intra-frame OP_TX_MARKER boundaries!
+                let hit = false
+                let last_x: u64 = 0u64
+                let _ = apply_frame_inner(mut st, body, f.op_count, 0u64, true, mut dummy_staged, false, target_kind, target_val, inclusive, mut hit, mut ts_hit, mut last_x)?
+                if hit {
+                    stop_replay = true
+                    target_satisfied = true
+                    if last_x != 0u64 {
+                        st.wal_lsn = f.lsn
+                        st.wal_last_xid = last_x
+                        if last_x >= st.next_xid { st.next_xid = last_x + 1u64 }
+                    }
+                    break
+                }
+                st.wal_lsn = f.lsn
+                st.wal_last_xid = f.xid
+                if f.xid >= st.next_xid { st.next_xid = f.xid + 1u64 }
+                expected_prev_lsn = f.lsn
+                continue
+            }
+
+            // Single-tx frame: C8 handles out-of-order commits (stop on exact XID match, not `>`!).
             if target_kind == PITR_TARGET_XID {
                 let txid = target_val.to_u64()
-                if (inclusive && f.xid > txid) || (!inclusive && f.xid >= txid) {
-                    reached_target = true
+                if f.xid == txid {
+                    stop_replay = true
+                    target_satisfied = true
+                    if !inclusive { break }
+                    apply_frame_live(mut st, body, f.op_count, 0u64)?
+                    st.wal_lsn = f.lsn
+                    st.wal_last_xid = f.xid
+                    if f.xid >= st.next_xid { st.next_xid = f.xid + 1u64 }
+                    expected_prev_lsn = f.lsn
                     break
                 }
             } else if target_kind == PITR_TARGET_TIME_US {
                 if (inclusive && f.commit_ts_pg_us > target_val) || (!inclusive && f.commit_ts_pg_us >= target_val) {
-                    reached_target = true
+                    stop_replay = true
+                    target_satisfied = true
                     break
                 }
+                if inclusive && f.commit_ts_pg_us == target_val { ts_hit = true }
             }
-            apply_frame_live(mut st, view[f.start + FRAME_HEADER_BYTES..f.start + f.len - 4u64], f.op_count, 0u64)?
+            apply_frame_live(mut st, body, f.op_count, 0u64)?
             st.wal_lsn = f.lsn
             st.wal_last_xid = f.xid
             if f.xid >= st.next_xid { st.next_xid = f.xid + 1u64 }
@@ -475,12 +720,26 @@ pub fn pitr_restore_dir_watched(
         }
     }
 
+    if target_kind == PITR_TARGET_TIME_US && ts_hit { target_satisfied = true }
+    if !target_satisfied {
+        fail pg_err(SqlState.InvalidArgument, "PITR recovery target was not reached in WAL archive")
+    }
+
     toast_check_rows(st)?
     finish_recovery_watched(mut st)?
-    st.timeline = base_tl + 1u32
+
+    // Validation & in-memory replay succeeded 100%: now materialize target_dir and checkpoint cleanly!
+    let checked_tdir = pitr_ensure_real_dir(tdir, true)?
+    st.path = checked_tdir.clone()
+    st.timeline = next_tl
     st.archived_through_lsn = st.wal_lsn
     st.last_receive_lsn = st.wal_lsn
     st.last_replay_lsn = st.wal_lsn
-    engine_checkpoint(mut st)?
+    let ck = try engine_checkpoint(mut st)
+    if move ck is .Err(PgError { state, message }) {
+        pitr_cleanup_dir(checked_tdir)
+        if !tdir_existed { let _ = try std.sys.Fs.remove(checked_tdir) }
+        fail PgError { state, message: move message }
+    }
     st.wal_lsn
 }

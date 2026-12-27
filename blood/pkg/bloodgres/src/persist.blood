@@ -1190,7 +1190,8 @@ pub fn encode_frame(st: EngineState, pending: Vec<PendingWalOp>, xid: u64) -> st
     let ops = encode_ops(st, pending, xid, mut out)?
     if ops == 0u32 { return std.bytes.Bytes.new() }
     let len = out.len() + 4u64
-    seal_frame(mut out, ops, xid, st.wal_salt, st.wal_file_bytes, st.wal_lsn + len, st.now_pg_us)
+    let next_lsn = checked_next_lsn(st.wal_lsn, len)?
+    seal_frame(mut out, ops, xid, st.wal_salt, st.wal_file_bytes, next_lsn, st.now_pg_us)
     move out
 }
 
@@ -1280,18 +1281,74 @@ priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) needs { std.
 }
 
 /// Replay one frame's operations. When `live_xid != 0` (live standby streaming), stamps MVCC
-/// versions with `live_xid`, preserves undo for open snapshots, and maintains secondary indexes.
+/// versions with `live_xid`, preserves undo for open snapshots/atomic rollback, and maintains secondary indexes.
 /// Returns true if DDL/catalog changed.
 pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid: u64) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let staged: Vec<(u64, Vec<u8>)> = []
+    let reached = false
+    let ts_hit = false
+    let last_xid: u64 = 0u64
+    apply_frame_inner(mut st, body, op_count, live_xid, true, mut staged, false, -1i32, 0i64, true, mut reached, mut ts_hit, mut last_xid)?
+}
+
+/// Unified WAL frame applier supporting crash recovery, atomic standby streaming (`stage_toast`, `allow_ddl`),
+/// and exact intra-group-commit PITR stopping (`pitr_kind >= 0` with `OP_TX_MARKER`).
+pub fn apply_frame_inner(
+    mut st: EngineState,
+    body: [u8],
+    op_count: u32,
+    live_xid: u64,
+    allow_ddl: bool,
+    mut staged_toasts: Vec<(u64, Vec<u8>)>,
+    stage_toast: bool,
+    pitr_kind: i32,
+    pitr_val: i64,
+    pitr_inc: bool,
+    mut pitr_reached: bool,
+    mut pitr_ts_hit: bool,
+    mut pitr_last_xid: u64,
+) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let r = std.bytes.Reader.new(body)
     let ti: u64 = 0u64
     let ddl = false
     let row_xmin = if live_xid != 0u64 { live_xid } else { 1u64 }
     let inline_ids: Vec<u64> = []
     let inline_vals: Vec<Val> = []
+    let stop_after_tx = false
+    let broke_pitr = false
     for _ in 0u32..op_count {
         let tag = get_u8(mut r)?
+        if tag == OP_TX_MARKER {
+            let tx_xid = get_u64(mut r)?
+            let tx_ts = get_u64(mut r)?.to_i64()
+            if tx_xid >= XID_LIMIT { fail corrupted("invalid OP_TX_MARKER xid") }
+            if pitr_kind >= 0i32 {
+                if stop_after_tx {
+                    pitr_reached = true
+                    broke_pitr = true
+                    break
+                }
+                if pitr_kind == PITR_TARGET_XID {
+                    let target_x = pitr_val.to_u64()
+                    if tx_xid == target_x {
+                        pitr_reached = true
+                        if !pitr_inc { broke_pitr = true; break }
+                        stop_after_tx = true
+                    }
+                } else if pitr_kind == PITR_TARGET_TIME_US {
+                    if (pitr_inc && tx_ts > pitr_val) || (!pitr_inc && tx_ts >= pitr_val) {
+                        pitr_reached = true
+                        broke_pitr = true
+                        break
+                    }
+                    if pitr_inc && tx_ts == pitr_val { pitr_ts_hit = true }
+                }
+                pitr_last_xid = tx_xid
+            }
+            continue
+        }
         if tag == OP_CATALOG_SYNC {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
             apply_catalog(mut st, mut r)?
             if inline_ids.len() > 0u64 {
                 for t in mut st.tables { for row in mut t.rows { toast_resolve_inline_vals(mut row.cols, inline_ids, inline_vals)? } }
@@ -1299,12 +1356,28 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
             ddl = true
             continue
         }
-        if tag == OP_ROUTINES { apply_routines(mut st, mut r)?; ddl = true; continue }
-        if tag == OP_SECURITY { apply_security(mut st, mut r)?; continue }
+        if tag == OP_ROUTINES {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
+            apply_routines(mut st, mut r)?
+            ddl = true
+            continue
+        }
+        if tag == OP_SECURITY {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
+            apply_security(mut st, mut r)?
+            ddl = true
+            continue
+        }
         if tag == OP_TOAST_PUT || tag == OP_TOAST_DROP { apply_toast_op(mut st, tag, mut r)?; continue }
-        if tag == OP_TOAST_INLINE { toast_apply_inline(mut st, mut r, mut inline_ids, mut inline_vals)?; continue }
-        if tag == OP_REPL_SLOT { apply_repl_slots_payload(mut st, mut r)?; continue }
+        if tag == OP_TOAST_INLINE { toast_apply_inline(mut st, mut r, mut inline_ids, mut inline_vals, mut staged_toasts, stage_toast)?; continue }
+        if tag == OP_REPL_SLOT {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
+            apply_repl_slots_payload(mut st, mut r)?
+            ddl = true
+            continue
+        }
         if tag == OP_PARTITIONS {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
             ddl = true
             apply_partitions_payload(mut st, mut r)?
             continue
@@ -1333,6 +1406,7 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
         let row_id = get_u64(mut r)?.to_i64()
         let width = st.tables[ti].cols.len()
         let pos = lower_bound_row_id(st.tables[ti].rows, row_id)
+        let had_overlay = pos < st.tables[ti].rows.len() && st.tables[ti].rows[pos].row_id == row_id
         if live_xid != 0u64 {
             while pos < st.tables[ti].rows.len() && st.tables[ti].rows[pos].row_id == row_id && st.tables[ti].rows[pos].xmax != 0u64 {
                 pos = pos + 1u64
@@ -1340,7 +1414,7 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
         }
         let known = pos < st.tables[ti].rows.len() && st.tables[ti].rows[pos].row_id == row_id
         let live = known && st.tables[ti].rows[pos].xmax == 0u64
-        if !known && table_is_paged(st, ti) {
+        if !had_overlay && table_is_paged(st, ti) {
             if bp_table_get_row_ro(st, ti, row_id)? is .Some(cold) {
                 st.tables[ti].rows.insert(pos, move cold) catch { NotFound => fail corrupted("a logged row has no place") }
                 known = true
@@ -1355,11 +1429,14 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
                 let vals = get_vals(mut r, st.tables[ti].cols)?
                 toast_resolve_inline_vals(mut vals, inline_ids, inline_vals)?
                 let row = RowRecord { row_id, xmin: row_xmin, xmax: 0u64, cols: move vals, undo: [] }
-                if known && (live_xid == 0u64 || st.active_xids.len() == 0u64) { st.tables[ti].rows[pos] = move row }
+                if known && live_xid == 0u64 { st.tables[ti].rows[pos] = move row }
                 else { st.tables[ti].rows.insert(pos, move row) catch { NotFound => fail corrupted("a logged row has no place") } }
                 if live_xid != 0u64 {
                     st.tables[ti].page_max_xid = live_xid
-                    let _ = try index_insert_row(mut st, ti, row_id, st.tables[ti].rows[pos].cols)
+                    if (try index_insert_row(mut st, ti, row_id, st.tables[ti].rows[pos].cols)).is_err() {
+                        let toid = st.tables[ti].oid
+                        for ix in mut st.indexes { if ix.table_oid == toid { ix.sec_index.built = false } }
+                    }
                 } else {
                     wal_sync_hnsw_row(mut st, ti, pos, row_id)
                 }
@@ -1367,7 +1444,7 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
             2u8 | 14u8 => {
                 let mask = if tag == 14u8 { get_u32(mut r)?.to_u64() } else { get_u64(mut r)? }
                 let changed_cols: Vec<u64> = []
-                if live_xid != 0u64 && st.active_xids.len() > 0u64 {
+                if live_xid != 0u64 && st.tables[ti].rows[pos].xmin != live_xid {
                     let old_xmin = st.tables[ti].rows[pos].xmin
                     let old_display = st.tables[ti].rows[pos].display_xmin
                     let old_cols = st.tables[ti].rows[pos].cols.clone()
@@ -1398,7 +1475,10 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
                 if live_xid != 0u64 {
                     st.tables[ti].rows[pos].xmin = live_xid
                     st.tables[ti].page_max_xid = live_xid
-                    let _ = try index_insert_row(mut st, ti, row_id, st.tables[ti].rows[pos].cols)
+                    if (try index_insert_row(mut st, ti, row_id, st.tables[ti].rows[pos].cols)).is_err() {
+                        let toid = st.tables[ti].oid
+                        for ix in mut st.indexes { if ix.table_oid == toid { ix.sec_index.built = false } }
+                    }
                 } else {
                     wal_sync_hnsw_update(mut st, ti, pos, row_id, changed_cols)
                 }
@@ -1415,7 +1495,7 @@ pub fn apply_frame_live(mut st: EngineState, body: [u8], op_count: u32, live_xid
             _ => fail corrupted("unknown log operation"),
         }
     }
-    if !r.is_empty() { fail corrupted("a log frame has bytes left over") }
+    if !broke_pitr && !r.is_empty() { fail corrupted("a log frame has bytes left over") }
     if ddl {
         tidy_security(mut st)
         validate_recovered_partitions(st)?
@@ -1648,7 +1728,7 @@ pub fn log_commit(mut st: EngineState, pending: Vec<PendingWalOp>, xid: u64) nee
     let frame = encode_frame(st, pending, xid)?
     if frame.len() == 0u64 { return }
     let len = frame.len()
-    let lsn = st.wal_lsn + len
+    let lsn = checked_next_lsn(st.wal_lsn, len)?
     if is_durable(st) {
         append_wal(mut st, mut frame)?
         frame.truncate(len)
@@ -1687,6 +1767,7 @@ pub fn run_due_checkpoint(mut st: EngineState) needs { std.sys.Fs } {
 /// committed to them, or if a failed commit cannot be taken out of the log: power lost before the
 /// log is replaced would bring it back. Missing files hold nothing to lose.
 fn prepare_files(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
+    if st.wal_upgrading { return }
     if db_last_xid_now(st.path)? is .Some(xid) { if xid != st.db_last_xid { fail changed_elsewhere(st.path) } }
     if !std.sys.Fs.exists(wal_file(st.path))? { return }
     let fd = open_file(wal_file(st.path), std.sys.OpenHow.ReadWrite)?
@@ -2145,9 +2226,10 @@ priv fn load_wal(mut st: EngineState, data: [u8]) -> (u64, u32) needs { std.sys.
         if i >= first { apply_frame(mut st, data[f.start + hdr_bytes..f.start + f.len - 4u64], f.op_count)? }
         st.wal_last_xid = f.xid
         if ver >= 3u32 {
+            if f.lsn >= XID_LIMIT { fail corrupted("wal.bg frame LSN out of range") }
             if f.lsn > st.wal_lsn { st.wal_lsn = f.lsn }
         } else {
-            st.wal_lsn = st.wal_lsn + f.len
+            st.wal_lsn = checked_next_lsn(st.wal_lsn, f.len)?
         }
         if st.wal_lsn > st.last_receive_lsn { st.last_receive_lsn = st.wal_lsn }
         if st.wal_lsn > st.last_replay_lsn { st.last_replay_lsn = st.wal_lsn }
@@ -2239,14 +2321,18 @@ priv fn open_files_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch }
     toast_tidy(st)?
     spill_sweep(st.path)
     bp_post_recovery_tidy(mut st)?
-    // Seamless upgrade from pre-Phase-13 WAL v1/v2 to WAL v3 without losing any recovered state!
+    // Seamless upgrade from pre-Phase-13 WAL v1/v2 to WAL v3 via full buffer-pool checkpoint
+    // so cold deleted tombstones in pages.bg are purged before wiping the old WAL (C4)!
     if wal_ver > 0u32 && wal_ver < WAL_VERSION {
         let min_hdr = if wal_ver == 1u32 { WAL_V1_HEADER_BYTES } else { WAL_HEADER_BYTES }
         if good > min_hdr {
-            let image = encode_image(st, st.wal_last_xid, true)?
-            write_db_file(mut st, image.view_of())?
+            st.wal_upgrading = true
+            let up = try engine_checkpoint(mut st)
+            st.wal_upgrading = false
+            if move up is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
+        } else {
+            reset_wal(mut st)?
         }
-        reset_wal(mut st)?
         return
     }
     if good < WAL_HEADER_BYTES {

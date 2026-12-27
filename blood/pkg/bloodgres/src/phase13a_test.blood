@@ -317,14 +317,12 @@ test "P13A: physical streaming replication, TOAST+partitions+indexes, RR snapsho
         p1_ok(mut stby, mut rr_tx, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
         p1_eq(mut stby, mut rr_tx, "SELECT count(*) FROM items", "1")?
 
-        // Primary commits DDL + DML + TOAST + partitions!
+        // Primary commits DML + TOAST + partitions (non-DDL batch -> open RR snapshot stays valid!).
         let big = "T".repeat(800u64)
         p1_ok(mut pri, mut ptx, [
             "INSERT INTO items VALUES (2, 'alpha', '${big}'), (3, 'beta', 'short')",
             "UPDATE items SET tag = 'init_v2' WHERE id = 1",
             "INSERT INTO logs VALUES (10, 'lo_msg'), (75, 'hi_msg')",
-            "CREATE TABLE extra_tbl (k INT8 PRIMARY KEY, v TEXT)",
-            "INSERT INTO extra_tbl VALUES (7, 'replicated_ddl')",
         ])?
         let frames1 = engine_wal_read_since(pri, stby.last_replay_lsn)?
         assert frames1.len() > 0u64
@@ -335,7 +333,7 @@ test "P13A: physical streaming replication, TOAST+partitions+indexes, RR snapsho
         assert bad_res is .Err(PgError { state, .. }) && state == SqlState.DataCorrupted
         assert stby.last_replay_lsn == base_lsn
 
-        // Apply valid batch 1!
+        // Apply valid DML batch 1!
         let lsn1 = engine_apply_wal_frames(mut stby, frames1.view_of())?
         assert lsn1 == pri.wal_lsn
         p1_eq(mut stby, mut stx, "SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()", "${format_lsn(lsn1)}|${format_lsn(lsn1)}")?
@@ -344,6 +342,20 @@ test "P13A: physical streaming replication, TOAST+partitions+indexes, RR snapsho
         p1_eq(mut stby, mut rr_tx, "SELECT id, tag FROM items ORDER BY id", "1|init")?
         p1_ok(mut stby, mut rr_tx, ["COMMIT"])?
 
+        // DDL batch: open RR snapshot is canceled with 40001 (H2 recovery conflict), fresh session sees DDL!
+        let rr_ddl: Option<TxnState> = .None
+        p1_ok(mut stby, mut rr_ddl, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+        p1_eq(mut stby, mut rr_ddl, "SELECT count(*) FROM items", "3")?
+        p1_ok(mut pri, mut ptx, [
+            "CREATE TABLE extra_tbl (k INT8 PRIMARY KEY, v TEXT)",
+            "INSERT INTO extra_tbl VALUES (7, 'replicated_ddl')",
+        ])?
+        let frames_ddl = engine_wal_read_since(pri, stby.last_replay_lsn)?
+        let lsn_ddl = engine_apply_wal_frames(mut stby, frames_ddl.view_of())?
+        assert lsn_ddl == pri.wal_lsn
+        assert t_state(mut stby, mut rr_ddl, P1_DB, "SELECT count(*) FROM items") == "40001"
+        p1_ok(mut stby, mut rr_ddl, ["ROLLBACK"])?
+
         // Fresh standby session sees all new rows, updated secondary index, TOAST payload, partitions, and DDL!
         p1_eq(mut stby, mut stx, "SELECT id, tag, length(payload) FROM items ORDER BY id", "1|init_v2|5;2|alpha|800;3|beta|5")?
         p1_eq(mut stby, mut stx, "SELECT id FROM items WHERE tag = 'alpha'", "2")?
@@ -351,7 +363,7 @@ test "P13A: physical streaming replication, TOAST+partitions+indexes, RR snapsho
         p1_eq(mut stby, mut stx, "SELECT k, v FROM extra_tbl", "7|replicated_ddl")?
 
         // Re-applying already-applied LSN fails with 22023 (monotonic LSN enforced!).
-        let dup_res = try engine_apply_wal_frames(mut stby, frames1.view_of())
+        let dup_res = try engine_apply_wal_frames(mut stby, frames_ddl.view_of())
         assert dup_res is .Err(PgError { state, .. }) && state == SqlState.InvalidArgument
 
         // Batch 2 with DELETE on primary -> replicate -> durable standby restart!
@@ -652,5 +664,608 @@ test "P13A: in-memory standby TOAST streaming, TRUNCATE + multi-DB logical CDC i
         gap_pri.wal_ring_bytes = 0u64
         let gap_res = try engine_wal_read_since(gap_pri, old_lsn)
         assert gap_res is .Err(PgError { state, .. }) && state == SqlState.IoError
+    }
+}
+
+
+// ============================================================================
+// 7. Adversarial Audit Regression Suite: C1–C4, M1–M3, M5
+// ============================================================================
+
+@overflow(wrap)
+priv fn p13_incompressible(len: u64, seed: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let x = seed | 1u64
+    for _ in 0u64..len {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        // 64 safe ASCII chars ('0'-'9', 'A'-'Z', 'a'-'z', '_', '-')
+        let v = ((x >> 32u64) & 63u64).to_u8()
+        let ch: u8 = if v < 10u8 { 48u8 + v }
+            else if v < 36u8 { 65u8 + (v - 10u8) }
+            else if v < 62u8 { 97u8 + (v - 36u8) }
+            else if v == 62u8 { 95u8 } else { 45u8 }
+        out.push_byte(ch)
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+test "P13A Audit C1-C4 & M1-M3/M5: gap checks, pre-base TOAST UPDATE/ALTER, paged DELETE+INSERT, WAL v2 upgrade, PITR hygiene" {
+    provide { std.sys.MemFs } {
+        // --- C1a: In-memory engine ring eviction MUST fail 58030 (never skip evicted frames!) ---
+        let mpri = engine_state_new(":memory:")
+        let mtx: Option<TxnState> = .None
+        p1_ok(mut mpri, mut mtx, ["CREATE TABLE m (id INT8 PRIMARY KEY)"])?
+        let lsn_early = mpri.wal_lsn
+        for i in 1i64..=265i64 {
+            p1_ok(mut mpri, mut mtx, ["INSERT INTO m VALUES (${i})"])?
+        }
+        let m_gap = try engine_wal_read_since(mpri, lsn_early)
+        assert m_gap is .Err(PgError { state, .. }) && state == SqlState.IoError
+
+        // --- C1c & C1d: Skipping Frame 2 in apply_wal_frames fails 22023; oversize ring push clears ring ---
+        let pri1 = engine_state_open("/p13a/c1_pri")?
+        let tx1: Option<TxnState> = .None
+        p1_ok(mut pri1, mut tx1, ["CREATE TABLE c1 (id INT8 PRIMARY KEY)", "INSERT INTO c1 VALUES (1)"])?
+        let img1 = std.bytes.Bytes.into_vec(engine_image(pri1)?)
+        let stby1 = engine_state_from_image(img1.view_of())?
+        stby1.standby = true
+        p1_ok(mut pri1, mut tx1, ["INSERT INTO c1 VALUES (2)"])?
+        let after_f2 = pri1.wal_lsn
+        p1_ok(mut pri1, mut tx1, ["INSERT INTO c1 VALUES (3)"])?
+        let only_f3 = engine_wal_read_since(pri1, after_f2)?
+        let skip_res = try engine_apply_wal_frames(mut stby1, only_f3.view_of())
+        assert skip_res is .Err(PgError { state, .. }) && state == SqlState.InvalidArgument
+        assert stby1.last_replay_lsn < after_f2
+        // Oversize frame clears wal_ring instead of leaving an interior hole.
+        assert pri1.wal_ring.len() > 0u64
+        repl_ring_push(mut pri1, pri1.wal_lsn + 100u64, [0u8; 4])
+        assert pri1.wal_ring.len() == 0u64 && pri1.wal_ring_bytes == 0u64
+
+        // --- C1b: 4 MiB stream cap across 2 archive segments must NOT skip seg1 tail into seg2 ---
+        let pri_cap = engine_state_open("/p13a/c1_cap")?
+        let ctx_cap: Option<TxnState> = .None
+        pitr_set_archive_dir(mut pri_cap, "/p13a/c1_cap_arch")?
+        p1_ok(mut pri_cap, mut ctx_cap, ["CREATE TABLE big (id INT8 PRIMARY KEY, b TEXT)", "CHECKPOINT"])?
+        let cap_base = pri_cap.wal_lsn
+        // Two ~2.6 MiB frames in segment 1, then a small frame in segment 2!
+        let chunk = p13_incompressible(2600000u64, 42u64)
+        p1_ok(mut pri_cap, mut ctx_cap, ["INSERT INTO big VALUES (1, '${chunk}')"])?
+        let lsn_b1 = pri_cap.wal_lsn
+        p1_ok(mut pri_cap, mut ctx_cap, ["INSERT INTO big VALUES (2, '${chunk}')"])?
+        let lsn_b2 = pri_cap.wal_lsn
+        p1_ok(mut pri_cap, mut ctx_cap, ["CHECKPOINT"])?
+        p1_ok(mut pri_cap, mut ctx_cap, ["INSERT INTO big VALUES (3, 'tiny')", "CHECKPOINT"])?
+        pri_cap.wal_ring.truncate(0u64)
+        pri_cap.wal_ring_bytes = 0u64
+        // First read_since must stop after frame 1 (lsn_b1), NEVER skipping lsn_b2 to append lsn_b3!
+        let part1 = engine_wal_read_since(pri_cap, cap_base)?
+        let f1_len = std.bytes.load_u32_le(part1.view_of(), 0u64).to_u64()
+        assert f1_len == part1.len() && std.bytes.load_u64_le(part1.view_of(), FRAME_LSN_AT) == lsn_b1
+        // Second read_since returns BOTH lsn_b2 (2.6 MiB) + lsn_b3 (89 B) contiguously (<= 4 MiB)!
+        let part2 = engine_wal_read_since(pri_cap, lsn_b1)?
+        let f2_len = std.bytes.load_u32_le(part2.view_of(), 0u64).to_u64()
+        assert f2_len < part2.len() && std.bytes.load_u64_le(part2.view_of(), FRAME_LSN_AT) == lsn_b2
+        let f3_len = std.bytes.load_u32_le(part2.view_of(), f2_len).to_u64()
+        assert f2_len + f3_len == part2.len() && std.bytes.load_u64_le(part2.view_of(), f2_len + FRAME_LSN_AT) == pri_cap.wal_lsn
+
+        // --- C2 + M2: Pre-base incompressible external TOAST reused by post-base UPDATE & ALTER TABLE ---
+        let pri_t = engine_state_open("/p13a/c2_pri")?
+        let ttx: Option<TxnState> = .None
+        pitr_set_archive_dir(mut pri_t, "/p13a/c2_arch")?
+        let raw_big = p13_incompressible(600u64, 999u64)
+        p1_ok(mut pri_t, mut ttx, [
+            "SET toast_tuple_target = 128",
+            "CREATE TABLE t (id INT8 PRIMARY KEY, tag TEXT, big TEXT)",
+            "INSERT INTO t VALUES (1, 'v1', '${raw_big}')",
+            "CHECKPOINT",
+        ])?
+        assert pri_t.toast_spots.len() >= 1u64
+        let c2_img = std.bytes.Bytes.into_vec(engine_image(pri_t)?)
+        // Seed durable standby from c2_img (empty toast_spots!).
+        std.sys.Fs.make_dir_all("/p13a/c2_stby")?
+        std.sys.Fs.write("/p13a/c2_stby/db.bg", c2_img.clone())?
+        let c2_stby = engine_state_open("/p13a/c2_stby")?
+        c2_stby.standby = true
+        // Post-base UPDATE reusing pre-base external TOAST pointer + ALTER TABLE rewriting table!
+        p1_ok(mut pri_t, mut ttx, [
+            "UPDATE t SET tag = 'v2', big = '${raw_big}' WHERE id = 1",
+            "ALTER TABLE t ADD COLUMN extra INT4 DEFAULT 7",
+            "CHECKPOINT",
+        ])?
+        // PITR restore MUST succeed and preserve full 600B payload + extra=7!
+        let _ = pitr_restore_dir(c2_img.view_of(), "/p13a/c2_arch", "/p13a/c2_pitr", PITR_TARGET_LATEST, 0i64, true)?
+        let c2_pitr = engine_state_open("/p13a/c2_pitr")?
+        p1_eq(mut c2_pitr, mut ttx, "SELECT id, tag, big = '${raw_big}', extra FROM t", "1|v2|t|7")?
+        // Standby replay MUST succeed AND reopening standby 3x must NOT grow toast.bg (M2)!
+        let c2_stream = engine_wal_read_since(pri_t, c2_stby.last_replay_lsn)?
+        let _ = engine_apply_wal_frames(mut c2_stby, c2_stream.view_of())?
+        p1_eq(mut c2_stby, mut ttx, "SELECT id, tag, big = '${raw_big}', extra FROM t", "1|v2|t|7")?
+        let tbg_sz1 = std.sys.Fs.read("/p13a/c2_stby/toast.bg")?.len()
+        let c2_re1 = engine_state_open("/p13a/c2_stby")?
+        let tbg_sz2 = std.sys.Fs.read("/p13a/c2_stby/toast.bg")?.len()
+        let c2_re2 = engine_state_open("/p13a/c2_stby")?
+        let tbg_sz3 = std.sys.Fs.read("/p13a/c2_stby/toast.bg")?.len()
+        assert tbg_sz1 == tbg_sz2 && tbg_sz2 == tbg_sz3
+        p1_eq(mut c2_re1, mut ttx, "SELECT id, tag, extra FROM t", "1|v2|7")?
+        p1_eq(mut c2_re2, mut ttx, "SELECT id, tag, extra FROM t", "1|v2|7")?
+
+        // --- C3: Paged-table DELETE + INSERT same PK + UPDATE on durable standby ---
+        let pri_p = engine_state_open("/p13a/c3_pri")?
+        let ptx: Option<TxnState> = .None
+        p1_ok(mut pri_p, mut ptx, [
+            "CREATE TABLE p (id INT8 PRIMARY KEY, v TEXT)",
+            "INSERT INTO p SELECT g, repeat('x', 400) FROM generate_series(1, 400) g",
+            "CHECKPOINT",
+        ])?
+        let p_img = std.bytes.Bytes.into_vec(engine_image(pri_p)?)
+        std.sys.Fs.make_dir_all("/p13a/c3_stby")?
+        std.sys.Fs.write("/p13a/c3_stby/db.bg", p_img)?
+        let stby_p = engine_state_open("/p13a/c3_stby")?
+        // Force standby table `p` onto pages.bg via small shared_buffers + spill + checkpoint!
+        p1_ok(mut stby_p, mut ptx, ["SET shared_buffers = '128kB'"])?
+        bp_maybe_spill(mut stby_p)
+        engine_checkpoint(mut stby_p)?
+        assert stby_p.bufpool.tables.len() > 0u64
+        stby_p.standby = true
+        p1_ok(mut pri_p, mut ptx, ["DELETE FROM p WHERE id = 10"])?
+        let f_del = engine_wal_read_since(pri_p, stby_p.last_replay_lsn)?
+        let _ = engine_apply_wal_frames(mut stby_p, f_del.view_of())?
+        p1_eq(mut stby_p, mut ptx, "SELECT count(*) FROM p WHERE id = 10", "0")?
+        // Re-insert same row_id=10 & update -> MUST NOT fault deleted cold row back from pages.bg!
+        p1_ok(mut pri_p, mut ptx, ["INSERT INTO p VALUES (10, 'reborn')", "UPDATE p SET v = 'reborn2' WHERE id = 10"])?
+        let f_ins = engine_wal_read_since(pri_p, stby_p.last_replay_lsn)?
+        let _ = engine_apply_wal_frames(mut stby_p, f_ins.view_of())?
+        p1_eq(mut stby_p, mut ptx, "SELECT v FROM p WHERE id = 10", "reborn2")?
+
+        // --- C4: WAL v2 -> v3 upgrade MUST NOT resurrect deleted pages.bg rows ---
+        let dir_v2 = "/p13a/c4_v2"
+        let st_v2 = engine_state_open(dir_v2.clone())?
+        p1_ok(mut st_v2, mut ptx, [
+            "SET shared_buffers = '128kB'",
+            "CREATE TABLE pv2 (id INT8 PRIMARY KEY, v TEXT)",
+            "INSERT INTO pv2 SELECT g, repeat('y', 400) FROM generate_series(1, 400) g",
+            "CHECKPOINT",
+        ])?
+        assert st_v2.bufpool.tables.len() > 0u64
+        let tid_v2 = st_v2.tables[find_table_idx(st_v2, engine_take_snapshot(st_v2, 0u64), "pv2").to_u64()].oid
+        // Write a real WAL v2 file deleting row_id=1 from paged table pv2!
+        let v2_salt = 0x5544332211009988u64
+        let v2_wal = std.bytes.Bytes.new()
+        v2_wal.push_str(WAL_MAGIC)
+        v2_wal.push_u32_le(2u32)
+        v2_wal.push_u64_le(v2_salt)
+        v2_wal.push_u32_le(crc32c(v2_wal.view_of()))
+        let v2_f = std.bytes.Bytes.new()
+        v2_f.resize(32u64, 0u8)
+        v2_f.push_byte(OP_DELETE)
+        v2_f.push_u32_le(tid_v2)
+        v2_f.push_u64_le(1u64)
+        v2_f.put_u32_le(0u64, (v2_f.len() + 4u64).to_u32())
+        v2_f.put_u64_le(4u64, st_v2.next_xid)
+        v2_f.put_u32_le(12u64, 1u32)
+        v2_f.put_u64_le(16u64, v2_salt)
+        v2_f.put_u64_le(24u64, 24u64)
+        v2_f.push_u32_le(crc32c(v2_f.view_of()))
+        v2_wal.push_bytes(v2_f.view_of())
+        std.sys.Fs.write("${dir_v2}/wal.bg", std.bytes.Bytes.into_vec(move v2_wal))?
+        let up1 = engine_state_open(dir_v2.clone())?
+        p1_eq(mut up1, mut ptx, "SELECT count(*) FROM pv2 WHERE id = 1", "0")?
+        // Reopen a second time: row 1 MUST stay deleted (0, not resurrected to 1)!
+        let up2 = engine_state_open(dir_v2.clone())?
+        p1_eq(mut up2, mut ptx, "SELECT count(*) FROM pv2 WHERE id = 1", "0")?
+
+        // --- M1: Symlink bypass via `/.` and `..` rejected; symlinked .bgwal rejected in read_since ---
+        std.sys.Fs.make_dir_all("/p13a/m1_real")?
+        std.sys.Fs.symlink("/p13a/m1_real", "/p13a/m1_sym")?
+        assert (try pitr_set_archive_dir(mut pri_t, "/p13a/m1_sym/.")) is .Err(PgError { state: SqlState.IoError, .. })
+        assert (try pitr_set_archive_dir(mut pri_t, "/p13a/m1_sym/..")) is .Err(PgError { state: SqlState.IoError, .. })
+        assert (try pitr_restore_dir(c2_img.view_of(), "/p13a/c2_arch", "/p13a/m1_sym/.", PITR_TARGET_LATEST, 0i64, true)) is .Err(PgError { state: SqlState.IoError, .. })
+        let segs_c2 = pitr_list_segments("/p13a/c2_arch", 1u32)?
+        let real_seg_bytes = std.sys.Fs.read(segs_c2[segs_c2.len() - 1u64].1)?
+        std.sys.Fs.make_dir_all("/p13a/m1_arch_sym")?
+        std.sys.Fs.write("/p13a/m1_outside.bgwal", real_seg_bytes)?
+        let last_seg = segs_c2[segs_c2.len() - 1u64].0
+        let sym_seg_path = "/p13a/m1_arch_sym/${pitr_segment_name(last_seg.timeline, last_seg.first_lsn, last_seg.last_lsn)}"
+        std.sys.Fs.symlink("/p13a/m1_outside.bgwal", sym_seg_path)?
+        pri_t.archive_dir = "/p13a/m1_arch_sym"
+        pri_t.wal_ring.truncate(0u64)
+        pri_t.wal_ring_bytes = 0u64
+        assert (try engine_wal_read_since(pri_t, 0u64)) is .Err(PgError { state: SqlState.IoError, .. })
+
+        // --- M3: Failed PITR leaves target_dir completely clean (no toast.bg); rejects non-empty dir & unreached target ---
+        std.sys.Fs.make_dir_all("/p13a/m3_nonempty")?
+        std.sys.Fs.write("/p13a/m3_nonempty/notes.txt", [65u8])?
+        assert (try pitr_restore_dir(c2_img.view_of(), "/p13a/c2_arch", "/p13a/m3_nonempty", PITR_TARGET_LATEST, 0i64, true)) is .Err(PgError { state: SqlState.IoError, .. })
+        // Unreached target XID & timestamp fail cleanly (22023) without creating target_dir!
+        assert (try pitr_restore_dir(c2_img.view_of(), "/p13a/c2_arch", "/p13a/m3_unreached", PITR_TARGET_XID, 999999i64, true)) is .Err(PgError { state: SqlState.InvalidArgument, .. })
+        assert !std.sys.Fs.exists("/p13a/m3_unreached")?
+        assert (try pitr_restore_dir(c2_img.view_of(), "/p13a/c2_arch", "/p13a/m3_unreached_ts", PITR_TARGET_TIME_US, 9000000000000000000i64, true)) is .Err(PgError { state: SqlState.InvalidArgument, .. })
+        assert !std.sys.Fs.exists("/p13a/m3_unreached_ts")?
+        // Corrupt segment 2 after valid TOAST segment 1 leaves target_dir clean so retry works!
+        let m3_arch = "/p13a/m3_arch"
+        let pri_m3 = engine_state_open("/p13a/m3_pri")?
+        pitr_set_archive_dir(mut pri_m3, m3_arch.clone())?
+        p1_ok(mut pri_m3, mut ptx, ["SET toast_tuple_target = 128", "CREATE TABLE m3 (id INT8 PRIMARY KEY, b TEXT)", "CHECKPOINT"])?
+        let m3_base = std.bytes.Bytes.into_vec(engine_image(pri_m3)?)
+        p1_ok(mut pri_m3, mut ptx, ["INSERT INTO m3 VALUES (1, '${raw_big}')", "CHECKPOINT"])?
+        p1_ok(mut pri_m3, mut ptx, ["INSERT INTO m3 VALUES (2, 'seg2')", "CHECKPOINT"])?
+        let m3_segs = pitr_list_segments(m3_arch, 1u32)?
+        let s2_path = m3_segs[m3_segs.len() - 1u64].1.clone()
+        let s2_good = std.sys.Fs.read(s2_path)?
+        std.sys.Fs.write(s2_path, pt_flipped(s2_good.clone(), WAL_HEADER_BYTES + 2u64))?
+        assert (try pitr_restore_dir(m3_base.view_of(), m3_arch, "/p13a/m3_target", PITR_TARGET_LATEST, 0i64, true)) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        assert !std.sys.Fs.exists("/p13a/m3_target/toast.bg")?
+        // Repair seg 2 -> retry into SAME target_dir succeeds cleanly!
+        std.sys.Fs.write(s2_path, s2_good.clone())?
+        let _ = pitr_restore_dir(m3_base.view_of(), m3_arch, "/p13a/m3_target", PITR_TARGET_LATEST, 0i64, true)?
+
+        // --- M5: Tampered overlapping archive segment is rejected with XX001 ---
+        // Create an overlapping segment covering the same LSN as s2 with modified content!
+        let s2_meta = m3_segs[m3_segs.len() - 1u64].0
+        let f_start = WAL_HEADER_BYTES
+        let f_len = std.bytes.load_u32_le(s2_good.view_of(), f_start).to_u64()
+        let f_end = f_start + f_len - 4u64
+        let ov_b = std.bytes.Bytes.from_vec(pt_flipped(s2_good.clone(), f_end - 1u64))
+        ov_b.put_u32_le(f_end, crc32c(ov_b.view_of()[f_start..f_end]))
+        // Give it a slightly higher last_lsn filename? No, same first/last won't coexist; instead duplicate s1 + modified s2?
+        // Write a segment with [s1.first..s2.last] where s1 matches and s2 is tampered!
+        let s1_data = std.sys.Fs.read(m3_segs[1u64].1)?
+        let s1_meta = m3_segs[1u64].0
+        let combined = std.bytes.Bytes.new()
+        combined.push_bytes(s1_data.view_of())
+        let ov_v = ov_b.view_of()
+        let ov_f = std.bytes.Bytes.new()
+        ov_f.push_bytes(ov_v[f_start..f_end])
+        let s1_salt = std.bytes.load_u64_le(s1_data.view_of(), 12u64)
+        ov_f.put_u64_le(FRAME_SALT_AT, s1_salt)
+        ov_f.put_u64_le(FRAME_OFFSET_AT, combined.len())
+        ov_f.push_u32_le(crc32c(ov_f.view_of()))
+        combined.push_bytes(ov_f.view_of())
+        let ov_name = pitr_segment_name(1u32, s1_meta.first_lsn, s2_meta.last_lsn)
+        std.sys.Fs.write("${m3_arch}/${ov_name}", std.bytes.Bytes.into_vec(move combined))?
+        assert (try pitr_restore_dir(m3_base.view_of(), m3_arch, "/p13a/m5_conflict", PITR_TARGET_LATEST, 0i64, true)) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+    }
+}
+
+// ============================================================================
+// 8. Adversarial Audit Regression Suite: C5–C8
+// ============================================================================
+
+test "P13A Audit C5-C8: atomic standby replay, CDC upto_nchanges & group commit, concurrent slot DDL, OOO & group PITR" {
+    provide { std.sys.MemFs } {
+        // --- C5: Crafted CRC-valid frame (Op 1 = valid OP_INSERT, Op 2 = invalid tag 250) MUST be 100% atomic ---
+        let pri = engine_state_open("/p13a/c5_pri")?
+        let ptx: Option<TxnState> = .None
+        p1_ok(mut pri, mut ptx, ["CREATE TABLE a (id INT8 PRIMARY KEY, v TEXT)", "INSERT INTO a VALUES (1, 'init')"])?
+        let base_lsn = pri.wal_lsn
+        let base_img = std.bytes.Bytes.into_vec(engine_image(pri)?)
+        std.sys.Fs.make_dir_all("/p13a/c5_stby")?
+        std.sys.Fs.write("/p13a/c5_stby/db.bg", base_img)?
+        let stby = engine_state_open("/p13a/c5_stby")?
+        stby.standby = true
+        let tid = stby.tables[find_table_idx(stby, engine_take_snapshot(stby, 0u64), "a").to_u64()].oid
+        // Build a CRC-valid frame with 2 ops: valid OP_INSERT(2, 'corrupt_leak') + invalid opcode 250!
+        let bad = std.bytes.Bytes.new()
+        bad.resize(FRAME_HEADER_BYTES, 0u8)
+        bad.push_byte(OP_INSERT)
+        bad.push_u32_le(tid)
+        bad.push_u64_le(2u64)
+        bad.push_u16_le(2u16)
+        encode_val(mut bad, Val.Int(2i64))
+        encode_val(mut bad, Val.Text("corrupt_leak"))
+        bad.push_byte(250u8) // invalid op tag!
+        let bad_len = bad.len() + 4u64
+        seal_frame(mut bad, 2u32, 99u64, 1u64, 24u64, base_lsn + bad_len, 1000i64)
+        let bad_res = try engine_apply_wal_frames(mut stby, bad.view_of())
+        assert bad_res is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        // Zero partial leakage: row 2 MUST NOT exist, LSNs unchanged, wal.bg untouched!
+        p1_eq(mut stby, mut ptx, "SELECT id, v FROM a ORDER BY id", "1|init")?
+        assert stby.last_receive_lsn == base_lsn && stby.last_replay_lsn == base_lsn && stby.wal_file_bytes == WAL_HEADER_BYTES
+
+        // Multi-frame batch: valid Frame 1 + invalid-op Frame 2 -> BOTH rolled back cleanly!
+        p1_ok(mut pri, mut ptx, ["INSERT INTO a VALUES (3, 'frame1_ok')"])?
+        let good_f1 = engine_wal_read_since(pri, base_lsn)?
+        let bad2 = std.bytes.Bytes.new()
+        bad2.resize(FRAME_HEADER_BYTES, 0u8)
+        bad2.push_byte(250u8)
+        let bad2_len = bad2.len() + 4u64
+        seal_frame(mut bad2, 1u32, 100u64, 1u64, 24u64, pri.wal_lsn + bad2_len, 2000i64)
+        let combo = std.bytes.Bytes.new()
+        combo.push_bytes(good_f1.view_of())
+        combo.push_bytes(bad2.view_of())
+        assert (try engine_apply_wal_frames(mut stby, combo.view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        p1_eq(mut stby, mut ptx, "SELECT id, v FROM a ORDER BY id", "1|init")?
+        assert stby.last_receive_lsn == base_lsn && stby.last_replay_lsn == base_lsn
+
+        // --- C6: Logical CDC pg_logical_slot_get_changes with upto_nchanges never drops rows or group-commit txns ---
+        let cdc = engine_state_new(":memory:")
+        let tx_c: Option<TxnState> = .None
+        p1_ok(mut cdc, mut tx_c, [
+            "CREATE TABLE c6 (id INT8 PRIMARY KEY, v TEXT)",
+            "SELECT * FROM pg_create_logical_replication_slot('s6', 'test_decoding')",
+            "SELECT * FROM pg_create_logical_replication_slot('p6', 'pgoutput')",
+            "BEGIN",
+            "INSERT INTO c6 VALUES (1, 'r1')",
+            "INSERT INTO c6 VALUES (2, 'r2')",
+            "INSERT INTO c6 VALUES (3, 'r3')",
+            "COMMIT",
+        ])?
+        // 5 lines: BEGIN, I1, I2, I3, COMMIT. Read in pages of 2 -> 2 + 2 + 1 + 0 (ZERO lost!).
+        let c6_a = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('s6', NULL, 2)")?
+        let c6_b = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('s6', NULL, 2)")?
+        let c6_c = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('s6', NULL, 2)")?
+        let c6_d = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('s6', NULL, 2)")?
+        assert c6_a.rows.len() == 2u64 && c6_b.rows.len() == 2u64 && c6_c.rows.len() == 1u64 && c6_d.rows.len() == 0u64
+        let joined = "${t_dump(c6_a.rows)};${t_dump(c6_b.rows)};${t_dump(c6_c.rows)}"
+        assert joined.contains("r1") && joined.contains("r2") && joined.contains("r3") && joined.contains("COMMIT")
+        // Same partial pagination on pgoutput (6 lines: B, R, I1, I2, I3, C -> 2 + 2 + 2 + 0, zero dup/loss!).
+        let p6_a = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('p6', NULL, 2)")?
+        let p6_b = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('p6', NULL, 2)")?
+        let p6_c = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('p6', NULL, 2)")?
+        let p6_d = t_run(mut cdc, mut tx_c, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('p6', NULL, 2)")?
+        assert p6_a.rows.len() == 2u64 && p6_b.rows.len() == 2u64 && p6_c.rows.len() == 2u64 && p6_d.rows.len() == 0u64
+
+        // Group-commit CDC: 2 txns sharing the exact same LSN split by upto_nchanges = 3!
+        let gc_cdc_dir = "/p13a/c6_gc"
+        let st_gc = engine_state_open(gc_cdc_dir.clone())?
+        let w_gc = wal_writer_new(st_gc)
+        let s_a = gc_session(mut st_gc, 1u32)
+        let s_b = gc_session(mut st_gc, 2u32)
+        assert gc_alone(mut s_a, mut st_gc, mut w_gc, "CREATE TABLE g6 (id INT8 PRIMARY KEY); SELECT * FROM pg_create_logical_replication_slot('sg', 'test_decoding')")
+        let grp6: Vec<StagedCommit> = []
+        gc_stage(mut s_a, mut st_gc, mut grp6, "INSERT INTO g6 VALUES (10)")
+        gc_stage(mut s_b, mut st_gc, mut grp6, "INSERT INTO g6 VALUES (20)")
+        assert gc_flush(mut st_gc, mut w_gc, mut grp6).len() == 0u64
+        gc_drop(move w_gc)
+        st_gc.group_commit = false
+        let _ = gc_reply(mut s_a, mut st_gc, [], 0u64)
+        let _ = gc_reply(mut s_b, mut st_gc, [], 0u64)
+        assert st_gc.logical_log.len() == 2u64 && st_gc.logical_log[0u64].lsn == st_gc.logical_log[1u64].lsn
+        let mut_tx: Option<TxnState> = .None
+        let g_p1 = t_run(mut st_gc, mut mut_tx, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('sg', NULL, 3)")?
+        let g_p2 = t_run(mut st_gc, mut mut_tx, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('sg', NULL, 3)")?
+        assert g_p1.rows.len() == 3u64 && g_p2.rows.len() == 3u64
+        assert t_dump(g_p1.rows).contains("10") && t_dump(g_p2.rows).contains("20")
+
+        // --- C7: Concurrent replication slot DDL blocks on active creator instead of duplicating & bricking DB ---
+        let c7 = engine_state_open("/p13a/c7_dir")?
+        let t1: Option<TxnState> = .None
+        let t2: Option<TxnState> = .None
+        p1_ok(mut c7, mut t1, ["BEGIN", "SELECT * FROM pg_create_logical_replication_slot('dup_slot', 'test_decoding')"])?
+        p1_ok(mut c7, mut t2, ["BEGIN"])?
+        let blk = t_run(mut c7, mut t2, P1_DB, "SELECT * FROM pg_create_logical_replication_slot('dup_slot', 'test_decoding')")?
+        assert blk.would_block && blk.wait_xid != 0u64
+        p1_ok(mut c7, mut t1, ["COMMIT"])?
+        // After t1 commits, t2 sees duplicate -> 42710, DB checkpoints & reopens cleanly!
+        assert t_state(mut c7, mut t2, P1_DB, "SELECT * FROM pg_create_logical_replication_slot('dup_slot', 'test_decoding')") == "42710"
+        p1_ok(mut c7, mut t2, ["ROLLBACK", "CHECKPOINT"])?
+        let c7_re = engine_state_open("/p13a/c7_dir")?
+        p1_eq(mut c7_re, mut t1, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'dup_slot'", "1")?
+
+        // --- C8a: Out-of-order commits PITR (Tx1 begins before Tx2, commits AFTER Tx2) ---
+        let pri_ooo = engine_state_open("/p13a/c8_ooo")?
+        pitr_set_archive_dir(mut pri_ooo, "/p13a/c8_ooo_arch")?
+        let oa: Option<TxnState> = .None
+        let ob: Option<TxnState> = .None
+        p1_ok(mut pri_ooo, mut oa, ["CREATE TABLE o (id INT8 PRIMARY KEY)", "CHECKPOINT"])?
+        let o_base = std.bytes.Bytes.into_vec(engine_image(pri_ooo)?)
+        p1_ok(mut pri_ooo, mut oa, ["BEGIN", "INSERT INTO o VALUES (1)"])?
+        let xid_1 = match oa { .Some(t) => t.xid, .None => 0u64 }
+        p1_ok(mut pri_ooo, mut ob, ["BEGIN", "INSERT INTO o VALUES (2)"])?
+        let xid_2 = match ob { .Some(t) => t.xid, .None => 0u64 }
+        assert xid_1 < xid_2
+        // Commit Tx2 FIRST, then Tx1 SECOND -> archive frame order is [xid_2, xid_1]!
+        p1_ok(mut pri_ooo, mut ob, ["COMMIT"])?
+        p1_ok(mut pri_ooo, mut oa, ["COMMIT", "CHECKPOINT"])?
+        let _ = pitr_restore_dir(o_base.view_of(), "/p13a/c8_ooo_arch", "/p13a/c8_ooo_inc", PITR_TARGET_XID, xid_1.to_i64(), true)?
+        let r_oinc = engine_state_open("/p13a/c8_ooo_inc")?
+        p1_eq(mut r_oinc, mut oa, "SELECT id FROM o ORDER BY id", "1;2")?
+        let _ = pitr_restore_dir(o_base.view_of(), "/p13a/c8_ooo_arch", "/p13a/c8_ooo_exc", PITR_TARGET_XID, xid_1.to_i64(), false)?
+        let r_oexc = engine_state_open("/p13a/c8_ooo_exc")?
+        p1_eq(mut r_oexc, mut oa, "SELECT id FROM o ORDER BY id", "2")?
+
+        // --- C8b: PITR stopping INSIDE a multi-tx group-commit frame (OP_TX_MARKER) ---
+        let pri_gp = engine_state_open("/p13a/c8_gp")?
+        pitr_set_archive_dir(mut pri_gp, "/p13a/c8_gp_arch")?
+        p1_ok(mut pri_gp, mut oa, ["CREATE TABLE gp (id INT8 PRIMARY KEY)", "CHECKPOINT"])?
+        let gp_base = std.bytes.Bytes.into_vec(engine_image(pri_gp)?)
+        let w_gp = wal_writer_new(pri_gp)
+        pri_gp.group_commit = true
+        let ga = gc_session(mut pri_gp, 1u32)
+        let gb = gc_session(mut pri_gp, 2u32)
+        let grp_p: Vec<StagedCommit> = []
+        pri_gp.now_pg_us = 1000000i64
+        gc_stage(mut ga, mut pri_gp, mut grp_p, "INSERT INTO gp VALUES (101)")
+        let x_g1 = grp_p[0u64].tx.xid
+        pri_gp.now_pg_us = 2000000i64
+        gc_stage(mut gb, mut pri_gp, mut grp_p, "INSERT INTO gp VALUES (202)")
+        assert gc_flush(mut pri_gp, mut w_gp, mut grp_p).len() == 0u64
+        let _ = gc_reply(mut ga, mut pri_gp, [], 0u64)
+        let _ = gc_reply(mut gb, mut pri_gp, [], 0u64)
+        assert gc_alone(mut ga, mut pri_gp, mut w_gp, "CHECKPOINT")
+        gc_drop(move w_gp)
+        // Target XID = x_g1 (first tx inside the group-commit frame) -> MUST include 101, exclude 202!
+        let _ = pitr_restore_dir(gp_base.view_of(), "/p13a/c8_gp_arch", "/p13a/c8_gp_x1", PITR_TARGET_XID, x_g1.to_i64(), true)?
+        let r_g1 = engine_state_open("/p13a/c8_gp_x1")?
+        p1_eq(mut r_g1, mut oa, "SELECT id FROM gp ORDER BY id", "101")?
+        // Target TimestampUs = 1500000 (between tx1=1000000 and tx2=2000000 inside same group frame) -> 101 only!
+        let _ = pitr_restore_dir(gp_base.view_of(), "/p13a/c8_gp_arch", "/p13a/c8_gp_t1", PITR_TARGET_TIME_US, 1500000i64, true)?
+        let r_gt1 = engine_state_open("/p13a/c8_gp_t1")?
+        p1_eq(mut r_gt1, mut oa, "SELECT id FROM gp ORDER BY id", "101")?
+    }
+}
+
+// ============================================================================
+// 9. Adversarial Audit Regression Suite: H1–H7, M4, L1
+// ============================================================================
+
+test "P13A Audit H1-H7, M4, L1: overflow guards, standby 25006/DDL/promote, fn switch_wal, DO rollback, cross-DB, C-ABI bounds" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        // --- H1 + L1(b): Corrupt BGRP bounds (wal_lsn=MAX, timeline=MAX, 64-char slot, phys with db, bad db) ---
+        let clean = engine_state_new(":memory:")
+        let base_db = std.bytes.Bytes.into_vec(engine_image(clean)?)
+        // wal_lsn = u64::MAX -> XX001 (never traps on next commit!)
+        let b_lsn_max = std.bytes.Bytes.new()
+        b_lsn_max.push_str(REPL_MAGIC); b_lsn_max.push_byte(1u8); b_lsn_max.push_u32_le(1u32)
+        b_lsn_max.push_u64_le(std.u64.MAX); b_lsn_max.push_u64_le(0u64); b_lsn_max.push_byte(0u8)
+        assert (try engine_state_from_image(p13_append_section(base_db.clone(), b_lsn_max.view_of()).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        // timeline = u32::MAX -> XX001 (never wraps to 0!)
+        let b_tl_max = std.bytes.Bytes.new()
+        b_tl_max.push_str(REPL_MAGIC); b_tl_max.push_byte(1u8); b_tl_max.push_u32_le(0xFFFFFFFFu32)
+        b_tl_max.push_u64_le(0u64); b_tl_max.push_u64_le(0u64); b_tl_max.push_byte(0u8)
+        assert (try engine_state_from_image(p13_append_section(base_db.clone(), b_tl_max.view_of()).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        // 64-char slot name -> XX001
+        let b_long = std.bytes.Bytes.new()
+        b_long.push_str(REPL_MAGIC); b_long.push_byte(1u8); b_long.push_u32_le(1u32)
+        b_long.push_u64_le(0u64); b_long.push_u64_le(0u64); b_long.push_byte(1u8)
+        put_str(mut b_long, "a".repeat(64u64)); put_str(mut b_long, ""); b_long.push_byte(0u8); put_str(mut b_long, "")
+        b_long.push_u64_le(0u64); b_long.push_u64_le(0u64)
+        assert (try engine_state_from_image(p13_append_section(base_db.clone(), b_long.view_of()).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        // Physical slot with non-empty database -> XX001
+        let b_phys_db = std.bytes.Bytes.new()
+        b_phys_db.push_str(REPL_MAGIC); b_phys_db.push_byte(1u8); b_phys_db.push_u32_le(1u32)
+        b_phys_db.push_u64_le(0u64); b_phys_db.push_u64_le(0u64); b_phys_db.push_byte(1u8)
+        put_str(mut b_phys_db, "p1"); put_str(mut b_phys_db, ""); b_phys_db.push_byte(0u8); put_str(mut b_phys_db, "postgres")
+        b_phys_db.push_u64_le(0u64); b_phys_db.push_u64_le(0u64)
+        assert (try engine_state_from_image(p13_append_section(base_db.clone(), b_phys_db.view_of()).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        // Logical slot referencing nonexistent database -> XX001
+        let b_bad_db = std.bytes.Bytes.new()
+        b_bad_db.push_str(REPL_MAGIC); b_bad_db.push_byte(1u8); b_bad_db.push_u32_le(1u32)
+        b_bad_db.push_u64_le(0u64); b_bad_db.push_u64_le(0u64); b_bad_db.push_byte(1u8)
+        put_str(mut b_bad_db, "l1"); put_str(mut b_bad_db, "test_decoding"); b_bad_db.push_byte(1u8); put_str(mut b_bad_db, "ghost_db")
+        b_bad_db.push_u64_le(0u64); b_bad_db.push_u64_le(0u64)
+        assert (try engine_state_from_image(p13_append_section(base_db, b_bad_db.view_of()).view_of())) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+        // --- H2: Standby RR canceled with 40001 on TRUNCATE; row.undo drains when active_xids empty ---
+        let pri2 = engine_state_open("/p13a/h2_pri")?
+        let tx2: Option<TxnState> = .None
+        p1_ok(mut pri2, mut tx2, ["CREATE TABLE u (id INT8 PRIMARY KEY, v INT4)", "INSERT INTO u VALUES (1, 10), (2, 20)"])?
+        let stby2 = engine_state_from_image(engine_image(pri2)?.view_of())?
+        stby2.standby = true
+        let rr2: Option<TxnState> = .None
+        p1_ok(mut stby2, mut rr2, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+        p1_eq(mut stby2, mut rr2, "SELECT count(*) FROM u", "2")?
+        p1_ok(mut pri2, mut tx2, ["UPDATE u SET v = 11 WHERE id = 1", "TRUNCATE u"])?
+        let f_tr = engine_wal_read_since(pri2, stby2.last_replay_lsn)?
+        let _ = engine_apply_wal_frames(mut stby2, f_tr.view_of())?
+        assert t_state(mut stby2, mut rr2, P1_DB, "SELECT count(*) FROM u") == "40001"
+        p1_ok(mut stby2, mut rr2, ["ROLLBACK"])?
+        // Verify row.undo is drained when no snapshot is open!
+        p1_ok(mut pri2, mut tx2, ["INSERT INTO u VALUES (1, 100)", "UPDATE u SET v = 200 WHERE id = 1"])?
+        let f_u2 = engine_wal_read_since(pri2, stby2.last_replay_lsn)?
+        let _ = engine_apply_wal_frames(mut stby2, f_u2.view_of())?
+        let uti = find_table_idx(stby2, engine_take_snapshot(stby2, 0u64), "u").to_u64()
+        assert stby2.tables[uti].rows.len() == 1u64 && stby2.tables[uti].rows[0u64].undo.len() == 0u64
+
+        // --- H3 + H5 + H6 + L1(a/e): Handle engine (group_commit=true): fn pg_switch_wal, durable promote, 25006, C-ABI bounds ---
+        let h3_dir = "/p13a/h3_eng"
+        let h3 = engine_open_handle(std.bytes.of_str(h3_dir).view_of())
+        assert h3 != 0u64
+        // L1(a): > 4096-byte path rejected!
+        let huge_path = "/".repeat(4100u64)
+        assert engine_set_archive_dir_handle(h3, std.bytes.of_str(huge_path).view_of()) == -1i32
+        assert engine_set_archive_dir_handle(h3, std.bytes.of_str("/p13a/h3_arch").view_of()) == 1i32
+        let sh3 = session_open_handle(h3)
+        let _ = pt_feed(sh3, w_startup(P1_DB))
+        assert pt_feed(sh3, w_query("CREATE TABLE h3t (id INT8 PRIMARY KEY); CREATE FUNCTION sw() RETURNS TEXT LANGUAGE sql AS 'SELECT pg_switch_wal()';")).contains("CREATE FUNCTION")
+        // Call pg_switch_wal() inside SQL function while group_commit = true -> escalates cleanly!
+        let r_sw = pt_feed(sh3, w_query("SELECT sw()"))
+        assert r_sw.contains("SELECT 1") && !r_sw.contains("58030")
+        // Subsequent INSERT MUST succeed (no 58030: changed_elsewhere)!
+        assert pt_feed(sh3, w_query("INSERT INTO h3t VALUES (1)")).contains("INSERT 0 1")
+        // H6: Open uncommitted write txn blocks set_standby(1)!
+        assert pt_feed(sh3, w_query("BEGIN; INSERT INTO h3t VALUES (2)")).contains("INSERT 0 1")
+        assert engine_set_standby_handle(h3, 1i32) == -1i32
+        assert pt_feed(sh3, w_query("ROLLBACK")).contains("ROLLBACK")
+        // H6: apply_wal on non-standby primary rejected (-1) and zeros out_lsn (L1)!
+        let out_lsn_bad: u64 = 777u64
+        assert engine_apply_wal_handle(h3, [], mut out_lsn_bad) == -1i32 && out_lsn_bad == 0u64
+        // L1(e): BUF_SMALL on wal_read_since does NOT record/overwrite repl_senders[0]!
+        let tiny: Vec<u8> = Vec.filled(4u64, 0u8)
+        let need_w: u64 = 0u64
+        assert engine_wal_read_since_handle(h3, 0u64, mut tiny.items.slice_mut(0u64, 4u64), mut need_w) == 3i32 && need_w > 4u64
+        assert pt_feed(sh3, w_query("SELECT count(*) FROM pg_stat_replication")).contains("0")
+        // H5: Enter standby, promote (set_standby(0)) -> durable timeline=2 survives immediate reopen!
+        assert engine_set_standby_handle(h3, 1i32) == 1i32
+        assert engine_set_standby_handle(h3, 0i32) == 1i32
+        assert session_close_handle(sh3) && engine_close_handle(h3)
+        let h3_re = engine_state_open(h3_dir.clone())?
+        assert h3_re.timeline == 2u32
+
+        // --- H4: engine_image during open uncommitted DDL preserves BGRP (base_lsn > 0) ---
+        let pri4 = engine_state_open("/p13a/h4_pri")?
+        let tx4: Option<TxnState> = .None
+        p1_ok(mut pri4, mut tx4, ["CREATE TABLE h4 (id INT8 PRIMARY KEY)", "INSERT INTO h4 VALUES (1)"])?
+        let lsn4 = pri4.wal_lsn
+        assert lsn4 > 0u64
+        p1_ok(mut pri4, mut tx4, ["BEGIN", "ALTER TABLE h4 ADD COLUMN c2 INT4"])?
+        assert checkpoint_blocker(pri4) != 0u64
+        let img4 = engine_image(pri4)?
+        let load4 = engine_state_from_image(img4.view_of())?
+        assert load4.wal_lsn == lsn4
+        p1_ok(mut pri4, mut tx4, ["ROLLBACK"])?
+
+        // --- H6: All remaining standby 25006 gaps + startup unknown DB ---
+        let sb6 = engine_state_new(":memory:")
+        let tx6: Option<TxnState> = .None
+        p1_ok(mut sb6, mut tx6, ["CREATE TABLE s6 (id INT8 PRIMARY KEY)"])?
+        sb6.standby = true
+        for sql in [
+            "SELECT * FROM s6 FOR UPDATE",
+            "SELECT * FROM s6 FOR SHARE",
+            "NOTIFY ch, 'hi'",
+            "SELECT pg_notify('ch', 'hi')",
+            "SET shared_buffers = '16MB'",
+            "SET autovacuum = off",
+            "SELECT pg_stat_reset()",
+        ] {
+            assert t_state(mut sb6, mut tx6, P1_DB, sql) == "25006"
+        }
+        // Unknown DB startup on standby rejected with 25006!
+        let ws = session_new(99u32)
+        let out_st = w_exchange(mut ws, mut sb6, w_startup("brand_new_db"))
+        assert ws.terminated && out_st.errors == ["25006"]
+        // Pre-existing write tx cannot COMMIT once standby=true!
+        let sb_c = engine_state_new(":memory:")
+        let txc: Option<TxnState> = .None
+        p1_ok(mut sb_c, mut txc, ["CREATE TABLE sc (id INT8 PRIMARY KEY)", "BEGIN", "INSERT INTO sc VALUES (1)"])?
+        sb_c.standby = true
+        assert t_state(mut sb_c, mut txc, P1_DB, "COMMIT") == "25006"
+        p1_eq(mut sb_c, mut txc, "SELECT count(*) FROM sc", "0")?
+
+        // --- H7 + M4 + L1(c/d): Uncommitted DROP slot, DO exception rollback, cross-DB slot 55000, DROP DB 55006, pgoutput ALTER R, non-su SHOW archive_dir & pl_setting ---
+        let st7 = engine_state_open("/p13a/h7_dir")?
+        pitr_set_archive_dir(mut st7, "/p13a/h7_arch")?
+        let t7a: Option<TxnState> = .None
+        let t7b: Option<TxnState> = .None
+        p1_ok(mut st7, mut t7a, [
+            "CREATE DATABASE db2",
+            "CREATE ROLE bob LOGIN",
+            "CREATE TABLE t7 (id INT8 PRIMARY KEY, a TEXT)",
+            "SELECT * FROM pg_create_logical_replication_slot('s7', 'pgoutput')",
+        ])?
+        // H7 part 1: Uncommitted DROP of only logical slot must NOT drop concurrent INSERT!
+        p1_ok(mut st7, mut t7a, ["BEGIN", "SELECT pg_drop_replication_slot('s7')"])?
+        p1_ok(mut st7, mut t7b, ["INSERT INTO t7 VALUES (1, 'kept')"])?
+        p1_ok(mut st7, mut t7a, ["ROLLBACK"])?
+        // L1(c): ALTER TABLE ADD COLUMN -> pgoutput emits updated R with new column!
+        p1_ok(mut st7, mut t7b, ["ALTER TABLE t7 ADD COLUMN b INT4 DEFAULT 5", "INSERT INTO t7 VALUES (2, 'two', 9)"])?
+        let pgo7 = t_dump(t_run(mut st7, mut t7b, P1_DB, "SELECT data FROM pg_logical_slot_get_changes('s7', NULL, NULL)")?.rows)
+        assert pgo7.contains("'kept'") && pgo7.contains("b:23") && pgo7.contains("b=9")
+        // H7 part 2: DO block catching exception after create_logical_replication_slot must NOT leak slot!
+        p1_ok(mut st7, mut t7b, [
+            "DO 'BEGIN PERFORM pg_create_logical_replication_slot(''leaked_slot'', ''test_decoding''); RAISE EXCEPTION ''boom''; EXCEPTION WHEN OTHERS THEN NULL; END'",
+        ])?
+        p1_eq(mut st7, mut t7b, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'leaked_slot'", "0")?
+        // M4: Cross-DB slot read -> 55000; DROP DATABASE with active logical slot -> 55006!
+        assert t_state(mut st7, mut t7b, "db2", "SELECT * FROM pg_logical_slot_peek_changes('s7', NULL, NULL)") == "55000"
+        let _ = t_run(mut st7, mut t7b, "db2", "SELECT * FROM pg_create_logical_replication_slot('db2_slot', 'test_decoding')")?
+        assert t_state(mut st7, mut t7b, P1_DB, "DROP DATABASE db2") == "55006"
+        // L1(d): Non-superuser cannot SHOW archive_dir or current_setting('archive_dir') (42501); PL/pgSQL SET archive_dir rejected (22023)!
+        p1_ok(mut st7, mut t7b, ["SET ROLE bob"])?
+        assert t_state(mut st7, mut t7b, P1_DB, "SHOW archive_dir") == "42501"
+        assert t_state(mut st7, mut t7b, P1_DB, "SELECT current_setting('archive_dir')") == "42501"
+        p1_ok(mut st7, mut t7b, ["RESET ROLE"])?
+        assert t_state(mut st7, mut t7b, P1_DB, "DO 'BEGIN SET archive_dir = ''/evil''; END'") == "22023"
     }
 }
