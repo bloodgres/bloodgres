@@ -1328,6 +1328,7 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
     tx.fired_triggers.truncate(tx.savepoints[idx].fired_len)
     undo_routines(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     undo_stats(mut st, tx.xid, tx.savepoints[idx].lock_mark)
+    maintain_partitions(mut st, 0u8, tx.xid, tx.savepoints[idx].lock_mark, [], 0u64)
     if name != GUARD_SAVEPOINT {
         let fresh = st.next_xid
         st.next_xid = st.next_xid + 1u64
@@ -1661,7 +1662,7 @@ fn dml_target(mut p: Parser, mut pl: Planner, st: EngineState) -> u64 fails { Pg
     if idx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", raw_name) }
     let ti = idx.to_u64()
     refuse_altered_table(mut pl, st, ti)?
-    if st.tables[ti].relkind != REL_TABLE {
+    if !is_table_rel(st.tables[ti].relkind) {
         fail pg_err_of(SqlState.WrongObjectType, "cannot change relation '%': it is not a table", raw_name)
     }
     ti
@@ -1672,6 +1673,10 @@ fn being_altered(st: EngineState, snap: Snapshot) -> bool {
     if st.ddl_xids.len() == 0u64 { return false }
     for i in 0u64..st.tables.len() {
         if st.tables[i].db_name == snap.db_name && table_altered_by_other(st, i, snap.self_xid) != 0u64 { return true }
+    }
+    for r in st.partitions {
+        if r.db_name != snap.db_name { continue }
+        if (r.created_xid != snap.self_xid && st.active_xids.contains(r.created_xid)) || (r.dropped_xid != 0u64 && r.dropped_xid != snap.self_xid && st.active_xids.contains(r.dropped_xid)) { return true }
     }
     false
 }
@@ -2280,6 +2285,17 @@ fn advance_sequence(mut st: EngineState, ti: u64, row: Vec<Val>) fails { PgError
             let v = val_as_i64(row[i])
             if v >= st.tables[ti].next_seq { st.tables[ti].next_seq = checked_i64_add(v, 1i64)? }
         }
+        let seq_oid = st.tables[ti].cols[i].default_seq
+        if seq_oid != 0u32 && !val_is_null(row[i]) {
+            for si in 0u64..st.tables.len() {
+                if st.tables[si].oid == seq_oid && st.tables[si].relkind == REL_PARTITIONED_TABLE {
+                    mark_sequence(mut st, si)
+                    let v = val_as_i64(row[i])
+                    if v >= st.tables[si].next_seq { st.tables[si].next_seq = checked_i64_add(v, 1i64)? }
+                    break
+                }
+            }
+        }
         i = i + 1u64
     }
 }
@@ -2401,6 +2417,10 @@ fn build_insert_row(
 /// Insert the rows of one part (see dml6b.blood). Returns 0, or whom to wait for.
 fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        return run_partitioned_insert(mut st, mut tx, plan, env, mut cx, mut run)?
+    }
+    check_part_concurrent_ddl(st, tx, ti)?
 
     // Phase 1: build every row, then find anything that would make us wait, before mutating.
     let new_rows: Vec<Vec<Val>> = Vec.new()
@@ -2472,6 +2492,7 @@ fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<V
         hold_row(plan.guards, GUARD_INSERT, row, st, ti, env, mut cx)?
         enforce_not_null(st, ti, row)?
         enforce_checks(ti, plan.checks, row, st, env, mut cx)?
+        enforce_partition_constraints(st, tx.snapshot, ti, row, env, mut cx)?
         for s in sets {
             let .Some(found) = index_find_conflict(st, s.ix, row, .None, tx.xid)? else { continue }
             if found.wait_xid != 0u64 { return found.wait_xid }
@@ -2584,6 +2605,7 @@ fn apply_insert(
             hold_row(plan.guards, GUARD_NEW, updated, st, ti, env, mut cx)?
             enforce_not_null(st, ti, updated)?
             enforce_checks(ti, plan.checks, updated, st, env, mut cx)?
+            enforce_partition_constraints(st, tx.snapshot, ti, updated, env, mut cx)?
             let rival = index_check_unique(st, ti, updated, .Some(ri), tx.xid)?
             if rival != 0u64 { return rival }
             let ex_w = check_exclude_constraints(st, ti, updated, .Some(ri), tx.xid, [])?
@@ -2680,6 +2702,10 @@ fn update_lock_mode(st: EngineState, ti: u64, cols: Vec<u64>) -> u8 {
 /// Update the rows of one part. Returns 0, or whom to wait for.
 fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        return run_partitioned_update(mut st, mut tx, plan, env, mut cx, mut run)?
+    }
+    check_part_concurrent_ddl(st, tx, ti)?
     let assigned: Vec<u64> = Vec.new()
     for a in plan.assigns { assigned.push(a.col_idx) }
     start_dml_part(mut st, mut tx, mut run, ti, ON_UPDATE, assigned, false)?
@@ -2690,7 +2716,7 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
     if holder != 0u64 { return holder }
 
     if run.set.before_row.len() == 0u64 {
-        holder = update_rows(mut st, mut tx, plan, matched, extras, env, mut cx, mut run)?
+        holder = update_rows(mut st, mut tx, plan, matched, extras, [], env, mut cx, mut run)?
     } else {
         // Snapshot each matched row's (row_id, cols, extra) before triggers mutate anything, then
         // store each row before the triggers of the next one run.
@@ -2703,18 +2729,17 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
         }
         for t in move targets {
             let at = unchanged_row_at(st, ti, t.0, tx.xid, t.1)?
-            holder = update_rows(mut st, mut tx, plan, [at], [t.2], env, mut cx, mut run)?
+            holder = update_rows(mut st, mut tx, plan, [at], [t.2], [], env, mut cx, mut run)?
             if holder != 0u64 { break }
         }
     }
     holder
 }
 
-/// Compute and store the new versions of the rows at the positions `matched`, which are locked; no more
-/// than one if there are BEFORE ROW triggers. Returns 0, or whom to wait for.
-fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched: Vec<u64>, extras: Vec<Vec<Val>>, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+/// Compute (or accept `pre_rows` when non-empty) and store the new versions of the rows at `matched`,
+/// which are locked. Returns 0, or whom to wait for.
+pub fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched: Vec<u64>, extras: Vec<Vec<Val>>, pre_rows: Vec<Vec<Val>>, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
-    // Compute all new versions against the pre-statement rows.
     let old_ids: Vec<i64> = Vec.new()
     let new_rows: Vec<Vec<Val>> = Vec.new()
     let kept_extras: Vec<Vec<Val>> = Vec.new()
@@ -2726,43 +2751,48 @@ fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched:
     for m in 0u64..matched.len() {
         tick_cx(mut cx)?
         let ri = matched[m]
-        let cur = match row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) {
-            .Some(c) => move c,
-            .None => continue,
-        }
-        let next = cur.clone()
-        if plan.with_xmin { cur.push(Val.Int(seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri]))) }
-        for v in extras[m] { cur.push(v.clone()) }
-        let ai: u64 = 0u64
-        while ai < plan.assigns.len() {
-            let cidx = plan.assigns[ai].col_idx
-            let value = if plan.assigns[ai].prog.code.len() == 0u64 {
-                column_default(mut st, ti, cidx, env, mut cx)?
-            } else {
-                coerce_to_column(st, eval_prog(plan.assigns[ai].prog, cur, st, env, mut cx)?, st.tables[ti].cols[cidx])?
-            }
-            next[cidx] = move value
-            ai = ai + 1u64
-        }
         let at = ri.to_i64()
-        if run.set.before_row.len() > 0u64 {
-            flush_gucs(mut st, mut cx)
-            let id = st.tables[ti].rows[ri].row_id
-            let old = st.tables[ti].rows[ri].cols.clone()
-            let old_xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
-            let .Some(left) = fire_before_row(mut st, mut tx, run.set.before_row, ti, ON_UPDATE, .Some(old.clone()), .Some(move next), old_xmin)? else { continue }
-            next = move left
-            at = unchanged_row_at(st, ti, id, tx.xid, old)?.to_i64()
+        let next: Vec<Val> = if pre_rows.len() > 0u64 {
+            pre_rows[m].clone()
+        } else {
+            let cur = match row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) {
+                .Some(c) => move c,
+                .None => continue,
+            }
+            let cand = cur.clone()
+            if plan.with_xmin { cur.push(Val.Int(seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri]))) }
+            for v in extras[m] { cur.push(v.clone()) }
+            let ai: u64 = 0u64
+            while ai < plan.assigns.len() {
+                let cidx = plan.assigns[ai].col_idx
+                let value = if plan.assigns[ai].prog.code.len() == 0u64 {
+                    column_default(mut st, ti, cidx, env, mut cx)?
+                } else {
+                    coerce_to_column(st, eval_prog(plan.assigns[ai].prog, cur, st, env, mut cx)?, st.tables[ti].cols[cidx])?
+                }
+                cand[cidx] = move value
+                ai = ai + 1u64
+            }
+            if run.set.before_row.len() > 0u64 {
+                flush_gucs(mut st, mut cx)
+                let id = st.tables[ti].rows[ri].row_id
+                let old = st.tables[ti].rows[ri].cols.clone()
+                let old_xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
+                let .Some(left) = fire_before_row(mut st, mut tx, run.set.before_row, ti, ON_UPDATE, .Some(old.clone()), .Some(move cand), old_xmin)? else { continue }
+                cand = move left
+                at = unchanged_row_at(st, ti, id, tx.xid, old)?.to_i64()
+            }
+            apply_generated(st, ti, mut cand, env, mut cx)?
+            hold_row(plan.guards, GUARD_NEW, cand, st, ti, env, mut cx)?
+            enforce_not_null(st, ti, cand)?
+            enforce_checks(ti, plan.checks, cand, st, env, mut cx)?
+            enforce_partition_constraints(st, tx.snapshot, ti, cand, env, mut cx)?
+            move cand
         }
-        apply_generated(st, ti, mut next, env, mut cx)?
-        hold_row(plan.guards, GUARD_NEW, next, st, ti, env, mut cx)?
-        enforce_not_null(st, ti, next)?
-        enforce_checks(ti, plan.checks, next, st, env, mut cx)?
         old_ids.push(at)
         new_rows.push(move next)
         if plan.returning.len() > 0u64 { kept_extras.push(extras[m].clone()) }
     }
-
     // Uniqueness, only for constraints whose columns are being assigned.
     let sets = unique_sets(st, ti, tx.xid)
     for s in sets {
@@ -2839,13 +2869,24 @@ fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched:
 }
 
 /// Delete the rows of one part. Returns 0, or whom to wait for.
-fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, from_parent: bool, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
     let ti = plan.ti
-    start_dml_part(mut st, mut tx, mut run, ti, ON_DELETE, [], false)?
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        return run_partitioned_delete(mut st, mut tx, plan, env, mut cx, mut run)?
+    }
+    let prev_rec = run.record
+    if !from_parent {
+        check_part_concurrent_ddl(st, tx, ti)?
+        start_dml_part(mut st, mut tx, mut run, ti, ON_DELETE, [], false)?
+    } else {
+        run.set = trigger_set(st, tx.snapshot, ti, ON_DELETE, [])
+        if run.set.before_row.len() + run.set.after_row.len() > 0u64 && !run.fired { run.fired = true; guard_statement(mut st, mut tx)? }
+        if run.set.after_row.len() > 0u64 || fk_involved(st, ti, tx.xid) { run.record = true }
+    }
     let matched: Vec<u64> = Vec.new()
     let extras: Vec<Vec<Val>> = Vec.new()
     let holder = match_rows(mut st, mut tx, ti, plan.guards, plan.where_prog, plan.from, plan.with_xmin, LOCK_UPDATE, env, mut cx, mut matched, mut extras)?
-    if holder != 0u64 { return holder }
+    if holder != 0u64 { run.record = prev_rec; return holder }
 
     let hooked = run.set.before_row.len() > 0u64
     let targets: Vec<(i64, Vec<Val>, Vec<Val>)> = Vec.new()
@@ -2862,6 +2903,7 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: Quer
         tick_cx(mut cx)?
         let ri = if hooked { unchanged_row_at(st, ti, targets[n].0, tx.xid, targets[n].1)? } else { matched[n] }
         if hooked {
+            flush_gucs(mut st, mut cx)
             let xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
             if fire_before_row(mut st, mut tx, run.set.before_row, ti, ON_DELETE, .Some(targets[n].1.clone()), .None, xmin)? is .None { continue }
             ri = unchanged_row_at(st, ti, targets[n].0, tx.xid, targets[n].1)?
@@ -2882,5 +2924,6 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: Quer
         note_use(mut cx, st.tables[ti].oid, COUNT_DELETE, 1u64)
         run.affected = run.affected + 1u64
     }
+    run.record = prev_rec
     0u64
 }
