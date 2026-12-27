@@ -143,6 +143,12 @@ pub struct TableDef {
     pub dead_tuples: u64 = 0u64             // dead tuple hint for autovacuum (bufpool12.blood)
     pub est_bytes: u64 = 0u64               // O(1) resident overlay byte estimate (bufpool12.blood)
     pub autovac_blocked_xid: u64 = 0u64     // oldest active horizon that blocked last autovacuum scan
+    pub seq_called: bool = false            // whether nextval()/setval(..., true) has been called
+    pub prior_seq_called: bool = false
+    pub owner_table_oid: u32 = 0u32         // REL_SEQUENCE: owning table OID (OWNED BY / SERIAL)
+    pub owner_attnum: i32 = 0i32            // REL_SEQUENCE: 1-based owning column number
+    pub prior_owner_table_oid: u32 = 0u32
+    pub prior_owner_attnum: i32 = 0i32
 }
 
 /// A foreign key. `ref_oid` resolves the referenced table; its name is what was written.
@@ -232,6 +238,12 @@ pub fn table_def_only(t: TableDef) -> TableDef {
         prior_excludes: t.prior_excludes.clone(),
         populated: t.populated,
         prior_populated: t.prior_populated,
+        seq_called: t.seq_called,
+        prior_seq_called: t.prior_seq_called,
+        owner_table_oid: t.owner_table_oid,
+        owner_attnum: t.owner_attnum,
+        prior_owner_table_oid: t.prior_owner_table_oid,
+        prior_owner_attnum: t.prior_owner_attnum,
     }
 }
 
@@ -445,6 +457,7 @@ pub struct DbSnapshot {
     pub timeline: u32 = 1u32
     pub archived_through_lsn: u64 = 0u64
     pub last_replay_lsn: u64 = 0u64
+    pub comments: Vec<PgTypeEntry> = []
 }
 
 /// A transaction that rolled back, for as long as somebody may come across its XID.
@@ -547,6 +560,8 @@ pub struct EngineState {
     pub toast_generation: u64 = 0u64
     pub toast_dirty: bool = false               // toast.bg may be longer, or not on stable storage under its name
     pub bufpool: BufferPool = BufferPool {}     // out-of-core pages.bg CLOCK buffer pool (bufpool12.blood)
+    pub comments: Vec<PgTypeEntry> = []         // MVCC object comments (pgdump_cat13.blood)
+    pub sql_prepared: Vec<Vec<Token>> = []      // SQL PREPARE/EXECUTE statements (pgdump_cat13.blood)
     // Phase 13A: WAL v3 monotonic LSN, continuous archiving, PITR, physical & logical replication.
     pub wal_lsn: u64 = 0u64                     // globally monotonic LSN across checkpoints
     pub timeline: u32 = 1u32                    // WAL timeline ID (starts at 1, bumped on PITR/promote)
@@ -810,6 +825,7 @@ pub fn end_session(mut st: EngineState, session_id: u32) {
     forget_waits(mut st, session_node(session_id))
     forget_listener(mut st, session_id)
     st.activity.retain { a => a.pid != session_id }
+    drop_sql_prepared(mut st, session_id, "")
     let kept: Vec<(u32, IsolationLevel)> = []
     for e in st.session_iso { if e.0 != session_id { kept.push(e) } }
     st.session_iso = move kept
@@ -853,12 +869,38 @@ pub const LOCK_SHARE: u8 = 2u8
 pub const LOCK_NO_KEY_UPDATE: u8 = 3u8
 pub const LOCK_UPDATE: u8 = 4u8
 
+// PostgreSQL's 8 table-level lock modes (stored in `st.locks` with sentinel `TLOCK_ROW_ID`).
+pub const TLOCK_ROW_ID: i64 = -9223372036854775808i64
+pub const TLOCK_ACCESS_SHARE: u8 = 11u8
+pub const TLOCK_ROW_SHARE: u8 = 12u8
+pub const TLOCK_ROW_EXCLUSIVE: u8 = 13u8
+pub const TLOCK_SHARE_UPDATE_EXCL: u8 = 14u8
+pub const TLOCK_SHARE: u8 = 15u8
+pub const TLOCK_SHARE_ROW_EXCL: u8 = 16u8
+pub const TLOCK_EXCLUSIVE: u8 = 17u8
+pub const TLOCK_ACCESS_EXCL: u8 = 18u8
+
+// Exact PG 16 8x8 table lock conflict bitmask (bit k = conflicts with mode 11+k).
+const TLOCK_CONFLICTS: [u8; 8] = [128u8, 192u8, 240u8, 248u8, 236u8, 252u8, 254u8, 255u8]
+
 /// KEY SHARE conflicts with UPDATE only, SHARE with NO KEY UPDATE and UPDATE, NO KEY UPDATE
-/// with SHARE and above, UPDATE with everything.
+/// with SHARE and above, UPDATE with everything; table locks use PostgreSQL's 8x8 matrix.
 fn lock_modes_conflict(a: u8, b: u8) -> bool {
+    if a >= TLOCK_ACCESS_SHARE && b >= TLOCK_ACCESS_SHARE {
+        return (TLOCK_CONFLICTS[(a - TLOCK_ACCESS_SHARE).to_u64()] & (1u8 << (b - TLOCK_ACCESS_SHARE))) != 0u8
+    }
+    if a >= TLOCK_ACCESS_SHARE || b >= TLOCK_ACCESS_SHARE { return false }
     let hi = if a > b { a } else { b }
     let lo = if a > b { b } else { a }
     hi == LOCK_UPDATE || (hi == LOCK_NO_KEY_UPDATE && lo >= LOCK_SHARE)
+}
+
+pub fn check_table_lock(st: EngineState, table_oid: u32, self_xid: u64, mode: u8) -> u64 {
+    conflicting_lock(st, table_oid, TLOCK_ROW_ID, self_xid, mode)
+}
+
+pub fn acquire_table_lock(mut st: EngineState, table_oid: u32, self_xid: u64, mode: u8) -> u64 {
+    acquire_row_lock_as(mut st, table_oid, TLOCK_ROW_ID, self_xid, mode)
 }
 
 @overflow(wrap)
@@ -938,7 +980,7 @@ pub fn acquire_row_lock_as(mut st: EngineState, table_oid: u32, row_id: i64, sel
             if lk.table_oid == table_oid && lk.row_id == row_id {
                 if lk.owner_xid != self_xid {
                     if lock_modes_conflict(mode, lk.mode) { return lk.owner_xid }
-                } else if lk.mode >= mode {
+                } else if lk.mode == mode || (mode < TLOCK_ACCESS_SHARE && lk.mode >= mode) {
                     held_stronger = true
                 }
             }
@@ -1670,6 +1712,16 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } fails 
             ex.push(move c)
         }
     }
+    let cms: Vec<PgTypeEntry> = []
+    for c in st.comments {
+        if (!has_open && c.dropped_xid == 0u64) || (has_open && xid_visible(st, snap, c.created_xid) && (c.dropped_xid == 0u64 || !xid_visible(st, snap, c.dropped_xid))) {
+            let cc = c.clone()
+            cc.created_xid = 1u64
+            cc.dropped_xid = 0u64
+            cc.dropped_horizon = 0u64
+            cms.push(move cc)
+        }
+    }
     toast_bring_home(st, mut ts)?
     let ascending: Vec<u64> = []
     if !has_open {
@@ -1695,13 +1747,17 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } fails 
         timeline: st.timeline,
         archived_through_lsn: st.archived_through_lsn,
         last_replay_lsn: if has_repl_section(st) && st.wal_lsn > st.last_replay_lsn { st.wal_lsn } else { st.last_replay_lsn },
+        comments: move cms,
     }
 }
 
 /// Table `t` as committed: what an open ALTER or RESTART has changed is taken back.
 fn committed_table(st: EngineState, snap: Snapshot, ti: u64, t: TableDef) -> TableDef needs { std.sys.Fs } fails { PgError } {
     let copy = table_def_only(t)
-    if t.restart_xid != 0u64 && is_xid_active(st, t.restart_xid) && t.prior_next_seq > copy.next_seq { copy.next_seq = t.prior_next_seq }
+    if t.restart_xid != 0u64 && is_xid_active(st, t.restart_xid) && t.prior_next_seq > copy.next_seq {
+        copy.next_seq = t.prior_next_seq
+        copy.seq_called = t.prior_seq_called
+    }
     let altered = t.altered_xid != 0u64 && is_xid_active(st, t.altered_xid)
     if altered {
         copy.name = t.prior_name.clone()
@@ -1713,6 +1769,8 @@ fn committed_table(st: EngineState, snap: Snapshot, ti: u64, t: TableDef) -> Tab
         copy.populated = t.prior_populated
         copy.pk_col = t.prior_pk_col
         copy.seq_start = t.prior_seq_start
+        copy.owner_table_oid = t.prior_owner_table_oid
+        copy.owner_attnum = t.prior_owner_attnum
     }
     copy.prior_indexes = []
     copy.altered_xid = 0u64
@@ -1774,7 +1832,7 @@ pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Opti
 pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     let aborted: Vec<AbortedXid> = []
     for xid in copy.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, partitions, repl_slots, wal_lsn, timeline, archived_through_lsn, last_replay_lsn, .. } = move copy
+    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, partitions, repl_slots, wal_lsn, timeline, archived_through_lsn, last_replay_lsn, comments, .. } = move copy
     EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
@@ -1807,17 +1865,23 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
         archived_through_lsn,
         last_receive_lsn: last_replay_lsn,
         last_replay_lsn,
+        comments: move comments,
     }
 }
 
 pub fn find_table_idx(st: EngineState, snap: Snapshot, raw_name: str) -> i64 {
-    let target = strip_schema(ascii_lower(raw_name))
+    let lo = ascii_lower(raw_name)
+    let has_pub = lo.starts_with("public.")
+    let pub_part = if has_pub { lo[7u64..].clone() } else { "" }
     let i: u64 = 0u64
     while i < st.tables.len() {
         let t = st.tables[i]
-        if t.db_name == snap.db_name && ascii_lower(table_seen_name(st, snap, t)) == target {
-            if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) {
-                return i.to_i64()
+        if t.db_name == snap.db_name {
+            let seen = ascii_lower(table_seen_name(st, snap, t))
+            if seen == lo || (has_pub && seen == pub_part) {
+                if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) {
+                    return i.to_i64()
+                }
             }
         }
         i = i + 1u64

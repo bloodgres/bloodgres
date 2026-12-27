@@ -1,0 +1,1157 @@
+namespace bloodgres
+
+// Phase 13B: PostgreSQL 16 pg_dump / pg_restore catalog, definition-reconstruction,
+// comment storage, LOCK TABLE, SQL PREPARE/EXECUTE, and compatibility GUC support.
+
+pub const OID_INT2VECTOR: u32 = 22u32
+
+fn bs(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Push an owned `str` onto `b` and drop it once inside this helper (eliminates per-callsite Str drops).
+pub fn bp(mut b: std.bytes.Bytes, move s: str) { b.push_str(s) }
+
+pub fn pgdump_cat2(a: str, b: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(a); buf.push_str(b)
+    bs(buf)
+}
+
+@overflow(wrap)
+fn append_vals(mut dst: Vec<Val>, move src: Vec<Val>) {
+    for v in move src { dst.push(move v) }
+}
+
+@overflow(wrap)
+fn byte_idx(s: str, from: u64, ch: u8) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != ch { i = i + 1u64 }
+    i
+}
+
+@overflow(wrap)
+fn parse_i64_or(s: str, def: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { std.Malformed { .. } => def, std.Overflow { .. } => def }
+}
+
+/// Zero-allocation newline-delimited word membership check (case-insensitive ASCII).
+@overflow(wrap)
+pub fn word_in_lines(table: str, key: str) -> bool {
+    let lo = ascii_lower(key)
+    let pos: u64 = 0u64
+    let n = table.len()
+    let kn = lo.len()
+    while pos < n {
+        let end = byte_idx(table, pos, 10u8)
+        if end - pos == kn && table[pos..end] == lo { return true }
+        pos = end + 1u64
+    }
+    false
+}
+
+const NON_CALL_EXTRA: str = "is\nexists\nvalues\nbetween\nilike\nsome\nover\nfilter"
+
+pub fn is_non_call_kw(w: str) -> bool { is_reserved_word(w) || word_in_lines(NON_CALL_EXTRA, w) }
+
+pub fn is_empty_search_path(st: EngineState, pending: Vec<TxnGuc>) -> bool {
+    read_setting(st, pending, "search_path", st.running_iso) is .Some(sp) && sp.trim().len() == 0u64
+}
+
+/// Zero-allocation newline-delimited `key<sep>value` lookup.
+@overflow(wrap)
+pub fn pgdump_kv(table: str, key: str, sep: u8) -> Option<str> {
+    let pos: u64 = 0u64
+    let n = table.len()
+    let kn = key.len()
+    while pos < n {
+        let end = byte_idx(table, pos, 10u8)
+        if end - pos > kn && table.byte(pos + kn) == sep && table[pos..pos + kn] == key {
+            return .Some(table[pos + kn + 1u64..end].clone())
+        }
+        pos = end + 1u64
+    }
+    .None
+}
+
+// ============================================================================
+// 1. MVCC Object Comments (reuses `PgTypeEntry` in `st.comments`: oid=objoid, typelem=classoid, typbasetype=objsubid, typrelid=cseq, dropped_horizon=dseq, typname=desc)
+// ============================================================================
+
+/// Record or clear an object comment; returns 0 on success or blocking active XID on conflict.
+@overflow(wrap)
+pub fn record_comment(mut st: EngineState, mut tx: TxnState, classoid: u32, objoid: u32, objsubid: i32, desc: Option<str>) -> u64 {
+    let db = if classoid == 1262u32 || classoid == 1260u32 || classoid == 1213u32 { "" } else { tx.snapshot.db_name.clone() }
+    let sub = objsubid.to_u32()
+    for c in st.comments {
+        if c.typelem != classoid || c.oid != objoid || c.typbasetype != sub || c.db_name != db { continue }
+        if c.created_xid != tx.xid && st.active_xids.contains(c.created_xid) { return c.created_xid }
+        if c.dropped_xid != 0u64 && c.dropped_xid != tx.xid && st.active_xids.contains(c.dropped_xid) { return c.dropped_xid }
+    }
+    ensure_ddl_backup(mut st, mut tx)
+    let seq = next_seq_mark(mut st)
+    for i in 0u64..st.comments.len() {
+        let c: view PgTypeEntry = st.comments[i]
+        let hit = c.typelem == classoid && c.oid == objoid && c.typbasetype == sub && c.db_name == db && object_live(st, c.created_xid, c.dropped_xid, tx.xid)
+        if hit { st.comments[i].dropped_xid = tx.xid; st.comments[i].dropped_horizon = seq }
+    }
+    if desc is .Some(text) {
+        st.comments.push(PgTypeEntry { oid: objoid, typname: text.clone(), typtype: "", typelem: classoid, typbasetype: sub, nspname: "", typrelid: seq.to_u32(), created_xid: tx.xid, db_name: move db })
+    }
+    catalog_changed(mut st, mut tx)
+    0u64
+}
+
+/// Transactionally drop comments for an object (`sub_mode < 0`: all subids; `sub_mode > 0`: DROP COLUMN at attnum `sub_mode`, shifting `> sub_mode` down by 1).
+@overflow(wrap)
+pub fn drop_comments_for(mut st: EngineState, tx: TxnState, classoid: u32, objoid: u32, sub_mode: i32) {
+    if st.comments.len() == 0u64 { return }
+    let db = tx.snapshot.db_name.clone()
+    let seq = next_seq_mark(mut st)
+    let shifts: Vec<PgTypeEntry> = []
+    for i in 0u64..st.comments.len() {
+        let match_live = st.comments[i].typelem == classoid && st.comments[i].oid == objoid && st.comments[i].db_name == db && object_live(st, st.comments[i].created_xid, st.comments[i].dropped_xid, tx.xid)
+        if !match_live { continue }
+        let sub = st.comments[i].typbasetype
+        if sub_mode < 0i32 || sub == sub_mode.to_u32() {
+            st.comments[i].dropped_xid = tx.xid
+            st.comments[i].dropped_horizon = seq
+        } else if sub_mode > 0i32 && sub > sub_mode.to_u32() {
+            let shifted: PgTypeEntry = st.comments[i].clone()
+            st.comments[i].dropped_xid = tx.xid
+            st.comments[i].dropped_horizon = seq
+            shifted.typbasetype = sub - 1u32
+            shifted.typrelid = seq.to_u32()
+            shifted.created_xid = tx.xid
+            shifted.dropped_xid = 0u64
+            shifted.dropped_horizon = 0u64
+            shifts.push(move shifted)
+        }
+    }
+    for s in move shifts { st.comments.push(move s) }
+}
+
+pub fn serial_seq_oid(table_oid: u32, col_idx: u64) -> u32 {
+    7000000u32 + table_oid * 100u32 + col_idx.to_u32()
+}
+
+pub const CM_MAGIC: str = "BGCM"
+pub const CM_SECTION_VER: u8 = 1u8
+pub const OP_COMMENTS_META: u8 = 16u8
+
+fn seq_meta_nondefault(t: TableDef) -> bool {
+    (t.relkind == REL_SEQUENCE && t.owner_table_oid != 0u32) || ((t.relkind == REL_SEQUENCE || is_table_rel(t.relkind)) && t.seq_called != (t.next_seq > t.seq_start))
+}
+
+pub fn has_cm_section(st: EngineState, self_xid: u64) -> bool {
+    for c in st.comments { if object_live(st, c.created_xid, c.dropped_xid, self_xid) { return true } }
+    for t in st.tables {
+        if object_live(st, t.created_xid, t.dropped_xid, self_xid) && seq_meta_nondefault(t) { return true }
+    }
+    false
+}
+
+pub fn cm_wal_needed(st: EngineState, self_xid: u64) -> bool {
+    st.comments.len() > 0u64 || has_cm_section(st, self_xid)
+}
+
+@overflow(wrap)
+pub fn put_cm_payload(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64) {
+    out.push_byte(CM_SECTION_VER)
+    let cms: Vec<u64> = []
+    for i in 0u64..st.comments.len() {
+        let c: view PgTypeEntry = st.comments[i]
+        if object_live(st, c.created_xid, c.dropped_xid, self_xid) { cms.push(i) }
+    }
+    put_uv(mut out, cms.len())
+    for i in cms {
+        let c: view PgTypeEntry = st.comments[i]
+        out.push_u32_le(c.typelem)
+        out.push_u32_le(c.oid)
+        out.push_u32_le(c.typbasetype)
+        put_str(mut out, c.db_name)
+        put_str(mut out, c.typname)
+    }
+    let seqs: Vec<u64> = []
+    for i in 0u64..st.tables.len() {
+        let t: view TableDef = st.tables[i]
+        if object_live(st, t.created_xid, t.dropped_xid, self_xid) && seq_meta_nondefault(t) { seqs.push(i) }
+    }
+    put_uv(mut out, seqs.len())
+    for i in seqs {
+        let t: view TableDef = st.tables[i]
+        out.push_u32_le(t.oid)
+        out.push_u32_le(t.owner_table_oid)
+        out.push_u32_le(t.owner_attnum.to_u32())
+        out.push_byte(if t.seq_called { 1u8 } else { 0u8 })
+    }
+}
+
+@overflow(wrap)
+pub fn apply_cm_payload(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let ver = get_u8(mut r)?
+    if ver != CM_SECTION_VER { fail pg_err(SqlState.FeatureNotSupported, "unsupported comments/meta section version") }
+    let ccount = get_uv(mut r)?
+    if ccount > 1048576u64 || ccount > r.remaining() / 14u64 { fail corrupted("too many comments in BGCM section") }
+    let cms: Vec<PgTypeEntry> = Vec.with_capacity(ccount)
+    for _ in 0u64..ccount {
+        let classoid = get_u32(mut r)?
+        let objoid = get_u32(mut r)?
+        let objsubid = get_u32(mut r)?
+        let db_name = get_str(mut r)?
+        let desc = get_str(mut r)?
+        if classoid == 0u32 || objoid == 0u32 { fail corrupted("invalid comment OID in BGCM section") }
+        cms.push(PgTypeEntry { oid: objoid, typname: move desc, typtype: "", typelem: classoid, typbasetype: objsubid, nspname: "", typrelid: 0u32, created_xid: 1u64, db_name: move db_name })
+    }
+    st.comments = move cms
+    let scount = get_uv(mut r)?
+    if scount > st.tables.len() || scount > r.remaining() / 13u64 { fail corrupted("too many sequence metadata entries in BGCM section") }
+    for _ in 0u64..scount {
+        let soid = get_u32(mut r)?
+        let ow_tbl = get_u32(mut r)?
+        let ow_att = get_u32(mut r)?.to_i32()
+        let called = get_u8(mut r)?
+        if called > 1u8 { fail corrupted("invalid sequence called flag in BGCM section") }
+        let at = live_table(st, soid, 0u64)
+        if at < 0i64 || (st.tables[at.to_u64()].relkind != REL_SEQUENCE && !is_table_rel(st.tables[at.to_u64()].relkind)) { fail corrupted("BGCM sequence metadata references unknown relation") }
+        let ti = at.to_u64()
+        if ow_tbl != 0u32 || ow_att != 0i32 {
+            if st.tables[ti].relkind != REL_SEQUENCE || ow_tbl == 0u32 || ow_att < 1i32 { fail corrupted("invalid BGCM sequence owner metadata") }
+            let ot = live_table(st, ow_tbl, 0u64)
+            if ot < 0i64 || !is_table_rel(st.tables[ot.to_u64()].relkind) || st.tables[ot.to_u64()].db_name != st.tables[ti].db_name || ow_att.to_u64() > st.tables[ot.to_u64()].cols.len() {
+                fail corrupted("BGCM sequence owner references invalid table or column")
+            }
+        }
+        st.tables[ti].owner_table_oid = ow_tbl
+        st.tables[ti].owner_attnum = ow_att
+        st.tables[ti].seq_called = called == 1u8
+    }
+}
+
+pub const COMMENT_KINDS: str = "column=c\ntable=r\nview=r\nsequence=r\nmaterialized=m\nindex=i\ntrigger=t\nconstraint=k\nfunction=f\nprocedure=f\nroutine=f\ntype=y\nextension=e\nschema=s\ndatabase=d"
+
+@overflow(wrap)
+pub fn pgdump_comment_aux_oid(st: EngineState, snap: Snapshot, tag: u8, oname: str, toid: u32) -> (u32, u32) {
+    if tag == 116u8 {
+        for i in 0u64..st.triggers.len() {
+            if st.triggers[i].table_oid == toid && st.triggers[i].name == oname && trigger_seen(st, snap, i) { return (2620u32, st.triggers[i].oid) }
+        }
+        return (2620u32, 0u32)
+    }
+    if tag == 107u8 {
+        for ix in st.indexes {
+            if ix.table_oid == toid && ix.name == oname && ix.unique && index_visible(st, snap, ix) && (is_primary_index(ix) || is_unique_constraint(ix)) {
+                return (2606u32, pk_constraint_oid(ix).to_u32())
+            }
+        }
+        for i in 0u64..st.tables.len() {
+            if st.tables[i].oid != toid || !relation_visible(st, snap, st.tables[i]) { continue }
+            let t = seen_constraints(st, snap, st.tables[i])
+            for fk in t.fks { if fk_live(fk) && fk.name == oname { return (2606u32, fk.oid) } }
+            for ex in t.excludes { if exclude_live(ex) && ex.name == oname { return (2606u32, ex.oid) } }
+            for c in 0u64..t.checks.len() { if check_name(t, c) == oname { return (2606u32, check_constraint_oid(toid, c).to_u32()) } }
+        }
+        return (2606u32, 0u32)
+    }
+    let lo = ascii_lower(oname)
+    if tag == 101u8 {
+        for e in db_extensions(st, snap) { if e.name == lo { return (CLASS_PG_EXTENSION.to_u32(), e.oid) } }
+        return (CLASS_PG_EXTENSION.to_u32(), 0u32)
+    }
+    if tag == 115u8 { return (2615u32, schema_oid(lo).to_u32()) }
+    if !has_database(st, oname) { return (1262u32, 0u32) }
+    (1262u32, database_oid(st, oname).to_u32())
+}
+
+/// Unified maintenance on `st.comments` (mode 0 = undo, 1 = prune, 2 = tidy dropped DBs).
+@overflow(wrap)
+pub fn maintain_comments(mut st: EngineState, mode: u8, xid: u64, mark: u64) {
+    let kept: Vec<PgTypeEntry> = []
+    for raw in st.comments {
+        if mode == 0u8 {
+            if raw.created_xid == xid && raw.typrelid.to_u64() > mark { continue }
+            if raw.dropped_xid == xid && raw.dropped_horizon > mark {
+                let c = raw.clone()
+                c.dropped_xid = 0u64
+                kept.push(move c)
+                continue
+            }
+        } else if mode == 1u8 {
+            if raw.dropped_xid == xid { continue }
+        } else {
+            if raw.db_name.len() > 0u64 && !st.databases.contains(raw.db_name) { continue }
+        }
+        kept.push(raw.clone())
+    }
+    st.comments = move kept
+}
+
+@overflow(wrap)
+fn lookup_comment(st: EngineState, snap: Snapshot, classoid: u32, objoid: u32, objsubid: i32, shared: bool) -> Val {
+    let sub = objsubid.to_u32()
+    let i = st.comments.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let c: view PgTypeEntry = st.comments[i]
+        if c.oid == objoid && c.typbasetype == sub && (classoid == 0u32 || c.typelem == classoid) && (shared || c.db_name == snap.db_name) && xid_visible(st, snap, c.created_xid) && (c.dropped_xid == 0u64 || !xid_visible(st, snap, c.dropped_xid)) {
+            return Val.Text(c.typname.clone())
+        }
+    }
+    Val.Null
+}
+
+// ============================================================================
+// 2. SQL-level PREPARE / EXECUTE / DEALLOCATE (`st.sql_prepared: Vec<Vec<Token>>`) and LOCK TABLE
+// ============================================================================
+
+@overflow(wrap)
+pub fn drop_sql_prepared(mut st: EngineState, session_id: u32, name: str) -> bool {
+    let sid = session_id.to_i64()
+    let kept: Vec<Vec<Token>> = []
+    let dropped = false
+    for sp in st.sql_prepared {
+        if sp.len() > 0u64 && sp[0u64].num == sid && (name.len() == 0u64 || sp[0u64].text == name) { dropped = true; continue }
+        kept.push(sp.clone())
+    }
+    st.sql_prepared = move kept
+    dropped
+}
+
+@overflow(wrap)
+pub fn exec_prepare(mut st: EngineState, snap: Snapshot, move toks: Vec<Token>, session_id: u32) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let name = ascii_lower(p_expect_ident(mut p)?)
+    let sid = session_id.to_i64()
+    let hints: Vec<u32> = []
+    if p_eat_sym(mut p, "(") {
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            let (oid, _, _) = parse_column_type(mut p, st, snap)?
+            hints.push(oid)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+    }
+    p_require_kw(mut p, "as")?
+    if p_at_end(p) { fail pg_err(SqlState.SyntaxError, "empty PREPARE statement") }
+    let mine: u64 = 0u64
+    for sp in st.sql_prepared {
+        if sp.len() > 0u64 && sp[0u64].num == sid {
+            if sp[0u64].text == name { fail pg_err(custom_state("42P05"), "prepared statement already exists") }
+            mine = mine + 1u64
+        }
+    }
+    if mine >= 256u64 { fail pg_err(SqlState.ProgramLimitExceeded, "too many prepared statements") }
+    let body: Vec<Token> = []
+    for i in p.pos..p.toks.len() { body.push(p.toks[i].clone()) }
+    let bhead = main_head(body)
+    if !(is_query_head(bhead) || is_dml_head(bhead)) {
+        fail pg_err(SqlState.FeatureNotSupported, "PREPARE only supports SELECT, VALUES, INSERT, UPDATE, DELETE, and MERGE")
+    }
+    let meta = analyze_tokens(st, snap, body.clone(), hints)?
+    let rec: Vec<Token> = [Token { kind: 0u8, text: name.clone(), num: sid }]
+    for oid in meta.param_oids { rec.push(Token { kind: 255u8, text: "", num: oid.to_i64() }) }
+    for tk in move body { rec.push(move tk) }
+    st.sql_prepared.push(move rec)
+    exec_tag_only("PREPARE")
+}
+
+/// Pure non-Fs/non-QueryWatch resolver for `EXECUTE name[(arg, ...)]`.
+@overflow(wrap)
+pub fn pgdump_resolve_execute(st: EngineState, snap: Snapshot, mut toks: Vec<Token>, mut args: Vec<Val>, session_id: u32) fails { PgError } {
+    let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
+    let found: i64 = -1i64
+    {
+        let ename = ascii_lower(p_expect_ident(mut p)?)
+        let sid = session_id.to_i64()
+        for i in 0u64..st.sql_prepared.len() {
+            if st.sql_prepared[i].len() > 0u64 && st.sql_prepared[i][0u64].num == sid && st.sql_prepared[i][0u64].text == ename { found = i.to_i64(); break }
+        }
+    }
+    if found < 0i64 { fail pg_err(custom_state("26000"), "prepared statement does not exist") }
+    let sp: view Vec<Token> = st.sql_prepared[found.to_u64()]
+    let body_at: u64 = 1u64
+    while body_at < sp.len() && sp[body_at].kind == 255u8 { body_at = body_at + 1u64 }
+    let want_n = body_at - 1u64
+    if p_eat_sym(mut p, "(") {
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            let neg = p_eat_sym(mut p, "-")
+            let has_sign = neg || p_eat_sym(mut p, "+")
+            if p.pos >= p.toks.len() { fail pg_err(SqlState.SyntaxError, "unsupported EXECUTE argument") }
+            let tk: view Token = p.toks[p.pos]
+            p.pos = p.pos + 1u64
+            if has_sign && tk.kind != TOK_INT && tk.kind != TOK_FLOAT {
+                fail pg_err(SqlState.SyntaxError, "invalid unary sign on EXECUTE argument")
+            }
+            let target_oid: u32 = 0u32
+            let v: Val = if tk.kind == TOK_STRING { Val.Text(tk.text.clone()) }
+                else if tk.kind == TOK_INT { Val.Int(if neg { -tk.num } else { tk.num }) }
+                else if tk.kind == TOK_FLOAT { target_oid = OID_FLOAT8; Val.Text(if neg { pgdump_cat2("-", tk.text) } else { tk.text.clone() }) }
+                else if tk.kind == TOK_IDENT && text_is(tk.text, "null") { Val.Null }
+                else if tk.kind == TOK_IDENT && text_is(tk.text, "true") { Val.Bool(true) }
+                else if tk.kind == TOK_IDENT && text_is(tk.text, "false") { Val.Bool(false) }
+                else { fail pg_err(SqlState.SyntaxError, "unsupported EXECUTE argument") }
+            if p_eat_sym(mut p, "::") { let (coid, _, _) = parse_column_type(mut p, st, snap)?; target_oid = coid }
+            let pi = 1u64 + args.len()
+            if pi < body_at && sp[pi].num.to_u32() != OID_UNSPECIFIED { target_oid = sp[pi].num.to_u32() }
+            if target_oid != 0u32 && !val_is_null(v) { v = eval_cast(v, target_oid)? }
+            args.push(move v)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+    }
+    expect_statement_end(p)?
+    if args.len() != want_n { fail pg_err(SqlState.SyntaxError, "wrong number of parameters for prepared statement") }
+    for i in body_at..sp.len() { toks.push(sp[i].clone()) }
+}
+
+const TLOCK_MODES: str = "access share=11\nrow share=12\nrow exclusive=13\nshare update exclusive=14\nshare=15\nshare row exclusive=16\nexclusive=17\naccess exclusive=18"
+
+@overflow(wrap)
+pub fn check_table_lock_tree(st: EngineState, ti: u64, xid: u64, mode: u8) -> u64 {
+    let h = check_table_lock(st, st.tables[ti].oid, xid, mode)
+    if h != 0u64 || st.tables[ti].relkind != REL_PARTITIONED_TABLE || st.partitions.len() == 0u64 { return h }
+    let oids: Vec<u32> = [st.tables[ti].oid]
+    let qi: u64 = 0u64
+    while qi < oids.len() {
+        let poid = oids[qi]
+        qi = qi + 1u64
+        for r in st.partitions {
+            if r.kind == PART_IDX_LINK || r.parent_oid != poid { continue }
+            if r.dropped_xid != 0u64 && is_xid_committed(st, r.dropped_xid) { continue }
+            if r.created_xid != xid && !is_xid_committed(st, r.created_xid) { continue }
+            let ch = check_table_lock(st, r.child_oid, xid, mode)
+            if ch != 0u64 { return ch }
+            if !oids.contains(r.child_oid) { oids.push(r.child_oid) }
+        }
+    }
+    0u64
+}
+
+pub fn foreign_row_lock(st: EngineState, table_oid: u32, xid: u64, min_mode: u8) -> u64 {
+    for lk in st.locks {
+        if lk.table_oid == table_oid && lk.row_id != TLOCK_ROW_ID && lk.owner_xid != xid && lk.mode >= min_mode && st.active_xids.contains(lk.owner_xid) {
+            return lk.owner_xid
+        }
+    }
+    0u64
+}
+
+/// `LOCK [TABLE] [ONLY] name [, ...] [IN mode MODE] [NOWAIT]`
+@overflow(wrap)
+pub fn exec_lock_table(mut st: EngineState, tx: TxnState, move toks: Vec<Token>, implicit_tx: bool) -> ExecOutput fails { PgError } {
+    if implicit_tx { fail pg_err(SqlState.NoActiveSqlTransaction, "LOCK TABLE can only be used in transaction blocks") }
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let _ = p_eat_kw(mut p, "table")
+    let targets: Vec<u64> = []
+    let only_flags: Vec<bool> = []
+    while true {
+        let only = p_eat_kw(mut p, "only")
+        let idx = find_table_idx(st, tx.snapshot, parse_object_name(mut p)?)
+        if idx < 0i64 { fail pg_err(SqlState.UndefinedTable, "relation does not exist") }
+        targets.push(idx.to_u64())
+        only_flags.push(only)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    let mode: u8 = TLOCK_ACCESS_EXCL
+    if p_eat_kw(mut p, "in") {
+        let b = std.bytes.Bytes.new()
+        let words: u64 = 0u64
+        while !p_at_end(p) && !p_is_kw(p, "mode") {
+            let tk: view Token = p.toks[p.pos]
+            if tk.kind != TOK_IDENT || words >= 3u64 { fail pg_err(SqlState.SyntaxError, "invalid lock mode") }
+            if words > 0u64 { b.push_byte(32u8) }
+            bp(mut b, ascii_lower(tk.text))
+            p.pos = p.pos + 1u64
+            words = words + 1u64
+        }
+        if words == 0u64 || !p_eat_kw(mut p, "mode") { fail pg_err(SqlState.SyntaxError, "invalid lock mode") }
+        let .Some(ms) = pgdump_kv(TLOCK_MODES, bs(b), 61u8) else { fail pg_err(SqlState.SyntaxError, "invalid lock mode") }
+        mode = parse_i64_or(ms, 0i64).to_u8()
+    }
+    let nowait = p_eat_kw(mut p, "nowait")
+    expect_statement_end(p)?
+    if mode >= TLOCK_ROW_EXCLUSIVE { check_not_standby(st, "LOCK TABLE")? }
+    let want_priv: u32 = if mode <= TLOCK_ROW_SHARE { PRIV_SELECT }
+        else if mode == TLOCK_ROW_EXCLUSIVE { PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE }
+        else { PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE }
+    let all_tis: Vec<u64> = []
+    for i in 0u64..targets.len() {
+        let ti = targets[i]
+        if (rights_of(st, tx.snapshot, tx.snapshot.role, SEC_RELATION, st.tables[ti].oid, false) & want_priv) == 0u32 {
+            fail denied("permission denied for table \"${st.tables[ti].name}\"")
+        }
+        if !all_tis.contains(ti) { all_tis.push(ti) }
+        if !only_flags[i] && st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+            for dti in part_target_tis(st, tx, ti, false) { if !all_tis.contains(dti) { all_tis.push(dti) } }
+        }
+    }
+    for ti in all_tis {
+        let holder = table_altered_by_other(st, ti, tx.xid)
+        if holder == 0u64 { holder = check_table_lock(st, st.tables[ti].oid, tx.xid, mode) }
+        if holder == 0u64 && mode >= TLOCK_SHARE { holder = foreign_row_writer(st, ti, tx.xid) }
+        if holder == 0u64 && mode >= TLOCK_SHARE {
+            holder = foreign_row_lock(st, st.tables[ti].oid, tx.xid, if mode >= TLOCK_EXCLUSIVE { LOCK_KEY_SHARE } else { LOCK_NO_KEY_UPDATE })
+        }
+        if holder != 0u64 {
+            if nowait { fail pg_err(SqlState.LockNotAvailable, "could not obtain lock on relation") }
+            return exec_would_block(holder)
+        }
+    }
+    for ti in all_tis { let _ = acquire_table_lock(mut st, st.tables[ti].oid, tx.xid, mode) }
+    exec_tag_only("LOCK TABLE")
+}
+
+/// Unified non-failing helper for `parse_from_item` (`mode` 0 = tableoid, 1 = seq vrel) & `srf_rows` (`mode` 2 = pg_options_to_table).
+@overflow(wrap)
+pub fn pgdump_vrel_op(st: EngineState, mode: u8, toks: Vec<Token>, key: str, seq_ti: u64, mut vcols: Vec<ColumnDef>, mut vrows: Vec<Vec<Val>>) {
+    if mode == 0u8 {
+        for tok in toks {
+            if tok.kind == TOK_IDENT && text_is(tok.text, "tableoid") {
+                let toid = pgdump_catalog_oid(if key.starts_with("pg_catalog.") { key[11u64..].clone() } else { key.clone() }).to_i64()
+                vcols.push(output_column("tableoid", OID_OID))
+                let old = std.mem.take(mut vrows)
+                for r in old { let nr = r.clone(); nr.push(Val.Int(toid)); vrows.push(move nr) }
+                return
+            }
+        }
+    } else if mode == 1u8 {
+        let t: view TableDef = st.tables[seq_ti]
+        let called = t.seq_called
+        let last_v = if called { if t.next_seq == std.i64.MIN { std.i64.MIN } else { t.next_seq - 1i64 } } else { t.next_seq }
+        vcols = catalog_columns("last_value:8 log_cnt:8 is_called:b")
+        vrows.push([Val.Int(last_v), Val.Int(0i64), Val.Bool(called)])
+    } else {
+        let old = std.mem.take(mut vrows)
+        if old.len() == 0u64 { return }
+        for item in old[0u64] {
+            if val_is_null(item) { continue }
+            let s = val_to_str(item)
+            let eq = byte_idx(s, 0u64, 61u8)
+            vrows.push([Val.Text(s[0u64..eq].clone()), Val.Text(if eq < s.len() { s[eq + 1u64..].clone() } else { "" })])
+        }
+    }
+}
+
+// ============================================================================
+// 3. Table-Driven Virtual Catalogs & OID Registry
+// ============================================================================
+
+const PGDUMP_CORE_OIDS: str = "pg_class=1259\npg_proc=1255\npg_type=1247\npg_namespace=2615\npg_attribute=1249\npg_depend=2608\npg_constraint=2606\npg_index=2610\npg_attrdef=2604\npg_enum=3501\npg_statistic=2619\npg_inherits=2611\npg_partitioned_table=3350\npg_trigger=2620\npg_policy=3256\npg_authid=1260\npg_roles=1260\npg_auth_members=1261\npg_views=12001\npg_tables=12002\npg_matviews=12003\npg_policies=12004"
+
+@overflow(wrap)
+pub fn pgdump_catalog_oid(name: str) -> u32 {
+    if pgdump_kv(PGDUMP_CORE_OIDS, name, 61u8) is .Some(s) { return parse_i64_or(s, 0i64).to_u32() }
+    if pgdump_kv(PGDUMP_CAT_SPECS, name, 61u8) is .Some(rest) {
+        let end = byte_idx(rest, 0u64, 124u8)
+        if end > 0u64 && rest.byte(end - 1u64) > 57u8 { end = end - 1u64 }
+        return parse_i64_or(rest[0u64..end], 0i64).to_u32()
+    }
+    0u32
+}
+
+// Tag suffix before `|`: B=pg_database, E=pg_extension, R=pg_rewrite, S=pg_sequence, D=pg_description, H=pg_shdescription.
+const PGDUMP_CAT_SPECS: str = "pg_database=1262B|oid:o datname:n datdba:o encoding:4 datistemplate:b datallowconn:b datcollate:t datctype:t datfrozenxid:o datminmxid:o datacl:T datconnlimit:4 dattablespace:o datlocprovider:c daticulocale:t daticurules:t datcollversion:t\npg_extension=3079E|oid:o extname:n extnamespace:o extversion:t extowner:o extrelocatable:b extconfig:O extcondition:T\npg_rewrite=2618R|oid:o rulename:n ev_class:o ev_type:c ev_enabled:c is_instead:b ev_qual:t ev_action:t\npg_sequence=2224S|seqrelid:o seqtypid:o seqstart:8 seqincrement:8 seqmax:8 seqmin:8 seqcache:8 seqcycle:b\npg_description=2609D|objoid:o classoid:o objsubid:4 description:t\npg_shdescription=2396H|objoid:o classoid:o description:t\npg_range=3541|rngtypid:o rngsubtype:o rngmultitypid:o rngcollation:o rngsubopc:o rngcanonical:t rngsubdiff:t|3904,23,0,0,0,-,-;3906,1700,0,0,0,-,-;3910,1184,0,0,0,-,-;3912,1082,0,0,0,-,-;3926,20,0,0,0,-,-\npg_am=2601|oid:o amname:n amhandler:t amtype:c|2,heap,heap_tableam_handler,t;403,btree,bthandler,i;405,hash,hashhandler,i;2742,gin,ginhandler,i;783,hnsw,hnswhandler,i\npg_language=2612|oid:o lanname:n lanowner:o lanispl:b lanpltrusted:b lanplcallfoid:o laninline:o lanvalidator:o lanacl:T|12,internal,10,f,f,0,0,0,~;13,c,10,f,f,0,0,0,~;14,sql,10,f,t,0,0,0,~;13542,plpgsql,10,t,t,0,0,0,~\npg_tablespace=1213|oid:o spcname:n spcowner:o spcacl:T spcoptions:T|1663,pg_default,10,~,~;1664,pg_global,10,~,~\npg_collation=3456|oid:o collname:n collnamespace:o collowner:o collprovider:c collisdeterministic:b collencoding:4 collcollate:t collctype:t colliculocale:t collicurules:t collversion:t|100,default,11,10,d,t,-1,,,~,~,~;950,C,11,10,c,t,-1,C,C,~,~,~;951,POSIX,11,10,c,t,-1,POSIX,POSIX,~,~,~\npg_opclass=2616|oid:o opcmethod:o opcname:n opcnamespace:o opcowner:o opcfamily:o opcintype:o opcdefault:b opckeytype:o\npg_opfamily=2753|oid:o opfmethod:o opfname:n opfnamespace:o opfowner:o\npg_amop=2602|oid:o amopfamily:o amoplefttype:o amoprighttype:o amopstrategy:2 amoppurpose:c amopopr:o amopmethod:o amopsortfamily:o\npg_amproc=2603|oid:o amprocfamily:o amproclefttype:o amprocrighttype:o amprocnum:2 amproc:t\npg_shdepend=1214|dbid:o classid:o objid:o objsubid:4 refclassid:o refobjid:o deptype:c\npg_shseclabel=3592|objoid:o classoid:o provider:t label:t\npg_seclabel=3596|objoid:o classoid:o objsubid:4 provider:t label:t\npg_seclabels=3597|objoid:o classoid:o objsubid:4 objtype:t objnamespace:o objname:t provider:t label:t\npg_event_trigger=3466|oid:o evtname:n evtevent:n evtowner:o evtfoid:o evtenabled:c evttags:T\npg_publication=6104|oid:o pubname:n pubowner:o puballtables:b pubinsert:b pubupdate:b pubdelete:b pubtruncate:b pubviaroot:b\npg_publication_rel=6106|oid:o prpubid:o prrelid:o prqual:t prattrs:v\npg_publication_tables=6119|pubname:n schemaname:n tablename:n attnames:T rowfilter:t\npg_publication_namespace=6237|oid:o pnpubid:o pnnspid:o\npg_subscription=6100|oid:o subdbid:o subskiplsn:t subname:n subowner:o subenabled:b subbinary:b substream:c subtwophasestate:c subdisableonerr:b subpasswordrequired:b subrunasowner:b subconninfo:t subslotname:n subsynccommit:t subpublications:T suborigin:t\npg_default_acl=826|oid:o defaclrole:o defaclnamespace:o defaclobjtype:c defaclacl:T\npg_init_privs=3394|objoid:o classoid:o objsubid:4 privtype:c initprivs:T\npg_cast=2605|oid:o castsource:o casttarget:o castfunc:o castcontext:c castmethod:c\npg_operator=2617|oid:o oprname:n oprnamespace:o oprowner:o oprkind:c oprcanmerge:b oprcanhash:b oprleft:o oprright:o oprresult:o oprcom:o oprnegate:o oprcode:t oprrest:t oprjoin:t\npg_aggregate=2600|aggfnoid:o aggkind:c aggnumdirectargs:2 aggtransfn:t aggfinalfn:t aggcombinefn:t aggserialfn:t aggdeserialfn:t aggmtransfn:t aggminvtransfn:t aggmfinalfn:t aggfinalextra:b aggmfinalextra:b aggfinalmodify:c aggmfinalmodify:c aggsortop:o aggtranstype:o aggtransspace:4 aggmtranstype:o aggmtransspace:4 agginitval:t aggminitval:t\npg_conversion=2607|oid:o conname:n connamespace:o conowner:o conforencoding:4 contoencoding:4 conproc:t condefault:b\npg_ts_config=3602|oid:o cfgname:n cfgnamespace:o cfgowner:o cfgparser:o\npg_ts_config_map=3603|mapcfg:o maptokentype:4 mapseqno:4 mapdict:o\npg_ts_dict=3600|oid:o dictname:n dictnamespace:o dictowner:o dicttemplate:o dictinitoption:t\npg_ts_parser=3601|oid:o prsname:n prsnamespace:o prsstart:t prstoken:t prsend:t prsheadline:t prslextype:t\npg_ts_template=3764|oid:o tmplname:n tmplnamespace:o tmplinit:t tmpllexize:t\npg_foreign_data_wrapper=2328|oid:o fdwname:n fdwowner:o fdwhandler:t fdwvalidator:t fdwacl:T fdwoptions:T\npg_foreign_server=1417|oid:o srvname:n srvowner:o srvfdw:o srvtype:t srvversion:t srvacl:T srvoptions:T\npg_foreign_table=3118|ftrelid:o ftserver:o ftoptions:T\npg_user_mappings=1418|umid:o srvid:o srvname:n umuser:o usename:n umoptions:T\npg_statistic_ext=3381|oid:o stxrelid:o stxname:n stxnamespace:o stxowner:o stxstattarget:4 stxkeys:v stxkind:T stxexprs:t\npg_largeobject_metadata=2995|oid:o lomowner:o lomacl:T\npg_largeobject=2613|loid:o pageno:4 data:t\npg_transform=3576|oid:o trftype:o trflang:o trffromsql:t trftosql:t\npg_db_role_setting=2964|setdatabase:o setrole:o setconfig:T\npg_settings=12000|name:t setting:t unit:t category:t short_desc:t extra_desc:t context:t vartype:t source:t min_val:t max_val:t enumvals:T boot_val:t reset_val:t sourcefile:t sourceline:4 pending_restart:b"
+
+/// Compact pattern-driven value appender (`0`=0, `1`=1, `m`=-1, `D`=1663, `F`=726, `L`="en_US.UTF-8", `t`=true, `f`=false, `~`=NULL, `e`="", other=1-char str).
+@overflow(wrap)
+pub fn pgdump_push_pat(mut row: Vec<Val>, pat: str) {
+    for i in 0u64..pat.len() {
+        let b = pat.byte(i)
+        let v = if b == 126u8 { Val.Null }
+            else if b == 48u8 { Val.Int(0i64) }
+            else if b == 49u8 { Val.Int(1i64) }
+            else if b == 109u8 { Val.Int(-1i64) }
+            else if b == 68u8 { Val.Int(1663i64) }
+            else if b == 70u8 { Val.Int(726i64) }
+            else if b == 76u8 { Val.Text("en_US.UTF-8") }
+            else if b == 116u8 { Val.Bool(true) }
+            else if b == 102u8 { Val.Bool(false) }
+            else if b == 101u8 { Val.Text("") }
+            else { Val.Text(pat[i..i + 1u64].clone()) }
+        row.push(move v)
+    }
+}
+
+@overflow(wrap)
+pub fn pgdump_virtual_table(st: EngineState, snap: Snapshot, db_name: str, name: str) -> Option<(Vec<ColumnDef>, Vec<Vec<Val>>)> {
+    let .Some(rest) = pgdump_kv(PGDUMP_CAT_SPECS, name, 61u8) else { return .None }
+    let p1 = byte_idx(rest, 0u64, 124u8)
+    let tag = if p1 > 0u64 { rest.byte(p1 - 1u64) } else { 0u8 }
+    let b2 = byte_idx(rest, p1 + 1u64, 124u8)
+    let cols = catalog_columns(rest[p1 + 1u64..b2].clone())
+    let rows: Vec<Vec<Val>> = []
+    if b2 < rest.len() {
+        let pos = b2 + 1u64
+        while pos < rest.len() {
+            let lend = byte_idx(rest, pos, 59u8)
+            let row: Vec<Val> = []
+            let cp = pos
+            let ci: u64 = 0u64
+            while cp <= lend {
+                let cend = byte_idx(rest, cp, 44u8)
+                if cend > lend { cend = lend }
+                let cell = rest[cp..cend]
+                let oid = if ci < cols.len() { cols[ci].oid } else { OID_TEXT }
+                let ch0 = if cell.len() == 1u64 { cell.byte(0u64) } else { 0u8 }
+                let v = if ch0 == 126u8 { Val.Null }
+                    else if oid == OID_BOOL { Val.Bool(ch0 == 116u8) }
+                    else if oid == OID_OID || is_int_oid(oid) { Val.Int(parse_i64_or(cell, 0i64)) }
+                    else { Val.Text(cell.clone()) }
+                row.push(move v)
+                ci = ci + 1u64
+                if cend >= lend { break }
+                cp = cend + 1u64
+            }
+            rows.push(move row)
+            pos = lend + 1u64
+        }
+    } else if tag == 66u8 {
+        for i in 0u64..st.databases.len() {
+            let r: Vec<Val> = [vint(30000i64 + i.to_i64()), vstr(st.databases[i].clone()), vint(10i64), vint(6i64), vbool(false), vbool(true)]
+            pgdump_push_pat(mut r, "LLF1~mDc~~~")
+            rows.push(move r)
+        }
+    } else if tag == 69u8 {
+        for e in db_extensions(st, snap) {
+            let version = if text_is(e.name, "unaccent") { "1.1" } else if text_is(e.name, "pg_trgm") { "1.6" } else { "1.0" }
+            let r: Vec<Val> = [vint(e.oid.to_i64()), vstr(e.name.clone()), vint(NS_PUBLIC), vstr(move version), vint(ROLE_POSTGRES.to_i64())]
+            pgdump_push_pat(mut r, "t~~")
+            rows.push(move r)
+        }
+    } else if tag == 68u8 || tag == 72u8 {
+        let shared = tag == 72u8
+        let want_db = if shared { "" } else { db_name.clone() }
+        for c in st.comments {
+            if c.db_name == want_db && xid_visible(st, snap, c.created_xid) && (c.dropped_xid == 0u64 || !xid_visible(st, snap, c.dropped_xid)) {
+                let r: Vec<Val> = [vint(c.oid.to_i64()), vint(c.typelem.to_i64())]
+                if !shared { r.push(vint(c.typbasetype.to_i64())) }
+                r.push(vstr(c.typname.clone()))
+                rows.push(move r)
+            }
+        }
+    } else if tag == 82u8 || tag == 83u8 {
+        for ti in visible_relations(st, snap, db_name) {
+            let t: view TableDef = st.tables[ti]
+            if tag == 82u8 && (t.relkind == REL_VIEW || t.relkind == REL_MATVIEW) {
+                rows.push([vint(6000000i64 + t.oid.to_i64()), vstr("_RETURN"), vint(t.oid.to_i64()), vstr("1"), vstr("O"), vbool(true), Val.Null, Val.Null])
+            } else if tag == 83u8 && t.relkind == REL_SEQUENCE {
+                rows.push([vint(t.oid.to_i64()), vint(OID_INT8.to_i64()), vint(t.seq_start), vint(1i64), vint(9223372036854775807i64), vint(1i64), vint(1i64), vbool(false)])
+            } else if tag == 83u8 && is_table_rel(t.relkind) {
+                let cols = table_seen_cols(st, snap, t)
+                for ci in 0u64..cols.len() {
+                    if cols[ci].auto_inc && cols[ci].default_seq == 0u32 {
+                        let toid = if cols[ci].oid == OID_INT4 { OID_INT4 } else if cols[ci].oid == OID_INT2 { OID_INT2 } else { OID_INT8 }
+                        let smax = if toid == OID_INT2 { 32767i64 } else if toid == OID_INT4 { 2147483647i64 } else { 9223372036854775807i64 }
+                        rows.push([vint(serial_seq_oid(t.oid, ci).to_i64()), vint(toid.to_i64()), vint(t.seq_start), vint(1i64), vint(smax), vint(1i64), vint(1i64), vbool(false)])
+                    }
+                }
+            }
+        }
+    }
+    .Some((move cols, move rows))
+}
+
+// ============================================================================
+// 5. Compact Row-Enricher Helpers for Existing Catalog Views
+// ============================================================================
+
+@overflow(wrap)
+fn push_acl_item(mut items: Vec<Val>, grantee: str, privs: str, grantor: str) {
+    let b = std.bytes.Bytes.new()
+    if grantee.len() > 0u64 { bp(mut b, ddl_ident(grantee)) }
+    b.push_byte(61u8); b.push_str(privs); b.push_byte(47u8); bp(mut b, ddl_ident(grantor))
+    items.push(Val.Text(bs(b)))
+}
+
+@overflow(wrap)
+pub fn pgdump_obj_acl(st: EngineState, snap: Snapshot, kind: u8, oid: u32, relkind: u8) -> Val {
+    let .Some(at) = find_sec(st, snap, kind, oid) else { return Val.Null }
+    if st.secs[at].acl.len() == 0u64 { return Val.Null }
+    let owner = role_name(st, snap.self_xid, st.secs[at].owner)
+    let own_p = if kind == SEC_FUNCTION { "X" } else if kind == SEC_SCHEMA { "UC" } else if kind == SEC_TYPE { "U" } else if relkind == REL_SEQUENCE { "rwU" } else { "arwdDxt" }
+    let items: Vec<Val> = []
+    push_acl_item(mut items, owner, own_p, owner)
+    let bits: [u32; 10] = [PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE, PRIV_DELETE, PRIV_TRUNCATE, PRIV_REFERENCES, PRIV_TRIGGER, PRIV_USAGE, PRIV_CREATE, PRIV_EXECUTE]
+    let chars = "arwdDxtUCX"
+    for a in st.secs[at].acl {
+        let b = std.bytes.Bytes.new()
+        for i in 0u64..10u64 {
+            if (a.privs & bits[i]) != 0u32 {
+                b.push_byte(chars.byte(i))
+                if (a.grantable & bits[i]) != 0u32 { b.push_byte(42u8) }
+            }
+        }
+        if b.len() == 0u64 { continue }
+        push_acl_item(mut items, if a.grantee == 0u32 { "" } else { role_name(st, snap.self_xid, a.grantee) }, bs(b), role_name(st, snap.self_xid, a.grantor))
+    }
+    Val.Array(OID_TEXT, move items)
+}
+
+@overflow(wrap)
+fn relpartbound(st: EngineState, snap: Snapshot, oid: u32) -> Val {
+    let .Some(ri) = find_part_rec(st, snap, oid, true) else { return Val.Null }
+    let r: view PartitionRec = st.partitions[ri]
+    if r.kind == BOUND_DEFAULT { return Val.Text("DEFAULT") }
+    let b = std.bytes.Bytes.new()
+    if r.kind == BOUND_HASH {
+        b.push_str("FOR VALUES WITH (modulus "); bp(mut b, std.text.show(r.modulus))
+        b.push_str(", remainder "); bp(mut b, std.text.show(r.remainder)); b.push_byte(41u8)
+        return Val.Text(bs(b))
+    }
+    b.push_str(if r.kind == BOUND_LIST { "FOR VALUES IN (" } else { "FOR VALUES FROM (" })
+    let sides: u64 = if r.kind == BOUND_LIST { 1u64 } else { 2u64 }
+    for side in 0u64..sides {
+        if side == 1u64 { b.push_str(") TO (") }
+        let kinds: view Vec<u8> = if r.kind == BOUND_LIST { r.from_kinds } else if side == 0u64 { r.from_kinds } else { r.to_kinds }
+        let vals: view Vec<Val> = if r.kind == BOUND_LIST { r.list_vals } else if side == 0u64 { r.from_vals } else { r.to_vals }
+        let kl = if r.kind == BOUND_LIST { 0u64 } else { kinds.len() }
+        let n = if kl > vals.len() { kl } else { vals.len() }
+        for i in 0u64..n {
+            if i > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }
+            if i < kl && kinds[i] == RB_MINVALUE { b.push_str("MINVALUE") }
+            else if i < kl && kinds[i] == RB_MAXVALUE { b.push_str("MAXVALUE") }
+            else {
+                bp(mut b, match vals[i] {
+                    Val.Null => "NULL",
+                    Val.Int(nv) => std.text.show(nv),
+                    Val.Bool(x) => if x { "true" } else { "false" },
+                    Val.Float(_) => val_to_str(vals[i]),
+                    Val.Numeric(ns) => ns.clone(),
+                    _ => pg_quote_literal(val_to_str(vals[i])),
+                })
+            }
+        }
+    }
+    b.push_byte(41u8)
+    Val.Text(bs(b))
+}
+
+@overflow(wrap)
+pub fn pgdump_finish_class_row(st: EngineState, snap: Snapshot, mut row: Vec<Val>, ti: i64, ix_oid: u32, ix_method: str) {
+    if ti < 0i64 {
+        let c0 = if ix_method.len() > 0u64 { ix_method.byte(0u64) } else { 0u8 }
+        let relam = if c0 == 103u8 { 2742i64 } else if c0 == 104u8 { if ix_method.len() > 1u64 && ix_method.byte(1u64) == 110u8 { 783i64 } else { 405i64 } } else { 403i64 }
+        pgdump_push_pat(mut row, "0f1f0~000~0")
+        append_vals(mut row, [vint(relam), vstr("n"), vbool(true), Val.Null, vint(ix_oid.to_i64()), vbool(false)])
+        return
+    }
+    let t: view TableDef = st.tables[ti.to_u64()]
+    let oid = t.oid
+    let rk = t.relkind
+    let heap = rk == REL_TABLE || rk == REL_MATVIEW
+    let has_trigs = false
+    for i in 0u64..st.triggers.len() { if st.triggers[i].table_oid == oid && trigger_seen(st, snap, i) { has_trigs = true; break } }
+    let tcon = seen_constraints(st, snap, t)
+    if !has_trigs {
+        for fk in tcon.fks { if fk_live(fk) { has_trigs = true; break } }
+    }
+    if !has_trigs {
+        for ot in st.tables {
+            if ot.db_name != snap.db_name || !relation_visible(st, snap, ot) { continue }
+            for fk in seen_constraints(st, snap, ot).fks { if fk_live(fk) && fk.ref_oid == oid { has_trigs = true; break } }
+            if has_trigs { break }
+        }
+    }
+    let has_kids = false
+    if rk == REL_PARTITIONED_TABLE {
+        for r in st.partitions { if r.kind != PART_IDX_LINK && r.child_oid != 0u32 && r.parent_oid == oid && rec_vis(st, snap, r) { has_kids = true; break } }
+    }
+    let pop = if rk == REL_MATVIEW { if t.altered_xid != snap.self_xid && st.active_xids.contains(t.altered_xid) { t.prior_populated } else { t.populated } } else { true }
+    append_vals(mut row, [
+        vint(tcon.checks.len().to_i64()), vbool(false), vint(if heap { 1i64 } else { 0i64 }), vbool(has_trigs),
+        vint(0i64), pgdump_obj_acl(st, snap, SEC_RELATION, oid, rk), vint(if heap { 726i64 } else { 0i64 }), vint(if heap { 1i64 } else { 0i64 }),
+        vint(0i64), Val.Null, vint(0i64), vint(if heap { 2i64 } else { 0i64 }), vstr("d"), vbool(pop), relpartbound(st, snap, oid), vint(oid.to_i64()), vbool(has_kids),
+    ])
+}
+
+@overflow(wrap)
+pub fn pgdump_push_type_tail(mut row: Vec<Val>, oid: u32, is_attr: bool, is_part: bool, typtype: str, owner: u32, acl: Val) {
+    let tl = oid_typlen(oid)
+    let align = if tl == 1i16 { "c" } else if tl == 2i16 { "s" } else if tl == 8i16 || tl == 16i16 { "d" } else { "i" }
+    let coll = if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_NAME || oid == OID_CHAR || oid == OID_TEXT_ARR || oid == OID_VARCHAR_ARR { 100i64 } else { 0i64 }
+    let storage = if tl > 0i16 { "p" } else { "x" }
+    let byval = tl > 0i16 && tl <= 8i16
+    let is_arr = array_elem_oid(oid) != 0u32
+    if is_attr {
+        append_vals(mut row, [
+            vint(-1i64), vstr(storage), vstr(align), vbool(!is_part), vint(if is_part { 1i64 } else { 0i64 }),
+            vint(coll), vstr(""), Val.Null, Val.Null, Val.Null, vint(if is_arr { 1i64 } else { 0i64 }),
+            vbool(false), Val.Null, vbool(byval),
+        ])
+        return
+    }
+    let tc = if typtype.len() > 0u64 { typtype.byte(0u64) } else { 0u8 }
+    let cat = if is_arr { "A" }
+        else if tc == 101u8 { "E" } else if tc == 114u8 { "R" } else if tc == 112u8 { "P" }
+        else if oid == OID_BOOL { "B" }
+        else if is_int_oid(oid) || oid == OID_FLOAT4 || oid == OID_FLOAT8 || oid == OID_NUMERIC || oid == OID_OID { "N" }
+        else if is_text_oid(oid) || oid == OID_NAME || oid == OID_CHAR { "S" }
+        else if oid == OID_DATE || oid == OID_TIME || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ { "D" }
+        else if oid == OID_INTERVAL { "T" } else if oid == OID_INET || oid == OID_CIDR { "I" } else { "U" }
+    append_vals(mut row, [
+        vint(owner.to_i64()), acl.clone(), vbool(true), vint(-1i64), vint(coll),
+        vstr(storage), vstr(align), vbool(byval), vstr(","), vstr(cat),
+    ])
+    pgdump_push_pat(mut row, "f~~------")
+}
+
+const PGDUMP_PSEUDO_TYPES: str = "16385,vector;2279,trigger;2278,void;2249,record;2283,anyelement;2275,cstring;22,int2vector;30,oidvector"
+
+@overflow(wrap)
+pub fn pgdump_push_extra_type(mut rows: Vec<Vec<Val>>, oid: u32, name: str, ns: i64, typlen: i64, typtype: str, elem: u32, inp: str, outp: str) {
+    let row: Vec<Val> = [vint(oid.to_i64()), vstr(name.clone()), vint(ns), vint(typlen), vstr(typtype.clone()), vint(elem.to_i64()), vint(0i64), vint(0i64), vint(0i64), vbool(false), vstr(inp.clone()), vstr(outp.clone())]
+    pgdump_push_type_tail(mut row, oid, false, false, typtype, ROLE_POSTGRES, Val.Null)
+    rows.push(move row)
+}
+
+@overflow(wrap)
+pub fn pgdump_extra_pg_types(st: EngineState, snap: Snapshot, mut rows: Vec<Vec<Val>>) {
+    let pos: u64 = if sees_extension(st, snap, "vector") { 0u64 } else { 13u64 }
+    while pos < PGDUMP_PSEUDO_TYPES.len() {
+        let end = byte_idx(PGDUMP_PSEUDO_TYPES, pos, 59u8)
+        let c = byte_idx(PGDUMP_PSEUDO_TYPES, pos, 44u8)
+        let poid = parse_i64_or(PGDUMP_PSEUDO_TYPES[pos..c], 0i64).to_u32()
+        let pname = PGDUMP_PSEUDO_TYPES[c + 1u64..end].clone()
+        let is_vec = poid == OID_VECTOR
+        pgdump_push_extra_type(mut rows, poid, pname, if is_vec { NS_PUBLIC } else { NS_PG_CATALOG }, if is_vec { -1i64 } else { 4i64 }, if is_vec { "b" } else { "p" }, 0u32, pgdump_cat2(pname, "_in"), pgdump_cat2(pname, "_out"))
+        pos = end + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn pgdump_push_proc_tail(mut row: Vec<Val>, lang_oid: i64, acl: Val, ret_set: bool) {
+    append_vals(mut row, [vint(lang_oid), acl.clone(), vint(100i64), vint(if ret_set { 1000i64 } else { 0i64 })])
+    pgdump_push_pat(mut row, "-uf~~~~~~~ff~")
+}
+
+// ============================================================================
+// 6. SQL String Quoting & Definition Reconstruction (`pg_get_*def`)
+// ============================================================================
+
+@overflow(wrap)
+pub fn pg_quote_literal(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    if s.contains("\\") { buf.push_byte(69u8) }
+    buf.push_byte(39u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 || b == 92u8 { buf.push_byte(b) }
+        buf.push_byte(b)
+    }
+    buf.push_byte(39u8)
+    bs(buf)
+}
+
+@overflow(wrap)
+fn visible_table_name_by_oid(st: EngineState, snap: Snapshot, oid: u32) -> str {
+    for t in st.tables {
+        if t.oid == oid && t.db_name == snap.db_name && relation_visible(st, snap, t) { return table_seen_name(st, snap, t) }
+    }
+    ""
+}
+
+@overflow(wrap)
+fn pgdump_def_text(st: EngineState, snap: Snapshot, fn_id: u32, oid: i64, colno: i64) -> Option<str> {
+    if fn_id == FN_PG_GET_FUNC_ARGS { return catalog_proc_args(st, snap, oid, true) }
+    let b = std.bytes.Bytes.new()
+    if fn_id == FN_PG_GET_INDEXDEF {
+        for ix in st.indexes {
+            if ix.oid.to_i64() != oid || !index_visible(st, snap, ix) { continue }
+            if colno != 0i64 {
+                if colno < 0i64 || colno.to_u64() > ix.col_names.len() { return .Some("") }
+                let k = (colno - 1i64).to_u64()
+                if ix.col_names[k].len() > 0u64 { bp(mut b, ddl_ident(ix.col_names[k])) }
+                else if k < ix.expr_toks.len() && ix.expr_toks[k].len() > 0u64 { bp(mut b, tokens_text(ix.expr_toks[k], true)) }
+                return .Some(bs(b))
+            }
+            let tname = visible_table_name_by_oid(st, snap, ix.table_oid)
+            if tname.len() == 0u64 { return .None }
+            bp(mut b, if ix.unique { "CREATE UNIQUE INDEX " } else { "CREATE INDEX " })
+            bp(mut b, ddl_ident(ix.name)); b.push_str(" ON public."); bp(mut b, ddl_ident(tname))
+            b.push_str(" USING "); b.push_str(ix.method); b.push_byte(32u8); b.push_byte(40u8)
+            for k in 0u64..ix.col_names.len() {
+                if k > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }
+                if ix.col_names[k].len() > 0u64 { bp(mut b, ddl_ident(ix.col_names[k])) }
+                else if k < ix.expr_toks.len() && ix.expr_toks[k].len() > 0u64 { b.push_byte(40u8); bp(mut b, tokens_text(ix.expr_toks[k], true)); b.push_byte(41u8) }
+                let opc = if text_is(ix.method, "hnsw") { if ix.metric_l2 { " public.vector_l2_ops" } else { " public.vector_cosine_ops" } }
+                    else if text_is(ix.opclass, "gin_trgm_ops") { " public.gin_trgm_ops" }
+                    else if text_is(ix.opclass, "jsonb_path_ops") { " jsonb_path_ops" } else { "" }
+                if opc.len() > 0u64 { bp(mut b, move opc) }
+            }
+            b.push_byte(41u8)
+            if ix.nulls_not_distinct { b.push_str(" NULLS NOT DISTINCT") }
+            if ix.where_toks.len() > 0u64 { b.push_str(" WHERE ("); bp(mut b, tokens_text(ix.where_toks, true)); b.push_byte(41u8) }
+            break
+        }
+    } else if fn_id == FN_PG_GET_TRIGGERDEF {
+        for i in 0u64..st.triggers.len() {
+            let tg: view TriggerDef = st.triggers[i]
+            if tg.oid.to_i64() != oid || !trigger_seen(st, snap, i) { continue }
+            let tname = visible_table_name_by_oid(st, snap, tg.table_oid)
+            let fi: i64 = -1i64
+            for k in 0u64..st.functions.len() { if st.functions[k].oid == tg.function_oid && function_seen(st, snap, k) { fi = k.to_i64(); break } }
+            if tname.len() == 0u64 || fi < 0i64 { return .None }
+            bp(mut b, if tg.constraint { "CREATE CONSTRAINT TRIGGER " } else { "CREATE TRIGGER " })
+            bp(mut b, ddl_ident(tg.name)); bp(mut b, if tg.before { " BEFORE " } else { " AFTER " })
+            let ev_bits: [u8; 4] = [ON_INSERT, ON_DELETE, ON_UPDATE, ON_TRUNCATE]
+            let ev_str = "INSERT,DELETE,UPDATE,TRUNCATE"
+            let pos: u64 = 0u64
+            let wrote = false
+            for ei in 0u64..4u64 {
+                let end = byte_idx(ev_str, pos, 44u8)
+                if (tg.events & ev_bits[ei]) != 0u8 {
+                    if wrote { b.push_str(" OR ") }
+                    wrote = true
+                    b.push_str(ev_str[pos..end])
+                    if ei == 2u64 && tg.columns.len() > 0u64 { b.push_str(" OF "); bp(mut b, name_list(tg.columns)) }
+                }
+                pos = end + 1u64
+            }
+            b.push_str(" ON public."); bp(mut b, ddl_ident(tname)); bp(mut b, deferral_text(tg.deferrable, tg.initially_deferred))
+            bp(mut b, if tg.per_row { " FOR EACH ROW" } else { " FOR EACH STATEMENT" })
+            if tg.when_toks.len() > 1u64 {
+                let sw: u64 = if tg.when_toks[0u64].kind == TOK_IDENT && text_is(tg.when_toks[0u64].text, "select") { 1u64 } else { 0u64 }
+                let wt: Vec<Token> = []
+                for wi in sw..tg.when_toks.len() { wt.push(tg.when_toks[wi].clone()) }
+                if wt.len() > 0u64 { b.push_str(" WHEN ("); bp(mut b, tokens_text(wt, true)); b.push_byte(41u8) }
+            }
+            b.push_str(" EXECUTE FUNCTION public."); bp(mut b, ddl_ident(st.functions[fi.to_u64()].name)); b.push_byte(40u8)
+            for ai in 0u64..tg.args.len() { if ai > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }; bp(mut b, pg_quote_literal(tg.args[ai])) }
+            b.push_byte(41u8)
+            break
+        }
+    } else if fn_id == FN_PG_GET_VIEWDEF {
+        for t in st.tables {
+            if t.oid.to_i64() == oid && t.db_name == snap.db_name && relation_visible(st, snap, t) && (t.relkind == REL_VIEW || t.relkind == REL_MATVIEW) {
+                bp(mut b, view_definition(t.view_toks)); b.push_byte(59u8); break
+            }
+        }
+    } else if fn_id == FN_PG_GET_PARTKEYDEF {
+        if oid >= 0i64 && oid <= 4294967295i64 && find_part_rec(st, snap, oid.to_u64().to_u32(), false) is .Some(ri) {
+            let r: view PartitionRec = st.partitions[ri]
+            let cols: Vec<ColumnDef> = []
+            for t in st.tables { if t.oid == r.parent_oid && t.db_name == snap.db_name && relation_visible(st, snap, t) { cols = table_seen_cols(st, snap, t); break } }
+            bp(mut b, if r.kind == PART_RANGE { "RANGE (" } else if r.kind == PART_LIST { "LIST (" } else { "HASH (" })
+            for k in 0u64..r.key_cols.len() {
+                if k > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }
+                let kc = r.key_cols[k]
+                if kc >= 0i64 && kc.to_u64() < cols.len() { bp(mut b, ddl_ident(cols[kc.to_u64()].name)) }
+                else if k < r.key_exprs.len() { b.push_byte(40u8); bp(mut b, tokens_text(r.key_exprs[k], true)); b.push_byte(41u8) }
+            }
+            b.push_byte(41u8)
+        }
+    } else {
+        let fi: i64 = -1i64
+        if oid >= 0i64 && oid <= 4294967295i64 {
+            let u = oid.to_u64().to_u32()
+            for k in 0u64..st.functions.len() { if st.functions[k].oid == u && function_seen(st, snap, k) { fi = k.to_i64(); break } }
+        }
+        if fi >= 0i64 {
+            let f: view FunctionDef = st.functions[fi.to_u64()]
+            if f.ret_oid == OID_RECORD && f.ret_set && f.ret_cols.len() > 0u64 {
+                b.push_str("TABLE(")
+                for c in 0u64..f.ret_cols.len() {
+                    if c > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }
+                    bp(mut b, ddl_ident(f.ret_cols[c].name)); b.push_byte(32u8); bp(mut b, routine_type_name(st, snap, f.ret_cols[c].oid, false))
+                }
+                b.push_byte(41u8)
+            } else {
+                if f.ret_set { b.push_str("SETOF ") }
+                bp(mut b, routine_type_name(st, snap, f.ret_oid, false))
+            }
+        } else if oid >= OID_FIRST_VECTOR_PROC && sees_extension(st, snap, "vector") {
+            let procs = vector_procs()
+            let idx = (oid - OID_FIRST_VECTOR_PROC).to_u64()
+            if idx < procs.len() { bp(mut b, pg_type_display_name(procs[idx].ret)) }
+        }
+    }
+    if b.len() > 0u64 { .Some(bs(b)) } else { .None }
+}
+
+// ============================================================================
+// 7. Phase 13B Built-in Functions (VM IDs 620..649, disjoint from Phase 13A 600..607) & Compat GUCs
+// ============================================================================
+
+pub const FN13B_FIRST: u32 = 620u32
+pub const FN13B_LAST: u32 = 649u32
+
+pub const FN_QUOTE_NULLABLE: u32 = 620u32
+pub const FN_PG_ENCODING_TO_CHAR: u32 = 621u32
+pub const FN_ACLDEFAULT: u32 = 622u32
+pub const FN_QUOTE_LITERAL: u32 = 623u32
+pub const FN_PG_GET_INDEXDEF: u32 = 624u32
+pub const FN_PG_GET_VIEWDEF: u32 = 625u32
+pub const FN_PG_GET_TRIGGERDEF: u32 = 626u32
+pub const FN_PG_GET_PARTKEYDEF: u32 = 627u32
+pub const FN_PG_GET_FUNC_ARGS: u32 = 628u32
+pub const FN_PG_GET_FUNC_RESULT: u32 = 629u32
+pub const FN_PG_GET_FUNC_SQLBODY: u32 = 630u32
+pub const FN_PG_GET_RULEDEF: u32 = 631u32
+pub const FN_PG_GET_STATSOBJDEF: u32 = 632u32
+pub const FN_PG_GET_SERIAL_SEQ: u32 = 633u32
+pub const FN_PG_GET_USERBYID: u32 = 634u32
+pub const FN_PG_TABLE_VISIBLE: u32 = 635u32
+pub const FN_PG_TYPE_VISIBLE: u32 = 636u32
+pub const FN_PG_FUNC_VISIBLE: u32 = 637u32
+pub const FN_OBJ_DESC: u32 = 638u32
+pub const FN_SHOBJ_DESC: u32 = 639u32
+pub const FN_COL_DESC: u32 = 640u32
+pub const FN_ARRAY_UPPER: u32 = 641u32
+pub const FN_PG_EXPORT_SNAP: u32 = 642u32
+pub const FN_REGPROC_NAME: u32 = 643u32
+pub const FN_INT2VEC_TO_ARR: u32 = 644u32
+
+const FN13B_NAMES: str = "quote_nullable\npg_encoding_to_char\nacldefault\nquote_literal\npg_get_indexdef\npg_get_viewdef\npg_get_triggerdef\npg_get_partkeydef\npg_get_function_arguments\npg_get_function_result\npg_get_function_sqlbody\npg_get_ruledef\npg_get_statisticsobjdef\npg_get_serial_sequence\npg_get_userbyid\npg_table_is_visible\npg_type_is_visible\npg_function_is_visible\nobj_description\nshobj_description\ncol_description\narray_upper\npg_export_snapshot"
+
+const ACL_DEFAULTS: str = "r=,arwdDxt\ns=,rwU\nS=,rwU\nf=X,X\nn=U,UC\nd=Tc,CTc\nT=U,U\nl=U,U"
+
+@overflow(wrap)
+pub fn resolve_fn13b(lo: str) -> u32 {
+    let pos: u64 = 0u64
+    let idx: u32 = 0u32
+    while pos < FN13B_NAMES.len() {
+        let end = byte_idx(FN13B_NAMES, pos, 10u8)
+        if end - pos == lo.len() && FN13B_NAMES[pos..end] == lo { return FN13B_FIRST + idx }
+        pos = end + 1u64
+        idx = idx + 1u32
+    }
+    0u32
+}
+
+/// Compact metadata dispatcher: `what`: 0 = (min<<8)|max arity, 1 = return OID, 2 = param OID at `argi`.
+pub fn fn13b_sig(fn_id: u32, what: u8, argi: u64) -> u64 {
+    if what == 0u8 {
+        if fn_id == FN_PG_EXPORT_SNAP { return 0u64 }
+        if fn_id == FN_PG_GET_INDEXDEF { return 259u64 }
+        if fn_id == FN_PG_GET_VIEWDEF || fn_id == FN_PG_GET_TRIGGERDEF || fn_id == FN_PG_GET_RULEDEF || fn_id == FN_OBJ_DESC { return 258u64 }
+        if fn_id == FN_ACLDEFAULT || fn_id == FN_PG_GET_SERIAL_SEQ || fn_id == FN_SHOBJ_DESC || fn_id == FN_COL_DESC || fn_id == FN_ARRAY_UPPER { return 514u64 }
+        return 257u64
+    }
+    if what == 1u8 {
+        if fn_id >= FN_PG_TABLE_VISIBLE && fn_id <= FN_PG_FUNC_VISIBLE { return OID_BOOL.to_u64() }
+        if fn_id == FN_ACLDEFAULT { return OID_TEXT_ARR.to_u64() }
+        if fn_id == FN_PG_GET_USERBYID { return OID_NAME.to_u64() }
+        if fn_id == FN_ARRAY_UPPER { return OID_INT4.to_u64() }
+        return OID_TEXT.to_u64()
+    }
+    if fn_id == FN_PG_ENCODING_TO_CHAR { return OID_INT4.to_u64() }
+    if fn_id == FN_ACLDEFAULT { return (if argi == 0u64 { OID_CHAR } else { OID_OID }).to_u64() }
+    if fn_id == FN_QUOTE_LITERAL || fn_id == FN_QUOTE_NULLABLE || fn_id == FN_PG_GET_SERIAL_SEQ { return OID_TEXT.to_u64() }
+    if fn_id == FN_PG_GET_INDEXDEF { return (if argi == 0u64 { OID_OID } else if argi == 1u64 { OID_INT4 } else { OID_BOOL }).to_u64() }
+    if fn_id == FN_ARRAY_UPPER { return (if argi == 1u64 { OID_INT4 } else { OID_UNSPECIFIED }).to_u64() }
+    if fn_id == FN_COL_DESC { return (if argi == 0u64 { OID_OID } else { OID_INT4 }).to_u64() }
+    if fn_id == FN_OBJ_DESC || fn_id == FN_SHOBJ_DESC { return (if argi == 0u64 { OID_OID } else { OID_NAME }).to_u64() }
+    (if argi == 0u64 { OID_OID } else { OID_BOOL }).to_u64()
+}
+
+@overflow(wrap)
+pub fn eval_fn13b(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv) -> Val {
+    if fn_id == FN_QUOTE_NULLABLE { return if args.len() == 0u64 || val_is_null(args[0u64]) { Val.Text("NULL") } else { Val.Text(pg_quote_literal(val_to_str(args[0u64]))) } }
+    if args.len() == 0u64 { return Val.Null }
+    for a in args { if val_is_null(a) { return Val.Null } }
+    if fn_id == FN_INT2VEC_TO_ARR || fn_id == FN_QUOTE_LITERAL || fn_id == FN_ACLDEFAULT || fn_id == FN_PG_GET_SERIAL_SEQ {
+        let s0 = val_to_str(args[0u64])
+        if fn_id == FN_QUOTE_LITERAL { return Val.Text(pg_quote_literal(s0)) }
+        if fn_id == FN_INT2VEC_TO_ARR {
+            let items: Vec<Val> = []
+            let pos: u64 = 0u64
+            while pos < s0.len() {
+                let end = byte_idx(s0, pos, 32u8)
+                if end > pos { items.push(Val.Int(parse_i64_or(s0[pos..end], 0i64))) }
+                pos = end + 1u64
+            }
+            return Val.Array(OID_INT2, move items)
+        }
+        if args.len() < 2u64 { return Val.Null }
+        if fn_id == FN_ACLDEFAULT {
+            let owner = role_name(st, env.snap.self_xid, val_as_i64(args[1u64]).to_u32())
+            let spec = match pgdump_kv(ACL_DEFAULTS, s0, 61u8) { .Some(v) => move v, .None => ",U" }
+            let c = byte_idx(spec, 0u64, 44u8)
+            let items: Vec<Val> = []
+            if c > 0u64 { push_acl_item(mut items, "", spec[0u64..c], owner) }
+            push_acl_item(mut items, owner, spec[c + 1u64..], owner)
+            return Val.Array(OID_TEXT, move items)
+        }
+        let parts = split_qualified_text(s0)
+        if parts.len() == 0u64 || parts.len() > 2u64 || (parts.len() == 2u64 && !text_is(parts[0u64], "public")) { return Val.Null }
+        let want_tbl = ascii_lower(parts[parts.len() - 1u64])
+        let want_col = val_to_str(args[1u64])
+        for ti in visible_relations(st, env.snap, env.snap.db_name) {
+            let t: view TableDef = st.tables[ti]
+            let tname = table_seen_name(st, env.snap, t)
+            if ascii_lower(tname) != want_tbl { continue }
+            let cols = table_seen_cols(st, env.snap, t)
+            let ci = find_col_idx(cols, want_col)
+            if ci < 0i64 { return Val.Null }
+            let col: view ColumnDef = cols[ci.to_u64()]
+            if col.default_seq != 0u32 {
+                let sname = visible_table_name_by_oid(st, env.snap, col.default_seq)
+                if sname.len() > 0u64 { return Val.Text(pgdump_cat2("public.", ddl_ident(sname))) }
+            }
+            if col.auto_inc {
+                let sname = pgdump_cat2(tname, pgdump_cat2("_", pgdump_cat2(col.name, "_seq")))
+                return Val.Text(pgdump_cat2("public.", ddl_ident(sname)))
+            }
+            return Val.Null
+        }
+        return Val.Null
+    }
+    if fn_id == FN_PG_ENCODING_TO_CHAR {
+        let code = val_as_i64(args[0u64])
+        return Val.Text(if code == 0i64 { "SQL_ASCII" } else if code == 6i64 { "UTF8" } else if code == 8i64 { "LATIN1" } else { "" })
+    }
+    let oid = match args[0u64] { Val.Int(n) => n, Val.Text(s) => parse_i64_or(s.trim(), 0i64), _ => val_as_i64(args[0u64]) }
+    let oid_u32 = if oid >= 0i64 && oid <= 4294967295i64 { oid.to_u64().to_u32() } else { 0u32 }
+    if fn_id == FN_REGPROC_NAME || fn_id == FN_PG_FUNC_VISIBLE {
+        let is_vis = fn_id == FN_PG_FUNC_VISIBLE
+        if !is_vis && oid == 0i64 { return Val.Text("-") }
+        for k in 0u64..st.functions.len() {
+            if st.functions[k].oid == oid_u32 && function_seen(st, env.snap, k) {
+                return if is_vis { Val.Bool(true) } else { Val.Text(st.functions[k].name.clone()) }
+            }
+        }
+        if oid >= OID_FIRST_VECTOR_PROC && sees_extension(st, env.snap, "vector") {
+            let procs = vector_procs()
+            let idx = (oid - OID_FIRST_VECTOR_PROC).to_u64()
+            if idx < procs.len() { return if is_vis { Val.Bool(true) } else { Val.Text(procs[idx].name.clone()) } }
+        }
+        return if is_vis { Val.Bool(false) } else { Val.Text(std.text.show(oid)) }
+    }
+    if fn_id >= FN_PG_GET_INDEXDEF && fn_id <= FN_PG_GET_FUNC_RESULT {
+        let colno: i64 = if fn_id == FN_PG_GET_INDEXDEF && args.len() >= 2u64 { val_as_i64(args[1u64]) } else { 0i64 }
+        return match pgdump_def_text(st, env.snap, fn_id, oid, colno) { .Some(v) => Val.Text(move v), .None => Val.Null }
+    }
+    if fn_id == FN_PG_GET_FUNC_SQLBODY || fn_id == FN_PG_GET_RULEDEF || fn_id == FN_PG_GET_STATSOBJDEF { return Val.Null }
+    if fn_id == FN_PG_GET_USERBYID {
+        if oid > 0i64 && oid <= 4294967295i64 {
+            if oid_u32 == ROLE_POSTGRES || find_role(st, env.snap.self_xid, oid_u32, "") is .Some(_) {
+                return Val.Text(role_name(st, env.snap.self_xid, oid_u32))
+            }
+        }
+        return Val.Text(pgdump_cat2("unknown (OID=", pgdump_cat2(std.text.show(oid), ")")))
+    }
+    if fn_id == FN_PG_TABLE_VISIBLE {
+        if visible_table_name_by_oid(st, env.snap, oid_u32).len() > 0u64 { return Val.Bool(true) }
+        if oid_u32 >= 7000000u32 {
+            for t in st.tables {
+                if t.db_name != env.snap.db_name || !is_table_rel(t.relkind) || !relation_visible(st, env.snap, t) { continue }
+                let cols = table_seen_cols(st, env.snap, t)
+                for ci in 0u64..cols.len() { if cols[ci].auto_inc && cols[ci].default_seq == 0u32 && serial_seq_oid(t.oid, ci) == oid_u32 { return Val.Bool(true) } }
+            }
+        }
+        for ix in st.indexes { if ix.oid == oid_u32 && index_visible(st, env.snap, ix) { return Val.Bool(true) } }
+        return Val.Bool(false)
+    }
+    if fn_id == FN_PG_TYPE_VISIBLE {
+        for t in st.types { if t.oid == oid_u32 && type_visible(st, env.snap, t) { return Val.Bool(true) } }
+        return Val.Bool(oid_u32 == OID_VECTOR && sees_extension(st, env.snap, "vector"))
+    }
+    if fn_id == FN_COL_DESC {
+        if args.len() < 2u64 { return Val.Null }
+        return lookup_comment(st, env.snap, CLASS_PG_CLASS.to_u32(), oid_u32, val_as_i64(args[1u64]).to_i32(), false)
+    }
+    let cat_oid: u32 = if args.len() >= 2u64 { pgdump_catalog_oid(ascii_lower(val_to_str(args[1u64]))) } else { 0u32 }
+    lookup_comment(st, env.snap, cat_oid, oid_u32, 0i32, fn_id == FN_SHOBJ_DESC)
+}
+
+pub const PGDUMP_DEFAULT_GUCS: str = "idle_in_transaction_session_timeout=0\ntransaction_timeout=0\ndefault_table_access_method=heap\ndefault_tablespace=\ndefault_with_oids=off\nrow_security=on\ncheck_function_bodies=on\nxmloption=content\nclient_min_messages=notice\nescape_string_warning=on\nsynchronize_seqscans=on\nextra_float_digits=1\ndatestyle=ISO, MDY\nintervalstyle=postgres\nquote_all_identifiers=off"

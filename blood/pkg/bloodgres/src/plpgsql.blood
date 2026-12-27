@@ -107,7 +107,22 @@ fn refuse_generated_values(st: EngineState, ti: u64, targets: Vec<u64>, values: 
 // System column xmin
 // ---------------------------------------------------------------------------
 
-/// Let a statement that mentions `xmin` use that of relation `rel`, whose rows then end in it.
+pub const SYS_XMIN: u8 = 1u8
+pub const SYS_TABLEOID: u8 = 2u8
+
+/// Let a statement that mentions `xmin` / `tableoid` use those of relation `rel` as hidden trailing columns.
+pub fn push_sys_cols(mut s: Scope, toks: Vec<Token>, rel: str) -> u8 {
+    let mask: u8 = if push_xmin(mut s, toks, rel) { SYS_XMIN } else { 0u8 }
+    let named = false
+    for t in toks { if t.kind == TOK_IDENT && text_is(t.text, "tableoid") { named = true; break } }
+    let lo = ascii_lower(rel)
+    for c in s.cols { if c.name == "tableoid" && c.rel == lo { named = false } }
+    if named {
+        s.cols.push(ScopeCol { rel: move lo, name: "tableoid", label: "tableoid", oid: OID_OID, qualified_only: false, hidden: true })
+        mask = mask | SYS_TABLEOID
+    }
+    mask
+}
 pub fn push_xmin(mut s: Scope, toks: Vec<Token>, rel: str) -> bool {
     let named = false
     for t in toks { if t.kind == TOK_IDENT && text_is(t.text, "xmin") { named = true } }
@@ -163,13 +178,19 @@ pub struct SeqMove {
     pub oid: u32
     pub next: i64
     pub back: bool      // set by setval, so it may be lower than before
+    pub called: bool
 }
 
 /// The sequence a regclass argument means, as its place in `st.tables`.
 fn sequence_arg(st: EngineState, snap: Snapshot, v: Val) -> u64 fails { PgError } {
     if v is Val.Int(oid) {
         for i in 0u64..st.tables.len() {
-            if st.tables[i].oid.to_i64() == oid && relation_visible(st, snap, st.tables[i]) { return i }
+            if !relation_visible(st, snap, st.tables[i]) { continue }
+            if st.tables[i].oid.to_i64() == oid { return i }
+            if oid >= 7000000i64 && is_table_rel(st.tables[i].relkind) {
+                let cols = table_seen_cols(st, snap, st.tables[i])
+                for ci in 0u64..cols.len() { if cols[ci].auto_inc && cols[ci].default_seq == 0u32 && serial_seq_oid(st.tables[i].oid, ci).to_i64() == oid { return i } }
+            }
         }
         fail pg_err_of(SqlState.UndefinedTable, "could not open relation with OID %", "${oid}")
     }
@@ -197,10 +218,11 @@ fn eval_routine_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, m
     need_sequence(st, env.snap, ti, if fn_id == FN_NEXTVAL { PRIV_USAGE | PRIV_UPDATE } else { PRIV_UPDATE })?
     let at: u64 = 0u64
     while at < cx.seqs.len() && cx.seqs[at].oid != oid { at = at + 1u64 }
-    if at == cx.seqs.len() { cx.seqs.push(SeqMove { oid, next: st.tables[ti].next_seq, back: false }) }
+    if at == cx.seqs.len() { cx.seqs.push(SeqMove { oid, next: st.tables[ti].next_seq, back: false, called: st.tables[ti].seq_called }) }
     if fn_id == FN_NEXTVAL {
         let id = cx.seqs[at].next
         cx.seqs[at].next = checked_i64_add(id, 1i64)?
+        cx.seqs[at].called = true
         return Val.Int(id)
     }
     let to = val_as_i64(val_coerce(args[1u64], OID_INT8)?)
@@ -208,12 +230,24 @@ fn eval_routine_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, m
     let called = args.len() < 3u64 || val_is_true(args[2u64])
     cx.seqs[at].next = if called { checked_i64_add(to, 1i64)? } else { to }
     cx.seqs[at].back = true
+    cx.seqs[at].called = called
     Val.Int(to)
 }
 
 /// How regclass writes an OID.
 fn regclass_name(st: EngineState, snap: Snapshot, oid: i64) -> str {
-    for t in st.tables { if t.oid.to_i64() == oid && relation_visible(st, snap, t) { return ddl_ident(table_seen_name(st, snap, t)) } }
+    for t in st.tables {
+        if !relation_visible(st, snap, t) { continue }
+        if t.oid.to_i64() == oid { return ddl_ident(table_seen_name(st, snap, t)) }
+        if oid >= 7000000i64 && is_table_rel(t.relkind) {
+            let cols = table_seen_cols(st, snap, t)
+            for ci in 0u64..cols.len() {
+                if cols[ci].auto_inc && cols[ci].default_seq == 0u32 && serial_seq_oid(t.oid, ci).to_i64() == oid {
+                    return ddl_ident(pgdump_cat2(table_seen_name(st, snap, t), pgdump_cat2("_", pgdump_cat2(cols[ci].name, "_seq"))))
+                }
+            }
+        }
+    }
     for ix in st.indexes { if ix.oid.to_i64() == oid && index_visible(st, snap, ix) { return ddl_ident(ix.name) } }
     std.text.show(oid)
 }
@@ -227,6 +261,7 @@ pub fn flush_sequences(mut st: EngineState, mut cx: ExecCx) {
             mark_sequence(mut st, ti)
             if m.back && !st.seq_restarts.contains(m.oid) { st.seq_restarts.push(m.oid) }
             st.tables[ti].next_seq = m.next
+            st.tables[ti].seq_called = m.called
         }
     }
 }
@@ -505,6 +540,7 @@ pub fn undo_routines(mut st: EngineState, xid: u64, mark: u64) {
     for f in mut st.functions { if f.dropped_xid == xid && f.dropped_seq > mark { f.dropped_xid = 0u64; changed = true } }
     for t in mut st.triggers { if t.dropped_xid == xid && t.dropped_seq > mark { t.dropped_xid = 0u64; changed = true } }
     if undo_security(mut st, xid, mark) { changed = true }
+    maintain_comments(mut st, 0u8, xid, mark)
     if changed { st.catalog_epoch = st.catalog_epoch + 1u64 }
 }
 
@@ -610,6 +646,7 @@ pub fn drop_table_routines(mut st: EngineState, mut tx: TxnState, doomed_tables:
     for k in doomed_indexes {
         if visible_table_at(st, tx.snapshot, st.indexes[k].table_oid) is .Some(ti) { begin_alter(mut st, mut tx, ti)? }
         st.indexes[k].dropped_xid = tx.xid
+        drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), st.indexes[k].oid, -1i32)
     }
     let seq = next_seq_mark(mut st)
     let fn_oids: Vec<u32> = []
@@ -617,13 +654,17 @@ pub fn drop_table_routines(mut st: EngineState, mut tx: TxnState, doomed_tables:
         st.functions[i].dropped_xid = tx.xid
         st.functions[i].dropped_seq = seq
         fn_oids.push(st.functions[i].oid)
+        drop_comments_for(mut st, tx, CLASS_PG_PROC.to_u32(), st.functions[i].oid, -1i32)
     }
+    let tg_oids: Vec<u32> = []
     for t in mut st.triggers {
         if t.dropped_xid == 0u64 && (doomed_tables.contains(t.table_oid) || fn_oids.contains(t.function_oid)) {
             t.dropped_xid = tx.xid
             t.dropped_seq = seq
+            tg_oids.push(t.oid)
         }
     }
+    for toid in tg_oids { drop_comments_for(mut st, tx, 2620u32, toid, -1i32) }
 }
 
 // --- CREATE FUNCTION ---
@@ -1061,13 +1102,17 @@ pub fn drop_functions(mut st: EngineState, mut tx: TxnState, mut p: Parser, tag:
     for k in indexes {
         if visible_table_at(st, tx.snapshot, st.indexes[k].table_oid) is .Some(ti) { begin_alter(mut st, mut tx, ti)? }
         st.indexes[k].dropped_xid = tx.xid
+        drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), st.indexes[k].oid, -1i32)
     }
     for i in doomed {
         let seq = next_seq_mark(mut st)
         st.functions[i].dropped_xid = tx.xid
         st.functions[i].dropped_seq = seq
         let oid = st.functions[i].oid
-        for t in mut st.triggers { if t.function_oid == oid && t.dropped_xid == 0u64 { t.dropped_xid = tx.xid; t.dropped_seq = seq } }
+        drop_comments_for(mut st, tx, CLASS_PG_PROC.to_u32(), oid, -1i32)
+        let tg_oids: Vec<u32> = []
+        for t in mut st.triggers { if t.function_oid == oid && t.dropped_xid == 0u64 { t.dropped_xid = tx.xid; t.dropped_seq = seq; tg_oids.push(t.oid) } }
+        for toid in tg_oids { drop_comments_for(mut st, tx, 2620u32, toid, -1i32) }
     }
     catalog_changed(mut st, mut tx)
     exec_tag_only(tag.clone())
@@ -1105,34 +1150,49 @@ fn function_user_outside(st: EngineState, snap: Snapshot, i: u64, cascade: bool,
 // --- The catalog's view of functions ---
 
 fn routine_type_name(st: EngineState, snap: Snapshot, oid: u32, is_row: bool) -> str {
+    let empty_sp = is_empty_search_path(st, st.running_gucs)
     if is_row {
-        for t in st.tables { if t.oid == oid { return ddl_ident(table_seen_name(st, snap, t)) } }
+        for t in st.tables {
+            if t.oid == oid {
+                let qn = ddl_ident(table_seen_name(st, snap, t))
+                return if empty_sp { pgdump_cat2("public.", qn) } else { move qn }
+            }
+        }
         return "unknown"
     }
     if oid == OID_TRIGGER { return "trigger" }
     if oid == OID_VOID { return "void" }
     if oid == OID_RECORD { return "record" }
-    for ty in st.types { if is_user_type(oid) && ty.oid == oid { return ddl_ident(ty.typname) } }
+    if oid == OID_VECTOR && empty_sp { return "public.vector" }
+    for ty in st.types {
+        if is_user_type(oid) && ty.oid == oid {
+            let qn = ddl_ident(ty.typname)
+            return if empty_sp { pgdump_cat2("public.", qn) } else { move qn }
+        }
+    }
     pg_type_display_name(oid)
 }
 
-/// What pg_get_function_identity_arguments says of a user function.
-pub fn function_arg_list(st: EngineState, snap: Snapshot, oid: i64) -> Option<str> {
+/// What pg_get_function_identity_arguments (`full == false`) or pg_get_function_arguments (`full == true`) says of a user function.
+pub fn function_arg_list(st: EngineState, snap: Snapshot, oid: i64, full: bool) -> Option<str> {
     for i in 0u64..st.functions.len() {
         if st.functions[i].oid.to_i64() != oid || !function_seen(st, snap, i) { continue }
-        let out = ""
+        let f: view FunctionDef = st.functions[i]
+        let b = std.bytes.Bytes.new()
         let shown: u64 = 0u64
-        for a in 0u64..st.functions[i].arg_oids.len() {
-            let m = fn_arg_mode(st.functions[i], a)
-            if !fn_is_input_mode(m) { continue }
-            if shown > 0u64 { out.push(", ") }
-            if m == ARG_INOUT { out.push("INOUT ") }
-            else if m == ARG_VARIADIC { out.push("VARIADIC ") }
-            if st.functions[i].arg_names[a].len() > 0u64 { out.push(ddl_ident(st.functions[i].arg_names[a])); out.push(" ") }
-            out.push(routine_type_name(st, snap, st.functions[i].arg_oids[a], st.functions[i].arg_rows[a]))
+        for a in 0u64..f.arg_oids.len() {
+            let m = fn_arg_mode(f, a)
+            if !full && !fn_is_input_mode(m) { continue }
+            if shown > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }
+            if m == ARG_OUT { b.push_str("OUT ") }
+            else if m == ARG_INOUT { b.push_str("INOUT ") }
+            else if m == ARG_VARIADIC { b.push_str("VARIADIC ") }
+            if f.arg_names[a].len() > 0u64 { bp(mut b, ddl_ident(f.arg_names[a])); b.push_byte(32u8) }
+            bp(mut b, routine_type_name(st, snap, f.arg_oids[a], f.arg_rows[a]))
+            if full && a < f.arg_defaults.len() && f.arg_defaults[a].len() > 0u64 { b.push_str(" DEFAULT "); bp(mut b, tokens_text(f.arg_defaults[a], true)) }
             shown = shown + 1u64
         }
-        return .Some(move out)
+        return .Some(bs(b))
     }
     .None
 }
@@ -1143,19 +1203,21 @@ pub fn function_rows(st: EngineState, snap: Snapshot, mut rows: Vec<Vec<Val>>) {
     for i in 0u64..st.functions.len() {
         if !function_seen(st, snap, i) { continue }
         let f: view FunctionDef = st.functions[i]
-        let types = ""
+        let tb = std.bytes.Bytes.new()
         let nargs: i64 = 0i64
         let defaults: i64 = 0i64
         for a in 0u64..f.arg_oids.len() {
             if !fn_is_input_mode(fn_arg_mode(f, a)) { continue }
-            if nargs > 0i64 { types.push(" ") }
-            types.push("${f.arg_oids[a]}")
+            if nargs > 0i64 { tb.push_byte(32u8) }
+            bp(mut tb, std.text.show(f.arg_oids[a]))
             nargs = nargs + 1i64
             if f.arg_defaults[a].len() > 0u64 { defaults = defaults + 1i64 }
         }
-        rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(NS_PUBLIC), Val.Text("f"), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(move types),
+        rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(NS_PUBLIC), Val.Text("f"), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(bs(tb)),
             Val.Text(f.source.clone()), Val.Text(if f.volatility == 105u8 { "i" } else if f.volatility == 115u8 { "s" } else { "v" }), Val.Bool(f.strict), Val.Bool(f.ret_set)])
         add_security_columns(st, snap, SEC_FUNCTION, f.oid, [SEC_DEFINER], mut rows)
+        let last = rows.len() - 1u64
+        pgdump_push_proc_tail(mut rows[last], if f.lang == LANG_SQL { 14i64 } else { 13542i64 }, pgdump_obj_acl(st, snap, SEC_FUNCTION, f.oid, 0u8), f.ret_set)
     }
 }
 
@@ -4416,7 +4478,9 @@ pub fn drop_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> Exe
     }
     refuse_table_in_use(st, tx, table_oid, "DROP TRIGGER")?
     ensure_ddl_backup(mut st, mut tx)
+    let tg_oid = st.triggers[i].oid
     drop_trigger_at(mut st, tx.xid, i)
+    drop_comments_for(mut st, tx, 2620u32, tg_oid, -1i32)
     catalog_changed(mut st, mut tx)
     exec_tag_only("DROP TRIGGER")
 }
@@ -4522,8 +4586,10 @@ pub fn trigger_rows(st: EngineState, snap: Snapshot, db_name: str, mut rows: Vec
         if !trigger_seen(st, snap, i) || st.tables[ti].db_name != db_name { continue }
         let kind: i64 = (if t.per_row { 1i64 } else { 0i64 }) + (if t.before { 2i64 } else { 0i64 }) + (if (t.events & ON_INSERT) != 0u8 { 4i64 } else { 0i64 }) + (if (t.events & ON_DELETE) != 0u8 { 8i64 } else { 0i64 })
             + (if (t.events & ON_UPDATE) != 0u8 { 16i64 } else { 0i64 }) + (if (t.events & ON_TRUNCATE) != 0u8 { 32i64 } else { 0i64 })
-        rows.push([Val.Int(t.oid.to_i64()), Val.Int(t.table_oid.to_i64()), Val.Text(t.name.clone()), Val.Int(t.function_oid.to_i64()), Val.Int(kind), Val.Text(if t.enabled { "O" } else { "D" }), Val.Bool(false),
-            Val.Int(if t.constraint { t.oid.to_i64() } else { 0i64 }), Val.Bool(t.deferrable), Val.Bool(t.initially_deferred), Val.Int(t.args.len().to_i64())])
+        let trow: Vec<Val> = [Val.Int(t.oid.to_i64()), Val.Int(t.table_oid.to_i64()), Val.Text(t.name.clone()), Val.Int(t.function_oid.to_i64()), Val.Int(kind), Val.Text(if t.enabled { "O" } else { "D" }), Val.Bool(false),
+            Val.Int(if t.constraint { t.oid.to_i64() } else { 0i64 }), Val.Bool(t.deferrable), Val.Bool(t.initially_deferred), Val.Int(t.args.len().to_i64())]
+        pgdump_push_pat(mut trow, "000"); trow.push(Val.Array(OID_INT2, [])); pgdump_push_pat(mut trow, "e~~~")
+        rows.push(move trow)
     }
 }
 

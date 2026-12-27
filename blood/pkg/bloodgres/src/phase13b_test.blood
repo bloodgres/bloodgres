@@ -1,0 +1,816 @@
+namespace bloodgres
+
+// Phase 13B unit & wire tests: PostgreSQL 16 pg_dump / pg_restore virtual catalogs,
+// enriched catalog columns, pg_get_*def / helper functions, MVCC comments, LOCK TABLE,
+// SQL PREPARE/EXECUTE/DEALLOCATE, ALTER TABLE ONLY / SEQUENCE / INDEX ATTACH PARTITION,
+// COPY ONLY, and pg_dump / pg_restore compatibility GUCs.
+
+const P13B_DB: str = "postgres"
+
+fn p13b_ok(mut st: EngineState, mut tx: Option<TxnState>, sqls: Vec<str>) needs { std.sys.Fs } fails { PgError } {
+    for sql in sqls {
+        let out = t_run(mut st, mut tx, P13B_DB, sql) catch {
+            PgError { state, message } => { dbg("${sql}: ${message}"); fail pg_err(state, message.clone()) },
+        }
+        assert !out.would_block
+    }
+}
+
+fn p13b_eq(mut st: EngineState, mut tx: Option<TxnState>, sql: str, want: str) needs { std.sys.Fs } fails { PgError } {
+    let got = t_dump(t_run(mut st, mut tx, P13B_DB, sql)?.rows)
+    if got != want { dbg("${sql} -> ${got}, want ${want}") }
+    assert got == want
+}
+
+test "Phase 13B: table-driven pg_dump virtual catalogs and hidden tableoid" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE EXTENSION IF NOT EXISTS vector",
+        "CREATE SEQUENCE s_cat START WITH 5",
+        "CREATE TABLE t_cat (id bigserial primary key, v text)",
+        "CREATE VIEW v_cat AS SELECT id, v FROM t_cat",
+        "CREATE MATERIALIZED VIEW mv_cat AS SELECT count(*) AS n FROM t_cat",
+        "ALTER TABLE t_cat ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY pol_cat ON t_cat FOR SELECT USING (id > 0)",
+        "COMMENT ON TABLE t_cat IS 'table note'",
+        "COMMENT ON DATABASE postgres IS 'db note'",
+    ])?
+
+    // Static seeded catalogs
+    p13b_eq(mut st, mut tx, "SELECT oid, amname, amtype FROM pg_catalog.pg_am ORDER BY oid", "2|heap|t;403|btree|i;405|hash|i;783|hnsw|i;2742|gin|i")?
+    p13b_eq(mut st, mut tx, "SELECT oid, lanname, lanispl, lanpltrusted FROM pg_catalog.pg_language ORDER BY oid", "12|internal|f|f;13|c|f|f;14|sql|f|t;13542|plpgsql|t|t")?
+    p13b_eq(mut st, mut tx, "SELECT oid, spcname FROM pg_catalog.pg_tablespace ORDER BY oid", "1663|pg_default;1664|pg_global")?
+    p13b_eq(mut st, mut tx, "SELECT oid, collname, collprovider FROM pg_catalog.pg_collation ORDER BY oid", "100|default|d;950|C|c;951|POSIX|c")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_catalog.pg_range WHERE rngtypid = 3904 AND rngsubtype = 23", "1")?
+    p13b_eq(mut st, mut tx, "SELECT datname, encoding, datallowconn, dattablespace FROM pg_catalog.pg_database WHERE datname = 'postgres'", "postgres|6|t|1663")?
+    p13b_eq(mut st, mut tx, "SELECT extname, extversion, extrelocatable FROM pg_catalog.pg_extension WHERE extname = 'vector'", "vector|1.0|t")?
+
+    // Dynamic catalogs: pg_rewrite, pg_sequence, pg_description, pg_shdescription, pg_policy
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_catalog.pg_rewrite WHERE rulename = '_RETURN' AND is_instead", "2")?
+    p13b_eq(mut st, mut tx, "SELECT s.seqstart, s.seqincrement, s.seqcache, s.seqcycle FROM pg_catalog.pg_sequence s JOIN pg_catalog.pg_class c ON c.oid = s.seqrelid WHERE c.relname = 's_cat'", "5|1|1|f")?
+    p13b_eq(mut st, mut tx, "SELECT d.objsubid, d.description FROM pg_catalog.pg_description d JOIN pg_catalog.pg_class c ON c.oid = d.objoid WHERE c.relname = 't_cat'", "0|table note")?
+    p13b_eq(mut st, mut tx, "SELECT description FROM pg_catalog.pg_shdescription WHERE classoid = 1262", "db note")?
+    p13b_eq(mut st, mut tx, "SELECT polname, polcmd, polpermissive FROM pg_catalog.pg_policy", "pol_cat|r|t")?
+
+    // All empty stub catalogs resolve cleanly with valid schemas
+    let stubs: Vec<str> = [
+        "pg_opclass", "pg_opfamily", "pg_amop", "pg_amproc", "pg_shdepend", "pg_event_trigger",
+        "pg_publication", "pg_publication_rel", "pg_publication_tables", "pg_publication_namespace",
+        "pg_subscription", "pg_default_acl", "pg_init_privs", "pg_cast", "pg_operator", "pg_aggregate",
+        "pg_conversion", "pg_ts_config", "pg_ts_config_map", "pg_ts_dict", "pg_ts_parser", "pg_ts_template",
+        "pg_foreign_data_wrapper", "pg_foreign_server", "pg_foreign_table", "pg_user_mappings",
+        "pg_statistic_ext", "pg_largeobject_metadata", "pg_largeobject", "pg_transform",
+        "pg_db_role_setting", "pg_settings", "pg_seclabel", "pg_shseclabel", "pg_seclabels",
+    ]
+    for tbl in stubs {
+        p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_catalog.${tbl}", "0")?
+    }
+
+    // Hidden system column `tableoid`: exposed when named, absent from `SELECT *`
+    p13b_eq(mut st, mut tx, "SELECT DISTINCT tableoid FROM pg_catalog.pg_am", "2601")?
+    p13b_eq(mut st, mut tx, "SELECT DISTINCT tableoid FROM pg_catalog.pg_class WHERE relname = 't_cat'", "1259")?
+    p13b_eq(mut st, mut tx, "SELECT DISTINCT tableoid FROM pg_catalog.pg_namespace WHERE nspname = 'public'", "2615")?
+    let star = t_run(mut st, mut tx, P13B_DB, "SELECT * FROM pg_catalog.pg_am LIMIT 1")?
+    assert star.cols.len() == 4u64
+} }
+
+test "Phase 13B: enriched catalog columns, int2vector, name[0], regproc and ARRAY(subquery)" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE EXTENSION vector",
+        "CREATE TYPE status_e AS ENUM ('open', 'closed')",
+        "CREATE TABLE parent_t (id int primary key, k int, v text, g int GENERATED ALWAYS AS (k * 2) STORED, CONSTRAINT chk_k CHECK (k >= 0))",
+        "CREATE INDEX parent_k_idx ON parent_t (k)",
+        "CREATE VIEW parent_v AS SELECT id, v FROM parent_t",
+        "CREATE FUNCTION fn_add(a int, b int DEFAULT 1) RETURNS int LANGUAGE sql IMMUTABLE STRICT SECURITY DEFINER AS 'SELECT a + b'",
+        "CREATE TABLE part_p (id int, y int) PARTITION BY RANGE (y)",
+        "CREATE TABLE part_2025 PARTITION OF part_p FOR VALUES FROM (2025) TO (2026)",
+        "CREATE TABLE part_def PARTITION OF part_p DEFAULT",
+    ])?
+
+    // pg_class enriched columns
+    p13b_eq(mut st, mut tx, "SELECT relam, relchecks, relispopulated, relhassubclass, relispartition FROM pg_class WHERE relname = 'parent_t'", "2|1|t|f|f")?
+    p13b_eq(mut st, mut tx, "SELECT relam, relhassubclass, relispartition FROM pg_class WHERE relname = 'part_p'", "0|t|f")?
+    p13b_eq(mut st, mut tx, "SELECT relispartition, relpartbound FROM pg_class WHERE relname = 'part_2025'", "t|FOR VALUES FROM (2025) TO (2026)")?
+    p13b_eq(mut st, mut tx, "SELECT relpartbound FROM pg_class WHERE relname = 'part_def'", "DEFAULT")?
+    p13b_eq(mut st, mut tx, "SELECT relam FROM pg_class WHERE relname = 'parent_k_idx'", "403")?
+
+    // pg_attribute enriched columns
+    p13b_eq(mut st, mut tx, "SELECT attstorage, attalign, attcollation, attislocal, attinhcount, attndims, attbyval, attgenerated FROM pg_attribute WHERE attrelid = 'parent_t'::regclass AND attname = 'v'", "x|i|100|t|0|0|f|")?
+    p13b_eq(mut st, mut tx, "SELECT attgenerated, attbyval FROM pg_attribute WHERE attrelid = 'parent_t'::regclass AND attname = 'g'", "s|t")?
+    p13b_eq(mut st, mut tx, "SELECT attislocal, attinhcount FROM pg_attribute WHERE attrelid = 'part_2025'::regclass AND attname = 'y'", "f|1")?
+
+    // pg_type: array types (_int4), name[0] subscript, pseudo-types, vector
+    p13b_eq(mut st, mut tx, "SELECT typname, typname[0], typcategory, typelem FROM pg_type WHERE typname = '_int4'", "_int4|_|A|23")?
+    p13b_eq(mut st, mut tx, "SELECT typname, typtype, typcategory FROM pg_type WHERE typname IN ('status_e', 'trigger', 'vector') ORDER BY typname", "status_e|e|E;trigger|p|P;vector|b|U")?
+
+    // pg_proc enriched columns (prolang, procost, prorows, prosecdef)
+    p13b_eq(mut st, mut tx, "SELECT prolang, procost, prorows, prosecdef, proisagg, proiswindow FROM pg_proc WHERE proname = 'fn_add'", "14|100|0|t|f|f")?
+
+    // pg_index: indkey as int2vector -> ::int2[] -> unnest, plus indnkeyatts & indoption
+    p13b_eq(mut st, mut tx, "SELECT i.indnkeyatts, i.indkey, i.indoption FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'parent_k_idx'", "1|2|0")?
+    p13b_eq(mut st, mut tx, "SELECT unnest(i.indkey::int2[]) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'parent_k_idx'", "2")?
+
+    // pg_depend: view rewrite rule dependency edges
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_depend WHERE classid = 2618 AND refclassid = 1259 AND refobjid = 'parent_v'::regclass AND deptype = 'i'", "1")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_depend WHERE classid = 2618 AND refclassid = 1259 AND refobjid = 'parent_t'::regclass AND deptype = 'n'", "1")?
+
+    // pg_inherits, pg_partitioned_table, pg_roles, pg_constraint
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_inherits WHERE inhparent = 'part_p'::regclass AND NOT inhdetachpending", "2")?
+    p13b_eq(mut st, mut tx, "SELECT partstrat, partnatts FROM pg_partitioned_table WHERE partrelid = 'part_p'::regclass", "r|1")?
+    p13b_eq(mut st, mut tx, "SELECT rolname, rolvaliduntil, rolconfig FROM pg_roles WHERE rolname = 'postgres'", "postgres|NULL|NULL")?
+    p13b_eq(mut st, mut tx, "SELECT conname, conislocal, coninhcount FROM pg_constraint WHERE conrelid = 'parent_t'::regclass AND contype = 'c'", "chk_k|t|0")?
+
+    // ARRAY(SELECT ...), pg_options_to_table, ::regproc / ::regprocedure / ::regoperator, '-'::oid
+    p13b_eq(mut st, mut tx, "SELECT ARRAY(SELECT id FROM (VALUES (10), (20)) AS q(id) ORDER BY id)", "{10,20}")?
+    p13b_eq(mut st, mut tx, "SELECT option_name, option_value FROM pg_options_to_table(ARRAY['fillfactor=80', 'autovacuum_enabled=false']) ORDER BY option_name", "autovacuum_enabled|false;fillfactor|80")?
+    p13b_eq(mut st, mut tx, "SELECT 0::regproc, '-'::oid", "-|0")?
+    p13b_eq(mut st, mut tx, "SELECT oid::regproc FROM pg_proc WHERE proname = 'fn_add'", "fn_add")?
+} }
+
+test "Phase 13B: pg_get_*def, format_type, visibility, ACL, quoting and array helpers" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE EXTENSION vector",
+        "CREATE EXTENSION pg_trgm",
+        "CREATE ROLE reader LOGIN",
+        "CREATE TYPE mood_t AS ENUM ('happy', 'sad')",
+        "CREATE SEQUENCE custom_seq START WITH 100",
+        "CREATE TABLE items (id bigserial primary key, code text, seq_id bigint DEFAULT nextval('public.custom_seq'), price numeric(10, 2), label varchar(40), meta jsonb, emb vector(4), mood mood_t)",
+        "CREATE UNIQUE INDEX items_code_nnd ON items (code) NULLS NOT DISTINCT WHERE code IS NOT NULL",
+        "CREATE INDEX items_expr_idx ON items ((lower(code)))",
+        "CREATE INDEX items_meta_gin ON items USING gin (meta jsonb_path_ops)",
+        "CREATE INDEX items_label_trgm ON items USING gin (label gin_trgm_ops)",
+        "CREATE INDEX items_emb_hnsw ON items USING hnsw (emb vector_cosine_ops)",
+        "CREATE INDEX items_emb_l2 ON items USING hnsw (emb vector_l2_ops)",
+        "CREATE VIEW items_v AS SELECT id, code FROM items",
+        "CREATE MATERIALIZED VIEW items_mv AS SELECT id FROM items",
+        "CREATE TABLE items_fk (id int primary key, item_id bigint REFERENCES items(id) ON DELETE CASCADE)",
+        "CREATE TABLE part_h (id int, tag text) PARTITION BY HASH (id)",
+        "CREATE TABLE part_h0 PARTITION OF part_h FOR VALUES WITH (modulus 2, remainder 0)",
+        "CREATE TABLE part_l (id int, tag text) PARTITION BY LIST (tag)",
+        "CREATE TABLE part_la PARTITION OF part_l FOR VALUES IN ('a', 'b')",
+        "CREATE FUNCTION fn_tbl(x int, OUT y int) RETURNS SETOF int LANGUAGE sql AS 'SELECT x'",
+        "CREATE FUNCTION fn_set(x int) RETURNS SETOF int LANGUAGE sql AS 'SELECT x'",
+        "CREATE FUNCTION fn_row(x int) RETURNS TABLE(a int, b text) LANGUAGE sql AS 'SELECT x, ''ok'''",
+        "CREATE FUNCTION trig_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END;'",
+        "CREATE TRIGGER trg_items BEFORE INSERT OR UPDATE OF code ON items FOR EACH ROW WHEN (NEW.code IS NOT NULL) EXECUTE FUNCTION trig_fn('it''s', 'a\\b')",
+        "GRANT SELECT ON items TO reader",
+        "GRANT UPDATE ON items TO reader WITH GRANT OPTION",
+    ])?
+
+    // pg_get_indexdef across index types
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('items_code_nnd'::regclass)", "CREATE UNIQUE INDEX items_code_nnd ON public.items USING btree (code) NULLS NOT DISTINCT WHERE (code is not null)")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('items_expr_idx'::regclass)", "CREATE INDEX items_expr_idx ON public.items USING btree (((lower(code))))")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('items_meta_gin'::regclass)", "CREATE INDEX items_meta_gin ON public.items USING gin (meta jsonb_path_ops)")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('items_label_trgm'::regclass)", "CREATE INDEX items_label_trgm ON public.items USING gin (label public.gin_trgm_ops)")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('items_emb_hnsw'::regclass)", "CREATE INDEX items_emb_hnsw ON public.items USING hnsw (emb public.vector_cosine_ops)")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('items_emb_l2'::regclass)", "CREATE INDEX items_emb_l2 ON public.items USING hnsw (emb public.vector_l2_ops)")?
+
+    // pg_get_viewdef (view & matview include trailing ';')
+    p13b_eq(mut st, mut tx, "SELECT pg_get_viewdef('items_v'::regclass)", "select id, code from items;")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_viewdef('items_mv'::regclass)", "select id from items;")?
+
+    // pg_get_triggerdef
+    p13b_eq(mut st, mut tx, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg_items'", "CREATE TRIGGER trg_items BEFORE INSERT OR UPDATE OF code ON public.items FOR EACH ROW WHEN (new.code is not null) EXECUTE FUNCTION public.trig_fn('it''s', E'a\\\\b')")?
+
+    // pg_get_constraintdef (PK & FK)
+    p13b_eq(mut st, mut tx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'items_fk'::regclass AND contype = 'f'", "FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'items_fk'::regclass AND contype = 'p'", "PRIMARY KEY (id)")?
+
+    // pg_get_partkeydef & relpartbound (HASH & LIST)
+    p13b_eq(mut st, mut tx, "SELECT pg_get_partkeydef('part_h'::regclass), pg_get_partkeydef('part_l'::regclass)", "HASH (id)|LIST (tag)")?
+    p13b_eq(mut st, mut tx, "SELECT relpartbound FROM pg_class WHERE relname = 'part_h0'", "FOR VALUES WITH (modulus 2, remainder 0)")?
+    p13b_eq(mut st, mut tx, "SELECT relpartbound FROM pg_class WHERE relname = 'part_la'", "FOR VALUES IN ('a', 'b')")?
+
+    // pg_get_function_arguments, pg_get_function_identity_arguments, pg_get_function_result
+    p13b_eq(mut st, mut tx, "SELECT pg_get_function_arguments(oid), pg_get_function_identity_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE proname = 'fn_tbl'", "x integer, OUT y integer|x integer|SETOF integer")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_function_result(oid) FROM pg_proc WHERE proname = 'fn_set'", "SETOF integer")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_function_result(oid) FROM pg_proc WHERE proname = 'fn_row'", "TABLE(a integer, b text)")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_function_result(oid) FROM pg_proc WHERE proname = 'cosine_distance'", "double precision")?
+
+    // pg_get_serial_sequence, pg_get_expr, pg_get_userbyid, visibility
+    p13b_eq(mut st, mut tx, "SELECT pg_get_serial_sequence('public.items', 'id'), pg_get_serial_sequence('items', 'seq_id'), pg_get_serial_sequence('items', 'code')", "public.items_id_seq|public.custom_seq|NULL")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'items'::regclass AND adnum = 1", "nextval('items_id_seq'::regclass)")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_userbyid(10)", "postgres")?
+    p13b_eq(mut st, mut tx, "SELECT pg_table_is_visible('items'::regclass), pg_table_is_visible(999999)", "t|f")?
+    p13b_eq(mut st, mut tx, "SELECT pg_type_is_visible(oid) FROM pg_type WHERE typname = 'mood_t'", "t")?
+    p13b_eq(mut st, mut tx, "SELECT pg_function_is_visible(oid) FROM pg_proc WHERE proname = 'fn_row'", "t")?
+
+    // format_type with default search_path AND empty search_path (pg_dump mode)
+    p13b_eq(mut st, mut tx, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'items'::regclass AND attname IN ('price', 'label', 'emb', 'mood') ORDER BY attnum", "numeric(10,2);character varying(40);vector(4);mood_t")?
+    p13b_ok(mut st, mut tx, ["SELECT pg_catalog.set_config('search_path', '', false)"])?
+    p13b_eq(mut st, mut tx, "SELECT pg_catalog.format_type(atttypid, atttypmod) FROM pg_catalog.pg_attribute WHERE attrelid = 'items'::regclass AND attname IN ('emb', 'mood') ORDER BY attnum", "public.vector(4);public.mood_t")?
+    p13b_ok(mut st, mut tx, ["SELECT pg_catalog.set_config('search_path', 'public', false)"])?
+
+    // ACLs, encoding, recovery, quoting, array_to_string, array_upper
+    p13b_eq(mut st, mut tx, "SELECT relacl FROM pg_class WHERE relname = 'items'", "{postgres=arwdDxt/postgres,reader=rw*/postgres}")?
+    p13b_eq(mut st, mut tx, "SELECT acldefault('r', 10), acldefault('f', 10)", "{postgres=arwdDxt/postgres}|{=X/postgres,postgres=X/postgres}")?
+    p13b_eq(mut st, mut tx, "SELECT pg_encoding_to_char(6), pg_encoding_to_char(0), pg_encoding_to_char(8), pg_is_in_recovery()", "UTF8|SQL_ASCII|LATIN1|f")?
+    p13b_eq(mut st, mut tx, "SELECT quote_literal('a''b'), quote_literal('a\\b'), quote_nullable(NULL)", "'a''b'|E'a\\\\b'|NULL")?
+    p13b_eq(mut st, mut tx, "SELECT array_to_string(ARRAY['a', NULL, 'b'], ',', '*'), array_upper(ARRAY[10, 20, 30], 1), array_upper(ARRAY[]::int[], 1)", "a,*,b|3|NULL")?
+} }
+
+test "Phase 13B: MVCC comments, savepoints, rollback, IS NULL and DB isolation" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE docs (id int primary key, title text)",
+        "CREATE INDEX docs_title_idx ON docs (title)",
+        "CREATE TYPE tag_t AS ENUM ('a')",
+        "CREATE FUNCTION f_doc() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "COMMENT ON TABLE docs IS 'v1'",
+        "COMMENT ON COLUMN public.docs.title IS 'doc title'",
+        "COMMENT ON INDEX docs_title_idx IS 'idx note'",
+        "COMMENT ON TYPE tag_t IS 'enum note'",
+        "COMMENT ON FUNCTION f_doc() IS 'fn note'",
+        "COMMENT ON SCHEMA public IS 'pub note'",
+        "COMMENT ON DATABASE postgres IS 'cluster db note'",
+    ])?
+
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class'), col_description('docs'::regclass, 2)", "v1|doc title")?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs_title_idx'::regclass, 'pg_class')", "idx note")?
+    p13b_eq(mut st, mut tx, "SELECT obj_description(oid, 'pg_type') FROM pg_type WHERE typname = 'tag_t'", "enum note")?
+    p13b_eq(mut st, mut tx, "SELECT obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'f_doc'", "fn note")?
+    p13b_eq(mut st, mut tx, "SELECT obj_description(2200, 'pg_namespace'), shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = 'postgres'", "pub note|cluster db note")?
+
+    // Savepoint rollback restores overwritten comment; outer commit persists update
+    p13b_ok(mut st, mut tx, [
+        "BEGIN",
+        "COMMENT ON TABLE docs IS 'v2'",
+        "SAVEPOINT sp1",
+        "COMMENT ON TABLE docs IS 'v3'",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "v3")?
+    p13b_ok(mut st, mut tx, ["ROLLBACK TO SAVEPOINT sp1"])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "v2")?
+    p13b_ok(mut st, mut tx, ["COMMIT"])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "v2")?
+
+    // Full rollback undoes IS NULL deletion
+    p13b_ok(mut st, mut tx, ["BEGIN", "COMMENT ON TABLE docs IS NULL"])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "NULL")?
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "v2")?
+
+    // Committed IS NULL clears comment
+    p13b_ok(mut st, mut tx, ["COMMENT ON TABLE docs IS NULL"])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "NULL")?
+
+    // Multi-DB isolation & DROP DATABASE cleanup
+    p13b_ok(mut st, mut tx, ["CREATE DATABASE other_db"])?
+    let otx: Option<TxnState> = .None
+    let _ = t_run(mut st, mut otx, "other_db", "CREATE TABLE docs (id int primary key)")?
+    let _ = t_run(mut st, mut otx, "other_db", "COMMENT ON TABLE docs IS 'other'")?
+    assert t_returns(mut st, mut otx, "other_db", "SELECT obj_description('docs'::regclass, 'pg_class')", "other")?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('docs'::regclass, 'pg_class')", "NULL")?
+    p13b_ok(mut st, mut tx, ["DROP DATABASE other_db"])?
+} }
+
+test "Phase 13B: LOCK TABLE, SQL PREPARE/EXECUTE, ALTER ONLY, sequences and pg_dump GUCs" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE t_ops (id bigint NOT NULL, name text)",
+        "CREATE SEQUENCE t_ops_id_seq AS bigint START WITH 10 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1",
+        "ALTER SEQUENCE t_ops_id_seq OWNED BY t_ops.id",
+        "ALTER TABLE ONLY public.t_ops ALTER COLUMN id SET DEFAULT nextval('public.t_ops_id_seq'::regclass)",
+        "ALTER TABLE ONLY public.t_ops ADD CONSTRAINT t_ops_pkey PRIMARY KEY (id)",
+    ])?
+
+    // Sequence metadata SELECT + setval(true/false)
+    p13b_eq(mut st, mut tx, "SELECT last_value, log_cnt, is_called FROM public.t_ops_id_seq", "10|0|f")?
+    p13b_eq(mut st, mut tx, "SELECT pg_catalog.setval('public.t_ops_id_seq', 42, true)", "42")?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM t_ops_id_seq", "42|t")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('t_ops_id_seq')", "43")?
+    p13b_eq(mut st, mut tx, "SELECT pg_catalog.setval('public.t_ops_id_seq', 50, false)", "50")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('t_ops_id_seq')", "50")?
+
+    // ALTER INDEX ATTACH PARTITION & COPY ONLY
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE p_att (id int) PARTITION BY RANGE (id)",
+        "CREATE TABLE p_att_1 PARTITION OF p_att FOR VALUES FROM (0) TO (100)",
+        "CREATE INDEX p_att_idx ON ONLY p_att (id)",
+        "CREATE INDEX p_att_1_idx ON p_att_1 (id)",
+        "ALTER INDEX public.p_att_idx ATTACH PARTITION public.p_att_1_idx",
+    ])?
+
+    // LOCK TABLE semantics: requires transaction block, checks relation & lock mode & privilege & concurrent ALTER
+    assert t_state(mut st, mut tx, P13B_DB, "LOCK TABLE t_ops IN ACCESS SHARE MODE") == "25P01"
+    p13b_ok(mut st, mut tx, ["BEGIN"])?
+    p13b_ok(mut st, mut tx, ["LOCK TABLE ONLY public.t_ops IN ACCESS SHARE MODE", "LOCK TABLE t_ops IN ROW EXCLUSIVE MODE"])?
+    assert t_state(mut st, mut tx, P13B_DB, "LOCK TABLE no_such_tbl IN ACCESS SHARE MODE") == "42P01"
+    p13b_ok(mut st, mut tx, ["ROLLBACK", "BEGIN"])?
+    assert t_state(mut st, mut tx, P13B_DB, "LOCK TABLE t_ops IN BOGUS MODE") == "42601"
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+
+    // Concurrent ALTER blocks LOCK TABLE / NOWAIT fails with 55P03
+    let tx2: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, ["BEGIN", "ALTER TABLE t_ops ADD COLUMN extra int"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    let blocked = t_run(mut st, mut tx2, P13B_DB, "LOCK TABLE t_ops IN ACCESS SHARE MODE")?
+    assert blocked.would_block
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE t_ops IN ACCESS SHARE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+
+    // Unprivileged role rejected on LOCK TABLE with 42501
+    p13b_ok(mut st, mut tx, ["CREATE ROLE nobody LOGIN", "SET ROLE nobody", "BEGIN"])?
+    assert t_state(mut st, mut tx, P13B_DB, "LOCK TABLE t_ops IN ACCESS SHARE MODE") == "42501"
+    p13b_ok(mut st, mut tx, ["ROLLBACK", "RESET ROLE"])?
+
+    // SQL PREPARE / EXECUTE / DEALLOCATE / DISCARD ALL over wire session
+    let s = session_new(9u32)
+    assert p11_login(mut s, mut st, "postgres") == ""
+    let _ = w_ok(mut s, mut st, "PREPARE q_sum(int, int, text) AS SELECT $1 + $2, $3")
+    let r1 = w_ok(mut s, mut st, "EXECUTE q_sum(-5, 12, 'hi')")
+    assert std.text.join(r1.rows, ";") == "7|hi"
+    let dup = w_exchange(mut s, mut st, w_query("PREPARE q_sum AS SELECT 1"))
+    assert std.text.join(dup.errors, ",") == "42P05"
+    let _ = w_ok(mut s, mut st, "DEALLOCATE PREPARE q_sum")
+    let miss = w_exchange(mut s, mut st, w_query("EXECUTE q_sum(1, 2, 'x')"))
+    assert std.text.join(miss.errors, ",") == "26000"
+    let _ = w_ok(mut s, mut st, "PREPARE q_null AS SELECT $1::text, $2::bool, $3::float8")
+    let r2 = w_ok(mut s, mut st, "EXECUTE q_null(NULL, true, -2.5)")
+    assert std.text.join(r2.rows, ";") == "NULL|t|-2.5"
+    let _ = w_ok(mut s, mut st, "DISCARD ALL")
+    let miss2 = w_exchange(mut s, mut st, w_query("EXECUTE q_null(NULL, true, 1.0)"))
+    assert std.text.join(miss2.errors, ",") == "26000"
+
+    // pg_dump / pg_restore header & session GUCs
+    let guc_stmts: Vec<str> = [
+        "SET statement_timeout = 0",
+        "SET lock_timeout = 0",
+        "SET idle_in_transaction_session_timeout = 0",
+        "SET transaction_timeout = 0",
+        "SET client_encoding = 'UTF8'",
+        "SET standard_conforming_strings = on",
+        "SET check_function_bodies = false",
+        "SET xmloption = content",
+        "SET client_min_messages = warning",
+        "SET row_security = off",
+        "SET default_tablespace = ''",
+        "SET default_table_access_method = heap",
+        "SET default_with_oids = false",
+        "SET extra_float_digits = 3",
+        "SET synchronize_seqscans = off",
+        "SET escape_string_warning = off",
+        "SET datestyle = 'ISO, MDY'",
+        "SET intervalstyle = 'postgres'",
+        "SET quote_all_identifiers = off",
+    ]
+    for g in guc_stmts { let _ = w_ok(mut s, mut st, g) }
+    let gchk = w_ok(mut s, mut st, "SELECT current_setting('default_table_access_method'), current_setting('row_security'), current_setting('check_function_bodies'), current_setting('xmloption')")
+    assert std.text.join(gchk.rows, ";") == "heap|off|false|content"
+} }
+
+test "Phase 13B audit: C1-C3, C5-C6, M1-M5, M7, L1-L2, L4 correctness & security" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+
+    // C1: multibyte UTF-8 name subscript must never trap
+    p13b_eq(mut st, mut tx, "SELECT ('é'::name)[0], ('_ok'::name)[0], ('a'::name)[-1], ('a'::name)[5]", "|_||")?
+    p13b_ok(mut st, mut tx, ["CREATE TYPE \"über\" AS ENUM ('a')"])?
+    p13b_eq(mut st, mut tx, "SELECT typname[0] = '_' FROM pg_type WHERE typname = 'über'", "f")?
+
+    // C3: SQLi escaping in default_expression_text (enum type, evil serial table, backslashes/quotes)
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE aaa_victim (id int primary key)",
+        "CREATE TYPE \"z_e); DROP TABLE aaa_victim; --\" AS ENUM ('ok')",
+        "CREATE TABLE zzz_evil (id int primary key, e \"z_e); DROP TABLE aaa_victim; --\" DEFAULT 'ok', s text DEFAULT 'a''b\\c')",
+        "CREATE TABLE \"a'); DROP TABLE victim; --\" (id serial primary key)",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT adbin FROM pg_attrdef WHERE adrelid = 'zzz_evil'::regclass AND adnum = 2", "'ok'::public.\"z_e); DROP TABLE aaa_victim; --\"")?
+    p13b_eq(mut st, mut tx, "SELECT adbin FROM pg_attrdef WHERE adrelid = 'zzz_evil'::regclass AND adnum = 3", "E'a''b\\\\c'::text")?
+    p13b_eq(mut st, mut tx, "SELECT adbin FROM pg_attrdef WHERE adrelid = '\"a''); DROP TABLE victim; --\"'::regclass AND adnum = 1", "nextval('\"a''); DROP TABLE victim; --_id_seq\"'::regclass)")?
+    p13b_ok(mut st, mut tx, ["SET search_path = ''"])?
+    p13b_eq(mut st, mut tx, "SELECT adbin FROM pg_attrdef WHERE adrelid = 'public.\"a''); DROP TABLE victim; --\"'::regclass AND adnum = 1", "nextval('public.\"a''); DROP TABLE victim; --_id_seq\"'::regclass)")?
+    p13b_ok(mut st, mut tx, ["RESET search_path"])?
+
+    // C5: relhastriggers true for FK tables without user triggers
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE fk_p (id int primary key)",
+        "CREATE TABLE fk_c (id int primary key, pid int REFERENCES fk_p(id) ON DELETE CASCADE)",
+        "CREATE TABLE plain_t (id int primary key)",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT relname, relhastriggers FROM pg_class WHERE relname IN ('fk_p', 'fk_c', 'plain_t') ORDER BY relname", "fk_c|t;fk_p|t;plain_t|f")?
+
+    // C6: SERIAL/BIGSERIAL exposed in pg_class, pg_sequence, pg_depend, pg_table_is_visible, SELECT FROM <seq>
+    p13b_ok(mut st, mut tx, ["CREATE TABLE ser_t (id serial primary key, name text)"])?
+    p13b_eq(mut st, mut tx, "SELECT relkind, pg_table_is_visible(oid) FROM pg_class WHERE relname = 'ser_t_id_seq'", "S|t")?
+    p13b_eq(mut st, mut tx, "SELECT s.seqtypid, s.seqmax FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid WHERE c.relname = 'ser_t_id_seq'", "23|2147483647")?
+    p13b_eq(mut st, mut tx, "SELECT d.deptype, d.refobjsubid FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE c.relname = 'ser_t_id_seq'", "a|1")?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM ser_t_id_seq", "1|f")?
+    p13b_ok(mut st, mut tx, ["INSERT INTO ser_t (name) VALUES ('a'), ('b')"])?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM ser_t_id_seq", "2|t")?
+
+    // H2: explicit seq_called tracking on backwards / is_called=false setval
+    p13b_ok(mut st, mut tx, ["CREATE SEQUENCE s_h2 START WITH 100", "CREATE SEQUENCE s_h2b START WITH 10"])?
+    p13b_eq(mut st, mut tx, "SELECT setval('s_h2', 5, true)", "5")?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM s_h2", "5|t")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_h2')", "6")?
+    p13b_eq(mut st, mut tx, "SELECT setval('s_h2b', 50, false)", "50")?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM s_h2b", "50|f")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_h2b')", "50")?
+
+    // H3: balanced trigger WHEN clause without gluing keywords onto '('
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE tr_t (\"Score\" int, \"FullName\" text)",
+        "CREATE FUNCTION tr_fn() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+        "CREATE TRIGGER tr_when BEFORE INSERT ON tr_t FOR EACH ROW WHEN ((NEW.\"Score\" > 0) AND (NEW.\"FullName\" IS NOT NULL)) EXECUTE FUNCTION tr_fn()",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr_when'", "CREATE TRIGGER tr_when BEFORE INSERT ON public.tr_t FOR EACH ROW WHEN ((new.\"Score\" > 0) and (new.\"FullName\" is not null)) EXECUTE FUNCTION public.tr_fn()")?
+
+    // H4: ACL quoting for special-char role names
+    p13b_ok(mut st, mut tx, ["CREATE ROLE \"a=b/c\" LOGIN", "GRANT SELECT ON plain_t TO \"a=b/c\""])?
+    p13b_eq(mut st, mut tx, "SELECT relacl FROM pg_class WHERE relname = 'plain_t'", "{postgres=arwdDxt/postgres,\"\\\"a=b/c\\\"=r/postgres\"}")?
+
+    // M1: quote_nullable(NULL) returns text 'NULL', not SQL NULL
+    p13b_eq(mut st, mut tx, "SELECT quote_nullable(NULL) IS NULL, quote_nullable(NULL), 'x' || quote_nullable(NULL)", "f|NULL|xNULL")?
+
+    // M2: OPERATOR(pg_catalog.~ / ~* / !~ / !~*) + COLLATE
+    p13b_eq(mut st, mut tx, "SELECT 'abc' OPERATOR(pg_catalog.~) '^a' COLLATE pg_catalog.default, 'ABC' OPERATOR(pg_catalog.~*) '^a', 'abc' OPERATOR(pg_catalog.!~) '^z', 'ABC' OPERATOR(pg_catalog.!~*) '^z'", "t|t|t|t")?
+
+    // M4: 3-arg pg_get_indexdef, strict NULL on multi-arg fns, pg_get_userbyid invalid OIDs
+    p13b_ok(mut st, mut tx, ["CREATE INDEX ix_m4 ON tr_t (\"Score\", lower(\"FullName\"))"])?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('ix_m4'::regclass, 1, false), pg_get_indexdef('ix_m4'::regclass, 2, false), pg_get_indexdef('ix_m4'::regclass, 3, false)", "\"Score\"|lower(\"FullName\")|")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('ix_m4'::regclass, NULL, false) IS NULL, obj_description('plain_t'::regclass, NULL) IS NULL, pg_get_triggerdef(oid, NULL) IS NULL FROM pg_trigger WHERE tgname = 'tr_when'", "t|t|t")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_userbyid(0), pg_get_userbyid(-1)", "unknown (OID=0)|unknown (OID=-1)")?
+
+    // M5: reserved words, pg_get_serial_sequence with mixed case & dots, format_type, empty search_path FKs/routines
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE \"user\" (\"check\" int, \"default\" int)",
+        "CREATE INDEX \"primary\" ON \"user\" (\"check\")",
+        "CREATE TABLE \"MixedCase\" (id serial primary key)",
+        "CREATE TABLE \"a.b\" (id serial primary key)",
+        "CREATE TYPE \"WeirdEnum\" AS ENUM ('x')",
+        "CREATE FUNCTION ret_weird(v \"WeirdEnum\") RETURNS \"WeirdEnum\" LANGUAGE sql AS 'SELECT $1'",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_indexdef('primary'::regclass)", "CREATE INDEX \"primary\" ON public.\"user\" USING btree (\"check\")")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_serial_sequence('public.\"MixedCase\"', 'id'), pg_get_serial_sequence('\"a.b\"', 'id')", "public.\"MixedCase_id_seq\"|public.\"a.b_id_seq\"")?
+    p13b_eq(mut st, mut tx, "SELECT format_type(oid, -1) FROM pg_type WHERE typname = 'WeirdEnum'", "\"WeirdEnum\"")?
+    p13b_eq(mut st, mut tx, "SELECT format_type(22, -1), format_type(2279, -1), format_type(2278, -1)", "int2vector|trigger|void")?
+    p13b_ok(mut st, mut tx, ["SET search_path = ''"])?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.fk_c'::regclass AND contype = 'f'", "FOREIGN KEY (pid) REFERENCES public.fk_p(id) ON DELETE CASCADE")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_function_arguments(oid), pg_get_function_result(oid) FROM pg_proc WHERE proname = 'ret_weird'", "v public.\"WeirdEnum\"|public.\"WeirdEnum\"")?
+    p13b_ok(mut st, mut tx, ["RESET search_path"])?
+
+    // M7: int2vector subscript & partitioned index relkind='I' / relispartition / pg_inherits
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE mp (id int) PARTITION BY RANGE (id)",
+        "CREATE TABLE mp_1 PARTITION OF mp FOR VALUES FROM (0) TO (10)",
+        "CREATE INDEX mp_ix ON mp (id)",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT indkey[0], indkey[1] IS NULL FROM pg_index WHERE indexrelid = 'mp_ix'::regclass", "1|t")?
+    p13b_eq(mut st, mut tx, "SELECT c.relkind, c.relispartition FROM pg_class c WHERE c.relname = 'mp_ix'", "I|f")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhparent JOIN pg_class ch ON ch.oid = i.inhrelid WHERE p.relname = 'mp_ix' AND ch.relispartition", "1")?
+
+    // L1: tableoid on user table, partitioned table (leaf OID!), and catalog views
+    p13b_ok(mut st, mut tx, ["INSERT INTO plain_t VALUES (1)", "INSERT INTO mp VALUES (5)"])?
+    p13b_eq(mut st, mut tx, "SELECT tableoid = 'plain_t'::regclass FROM plain_t", "t")?
+    p13b_eq(mut st, mut tx, "SELECT tableoid = 'mp_1'::regclass FROM mp", "t")?
+    p13b_eq(mut st, mut tx, "SELECT count(DISTINCT tableoid) FROM pg_tables WHERE tableoid > 0", "1")?
+    p13b_eq(mut st, mut tx, "SELECT DISTINCT tableoid > 0 FROM pg_auth_members", "")?
+
+    // L2: pg_export_snapshot outside tx fails 25P01; pg_encoding_to_char(-1) returns ""
+    assert t_state(mut st, mut tx, P13B_DB, "SELECT pg_export_snapshot()") == "25P01"
+    p13b_ok(mut st, mut tx, ["BEGIN"])?
+    p13b_eq(mut st, mut tx, "SELECT pg_export_snapshot()", "00000001-00000001-1")?
+    p13b_ok(mut st, mut tx, ["COMMIT"])?
+    p13b_eq(mut st, mut tx, "SELECT pg_encoding_to_char(-1), pg_encoding_to_char(99), pg_encoding_to_char(6)", "||UTF8")?
+
+    // L4: changes_catalog includes comment
+    assert changes_catalog("comment")
+} }
+
+test "Phase 13B audit: C2/H6/M3 PREPARE/EXECUTE safety & extended protocol, C7/M6 AuthZ/DISCARD/COPY" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = session_new(1u32)
+    assert p11_login(mut s, mut st, "postgres") == ""
+
+    // C2: disallow EXECUTE/DDL/garbage in PREPARE (no infinite recursion)
+    assert p6_err(mut s, mut st, "PREPARE boom AS EXECUTE boom") == "0A000"
+    assert p6_err(mut s, mut st, "PREPARE bad_ddl AS CREATE TABLE x (id int)") == "0A000"
+    assert p6_err(mut s, mut st, "PREPARE garbage AS TOTALLY GARBAGE") == "0A000"
+
+    // M3: arg count, unary sign, DEALLOCATE strictness
+    let _ = w_ok(mut s, mut st, "PREPARE pf(int, int) AS SELECT $1, $2")
+    assert p6_err(mut s, mut st, "EXECUTE pf(1)") == "42601"
+    assert p6_err(mut s, mut st, "EXECUTE pf(1, 2, 3)") == "42601"
+    assert p6_q(mut s, mut st, "EXECUTE pf(1, 2)") == "1|2"
+    let _ = w_ok(mut s, mut st, "PREPARE pn(text) AS SELECT $1")
+    assert p6_err(mut s, mut st, "EXECUTE pn(-'abc')") == "42601"
+    assert p6_err(mut s, mut st, "DEALLOCATE ;") == "42601"
+    assert p6_err(mut s, mut st, "DEALLOCATE no_such_stmt") == "26000"
+
+    // H6: EXECUTE over extended query protocol produces valid RowDescription + DataRow
+    let _ = w_ok(mut s, mut st, "PREPARE p_ext(int) AS SELECT $1 + 10")
+    let ext = w_exchange(mut s, mut st, w_extended("EXECUTE p_ext(5)", .None))
+    assert ext.errors.len() == 0u64 && ext.col_oids.len() == 1u64 && ext.rows.len() == 1u64 && ext.rows[0u64] == "15"
+
+    // C2: per-session PREPARE cap at 256
+    let _ = w_ok(mut s, mut st, "DEALLOCATE ALL")
+    for i in 0u64..256u64 { let _ = w_ok(mut s, mut st, "PREPARE cap_${i} AS SELECT 1") }
+    assert p6_err(mut s, mut st, "PREPARE cap_256 AS SELECT 1") == "54000"
+    let _ = w_ok(mut s, mut st, "DISCARD PLANS")
+    assert p6_err(mut s, mut st, "EXECUTE cap_0") == "26000"
+
+    // C7: AuthZ on sequence SELECT, COMMENT ON DB/schema/ext, ALTER INDEX ATTACH, DISCARD inside tx / bogus target
+    let _ = w_ok(mut s, mut st, "CREATE EXTENSION vector; CREATE SEQUENCE s1; CREATE TABLE stbl (id serial primary key, v int); CREATE TABLE lp (id int) PARTITION BY RANGE (id); CREATE TABLE lp1 PARTITION OF lp FOR VALUES FROM (0) TO (10); INSERT INTO lp VALUES (1), (2); CREATE INDEX lp_ix ON lp (id); CREATE ROLE low LOGIN; CREATE TABLE rls_t (id int, who text); INSERT INTO rls_t VALUES (1, 'low'), (2, 'other'); GRANT SELECT ON rls_t TO low; ALTER TABLE rls_t ENABLE ROW LEVEL SECURITY; CREATE POLICY rp ON rls_t USING (who = current_user)")
+    let low = session_new(2u32)
+    assert p11_login(mut low, mut st, "low") == ""
+    assert p6_err(mut low, mut st, "SELECT last_value, is_called FROM s1") == "42501"
+    assert p6_err(mut low, mut st, "SELECT last_value, is_called FROM stbl_id_seq") == "42501"
+    assert p6_err(mut low, mut st, "COMMENT ON DATABASE postgres IS 'hack'") == "42501"
+    assert p6_err(mut low, mut st, "COMMENT ON SCHEMA public IS 'hack'") == "42501"
+    assert p6_err(mut low, mut st, "COMMENT ON EXTENSION vector IS 'hack'") == "42501"
+    assert p6_err(mut low, mut st, "ALTER INDEX fake_idx ATTACH PARTITION fake_part") == "42P01"
+    assert p6_err(mut low, mut st, "ALTER INDEX lp_ix ATTACH PARTITION lp_ix") == "42501"
+    assert p6_err(mut low, mut st, "DISCARD BOGUS") == "42601"
+    assert p6_err(mut low, mut st, "BEGIN") == ""
+    assert p6_err(mut low, mut st, "DISCARD ALL") == "25001"
+    let _ = w_ok(mut low, mut st, "ROLLBACK")
+    assert p6_q(mut low, mut st, "SELECT current_user, session_user") == "low|low"
+    // DISCARD ALL clears session advisory locks
+    assert p6_err(mut s, mut st, "SELECT pg_advisory_lock(777)") == ""
+    assert p6_q(mut low, mut st, "SELECT pg_try_advisory_lock(777)") == "f"
+    let _ = w_ok(mut s, mut st, "DISCARD ALL")
+    assert p6_q(mut low, mut st, "SELECT pg_try_advisory_lock(777)") == "t"
+
+    // M6: COPY ONLY on partitioned parent emits 0 rows; SET row_security = off enforces 42501
+    assert p10_text(p10_out(mut s, mut st, "COPY ONLY lp TO STDOUT")) == ""
+    assert p6_q(mut low, mut st, "SELECT id FROM rls_t") == "1"
+    let _ = w_ok(mut low, mut st, "SET row_security = off")
+    assert p6_err(mut low, mut st, "SELECT id FROM rls_t") == "42501"
+    assert p6_err(mut low, mut st, "COPY rls_t TO STDOUT") == "42501"
+    let _ = w_ok(mut low, mut st, "SET row_security = on")
+} }
+
+test "Phase 13B audit: H1 real LOCK TABLE conflict/deadlock/privileges/savepoint/standby" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx1: Option<TxnState> = .None
+    let tx2: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx1, [
+        "CREATE TABLE lt (id int primary key)",
+        "CREATE TABLE lt2 (id int primary key)",
+        "CREATE ROLE r_sel LOGIN",
+        "CREATE ROLE r_del LOGIN",
+        "GRANT SELECT ON lt TO r_sel",
+        "GRANT DELETE ON lt TO r_del",
+    ])?
+
+    // Bogus modes rejected with 42601
+    p13b_ok(mut st, mut tx1, ["BEGIN"])?
+    assert t_state(mut st, mut tx1, P13B_DB, "LOCK TABLE lt IN ACCESS ACCESS MODE") == "42601"
+    p13b_ok(mut st, mut tx1, ["ROLLBACK", "BEGIN"])?
+    assert t_state(mut st, mut tx1, P13B_DB, "LOCK TABLE lt IN ROW MODE") == "42601"
+    p13b_ok(mut st, mut tx1, ["ROLLBACK"])?
+
+    // Privilege matrix: omitted (ACCESS EXCLUSIVE) & SHARE deny SELECT-only; ROW EXCLUSIVE allows DELETE-only
+    p13b_ok(mut st, mut tx1, ["SET ROLE r_sel", "BEGIN"])?
+    assert t_state(mut st, mut tx1, P13B_DB, "LOCK TABLE lt") == "42501"
+    p13b_ok(mut st, mut tx1, ["ROLLBACK", "BEGIN"])?
+    assert t_state(mut st, mut tx1, P13B_DB, "LOCK TABLE lt IN SHARE MODE") == "42501"
+    p13b_ok(mut st, mut tx1, ["ROLLBACK", "RESET ROLE", "SET ROLE r_del", "BEGIN", "LOCK TABLE lt IN ROW EXCLUSIVE MODE", "ROLLBACK", "RESET ROLE"])?
+
+    // Real conflict enforcement: ACCESS EXCLUSIVE blocks SELECT, INSERT, and NOWAIT; released on ROLLBACK TO SAVEPOINT
+    p13b_ok(mut st, mut tx1, ["BEGIN", "SAVEPOINT sp1", "LOCK TABLE lt"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN ACCESS SHARE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK", "BEGIN"])?
+    assert t_run(mut st, mut tx2, P13B_DB, "SELECT * FROM lt")?.would_block
+    assert t_run(mut st, mut tx2, P13B_DB, "INSERT INTO lt VALUES (1)")?.would_block
+    p13b_ok(mut st, mut tx1, ["ROLLBACK TO SAVEPOINT sp1"])?
+    p13b_ok(mut st, mut tx2, ["INSERT INTO lt VALUES (1)", "COMMIT"])?
+    p13b_ok(mut st, mut tx1, ["COMMIT"])?
+
+    // SHARE allows concurrent SELECT & SHARE, blocks INSERT & ROW EXCLUSIVE NOWAIT
+    p13b_ok(mut st, mut tx1, ["BEGIN", "LOCK TABLE lt IN SHARE MODE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN", "LOCK TABLE lt IN SHARE MODE"])?
+    p13b_eq(mut st, mut tx2, "SELECT count(*) FROM lt", "1")?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN ROW EXCLUSIVE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK", "BEGIN"])?
+    assert t_run(mut st, mut tx2, P13B_DB, "INSERT INTO lt VALUES (2)")?.would_block
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx1, ["COMMIT"])?
+
+    // Deadlock detection on table lock cycle -> 40P01
+    p13b_ok(mut st, mut tx1, ["BEGIN", "LOCK TABLE lt IN ACCESS EXCLUSIVE MODE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN", "LOCK TABLE lt2 IN ACCESS EXCLUSIVE MODE"])?
+    assert t_run(mut st, mut tx1, P13B_DB, "LOCK TABLE lt2 IN ACCESS EXCLUSIVE MODE")?.would_block
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN ACCESS EXCLUSIVE MODE") == "40P01"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx1, ["ROLLBACK"])?
+
+    // H7: standby rejects write lock modes with 25006, allows ACCESS SHARE
+    st.standby = true
+    p13b_eq(mut st, mut tx1, "SELECT pg_is_in_recovery()", "t")?
+    p13b_ok(mut st, mut tx1, ["BEGIN", "LOCK TABLE lt IN ACCESS SHARE MODE"])?
+    assert t_state(mut st, mut tx1, P13B_DB, "LOCK TABLE lt IN ROW EXCLUSIVE MODE") == "25006"
+    p13b_ok(mut st, mut tx1, ["ROLLBACK"])?
+    st.standby = false
+} }
+
+test "Phase 13B audit: C4 persistence/WAL/COW snapshots, H5 comment lifecycle, H8 OWNED BY" { provide { std.sys.MemFs } {
+    let dir = "/p13b_persist"
+    let st = engine_state_open(dir.clone())?
+    let tx: Option<TxnState> = .None
+
+    // H5: DROP COLUMN shifts comments, ROLLBACK restores, DROP TABLE cleans orphans, CONSTRAINT comment works
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE dc (a int primary key, b text, c text CHECK (c <> ''))",
+        "COMMENT ON TABLE dc IS 'dc_tbl'",
+        "COMMENT ON COLUMN dc.a IS 'col_a'",
+        "COMMENT ON COLUMN dc.b IS 'secret_b'",
+        "COMMENT ON COLUMN dc.c IS 'col_c'",
+        "COMMENT ON CONSTRAINT dc_pkey ON dc IS 'pk_note'",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname = 'dc_pkey'", "pk_note")?
+    assert t_state(mut st, mut tx, P13B_DB, "COMMENT ON CONSTRAINT no_such ON dc IS 'x'") == "42704"
+    assert t_state(mut st, mut tx, P13B_DB, "COMMENT ON TRIGGER no_such ON dc IS 'x'") == "42704"
+
+    p13b_ok(mut st, mut tx, ["BEGIN", "ALTER TABLE dc DROP COLUMN b"])?
+    p13b_eq(mut st, mut tx, "SELECT col_description('dc'::regclass, 1), col_description('dc'::regclass, 2), col_description('dc'::regclass, 3)", "col_a|col_c|NULL")?
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+    p13b_eq(mut st, mut tx, "SELECT col_description('dc'::regclass, 1), col_description('dc'::regclass, 2), col_description('dc'::regclass, 3)", "col_a|secret_b|col_c")?
+    p13b_ok(mut st, mut tx, ["ALTER TABLE dc DROP COLUMN b"])?
+    p13b_eq(mut st, mut tx, "SELECT col_description('dc'::regclass, 1), col_description('dc'::regclass, 2)", "col_a|col_c")?
+
+    // H5: concurrent COMMENT ON same object serializes (no duplicate pg_description rows)
+    let tx2: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, ["BEGIN", "COMMENT ON TABLE dc IS 'v_tx1'"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_run(mut st, mut tx2, P13B_DB, "COMMENT ON TABLE dc IS 'v_tx2'")?.would_block
+    p13b_ok(mut st, mut tx, ["COMMIT"])?
+    p13b_ok(mut st, mut tx2, ["COMMENT ON TABLE dc IS 'v_tx2'", "COMMIT"])?
+    p13b_eq(mut st, mut tx, "SELECT count(*), min(description) FROM pg_description WHERE objoid = 'dc'::regclass AND objsubid = 0", "1|v_tx2")?
+
+    // H8: ALTER SEQUENCE OWNED BY validation, pg_depend deptype='a', cascade drop on DROP TABLE / DROP COLUMN
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE ow_t (id int primary key, x int)",
+        "CREATE SEQUENCE ow_s START WITH 100",
+        "CREATE SEQUENCE ow_col_s",
+    ])?
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER SEQUENCE ow_s OWNED BY nope.id") == "42P01"
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER SEQUENCE ow_s OWNED BY ow_t.nope") == "42703"
+    p13b_ok(mut st, mut tx, [
+        "ALTER SEQUENCE ow_s OWNED BY ow_t.id",
+        "ALTER SEQUENCE ow_col_s OWNED BY ow_t.x",
+        "SELECT setval('ow_s', 5, true)",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT d.deptype, d.refobjsubid FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE c.relname = 'ow_s'", "a|1")?
+
+    // C4: COW snapshot preserves comments, OWNED BY, and non-default seq_called
+    let sid = engine_create_db_snapshot(mut st)?
+    let .Some(cow) = engine_state_from_snapshot(st, sid) else { assert false; return }
+    let ctx: Option<TxnState> = .None
+    p13b_eq(mut cow, mut ctx, "SELECT obj_description('dc'::regclass, 'pg_class'), col_description('dc'::regclass, 2)", "v_tx2|col_c")?
+    p13b_eq(mut cow, mut ctx, "SELECT last_value, is_called FROM ow_s", "5|t")?
+
+    // C4: WAL replay WITHOUT checkpoint preserves comments, OWNED BY, and seq_called
+    let replayed = engine_state_open(dir.clone())?
+    let rtx: Option<TxnState> = .None
+    p13b_eq(mut replayed, mut rtx, "SELECT obj_description('dc'::regclass, 'pg_class'), col_description('dc'::regclass, 2)", "v_tx2|col_c")?
+    p13b_eq(mut replayed, mut rtx, "SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint WHERE conname = 'dc_pkey'", "pk_note")?
+    p13b_eq(mut replayed, mut rtx, "SELECT last_value, is_called FROM ow_s", "5|t")?
+    p13b_eq(mut replayed, mut rtx, "SELECT d.deptype, d.refobjsubid FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE c.relname = 'ow_s'", "a|1")?
+
+    // C4: CHECKPOINT + reopen preserves comments, OWNED BY, and seq_called
+    p13b_ok(mut st, mut tx, ["CHECKPOINT"])?
+    let reopened = engine_state_open(dir.clone())?
+    let ptx: Option<TxnState> = .None
+    p13b_eq(mut reopened, mut ptx, "SELECT obj_description('dc'::regclass, 'pg_class'), col_description('dc'::regclass, 2)", "v_tx2|col_c")?
+    p13b_eq(mut reopened, mut ptx, "SELECT last_value, is_called FROM ow_s", "5|t")?
+    p13b_eq(mut reopened, mut ptx, "SELECT d.deptype, d.refobjsubid FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE c.relname = 'ow_s'", "a|1")?
+
+    // H8 + H5: DROP COLUMN cascades owned sequence; DROP TABLE cascades owned sequence & drops orphan comments
+    p13b_ok(mut reopened, mut ptx, ["ALTER TABLE ow_t DROP COLUMN x"])?
+    p13b_eq(mut reopened, mut ptx, "SELECT count(*) FROM pg_class WHERE relname = 'ow_col_s'", "0")?
+    p13b_ok(mut reopened, mut ptx, ["DROP TABLE ow_t", "DROP TABLE dc"])?
+    p13b_eq(mut reopened, mut ptx, "SELECT count(*) FROM pg_class WHERE relname = 'ow_s'", "0")?
+    p13b_eq(mut reopened, mut ptx, "SELECT count(*) FROM pg_description", "0")?
+
+    // Quoted mixed-case enum cast & pg_dump-order SERIAL OWNED BY sequence rebinding
+    p13b_ok(mut reopened, mut ptx, [
+        "CREATE TYPE \"MixedCase); --\" AS ENUM ('ok')",
+        "CREATE TABLE mc_t (id int primary key, e \"MixedCase); --\" DEFAULT 'ok'::public.\"MixedCase); --\")",
+        "INSERT INTO mc_t (id) VALUES (1)",
+        "CREATE TABLE ser_rt (id int DEFAULT nextval('public.ser_rt_id_seq'::regclass) NOT NULL, v text)",
+        "CREATE SEQUENCE ser_rt_id_seq",
+        "ALTER SEQUENCE ser_rt_id_seq OWNED BY ser_rt.id",
+        "INSERT INTO ser_rt VALUES (1, 'a'), (2, 'b')",
+        "SELECT pg_catalog.setval('public.ser_rt_id_seq', 2, true)",
+    ])?
+    p13b_eq(mut reopened, mut ptx, "SELECT e FROM mc_t", "ok")?
+    p13b_eq(mut reopened, mut ptx, "INSERT INTO ser_rt (v) VALUES ('c') RETURNING id", "3")?
+    p13b_eq(mut reopened, mut ptx, "SELECT count(*) FROM pg_class WHERE relname = 'ser_rt_id_seq'", "1")?
+} }
+
+test "phase 13B audit R1-R5: pg_depend attrdef, BGCM bounds/owner validation, dotted SERIAL, partition/row LOCK TABLE, COPY RLS/partitioned" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+
+    // R1: pg_depend includes pg_attrdef (2604) -> sequence ('n') for both custom OWNED BY and SERIAL
+    p13b_ok(mut st, mut tx, [
+        "CREATE SEQUENCE seq_owned",
+        "CREATE TABLE t_seq_own (id bigint DEFAULT nextval('seq_owned'))",
+        "ALTER SEQUENCE seq_owned OWNED BY t_seq_own.id",
+        "CREATE TABLE \"a.b\" (id serial primary key, x text)",
+        "INSERT INTO \"a.b\" (x) VALUES ('dot')",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class s ON s.oid = d.refobjid WHERE d.classid = 2604 AND d.deptype = 'n' AND a.adrelid = 't_seq_own'::regclass AND s.relname = 'seq_owned'", "1")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_depend d JOIN pg_attrdef a ON a.oid = d.objid JOIN pg_class s ON s.oid = d.refobjid WHERE d.classid = 2604 AND d.deptype = 'n' AND a.adrelid = '\"a.b\"'::regclass AND s.relname = 'a.b_id_seq'", "1")?
+
+    // R3: literal dot in SERIAL table name resolves cleanly in SELECT / nextval / setval
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM public.\"a.b_id_seq\"", "1|t")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('public.\"a.b_id_seq\"')", "2")?
+
+    // R2: BGCM loader rejects allocation bomb & unvalidated owner_table_oid/owner_attnum with XX001 (never traps/OOMs)
+    let bomb = std.bytes.Bytes.new()
+    bomb.push_byte(1u8)
+    bomb.push_byte(128u8)
+    bomb.push_byte(128u8)
+    bomb.push_byte(64u8)
+    let r_bomb = std.bytes.Reader.new(bomb.view_of())
+    let bomb_code = ""
+    apply_cm_payload(mut st, mut r_bomb) catch { PgError { state, .. } => { bomb_code = sqlstate_code(state) } }
+    assert bomb_code == "XX001"
+
+    let seq_oid = st.tables[0u64].oid
+    let bad_ow = std.bytes.Bytes.new()
+    bad_ow.push_byte(1u8)
+    bad_ow.push_byte(0u8)
+    bad_ow.push_byte(1u8)
+    bad_ow.push_u32_le(seq_oid)
+    bad_ow.push_u32_le(888888u32)
+    bad_ow.push_u32_le(99999u32)
+    bad_ow.push_byte(0u8)
+    let r_ow = std.bytes.Reader.new(bad_ow.view_of())
+    let ow_code = ""
+    apply_cm_payload(mut st, mut r_ow) catch { PgError { state, .. } => { ow_code = sqlstate_code(state) } }
+    assert ow_code == "XX001"
+
+    let bad_att = std.bytes.Bytes.new()
+    bad_att.push_byte(1u8)
+    bad_att.push_byte(0u8)
+    bad_att.push_byte(1u8)
+    bad_att.push_u32_le(seq_oid)
+    bad_att.push_u32_le(st.tables[1u64].oid)
+    bad_att.push_u32_le(99u32)
+    bad_att.push_byte(0u8)
+    let r_att = std.bytes.Reader.new(bad_att.view_of())
+    let att_code = ""
+    apply_cm_payload(mut st, mut r_att) catch { PgError { state, .. } => { att_code = sqlstate_code(state) } }
+    assert att_code == "XX001"
+
+    // R4: leaf partition LOCK TABLE blocks parent SELECT/DML; LOCK TABLE respects active FOR UPDATE / FOR SHARE row locks
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE lp (id int) PARTITION BY RANGE (id)",
+        "CREATE TABLE lp1 PARTITION OF lp FOR VALUES FROM (0) TO (100)",
+        "INSERT INTO lp VALUES (10)",
+        "CREATE TABLE lt (id int primary key, v text)",
+        "INSERT INTO lt VALUES (1, 'a')",
+    ])?
+    let tx2: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, ["BEGIN", "LOCK TABLE lp1 IN ACCESS EXCLUSIVE MODE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_run(mut st, mut tx2, P13B_DB, "SELECT count(*) FROM lp")?.would_block
+    assert t_run(mut st, mut tx2, P13B_DB, "INSERT INTO lp VALUES (50)")?.would_block
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lp IN SHARE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+
+    p13b_ok(mut st, mut tx, ["BEGIN", "SELECT * FROM lt WHERE id = 1 FOR UPDATE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN EXCLUSIVE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK", "BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN SHARE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+    p13b_ok(mut st, mut tx2, ["ROLLBACK"])?
+
+    p13b_ok(mut st, mut tx, ["BEGIN", "SELECT * FROM lt WHERE id = 1 FOR SHARE"])?
+    p13b_ok(mut st, mut tx2, ["BEGIN"])?
+    assert t_state(mut st, mut tx2, P13B_DB, "LOCK TABLE lt IN EXCLUSIVE MODE NOWAIT") == "55P03"
+    p13b_ok(mut st, mut tx2, ["ROLLBACK", "BEGIN", "LOCK TABLE lt IN SHARE MODE NOWAIT", "ROLLBACK"])?
+    p13b_ok(mut st, mut tx, ["ROLLBACK"])?
+
+    // R5: COPY <partitioned> TO STDOUT -> 0A000; COPY <rls_table> TO STDOUT -> 0A000 (on) / 42501 (off or no SELECT)
+    let su = session_new(61u32)
+    assert p11_login(mut su, mut st, "postgres") == ""
+    assert p6_err(mut su, mut st, "CREATE TABLE lp_c (id int) PARTITION BY RANGE (id); CREATE TABLE lp_c1 PARTITION OF lp_c FOR VALUES FROM (0) TO (100); INSERT INTO lp_c VALUES (10); CREATE TABLE lt_c (id int primary key, v text); INSERT INTO lt_c VALUES (1, 'a'); CREATE ROLE r_sel LOGIN; CREATE ROLE r_none LOGIN; ALTER TABLE lt_c ENABLE ROW LEVEL SECURITY; CREATE POLICY lt_p ON lt_c FOR SELECT TO r_sel USING (id = 1); GRANT SELECT ON lt_c TO r_sel") == ""
+    assert p6_err(mut su, mut st, "COPY lp_c TO STDOUT") == "0A000"
+    assert p10_text(p10_out(mut su, mut st, "COPY ONLY lp_c TO STDOUT")) == ""
+    assert p10_text(p10_out(mut su, mut st, "COPY (SELECT id FROM lp_c) TO STDOUT")) == "10\n"
+    let low = session_new(62u32)
+    assert p11_login(mut low, mut st, "r_sel") == ""
+    assert p6_err(mut low, mut st, "COPY lt_c TO STDOUT") == "0A000"
+    assert p10_text(p10_out(mut low, mut st, "COPY (SELECT id FROM lt_c) TO STDOUT")) == "1\n"
+    assert p6_err(mut low, mut st, "SET row_security = off") == ""
+    assert p6_err(mut low, mut st, "COPY lt_c TO STDOUT") == "42501"
+    let none = session_new(63u32)
+    assert p11_login(mut none, mut st, "r_none") == ""
+    assert p6_err(mut none, mut st, "COPY lt_c TO STDOUT") == "42501"
+} }
