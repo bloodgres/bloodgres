@@ -38,6 +38,7 @@ pub struct Session {
     pub tx_buf: std.bytes.Bytes
     pub database: str          // from the StartupMessage
     pub user: str
+    pub login_role: u32 = ROLE_POSTGRES     // the role `user` stands for (security11.blood)
     pub skip_until_sync: bool  // extended protocol: discard messages after an error
     pub batch_pos: u64         // simple query: statement to resume at after a lock wait
     pub implicit_block: bool   // active_txn belongs to the running simple query, not to a BEGIN
@@ -151,8 +152,9 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             let code = read_u32_be(view, 4u64)
             let startup_db = ""
             let startup_user = ""
+            let program = ""
             if code == 196608u32 {
-                read_startup_params(view[8u64..frame_len], mut startup_db, mut startup_user)
+                read_startup_params(view[8u64..frame_len], mut startup_db, mut startup_user, mut program)
             }
             sess.rx_buf.consume(frame_len)
             if code == 80877103u32 {
@@ -170,8 +172,16 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                 sess.started = true
                 if startup_db.len() > 0u64 { sess.database = move startup_db }
                 sess.user = move startup_user
+                sess.login_role = login_role(st, sess.user) catch {
+                    PgError { state, message } => {
+                        write_error_response(mut sess.tx_buf, state, message)
+                        sess.terminated = true
+                        return FEED_TERMINATED
+                    },
+                }
                 // Every database a client names gets its own namespace.
                 register_database(mut st, sess.database)
+                st.activity.push(SessionInfo { pid: sess.id, db: sess.database.clone(), role: sess.login_role, application_name: move program })
                 write_startup_handshake(mut sess.tx_buf, sess.id, sess.secret_key)
                 QueryWatch.clear_cancel()
                 continue
@@ -724,7 +734,7 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
     let .Some(ti) = point_table(st, plan, xid) else { return false }
     end_wait(mut st, xid, sess.id)
     let snap = current_session_snapshot(sess, st)
-    if !relation_visible(st, snap, st.tables[ti]) { return false }
+    if !relation_visible(st, snap, st.tables[ti]) || !reads_freely(st, sess, snap, plan.table_oid) { return false }
     let hit: Option<(u64, u64)> = if row_id is .Some(id) { point_row(st, snap, ti, id) } else { .None }
 
     if hit is .Some(found) {
@@ -742,7 +752,19 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
         },
         .None => {},
     }
+    count_point(mut st, plan.table_oid, hit is .Some(_))
+    if sess.active_txn is .None { count_in_database(mut st, sess.database, COUNT_COMMIT) }
+    note_activity(mut st, sess.id, sess_activity(sess), meta.sql, sess.gucs)
     true
+}
+
+/// Is the session's role a superuser, whatever it was SET to, on a table without row security? Anyone else
+/// must not be answered from a row that is found without a plan.
+fn reads_freely(st: EngineState, sess: Session, snap: Snapshot, table: u32) -> bool {
+    for g in sess.gucs { if is_role_setting(g.0) { return false } }
+    if sess.active_txn is .Some(tx) { for g in tx.local_gucs { if is_role_setting(g.name) { return false } } }
+    if find_sec(st, snap, SEC_RELATION, table) is .Some(at) && (st.secs[at].flags & SEC_RLS) != 0u8 { return false }
+    is_superuser(st, snap, sess.login_role)
 }
 
 fn write_point_row(mut out: std.bytes.Bytes, picked: Vec<u64>, cols: Vec<ColDesc>, row: Vec<Val>, fmts: Vec<u16>) {
@@ -925,7 +947,9 @@ fn current_session_snapshot(sess: Session, st: EngineState) -> Snapshot {
 fn open_xid(sess: Session) -> u64 { if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 } }
 
 /// Before a statement runs: what `st` needs to know of its session. Returns the XID of the open transaction.
-fn lend_to_statement(mut sess: Session, mut st: EngineState) -> u64 {
+fn lend_to_statement(mut sess: Session, mut st: EngineState, sql: str) -> u64 {
+    note_activity(mut st, sess.id, ACTIVITY_ACTIVE, sql, sess.gucs)
+    st.login_role = sess.login_role
     if !sess.waiting {
         sess.wait_lock_mark = st.lock_seq
         sess.wait_has_lock_mark = true
@@ -945,19 +969,30 @@ fn take_from_statement(mut sess: Session, mut st: EngineState, xid: u64, failed:
     st.stmt_start_hint_set = false
     st.lock_timeout_fired = false
     sess.gucs = std.mem.take(mut st.session_gucs)
+    let none: Vec<TxnGuc> = []
+    st.login_role = ROLE_POSTGRES
+    assume_roles(mut st, none)
     if move std.mem.take(mut st.copy_in) is .Some(CopyInput { data, target }) {
         sess.copy_data = move data
         sess.copy_target = .Some(move target)
     }
     let now = open_xid(sess)
     if xid != 0u64 && now != 0u64 && now != xid { sess.chained = true }
-    if !failed { return }
+    if !failed {
+        note_activity(mut st, sess.id, sess_activity(sess), "", sess.gucs)
+        return
+    }
     if sess.wait_has_lock_mark && now != 0u64 { release_locks_since(mut st, now, sess.wait_lock_mark) }
     mark_aborted_if_in_tx(mut sess, mut st)
+    note_activity(mut st, sess.id, sess_activity(sess), "", sess.gucs)
+}
+
+fn sess_activity(sess: Session) -> u8 {
+    if sess.active_txn is .Some(tx) { if tx.aborted { ACTIVITY_ABORTED } else { ACTIVITY_IN_TXN } } else { ACTIVITY_IDLE }
 }
 
 fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
-    let xid = lend_to_statement(mut sess, mut st)
+    let xid = lend_to_statement(mut sess, mut st, sql)
     let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
     take_from_statement(mut sess, mut st, xid, res is .Err(_))
     move res
@@ -966,7 +1001,7 @@ fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<V
 /// Run a prepared statement from its tokens.
 fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
-    let xid = lend_to_statement(mut sess, mut st)
+    let xid = lend_to_statement(mut sess, mut st, meta.sql)
     let res = try execute_tokens_watched(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
     take_from_statement(mut sess, mut st, xid, res is .Err(_))
     move res
@@ -1015,13 +1050,14 @@ fn same_result_shape(a: Vec<ColDesc>, b: Vec<ColDesc>) -> bool {
 }
 
 /// Key/value pairs of a StartupMessage body.
-fn read_startup_params(body: [u8], mut database: str, mut user: str) {
+fn read_startup_params(body: [u8], mut database: str, mut user: str, mut program: str) {
     let off: u64 = 0u64
     while off < body.len() && body[off] != 0u8 {
         let (key, next) = read_cstr(body, off)
         let (value, after) = read_cstr(body, next)
         if text_is(key, "database") { database = move value }
         else if text_is(key, "user") { user = move value }
+        else if text_is(key, "application_name") { program = move value }
         off = after
     }
 }
@@ -1093,6 +1129,7 @@ fn quoted_end(sql: str, at: u64) -> u64 {
 
 /// The statements of a simple query, split at each `;` that lex_sql would see as a token. Pieces
 /// without any token (blank or only comments) are left out.
+@overflow(wrap)
 fn split_sql_statements(sql: str) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     let start: u64 = 0u64

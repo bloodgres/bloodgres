@@ -1,0 +1,1686 @@
+namespace bloodgres
+
+// Roles, privileges, row-level security, SECURITY DEFINER and the pg_stat_* views.
+//
+// Roles are EngineState.roles. Everything else that says who may do what with an object is in one kind of
+// record, ObjSec in EngineState.secs: owner, grants, policies and flags. An object without a record belongs
+// to postgres and has the privileges PostgreSQL gives by default. Both lists hold versions, as the lists of
+// functions and triggers do: a change marks the old version dropped and adds a new one, which is what
+// makes ROLLBACK, ROLLBACK TO and the log work (see undo_security, prune_security and put_security).
+//
+// Whose rights apply is in the snapshot a statement runs with: `role` is current_user and `session_role`
+// session_user. Views and SECURITY DEFINER functions put their owner's OID there while theirs apply.
+// An OID that no role has (any more) has no rights at all.
+
+pub const ROLE_POSTGRES: u32 = 10u32
+
+pub const PRIV_SELECT: u32 = 1u32
+pub const PRIV_INSERT: u32 = 2u32
+pub const PRIV_UPDATE: u32 = 4u32
+pub const PRIV_DELETE: u32 = 8u32
+pub const PRIV_TRUNCATE: u32 = 16u32
+pub const PRIV_REFERENCES: u32 = 32u32
+pub const PRIV_TRIGGER: u32 = 64u32
+pub const PRIV_USAGE: u32 = 128u32
+pub const PRIV_CREATE: u32 = 256u32
+pub const PRIV_EXECUTE: u32 = 512u32
+/// Of the owner and of superusers. Asking for it asks for ownership.
+pub const PRIV_OWNER: u32 = 4294967295u32
+
+const PRIV_WORDS: str = "select insert update delete truncate references trigger usage create execute"
+
+const PRIVS_TABLE: u32 = 127u32
+const PRIVS_SEQUENCE: u32 = 133u32
+const PRIVS_SCHEMA: u32 = 384u32
+
+pub const SEC_RELATION: u8 = 0u8
+pub const SEC_FUNCTION: u8 = 1u8
+pub const SEC_SCHEMA: u8 = 2u8      // of a database: `public` is the only one
+pub const SEC_TYPE: u8 = 3u8
+
+pub const SEC_RLS: u8 = 1u8         // ENABLE ROW LEVEL SECURITY
+pub const SEC_FORCE: u8 = 2u8       // FORCE ROW LEVEL SECURITY
+pub const SEC_DEFINER: u8 = 4u8     // SECURITY DEFINER
+
+const SECURITY_MAGIC: str = "BGSC"
+const SECURITY_VERSION: u8 = 1u8
+
+pub struct RoleDef {
+    pub oid: u32
+    pub name: str
+    pub is_superuser: bool = false
+    pub inherit: bool = true
+    pub create_role: bool = false
+    pub create_db: bool = false
+    pub can_login: bool = false
+    pub bypass_rls: bool = false
+    pub conn_limit: i32 = -1i32
+    pub password: str = ""          // "" for none, or a SCRAM-SHA-256 verifier
+    pub member_of: Vec<u32> = []
+    pub admin_of: Vec<u32> = []     // roles it may grant to others
+    pub created_xid: u64 = 1u64
+    pub dropped_xid: u64 = 0u64
+    pub created_seq: u64 = 0u64     // EngineState.lock_seq then, for ROLLBACK TO
+    pub dropped_seq: u64 = 0u64
+}
+
+/// Privileges `grantor` gave `grantee`, which is 0 for PUBLIC.
+@derive(Copy)
+pub struct Acl {
+    pub grantee: u32
+    pub privs: u32
+    pub grantable: u32      // those WITH GRANT OPTION
+    pub grantor: u32
+}
+
+pub struct PolicyDef {
+    pub oid: u32
+    pub name: str
+    pub restrictive: bool
+    pub cmds: u32               // PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE
+    pub roles: Vec<u32>         // 0 for PUBLIC
+    pub using_toks: Vec<Token>  // empty: none
+    pub check_toks: Vec<Token>
+}
+
+pub struct ObjSec {
+    pub kind: u8                // SEC_*
+    pub oid: u32
+    pub db: str                 // of a schema; "" for the others, whose OIDs say it all
+    pub owner: u32
+    pub flags: u8
+    pub acl: Vec<Acl>
+    pub policies: Vec<PolicyDef>
+    pub created_xid: u64
+    pub dropped_xid: u64 = 0u64
+    pub created_seq: u64 = 0u64
+    pub dropped_seq: u64 = 0u64
+}
+
+pub fn bootstrap_roles() -> Vec<RoleDef> {
+    [RoleDef { oid: ROLE_POSTGRES, name: "postgres", is_superuser: true, create_role: true, create_db: true, can_login: true, bypass_rls: true }]
+}
+
+/// The privileges PUBLIC has on an object nobody has granted anything on.
+fn default_privs(kind: u8) -> u32 {
+    if kind == SEC_FUNCTION { PRIV_EXECUTE } else if kind == SEC_SCHEMA { PRIVS_SCHEMA } else if kind == SEC_TYPE { PRIV_USAGE } else { 0u32 }
+}
+
+// --- Looking things up ---
+// Roles and rights count as they are now, not as they were when the snapshot was taken, so that a REVOKE
+// also stops transactions that have long begun.
+
+pub fn find_sec(st: EngineState, snap: Snapshot, kind: u8, oid: u32) -> Option<u64> {
+    for i in 0u64..st.secs.len() {
+        let s: view ObjSec = st.secs[i]
+        if s.oid == oid && s.kind == kind && (kind != SEC_SCHEMA || s.db == snap.db_name) && object_live(st, s.created_xid, s.dropped_xid, snap.self_xid) { return .Some(i) }
+    }
+    .None
+}
+
+/// The role with OID `oid`, or called `name` if `oid` is 0.
+pub fn find_role(st: EngineState, self_xid: u64, oid: u32, name: str) -> Option<u64> {
+    for i in 0u64..st.roles.len() {
+        let r: view RoleDef = st.roles[i]
+        if (if oid != 0u32 { r.oid == oid } else { r.name == name }) && object_live(st, r.created_xid, r.dropped_xid, self_xid) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn role_name(st: EngineState, self_xid: u64, oid: u32) -> str {
+    if oid == 0u32 { return "public" }
+    if find_role(st, self_xid, oid, "") is .Some(at) { return st.roles[at].name.clone() }
+    "unknown (OID=${oid})"
+}
+
+fn need_role(st: EngineState, self_xid: u64, name: str) -> u64 fails { PgError } {
+    if find_role(st, self_xid, 0u32, name) is .Some(at) { return at }
+    fail pg_err_of(SqlState.UndefinedObject, "role \"%\" does not exist", name)
+}
+
+pub fn is_superuser(st: EngineState, snap: Snapshot, role: u32) -> bool {
+    if role == ROLE_POSTGRES { return true }
+    find_role(st, snap.self_xid, role, "") is .Some(at) && st.roles[at].is_superuser
+}
+
+/// `role` and the roles it is a member of, directly or not: with `usable` only those whose privileges it
+/// has without SET ROLE.
+@overflow(wrap)
+pub fn role_closure(st: EngineState, self_xid: u64, role: u32, usable: bool) -> Vec<u32> {
+    let out: Vec<u32> = [role]
+    let i: u64 = 0u64
+    while i < out.len() {
+        if find_role(st, self_xid, out[i], "") is .Some(at) && (!usable || st.roles[at].inherit) {
+            for oid in st.roles[at].member_of { if !out.contains(oid) { out.push(oid) } }
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+/// What `role` may do with an object, or may let others do if `grantable`.
+pub fn rights_of(st: EngineState, snap: Snapshot, role: u32, kind: u8, oid: u32, grantable: bool) -> u32 {
+    if is_superuser(st, snap, role) { return PRIV_OWNER }
+    if find_role(st, snap.self_xid, role, "") is .None { return 0u32 }
+    let .Some(at) = find_sec(st, snap, kind, oid) else { return if grantable { 0u32 } else { default_privs(kind) } }
+    let mine = role_closure(st, snap.self_xid, role, true)
+    if mine.contains(st.secs[at].owner) { return PRIV_OWNER }
+    let out: u32 = 0u32
+    for a in st.secs[at].acl { if a.grantee == 0u32 || mine.contains(a.grantee) { out = out | (if grantable { a.grantable } else { a.privs }) } }
+    out
+}
+
+pub fn owner_of(st: EngineState, snap: Snapshot, kind: u8, oid: u32) -> u32 {
+    if find_sec(st, snap, kind, oid) is .Some(at) { st.secs[at].owner } else { ROLE_POSTGRES }
+}
+
+/// The same for what a statement being planned does with table `ti`.
+pub fn need_table(pl: Planner, st: EngineState, ti: u64, want: u32) fails { PgError } {
+    if !pl.describe { need_right(st, pl.env.snap, SEC_RELATION, st.tables[ti].oid, want)? }
+}
+
+/// Fail unless the current role has any of `want` on a sequence, `ti` being that of it or of the table of a
+/// serial column.
+pub fn need_sequence(st: EngineState, snap: Snapshot, ti: u64, want: u32) fails { PgError } {
+    if ((rights_of(st, snap, snap.role, SEC_RELATION, st.tables[ti].oid, false) >> sequence_shift(st, ti)) & want) == 0u32 { fail denied("permission denied for sequence ${st.tables[ti].name}") }
+}
+
+/// A serial column's sequence shares the record of its table: its privileges are this many bits higher.
+fn sequence_shift(st: EngineState, ti: u64) -> u32 { if st.tables[ti].relkind == REL_SEQUENCE { 0u32 } else { 12u32 } }
+
+/// Fail with 42501 unless the current role has all of `want` on an object: PRIV_OWNER to own it.
+pub fn need_right(st: EngineState, snap: Snapshot, kind: u8, oid: u32, want: u32) fails { PgError } {
+    if snap.role == ROLE_POSTGRES || (rights_of(st, snap, snap.role, kind, oid, false) & want) == want { return }
+    let what = if kind == SEC_FUNCTION { "function" } else if kind == SEC_SCHEMA { "schema" } else if kind == SEC_TYPE { "type" } else { "table" }
+    let name = if kind == SEC_SCHEMA { "public" } else { "" }
+    if kind == SEC_FUNCTION { for f in st.functions { if f.oid == oid { name = f.name.clone() } } }
+    if kind == SEC_TYPE { for t in st.types { if t.oid == oid { name = t.typname.clone() } } }
+    if kind == SEC_RELATION {
+        for t in st.tables {
+            if t.oid != oid { continue }
+            name = t.name.clone()
+            if t.relkind == REL_VIEW { what = "view" } else if t.relkind == REL_MATVIEW { what = "materialized view" } else if t.relkind == REL_SEQUENCE { what = "sequence" }
+        }
+    }
+    fail pg_err(custom_state("42501"), if want == PRIV_OWNER { "must be owner of ${what} ${name}" } else { "permission denied for ${what} ${name}" })
+}
+
+fn denied(move message: str) -> PgError { pg_err(custom_state("42501"), move message) }
+
+/// Fail unless the current role is a superuser.
+pub fn need_superuser(st: EngineState, snap: Snapshot, what: str) fails { PgError } {
+    if !is_superuser(st, snap, snap.role) { fail denied("permission denied: must be superuser to ${what}") }
+}
+
+// --- Changing things ---
+
+/// Fail as a statement that has to wait does if another open transaction made or dropped this version.
+fn wait_for(st: EngineState, created: u64, dropped: u64, xid: u64) fails { PgError } {
+    for x in [created, dropped] { if x != xid && st.active_xids.contains(x) { fail pg_err(SqlState.WouldBlock(x), "") } }
+}
+
+/// The record of an object as a version of transaction `tx` that may be changed, made if there was none.
+@overflow(wrap)
+pub fn edit_sec(mut st: EngineState, mut tx: TxnState, kind: u8, oid: u32) -> u64 fails { PgError } {
+    let db = if kind == SEC_SCHEMA { tx.snapshot.db_name.clone() } else { "" }
+    for s in st.secs { if s.oid == oid && s.kind == kind && s.db == db { wait_for(st, s.created_xid, s.dropped_xid, tx.xid)? } }
+    ensure_ddl_backup(mut st, mut tx)
+    let next = ObjSec { kind, oid, db: move db, owner: ROLE_POSTGRES, flags: 0u8, acl: [], policies: [], created_xid: tx.xid }
+    if find_sec(st, tx.snapshot, kind, oid) is .Some(at) {
+        next = st.secs[at].clone()
+        st.secs[at].dropped_xid = tx.xid
+        st.secs[at].dropped_seq = next_seq_mark(mut st)
+    } else if default_privs(kind) != 0u32 {
+        next.acl.push(Acl { grantee: 0u32, privs: default_privs(kind), grantable: 0u32, grantor: ROLE_POSTGRES })
+    }
+    next.created_xid = tx.xid
+    next.created_seq = next_seq_mark(mut st)
+    st.secs.push(move next)
+    catalog_changed(mut st, mut tx)
+    st.secs.len() - 1u64
+}
+
+/// The same for a role.
+@overflow(wrap)
+fn edit_role(mut st: EngineState, mut tx: TxnState, at: u64) -> u64 fails { PgError } {
+    let oid = st.roles[at].oid
+    for r in st.roles { if r.oid == oid { wait_for(st, r.created_xid, r.dropped_xid, tx.xid)? } }
+    ensure_ddl_backup(mut st, mut tx)
+    let next = st.roles[at].clone()
+    st.roles[at].dropped_xid = tx.xid
+    st.roles[at].dropped_seq = next_seq_mark(mut st)
+    next.created_xid = tx.xid
+    next.created_seq = next_seq_mark(mut st)
+    st.roles.push(move next)
+    catalog_changed(mut st, mut tx)
+    st.roles.len() - 1u64
+}
+
+/// An object has just been made: it belongs to the current role, which must be allowed to make one.
+pub fn own_new(mut st: EngineState, mut tx: TxnState, kind: u8, oid: u32) fails { PgError } {
+    if tx.snapshot.role == ROLE_POSTGRES { return }
+    need_right(st, tx.snapshot, SEC_SCHEMA, NS_PUBLIC.to_u32(), PRIV_CREATE)?
+    let at = edit_sec(mut st, mut tx, kind, oid)?
+    let role = tx.snapshot.role
+    st.secs[at].owner = role
+    for a in mut st.secs[at].acl { a.grantor = role }
+}
+
+/// `OWNER TO role`, from the word TO, for the object `oid`.
+pub fn change_owner(mut st: EngineState, mut tx: TxnState, mut p: Parser, kind: u8, oid: u32) fails { PgError } {
+    p_require_kw(mut p, "to")?
+    need_right(st, tx.snapshot, kind, oid, PRIV_OWNER)?
+    // Before there are roles any name means postgres, as it does when a client connects.
+    let lone = true
+    for r in st.roles { if r.oid != ROLE_POSTGRES { lone = false } }
+    let to = if lone && p.toks[p.pos].kind == TOK_IDENT && !p_is_kw(p, "public") { p.pos = p.pos + 1u64; ROLE_POSTGRES } else { parse_role(mut p, st, tx.snapshot, false)? }
+    let old = owner_of(st, tx.snapshot, kind, oid)
+    if to == old { return }
+    if !is_superuser(st, tx.snapshot, tx.snapshot.role) {
+        if !role_closure(st, tx.xid, tx.snapshot.role, false).contains(to) { fail denied("must be able to SET ROLE \"${role_name(st, tx.xid, to)}\"") }
+        if (rights_of(st, tx.snapshot, to, SEC_SCHEMA, NS_PUBLIC.to_u32(), false) & PRIV_CREATE) == 0u32 { fail denied("permission denied for schema public") }
+    }
+    let at = edit_sec(mut st, mut tx, kind, oid)?
+    st.secs[at].owner = to
+    for a in mut st.secs[at].acl { if a.grantor == old { a.grantor = to } }
+}
+
+/// Take the owner's place in `snap` if the function `oid` is SECURITY DEFINER. Returns whether it is.
+pub fn act_as_definer(st: EngineState, mut snap: Snapshot, oid: u32) -> bool {
+    if st.secs.len() == 0u64 { return false }
+    let .Some(at) = find_sec(st, snap, SEC_FUNCTION, oid) else { return false }
+    if (st.secs[at].flags & SEC_DEFINER) == 0u8 { return false }
+    snap.role = st.secs[at].owner
+    snap.definer = true
+    true
+}
+
+fn set_definer(mut st: EngineState, mut tx: TxnState, oid: u32, on: bool) fails { PgError } {
+    if (find_sec(st, tx.snapshot, SEC_FUNCTION, oid) is .Some(i) && (st.secs[i].flags & SEC_DEFINER) != 0u8) == on { return }
+    let at = edit_sec(mut st, mut tx, SEC_FUNCTION, oid)?
+    st.secs[at].flags = if on { SEC_DEFINER } else { 0u8 }
+}
+
+/// ALTER FUNCTION name(...) { OWNER TO role | [EXTERNAL] SECURITY { DEFINER | INVOKER } }.
+pub fn alter_function(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput fails { PgError } {
+    let (name, found) = parse_function_name(mut p, st, tx.snapshot)?
+    if found.len() == 0u64 { fail pg_err_of(SqlState.UndefinedFunction, "function % does not exist", name) }
+    let oid = st.functions[found[0u64]].oid
+    need_right(st, tx.snapshot, SEC_FUNCTION, oid, PRIV_OWNER)?
+    if p_eat_kw(mut p, "owner") { change_owner(mut st, mut tx, mut p, SEC_FUNCTION, oid)? }
+    else {
+        let _ = p_eat_kw(mut p, "external")
+        if !p_eat_kw(mut p, "security") { fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER FUNCTION action") }
+        let on = p_eat_kw(mut p, "definer")
+        if !on { p_require_kw(mut p, "invoker")? }
+        set_definer(mut st, mut tx, oid, on)?
+    }
+    expect_statement_end(p)?
+    exec_tag_only("ALTER FUNCTION")
+}
+
+/// May who runs the statement being planned call the function? In a view that is not its owner.
+pub fn need_execute(mut pl: Planner, st: EngineState, oid: u32) fails { PgError } {
+    if pl.describe || pl.caller == ROLE_POSTGRES { return }
+    let role = std.mem.replace(mut pl.env.snap.role, pl.caller)
+    need_right(st, pl.env.snap, SEC_FUNCTION, oid, PRIV_EXECUTE)?
+    pl.env.snap.role = role
+}
+
+// --- Transactions ---
+
+/// Undo what `xid` did to roles and rights after lock number `mark`. True if there was anything.
+pub fn undo_security(mut st: EngineState, xid: u64, mark: u64) -> bool {
+    let n = st.roles.len() + st.secs.len()
+    st.roles.retain { r => r.created_xid != xid || r.created_seq <= mark }
+    st.secs.retain { s => s.created_xid != xid || s.created_seq <= mark }
+    let changed = n != st.roles.len() + st.secs.len()
+    for r in mut st.roles { if r.dropped_xid == xid && r.dropped_seq > mark { r.dropped_xid = 0u64; changed = true } }
+    for s in mut st.secs { if s.dropped_xid == xid && s.dropped_seq > mark { s.dropped_xid = 0u64; changed = true } }
+    changed
+}
+
+/// Is there a version of the object `s` is about that `xid` has not dropped (`gone`: that it has)?
+fn sec_object(st: EngineState, s: ObjSec, xid: u64, gone: bool) -> bool {
+    if s.kind == SEC_SCHEMA { return has_database(st, s.db) != gone }
+    if s.kind == SEC_RELATION { for t in st.tables { if t.oid == s.oid && (t.dropped_xid == xid) == gone { return true } } }
+    if s.kind == SEC_FUNCTION { for f in st.functions { if f.oid == s.oid && (f.dropped_xid == xid) == gone { return true } } }
+    if s.kind == SEC_TYPE { for t in st.types { if t.oid == s.oid && (t.dropped_xid == xid) == gone { return true } } }
+    false
+}
+
+/// `xid` commits. What it replaced can go at once, since nobody looks at old versions, and so can the
+/// records of the objects it dropped.
+pub fn prune_security(mut st: EngineState, xid: u64) {
+    st.roles.retain { r => r.dropped_xid != xid }
+    let kept: Vec<ObjSec> = []
+    for s in move std.mem.take(mut st.secs) {
+        if s.dropped_xid != xid && (sec_object(st, s, xid, false) || !sec_object(st, s, xid, true)) { kept.push(move s) }
+    }
+    st.secs = move kept
+}
+
+/// Forget the records of objects that are not there at all, as after a DROP DATABASE.
+pub fn tidy_security(mut st: EngineState) {
+    let kept: Vec<ObjSec> = []
+    for s in move std.mem.take(mut st.secs) { if sec_object(st, s, std.u64.MAX, false) { kept.push(move s) } }
+    st.secs = move kept
+}
+
+/// The roles and rights that are committed, as the first transaction of a new engine would have made them.
+pub fn committed_security(st: EngineState) -> (Vec<RoleDef>, Vec<ObjSec>) {
+    let roles: Vec<RoleDef> = []
+    for r in st.roles {
+        if !object_live(st, r.created_xid, r.dropped_xid, 0u64) { continue }
+        let c = r.clone()
+        c.created_xid = 1u64
+        c.dropped_xid = 0u64
+        roles.push(move c)
+    }
+    let secs: Vec<ObjSec> = []
+    for s in st.secs {
+        if !object_live(st, s.created_xid, s.dropped_xid, 0u64) { continue }
+        let c = s.clone()
+        c.created_xid = 1u64
+        c.dropped_xid = 0u64
+        secs.push(move c)
+    }
+    (move roles, move secs)
+}
+
+// --- Passwords ---
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32, 0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32, 0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32, 0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32, 0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32, 0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32, 0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32, 0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32, 0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+const SHA256_START: [u32; 8] = [0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32, 0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32]
+
+@overflow(wrap)
+fn sha256_block(h: [u32; 8], data: [u8], at: u64) -> [u32; 8] {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0u64..16u64 {
+        let k = at + i * 4u64
+        w[i] = data[k].to_u32() << 24u32 | data[k + 1u64].to_u32() << 16u32 | data[k + 2u64].to_u32() << 8u32 | data[k + 3u64].to_u32()
+    }
+    for i in 16u64..64u64 {
+        let a = w[i - 15u64]
+        let b = w[i - 2u64]
+        w[i] = w[i - 16u64] + ((a >> 7u32 | a << 25u32) ^ (a >> 18u32 | a << 14u32) ^ a >> 3u32) + w[i - 7u64] + ((b >> 17u32 | b << 15u32) ^ (b >> 19u32 | b << 13u32) ^ b >> 10u32)
+    }
+    let v = h
+    for i in 0u64..64u64 {
+        let e = v[4]
+        let a = v[0]
+        let t = v[7] + ((e >> 6u32 | e << 26u32) ^ (e >> 11u32 | e << 21u32) ^ (e >> 25u32 | e << 7u32)) + ((e & v[5]) ^ ((e ^ 0xffffffffu32) & v[6])) + SHA256_K[i] + w[i]
+        let u = ((a >> 2u32 | a << 30u32) ^ (a >> 13u32 | a << 19u32) ^ (a >> 22u32 | a << 10u32)) + ((a & v[1]) ^ (a & v[2]) ^ (v[1] & v[2]))
+        v = [t + u, a, v[1], v[2], v[3] + t, e, v[5], v[6]]
+    }
+    for i in 0u64..8u64 { v[i] = v[i] + h[i] }
+    v
+}
+
+/// SHA-256 of `data` going on from state `h`, which has seen `before` bytes: 0, or 64 of an HMAC key.
+@overflow(wrap)
+fn sha256_from(h: [u32; 8], before: u64, data: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = data.to_vec()
+    msg.push(128u8)
+    while msg.len() % 64u64 != 56u64 { msg.push(0u8) }
+    let bits = (before + data.len()) * 8u64
+    for i in 0u64..8u64 { msg.push((bits >> (56u64 - i * 8u64) & 255u64).to_u8()) }
+    let state = h
+    let at: u64 = 0u64
+    while at < msg.len() {
+        state = sha256_block(state, msg, at)
+        at = at + 64u64
+    }
+    let out: Vec<u8> = []
+    for x in state { for s in [24u32, 16u32, 8u32, 0u32] { out.push((x >> s & 255u32).to_u8()) } }
+    move out
+}
+
+pub fn sha256(data: [u8]) -> Vec<u8> { sha256_from(SHA256_START, 0u64, data) }
+
+/// HMAC-SHA-256 whose key has been hashed into the two states of hmac_key.
+fn hmac_with(inner: [u32; 8], outer: [u32; 8], data: [u8]) -> Vec<u8> { sha256_from(outer, 64u64, sha256_from(inner, 64u64, data)) }
+
+fn hmac_key(key: [u8]) -> ([u32; 8], [u32; 8]) {
+    let k = if key.len() > 64u64 { sha256(key) } else { key.to_vec() }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    for i in 0u64..64u64 {
+        let x = if i < k.len() { k[i] } else { 0u8 }
+        a.push(x ^ 54u8)
+        b.push(x ^ 92u8)
+    }
+    (sha256_block(SHA256_START, a, 0u64), sha256_block(SHA256_START, b, 0u64))
+}
+
+fn base64(data: [u8]) -> str {
+    let digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < data.len() {
+        let n = data[i].to_u32() << 16u32 | (if i + 1u64 < data.len() { data[i + 1u64].to_u32() << 8u32 } else { 0u32 }) | (if i + 2u64 < data.len() { data[i + 2u64].to_u32() } else { 0u32 })
+        for k in 0u64..4u64 { out.push(if i + k > data.len() { 61u8 } else { digits.byte((n >> (18u32 - k.to_u32() * 6u32) & 63u32).to_u64()) }) }
+        i = i + 3u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The verifier PostgreSQL stores for a password (RFC 5803), with 4096 rounds.
+pub fn scram_verifier(password: str, salt: [u8]) -> str {
+    let (inner, outer) = hmac_key(std.bytes.of_str(password))
+    let first = salt.to_vec()
+    for b in [0u8, 0u8, 0u8, 1u8] { first.push(b) }
+    let u = hmac_with(inner, outer, first)
+    let salted = u.clone()
+    for _ in 1u64..4096u64 {
+        u = hmac_with(inner, outer, u)
+        for i in 0u64..32u64 { salted[i] = salted[i] ^ u[i] }
+    }
+    let (kin, kout) = hmac_key(salted)
+    "SCRAM-SHA-256$$4096:${base64(salt)}$$${base64(sha256(hmac_with(kin, kout, std.bytes.of_str("Client Key"))))}:${base64(hmac_with(kin, kout, std.bytes.of_str("Server Key")))}"
+}
+
+/// What to keep of the password a statement gives. The salt has to differ, not to be secret; it follows from
+/// the engine's secret by way of a hash that does not give it away.
+fn stored_password(st: EngineState, role: str, password: str) -> str {
+    if password.len() == 0u64 || password.starts_with("SCRAM-SHA-256$$") { return password.clone() }
+    let salt = sha256(std.bytes.of_str("${st.wal_seed}/${st.stmt_seq}/${st.next_xid}/${st.now_pg_us}/${role}"))
+    salt.truncate(16u64)
+    scram_verifier(password, salt)
+}
+
+// --- Roles in statements ---
+
+/// A role that is named: `PUBLIC` is 0 if `public_too`, and otherwise nobody.
+fn parse_role(mut p: Parser, st: EngineState, snap: Snapshot, public_too: bool) -> u32 fails { PgError } {
+    if p_eat_kw(mut p, "current_user") || p_eat_kw(mut p, "current_role") || p_eat_kw(mut p, "user") { return snap.role }
+    if p_eat_kw(mut p, "session_user") { return snap.session_role }
+    if public_too && p_eat_kw(mut p, "public") { return 0u32 }
+    let at = need_role(st, snap.self_xid, p_expect_ident(mut p)?)?
+    // One that is being dropped is not given anything any more.
+    wait_for(st, 0u64, st.roles[at].dropped_xid, snap.self_xid)?
+    st.roles[at].oid
+}
+
+fn parse_roles(mut p: Parser, st: EngineState, snap: Snapshot, public_too: bool) -> Vec<u32> fails { PgError } {
+    let out: Vec<u32> = []
+    while true {
+        let oid = parse_role(mut p, st, snap, public_too)?
+        if !out.contains(oid) { out.push(oid) }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    move out
+}
+
+/// May the current role change the role `oid`, or let others be members of it?
+fn may_admin(st: EngineState, snap: Snapshot, oid: u32) -> bool {
+    if is_superuser(st, snap, snap.role) { return true }
+    if is_superuser(st, snap, oid) { return false }
+    for r in role_closure(st, snap.self_xid, snap.role, true) {
+        if find_role(st, snap.self_xid, r, "") is .Some(at) && st.roles[at].admin_of.contains(oid) { return true }
+    }
+    false
+}
+
+/// Make `member` a member of `group`, or let it admit others too, or take that away.
+fn change_membership(mut st: EngineState, mut tx: TxnState, group: u32, member: u32, on: bool, admin: bool, admin_only: bool) fails { PgError } {
+    if !may_admin(st, tx.snapshot, group) { fail denied("permission denied to grant role \"${role_name(st, tx.xid, group)}\"") }
+    if on && role_closure(st, tx.xid, group, false).contains(member) {
+        fail pg_err(custom_state("0LP01"), "role \"${role_name(st, tx.xid, group)}\" is a member of role \"${role_name(st, tx.xid, member)}\"")
+    }
+    let .Some(at) = find_role(st, tx.xid, member, "") else { return }
+    let i = edit_role(mut st, mut tx, at)?
+    if on {
+        if !st.roles[i].member_of.contains(group) { st.roles[i].member_of.push(group) }
+        if admin && !st.roles[i].admin_of.contains(group) { st.roles[i].admin_of.push(group) }
+    } else {
+        st.roles[i].admin_of.retain { r => r != group }
+        if !admin_only { st.roles[i].member_of.retain { r => r != group } }
+    }
+}
+
+/// `CREATE | ALTER { ROLE | USER } name ...`, from the name.
+@overflow(wrap)
+pub fn exec_role(mut st: EngineState, mut tx: TxnState, mut p: Parser, create: bool, is_user: bool) -> ExecOutput fails { PgError } {
+    let snap = tx.snapshot.clone()
+    let me = find_role(st, tx.xid, snap.role, "")
+    let god = is_superuser(st, snap, snap.role)
+    let maker = god || (me is .Some(m) && st.roles[m].create_role)
+    let groups: Vec<u32> = []       // it becomes a member of these
+    let members: Vec<(u32, bool)> = []
+    let r = RoleDef { oid: 0u32, name: "", can_login: is_user }
+    let old: u64 = 0u64
+    if create {
+        r.name = p_expect_ident(mut p)?
+        if r.name.starts_with("pg_") || text_is(r.name, "public") || text_is(r.name, "none") { fail pg_err_of(custom_state("42939"), "role name \"%\" is reserved", r.name) }
+        if !maker { fail denied("permission denied to create role") }
+        for o in st.roles { if o.name == r.name { wait_for(st, o.created_xid, o.dropped_xid, tx.xid)? } }
+        if find_role(st, tx.xid, 0u32, r.name) is .Some(_) { fail pg_err_of(SqlState.DuplicateObject, "role \"%\" already exists", r.name) }
+    } else {
+        let oid = parse_role(mut p, st, snap, false)?
+        let .Some(at) = find_role(st, tx.xid, oid, "") else { fail denied("permission denied to alter role") }
+        old = at
+        r = st.roles[at].clone()
+        if p_eat_kw(mut p, "rename") {
+            if !(maker && may_admin(st, snap, oid)) { fail denied("permission denied to rename role") }
+            p_require_kw(mut p, "to")?
+            let name = p_expect_ident(mut p)?
+            expect_statement_end(p)?
+            if oid == snap.session_role { fail pg_err(SqlState.FeatureNotSupported, "session user cannot be renamed") }
+            if name.starts_with("pg_") || text_is(name, "public") || text_is(name, "none") { fail pg_err_of(custom_state("42939"), "role name \"%\" is reserved", name) }
+            for o in st.roles { if o.name == name { wait_for(st, o.created_xid, o.dropped_xid, tx.xid)? } }
+            if find_role(st, tx.xid, 0u32, name) is .Some(_) { fail pg_err_of(SqlState.DuplicateObject, "role \"%\" already exists", name) }
+            let i = edit_role(mut st, mut tx, at)?
+            st.roles[i].name = move name
+            return exec_tag_only("ALTER ROLE")
+        }
+        if p_is_kw(p, "set") || p_is_kw(p, "reset") || p_is_kw(p, "in") { fail pg_err(SqlState.FeatureNotSupported, "ALTER ROLE ... SET is not supported") }
+    }
+
+    let _ = p_eat_kw(mut p, "with")
+    let seen: Vec<str> = []
+    while !p_at_end(p) && !p_is_sym(p, ";") {
+        let word = p_expect_ident(mut p)?
+        let on = !word.starts_with("no")
+        let key = if on { word.clone() } else { word[2u64..].clone() }
+        if text_is(key, "encrypted") { key = p_expect_ident(mut p)? }
+        if seen.contains(key) { fail pg_err(SqlState.SyntaxError, "conflicting or redundant options") }
+        seen.push(key.clone())
+        // Nobody can give what they do not have themselves.
+        if text_is(key, "superuser") {
+            if !god { fail denied("only superusers may change the SUPERUSER attribute") }
+            if !on && r.oid == ROLE_POSTGRES { fail pg_err(SqlState.FeatureNotSupported, "the bootstrap superuser must have the SUPERUSER attribute") }
+            r.is_superuser = on
+        } else if text_is(key, "bypassrls") {
+            if on && !(god || (me is .Some(m) && st.roles[m].bypass_rls)) { fail denied("only roles with the BYPASSRLS attribute may give it") }
+            r.bypass_rls = on
+        } else if text_is(key, "createdb") {
+            if on && !(god || (me is .Some(m) && st.roles[m].create_db)) { fail denied("only roles with the CREATEDB attribute may give it") }
+            r.create_db = on
+        } else if text_is(key, "createrole") { r.create_role = on }
+        else if text_is(key, "inherit") { r.inherit = on }
+        else if text_is(key, "login") { r.can_login = on }
+        else if text_is(word, "noreplication") {}
+        else if text_is(word, "connection") {
+            p_require_kw(mut p, "limit")?
+            let minus = p_eat_sym(mut p, "-")
+            let t = p_peek(p)
+            if t.kind != TOK_INT || t.num > 2147483647i64 || (minus && t.num != 1i64) { fail pg_err(SqlState.InvalidArgument, "invalid connection limit") }
+            p.pos = p.pos + 1u64
+            r.conn_limit = if minus { -1i32 } else { t.num.to_i32() }
+        } else if text_is(key, "password") {
+            let t = p_peek(p)
+            if t.kind != TOK_STRING && !p_is_kw(p, "null") { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", t.text) }
+            p.pos = p.pos + 1u64
+            r.password = if t.kind == TOK_STRING { stored_password(st, r.name, t.text) } else { "" }
+        } else if create && (text_is(word, "in") || text_is(word, "role") || text_is(word, "user") || text_is(word, "admin")) {
+            if text_is(word, "in") { if !p_eat_kw(mut p, "role") { p_require_kw(mut p, "group")? } }
+            for oid in parse_roles(mut p, st, snap, false)? { if text_is(word, "in") { groups.push(oid) } else { members.push((oid, text_is(word, "admin"))) } }
+        } else { fail pg_err_of(SqlState.SyntaxError, "unrecognized role option \"%\"", word) }
+    }
+    expect_statement_end(p)?
+    if !create {
+        // Everyone may change their own password.
+        let own = r.oid == snap.role && seen.len() == 1u64 && text_is(seen[0u64], "password")
+        if !(own || (maker && may_admin(st, snap, r.oid))) { fail denied("permission denied to alter role") }
+        let i = edit_role(mut st, mut tx, old)?
+        r.created_seq = st.roles[i].created_seq
+        r.created_xid = tx.xid
+        st.roles[i] = move r
+        return exec_tag_only("ALTER ROLE")
+    }
+    ensure_ddl_backup(mut st, mut tx)
+    let oid = allocate_oid(mut st)?
+    r.oid = oid
+    r.created_xid = tx.xid
+    r.created_seq = next_seq_mark(mut st)
+    st.roles.push(move r)
+    catalog_changed(mut st, mut tx)
+    for g in groups { change_membership(mut st, mut tx, g, oid, true, false, false)? }
+    // Whoever makes a role without being a superuser may administer it.
+    if !god && find_role(st, tx.xid, snap.role, "") is .Some(at) { let i = edit_role(mut st, mut tx, at)?; st.roles[i].admin_of.push(oid) }
+    for m in members { change_membership(mut st, mut tx, oid, m.0, true, m.1, false)? }
+    exec_tag_only("CREATE ROLE")
+}
+
+/// `DROP { ROLE | USER } [IF EXISTS] name, ...`, after the word.
+pub fn drop_roles(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput fails { PgError } {
+    let if_exists = parse_if_exists(mut p)
+    let names: Vec<str> = []
+    while true {
+        names.push(p_expect_ident(mut p)?)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    expect_statement_end(p)?
+    for name in names {
+        if find_role(st, tx.xid, 0u32, name) is .None && if_exists { continue }
+        let at = need_role(st, tx.xid, name)?
+        let oid = st.roles[at].oid
+        let me = find_role(st, tx.xid, tx.snapshot.role, "")
+        if !(is_superuser(st, tx.snapshot, tx.snapshot.role) || (me is .Some(m) && st.roles[m].create_role && !st.roles[at].is_superuser && may_admin(st, tx.snapshot, oid))) { fail denied("permission denied to drop role") }
+        if oid == ROLE_POSTGRES { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop role % because it is required by the database system", name) }
+        if oid == tx.snapshot.role || oid == tx.snapshot.session_role { fail pg_err(SqlState.ObjectInUse, "current user cannot be dropped") }
+        for a in st.activity { if a.role == oid { fail pg_err_of(SqlState.ObjectInUse, "role \"%\" cannot be dropped because a session is using it", name) } }
+        for s in st.secs {
+            let used = s.owner == oid
+            for a in s.acl { if a.grantee == oid || a.grantor == oid { used = true } }
+            for q in s.policies { if q.roles.contains(oid) { used = true } }
+            if !used { continue }
+            wait_for(st, s.created_xid, s.dropped_xid, tx.xid)?
+            if s.dropped_xid == 0u64 && sec_object(st, s, tx.xid, false) { fail pg_err_of(SqlState.DependentObjectsStillExist, "role \"%\" cannot be dropped because some objects depend on it", name) }
+        }
+        let i = edit_role(mut st, mut tx, at)?
+        st.roles[i].dropped_xid = tx.xid
+        st.roles[i].dropped_seq = next_seq_mark(mut st)
+        for k in 0u64..st.roles.len() {
+            if !(st.roles[k].member_of.contains(oid) || st.roles[k].admin_of.contains(oid)) || !object_live(st, st.roles[k].created_xid, st.roles[k].dropped_xid, tx.xid) { continue }
+            let j = edit_role(mut st, mut tx, k)?
+            st.roles[j].member_of.retain { r => r != oid }
+            st.roles[j].admin_of.retain { r => r != oid }
+        }
+    }
+    exec_tag_only("DROP ROLE")
+}
+
+// --- GRANT and REVOKE ---
+
+/// What a GRANT is about.
+struct GrantTarget {
+    kind: u8
+    oid: u32
+    all: u32        // the privileges such an object can have
+    shift: u32 = 0u32
+}
+
+/// The bit of the privilege `word` (lower case), or 0.
+fn priv_bit(word: str) -> u32 {
+    let bit: u32 = 1u32
+    for w in PRIV_WORDS.split(" ") {
+        if w == word { return bit }
+        bit = bit << 1u32
+    }
+    0u32
+}
+
+fn relation_target(st: EngineState, ti: u64, sequence: bool) -> GrantTarget {
+    let as_sequence = sequence || st.tables[ti].relkind == REL_SEQUENCE
+    GrantTarget { kind: SEC_RELATION, oid: st.tables[ti].oid, all: if as_sequence { PRIVS_SEQUENCE } else { PRIVS_TABLE }, shift: if as_sequence { sequence_shift(st, ti) } else { 0u32 } }
+}
+
+/// The objects after ON, up to TO or FROM.
+fn grant_targets(mut p: Parser, st: EngineState, snap: Snapshot) -> Vec<GrantTarget> fails { PgError } {
+    let out: Vec<GrantTarget> = []
+    if p_eat_kw(mut p, "all") {
+        let what = p_expect_ident(mut p)?
+        p_require_kw(mut p, "in")?
+        p_require_kw(mut p, "schema")?
+        while true {
+            let schema = p_expect_ident(mut p)?
+            if !text_is(schema, "public") { fail pg_err_of(SqlState.UndefinedSchema, "schema \"%\" does not exist", schema) }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        if text_is(what, "tables") || text_is(what, "sequences") {
+            for ti in visible_relations(st, snap, snap.db_name) {
+                let counts = st.tables[ti].relkind == REL_SEQUENCE
+                if text_is(what, "sequences") { for c in st.tables[ti].cols { if c.auto_inc { counts = true } } }
+                if counts == text_is(what, "sequences") { out.push(relation_target(st, ti, counts)) }
+            }
+        } else if text_is(what, "functions") || text_is(what, "routines") {
+            for i in 0u64..st.functions.len() { if function_seen(st, snap, i) { out.push(GrantTarget { kind: SEC_FUNCTION, oid: st.functions[i].oid, all: PRIV_EXECUTE }) } }
+        } else { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", what) }
+        return move out
+    }
+    let next_is_name = p.pos + 1u64 < p.toks.len() && p.toks[p.pos + 1u64].kind == TOK_IDENT && !p_kw_at(p, p.pos + 1u64, "to") && !p_kw_at(p, p.pos + 1u64, "from")
+    let word = if next_is_name { p_expect_ident(mut p)? } else { "table" }
+    while true {
+        if text_is(word, "schema") {
+            let schema = p_expect_ident(mut p)?
+            if !text_is(schema, "public") { fail pg_err_of(SqlState.UndefinedSchema, "schema \"%\" does not exist", schema) }
+            out.push(GrantTarget { kind: SEC_SCHEMA, oid: NS_PUBLIC.to_u32(), all: PRIVS_SCHEMA })
+        } else if text_is(word, "function") || text_is(word, "routine") {
+            let (name, found) = parse_function_name(mut p, st, snap)?
+            if found.len() == 0u64 { fail pg_err_of(SqlState.UndefinedFunction, "function % does not exist", name) }
+            out.push(GrantTarget { kind: SEC_FUNCTION, oid: st.functions[found[0u64]].oid, all: PRIV_EXECUTE })
+        } else if text_is(word, "table") || text_is(word, "sequence") {
+            let name = parse_object_name(mut p)?
+            let at = if text_is(word, "sequence") { find_sequence(st, snap, name) } else { find_table_idx(st, snap, name) }
+            if at < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", name) }
+            out.push(relation_target(st, at.to_u64(), text_is(word, "sequence")))
+        } else { fail pg_err_of(SqlState.FeatureNotSupported, "privileges on % are not supported", word) }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    move out
+}
+
+/// Take away what no longer comes from the owner by way of grant options, or fail unless `cascade`.
+fn settle_grants(mut s: ObjSec, cascade: bool) fails { PgError } {
+    let good: Vec<u32> = []
+    for a in s.acl { good.push(if a.grantor == s.owner { a.privs } else { 0u32 }) }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0u64..s.acl.len() {
+            let from: u32 = 0u32
+            for j in 0u64..s.acl.len() { if s.acl[j].grantee == s.acl[i].grantor { from = from | (good[j] & s.acl[j].grantable) } }
+            let now = good[i] | (s.acl[i].privs & from)
+            if now != good[i] { good[i] = now; changed = true }
+        }
+    }
+    for i in 0u64..s.acl.len() {
+        if good[i] != s.acl[i].privs && !cascade { fail pg_err(SqlState.DependentObjectsStillExist, "dependent privileges exist") }
+        s.acl[i].privs = good[i]
+        s.acl[i].grantable = s.acl[i].grantable & good[i]
+    }
+    s.acl.retain { a => a.privs != 0u32 }
+}
+
+pub fn exec_grant(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> ExecOutput fails { PgError } {
+    let on = text_is(toks[0u64].text, "grant")
+    let tag = if on { "GRANT" } else { "REVOKE" }
+    let snap = tx.snapshot.clone()
+    let p = Parser { toks: move toks, pos: 1u64 }
+    // REVOKE { GRANT | ADMIN } OPTION FOR
+    let option_only = !on && p_kw_at(p, 2u64, "option") && p_kw_at(p, 3u64, "for")
+    if option_only { p.pos = 4u64 }
+    let start = p.pos
+    let words: Vec<str> = []
+    while true {
+        words.push(p_expect_ident(mut p)?)
+        if p_eat_kw(mut p, "privileges") {}
+        if p_is_sym(p, "(") { fail pg_err(SqlState.FeatureNotSupported, "privileges on columns are not supported") }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    let about_roles = !p_eat_kw(mut p, "on")
+    let groups: Vec<u32> = []
+    let targets: Vec<GrantTarget> = []
+    if about_roles {
+        p.pos = start
+        groups = parse_roles(mut p, st, snap, false)?
+    } else { targets = grant_targets(mut p, st, snap)? }
+    p_require_kw(mut p, if on { "to" } else { "from" })?
+    let _ = p_eat_kw(mut p, "group")
+    let grantees = parse_roles(mut p, st, snap, !about_roles)?
+    let option = false
+    if on && p_eat_kw(mut p, "with") {
+        p_require_kw(mut p, if about_roles { "admin" } else { "grant" })?
+        p_require_kw(mut p, "option")?
+        option = true
+    }
+    let cascade = !on && parse_drop_behavior(mut p)
+    expect_statement_end(p)?
+
+    if about_roles {
+        for g in groups { for m in grantees { change_membership(mut st, mut tx, g, m, on, option, option_only)? } }
+        return exec_tag_only("${tag} ROLE")
+    }
+    if option && grantees.contains(0u32) { fail pg_err(custom_state("0LP01"), "grant options can only be granted to roles") }
+    for t in targets {
+        let bits: u32 = 0u32
+        for w in words {
+            let b = if text_is(w, "all") { t.all } else { priv_bit(w) }
+            if b == 0u32 { fail pg_err_of(SqlState.SyntaxError, "unrecognized privilege type \"%\"", w) }
+            if (b & t.all) != b { fail pg_err_of(custom_state("0LP01"), "invalid privilege type % for this kind of object", ascii_upper(w)) }
+            bits = bits | b << t.shift
+        }
+        // Superusers act for the owner, and others by a grant option of their own or of a role they are in.
+        let grantor = owner_of(st, snap, t.kind, t.oid)
+        if rights_of(st, snap, snap.role, t.kind, t.oid, true) != PRIV_OWNER {
+            grantor = 0u32
+            if find_sec(st, snap, t.kind, t.oid) is .Some(at) {
+                for r in role_closure(st, tx.xid, snap.role, true) {
+                    let can: u32 = 0u32
+                    for a in st.secs[at].acl { if a.grantee == r { can = can | a.grantable } }
+                    if grantor == 0u32 && (can & bits) != 0u32 { grantor = r; bits = bits & can }
+                }
+            }
+            if grantor == 0u32 {
+                need_right(st, snap, t.kind, t.oid, PRIV_OWNER) catch { PgError { state, message } => fail pg_err(state, message.replace("must be owner of", "permission denied for")) }
+            }
+        }
+        let at = edit_sec(mut st, mut tx, t.kind, t.oid)?
+        for who in grantees {
+            let k: u64 = 0u64
+            while k < st.secs[at].acl.len() && !(st.secs[at].acl[k].grantee == who && st.secs[at].acl[k].grantor == grantor) { k = k + 1u64 }
+            if k == st.secs[at].acl.len() { st.secs[at].acl.push(Acl { grantee: who, privs: 0u32, grantable: 0u32, grantor }) }
+            let a = st.secs[at].acl[k]
+            if on {
+                a.privs = a.privs | bits
+                if option { a.grantable = a.grantable | bits }
+            } else {
+                a.grantable = a.grantable & (bits ^ PRIV_OWNER)
+                if !option_only { a.privs = a.privs & (bits ^ PRIV_OWNER) }
+            }
+            st.secs[at].acl[k] = a
+        }
+        settle_grants(mut st.secs[at], cascade)?
+    }
+    exec_tag_only(move tag)
+}
+
+// --- SET ROLE and SET SESSION AUTHORIZATION ---
+// Both are settings, "role" and "session_authorization", so that SET LOCAL, ROLLBACK and ROLLBACK TO treat
+// them like any other. Their values are OIDs: a role made later under an old name is another one.
+
+pub fn is_role_setting(name: str) -> bool { text_is(name, "role") || text_is(name, "session_authorization") }
+
+fn role_setting(st: EngineState, pending: Vec<TxnGuc>, name: str) -> u32 {
+    let value = ""
+    for g in st.session_gucs { if g.0 == name { value = g.1.clone() } }
+    if layer_setting(pending, name) is .Some(v) { value = v ?? "" }
+    let oid: u32 = 0u32
+    for i in 0u64..value.len() { if value.byte(i) >= 48u8 && value.byte(i) <= 57u8 && oid < 429496729u32 { oid = oid * 10u32 + (value.byte(i) - 48u8).to_u32() } }
+    oid
+}
+
+/// Whose rights a statement has, and session_user, given the settings its transaction has changed.
+pub fn assume_roles(mut st: EngineState, pending: Vec<TxnGuc>) {
+    let session = role_setting(st, pending, "session_authorization")
+    st.running_session_role = if session != 0u32 { session } else { st.login_role }
+    let role = role_setting(st, pending, "role")
+    st.running_role = if role != 0u32 { role } else { st.running_session_role }
+}
+
+/// What a statement that needs no transaction sees, with the rights it has.
+pub fn acting_snapshot(mut st: EngineState, txn: Option<TxnState>) -> Snapshot {
+    let snap = if txn is .Some(tx) { tx.snapshot.clone() } else { engine_take_snapshot(st, 0u64) }
+    let none: Vec<TxnGuc> = []
+    if txn is .Some(tx) { assume_roles(mut st, tx.local_gucs) } else { assume_roles(mut st, none) }
+    snap.role = st.running_role
+    snap.session_role = st.running_session_role
+    snap
+}
+
+/// The value to keep for `SET name = value` where `name` is one of the two; .None stands for its default.
+pub fn check_role_setting(st: EngineState, snap: Snapshot, name: str, value: Option<str>) -> Option<str> fails { PgError } {
+    if snap.definer { fail pg_err_of(SqlState.FeatureNotSupported, "cannot set parameter \"%\" within security-definer function", name) }
+    let authorization = !text_is(name, "role")
+    let wanted = value ?? ""
+    if wanted.len() == 0u64 || (!authorization && text_is(wanted, "none")) { return .None }
+    let .Some(at) = find_role(st, snap.self_xid, 0u32, wanted) else { fail pg_err_of(SqlState.InvalidArgument, "role \"%\" does not exist", wanted) }
+    let oid = st.roles[at].oid
+    if authorization {
+        if oid != st.login_role && !is_superuser(st, snap, st.login_role) { fail denied("permission denied to set session authorization \"${wanted}\"") }
+    } else if !is_superuser(st, snap, snap.session_role) && !role_closure(st, snap.self_xid, snap.session_role, false).contains(oid) {
+        fail denied("permission denied to set role \"${wanted}\"")
+    }
+    .Some("${oid}")
+}
+
+/// SET and RESET of the two in a statement of its own, from behind LOCAL or SESSION. False if it is about
+/// something else.
+@overflow(wrap)
+pub fn set_role_statement(mut st: EngineState, mut txn: Option<TxnState>, mut p: Parser, reset: bool, local: bool) -> bool fails { PgError } {
+    let name = "role"
+    let start = p.pos
+    let _ = p_kw_at(p, p.pos + 1u64, "authorization") && p_eat_kw(mut p, "session")
+    if p_eat_kw(mut p, "authorization") || p_eat_kw(mut p, "session_authorization") { name = "session_authorization" }
+    else if !p_eat_kw(mut p, "role") { p.pos = start; return false }
+    let value: Option<str> = .None
+    if !reset {
+        let _ = p_eat_sym(mut p, "=") || p_eat_kw(mut p, "to")
+        value = parse_setting_value(mut p)?
+    } else { expect_statement_end(p)? }
+    let snap = acting_snapshot(mut st, txn)
+    let kept = check_role_setting(st, snap, name, value)?
+    // Another session user starts without SET ROLE.
+    if !text_is(name, "role") { change_setting(mut st, mut txn, "role", .None, local) }
+    change_setting(mut st, mut txn, move name, move kept, local)
+    true
+}
+
+/// What SHOW says of the two.
+fn shown_role(st: EngineState, pending: Vec<TxnGuc>, name: str) -> str {
+    let oid = if layer_setting(pending, name) is .None { role_setting(st, st.running_gucs, name) } else { role_setting(st, pending, name) }
+    if oid == 0u32 && text_is(name, "role") { return "none" }
+    role_name(st, st.running_xid, if oid == 0u32 { st.login_role } else { oid })
+}
+
+/// The role of a client that connects as `user`: postgres for a name no role has, so that programs made
+/// before there were roles still connect.
+pub fn login_role(st: EngineState, user: str) -> u32 fails { PgError } {
+    let .Some(at) = find_role(st, 0u64, 0u32, user) else { return ROLE_POSTGRES }
+    if user.len() == 0u64 { return ROLE_POSTGRES }
+    if !st.roles[at].can_login { fail pg_err_of(custom_state("28000"), "role \"%\" is not permitted to log in", user) }
+    let n: i64 = 0i64
+    for a in st.activity { if a.role == st.roles[at].oid { n = n + 1i64 } }
+    if st.roles[at].conn_limit >= 0i32 && !st.roles[at].is_superuser && n >= st.roles[at].conn_limit.to_i64() { fail pg_err_of(custom_state("53300"), "too many connections for role \"%\"", user) }
+    st.roles[at].oid
+}
+
+// --- Functions ---
+
+pub const FN_SESSION_USER: u32 = 408u32
+pub const FN_STAT_RESET: u32 = 409u32
+pub const FN_HAS_ROLE: u32 = 410u32
+pub const FN_HAS_TABLE: u32 = 411u32
+pub const FN_HAS_SCHEMA: u32 = 412u32
+pub const FN_HAS_SEQUENCE: u32 = 413u32
+pub const FN_HAS_FUNCTION: u32 = 414u32
+
+/// A role given as text or OID, or 0 for `public`.
+fn role_arg(st: EngineState, snap: Snapshot, v: Val) -> u32 fails { PgError } {
+    if v is Val.Int(n) { return if n > 0i64 && n < 4294967296i64 { n.to_u32() } else { 4294967295u32 } }
+    let name = val_to_str(v)
+    if text_is(name, "public") { return 0u32 }
+    st.roles[need_role(st, snap.self_xid, name)?].oid
+}
+
+/// pg_has_role and the has_*_privilege functions: `[role,] object, privileges`.
+pub fn eval_security_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv) -> Val fails { PgError } {
+    if fn_id == FN_SESSION_USER { return Val.Text(role_name(st, env.snap.self_xid, env.snap.session_role)) }
+    for a in args { if val_is_null(a) { return Val.Null } }
+    let snap: view Snapshot = env.snap
+    let n = args.len()
+    let role = if n == 3u64 { role_arg(st, snap, args[0u64])? } else { snap.role }
+    let object: view Val = args[n - 2u64]
+    let kind = SEC_RELATION
+    let oid: u32 = 0u32
+    let all = PRIVS_TABLE
+    let shift: u32 = 0u32
+    if fn_id == FN_HAS_ROLE { oid = role_arg(st, snap, object)? }
+    else if fn_id == FN_HAS_SCHEMA {
+        kind = SEC_SCHEMA
+        all = PRIVS_SCHEMA
+        oid = (if object is Val.Int(o) { o } else { regnamespace_oid(val_to_str(object))? }).to_u32()
+    } else if fn_id == FN_HAS_FUNCTION {
+        kind = SEC_FUNCTION
+        all = PRIV_EXECUTE
+        if object is Val.Int(o) { oid = o.to_u32() }
+        else if procedure_oid(st, snap, val_to_str(object)) is Val.Int(o) { oid = o.to_u32() }
+        else { fail pg_err_of(SqlState.UndefinedFunction, "function \"%\" does not exist", val_to_str(object)) }
+    } else if fn_id == FN_HAS_SEQUENCE {
+        all = PRIVS_SEQUENCE
+        let at = sequence_arg(st, snap, object)?
+        shift = sequence_shift(st, at)
+        oid = st.tables[at].oid
+    } else if object is Val.Int(o) { oid = o.to_u32() }
+    else {
+        let parts = split_qualified_text(val_to_str(object))
+        let at = find_table_idx(st, snap, parts[parts.len() - 1u64])
+        if at < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", val_to_str(object)) }
+        oid = st.tables[at.to_u64()].oid
+    }
+    // Any one of the privileges is enough.
+    let yes = false
+    for part in val_to_str(args[n - 1u64]).split(",") {
+        let word = ascii_lower(part.trim())
+        let option = false
+        for tail in [" with grant option", " with admin option"] { if word.ends_with(tail) { word = word[0u64..word.len() - tail.len()].clone(); option = true } }
+        if fn_id == FN_HAS_ROLE {
+            if !(text_is(word, "member") || text_is(word, "usage") || text_is(word, "set")) { fail pg_err_of(SqlState.InvalidArgument, "unrecognized privilege type: \"%\"", part) }
+            if is_superuser(st, snap, role) { yes = true; continue }
+            for r in role_closure(st, snap.self_xid, role, text_is(word, "usage")) {
+                if if option { find_role(st, snap.self_xid, r, "") is .Some(at) && st.roles[at].admin_of.contains(oid) } else { r == oid } { yes = true }
+            }
+            continue
+        }
+        let bit = priv_bit(word)
+        if bit == 0u32 || (bit & all) == 0u32 { fail pg_err_of(SqlState.InvalidArgument, "unrecognized privilege type: \"%\"", part) }
+        // PUBLIC is no role, but has what is granted to it.
+        let has = if role != 0u32 { rights_of(st, snap, role, kind, oid, option) } else { public_rights(st, snap, kind, oid) }
+        if (has >> shift & bit) != 0u32 { yes = true }
+    }
+    Val.Bool(yes)
+}
+
+fn public_rights(st: EngineState, snap: Snapshot, kind: u8, oid: u32) -> u32 {
+    let .Some(at) = find_sec(st, snap, kind, oid) else { return default_privs(kind) }
+    let out: u32 = 0u32
+    for a in st.secs[at].acl { if a.grantee == 0u32 { out = out | a.privs } }
+    out
+}
+
+// --- Row-level security ---
+
+/// `CREATE | ALTER | DROP POLICY`, after the word.
+pub fn exec_policy(mut st: EngineState, mut tx: TxnState, mut p: Parser, verb: u8) -> ExecOutput fails { PgError } {
+    let tag = if verb == POLICY_CREATE { "CREATE POLICY" } else if verb == POLICY_ALTER { "ALTER POLICY" } else { "DROP POLICY" }
+    let if_exists = verb == POLICY_DROP && parse_if_exists(mut p)
+    let name = p_expect_ident(mut p)?
+    p_require_kw(mut p, "on")?
+    let table = parse_object_name(mut p)?
+    let tidx = find_table_idx(st, tx.snapshot, table)
+    if tidx < 0i64 { return skip_or_fail(if_exists, tag, pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", table))? }
+    let ti = tidx.to_u64()
+    let oid = st.tables[ti].oid
+    if st.tables[ti].relkind != REL_TABLE { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table", table) }
+    need_right(st, tx.snapshot, SEC_RELATION, oid, PRIV_OWNER)?
+    let holder = table_altered_by_other(st, ti, tx.xid)
+    if holder != 0u64 { return exec_would_block(holder) }
+
+    let known: i64 = -1i64
+    let taken: Vec<str> = []
+    if find_sec(st, tx.snapshot, SEC_RELATION, oid) is .Some(at) {
+        for i in 0u64..st.secs[at].policies.len() {
+            taken.push(st.secs[at].policies[i].name.clone())
+            if st.secs[at].policies[i].name == name { known = i.to_i64() }
+        }
+    }
+    if verb == POLICY_CREATE && known >= 0i64 { fail pg_err(SqlState.DuplicateObject, "policy \"${name}\" for table \"${table}\" already exists") }
+    if verb != POLICY_CREATE && known < 0i64 { return skip_or_fail(if_exists, tag, pg_err(SqlState.UndefinedObject, "policy \"${name}\" for table \"${table}\" does not exist"))? }
+    if verb == POLICY_DROP {
+        let _ = parse_drop_behavior(mut p)
+        expect_statement_end(p)?
+        let at = edit_sec(mut st, mut tx, SEC_RELATION, oid)?
+        st.secs[at].policies.retain { q => q.name != name }
+        return exec_tag_only(move tag)
+    }
+
+    let q = PolicyDef { oid: 0u32, name: name.clone(), restrictive: false, cmds: 15u32, roles: [0u32], using_toks: [], check_toks: [] }
+    if verb == POLICY_ALTER {
+        if find_sec(st, tx.snapshot, SEC_RELATION, oid) is .Some(at) { q = st.secs[at].policies[known.to_u64()].clone() }
+        if p_eat_kw(mut p, "rename") {
+            p_require_kw(mut p, "to")?
+            q.name = p_expect_ident(mut p)?
+            if taken.contains(q.name) { fail pg_err(SqlState.DuplicateObject, "policy \"${q.name}\" for table \"${table}\" already exists") }
+        }
+    } else {
+        if p_eat_kw(mut p, "as") { q.restrictive = p_eat_kw(mut p, "restrictive"); if !q.restrictive { p_require_kw(mut p, "permissive")? } }
+        if p_eat_kw(mut p, "for") {
+            let word = p_expect_ident(mut p)?
+            q.cmds = if text_is(word, "all") { 15u32 } else { priv_bit(word) & 15u32 }
+            if q.cmds == 0u32 { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", word) }
+        }
+    }
+    if p_eat_kw(mut p, "to") { q.roles = parse_roles(mut p, st, tx.snapshot, true)? }
+    if p_eat_kw(mut p, "using") {
+        if q.cmds == PRIV_INSERT { fail pg_err(SqlState.SyntaxError, "only WITH CHECK expression allowed for INSERT") }
+        q.using_toks = policy_expression(mut p, st, tx.snapshot, ti)?
+    }
+    if p_eat_kw(mut p, "with") {
+        p_require_kw(mut p, "check")?
+        if q.cmds == PRIV_SELECT || q.cmds == PRIV_DELETE { fail pg_err(SqlState.SyntaxError, "WITH CHECK cannot be applied to SELECT or DELETE") }
+        q.check_toks = policy_expression(mut p, st, tx.snapshot, ti)?
+    }
+    expect_statement_end(p)?
+    let at = edit_sec(mut st, mut tx, SEC_RELATION, oid)?
+    if verb == POLICY_CREATE {
+        q.oid = allocate_oid(mut st)?
+        st.secs[at].policies.push(move q)
+    } else { st.secs[at].policies[known.to_u64()] = move q }
+    exec_tag_only(move tag)
+}
+
+pub const POLICY_CREATE: u8 = 0u8
+pub const POLICY_ALTER: u8 = 1u8
+pub const POLICY_DROP: u8 = 2u8
+
+/// `(expression)` over the columns of table `ti`, checked. Its tokens end like those of a CHECK.
+fn policy_expression(mut p: Parser, st: EngineState, snap: Snapshot, ti: u64) -> Vec<Token> fails { PgError } {
+    p_require_sym(mut p, "(")?
+    let start = p.pos
+    let pl = planner_new(st, snap, Vec.new(), true)
+    pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+    let prog = compile_expr(mut p, mut pl, st)?
+    let toks = tokens_between(p, start)
+    p_require_sym(mut p, ")")?
+    for t in toks { if t.kind == TOK_PARAM { fail pg_err(custom_state("42P02"), "there is no parameter ${t.text}") } }
+    if prog.result_oid != OID_BOOL && prog.result_oid != OID_UNSPECIFIED { fail pg_err(custom_state("42804"), "argument of a policy must be type boolean") }
+    move toks
+}
+
+/// ALTER TABLE ... { ENABLE | DISABLE | FORCE | NO FORCE } ROW LEVEL SECURITY, from `ROW`.
+pub fn switch_row_security(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, bit: u8, on: bool) fails { PgError } {
+    for w in ["row", "level", "security"] { p_require_kw(mut p, std.bytes.of_str(w))? }
+    let at = edit_sec(mut st, mut tx, SEC_RELATION, st.tables[ti].oid)?
+    let rest = st.secs[at].flags & (bit ^ 255u8)
+    st.secs[at].flags = if on { rest | bit } else { rest }
+}
+
+/// Does token `t` of a policy on table `ti` name its column `ci`, or if that is -1 the table itself?
+fn policy_names(st: EngineState, ti: u64, toks: Vec<Token>, t: u64, ci: i64) -> bool {
+    let table: view str = st.tables[ti].name
+    if ci < 0i64 { return toks[t].kind == TOK_IDENT && toks[t].text == table && t + 1u64 < toks.len() && is_sym_token(toks[t + 1u64], ".") }
+    tok_ident_is_col(toks, t, st.tables[ti].cols, ci) && !(t > 1u64 && is_sym_token(toks[t - 1u64], ".") && toks[t - 2u64].text != table)
+}
+
+/// Column `ci` of table `ti`, or the table if that is -1, is about to be called `name`.
+fn rename_in_policies(mut st: EngineState, mut tx: TxnState, ti: u64, ci: i64, name: str) fails { PgError } {
+    let oid = st.tables[ti].oid
+    if !(find_sec(st, tx.snapshot, SEC_RELATION, oid) is .Some(was) && st.secs[was].policies.len() > 0u64) { return }
+    let at = edit_sec(mut st, mut tx, SEC_RELATION, oid)?
+    let policies = std.mem.take(mut st.secs[at].policies)
+    for q in mut policies {
+        for t in 0u64..q.using_toks.len() { if policy_names(st, ti, q.using_toks, t, ci) { q.using_toks[t].text = name.clone() } }
+        for t in 0u64..q.check_toks.len() { if policy_names(st, ti, q.check_toks, t, ci) { q.check_toks[t].text = name.clone() } }
+    }
+    st.secs[at].policies = move policies
+}
+
+/// Column `ci` of table `ti` is about to go: so do the policies that need it, or it may not.
+fn drop_from_policies(mut st: EngineState, mut tx: TxnState, ti: u64, ci: i64, cascade: bool) fails { PgError } {
+    let oid = st.tables[ti].oid
+    let .Some(was) = find_sec(st, tx.snapshot, SEC_RELATION, oid) else { return }
+    let doomed: Vec<str> = []
+    for q in st.secs[was].policies {
+        let uses = false
+        for t in 0u64..q.using_toks.len() { if policy_names(st, ti, q.using_toks, t, ci) { uses = true } }
+        for t in 0u64..q.check_toks.len() { if policy_names(st, ti, q.check_toks, t, ci) { uses = true } }
+        if uses { doomed.push(q.name.clone()) }
+    }
+    if doomed.len() == 0u64 { return }
+    if !cascade { fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop column because policy \"%\" depends on it", doomed[0u64]) }
+    let at = edit_sec(mut st, mut tx, SEC_RELATION, oid)?
+    st.secs[at].policies.retain { q => !doomed.contains(q.name) }
+}
+
+/// The record whose policies hold the current role back on the table with this OID, if any do.
+pub fn row_security_record(st: EngineState, snap: Snapshot, table: u32) -> Option<u64> {
+    if snap.role == ROLE_POSTGRES { return .None }
+    let .Some(at) = find_sec(st, snap, SEC_RELATION, table) else { return .None }
+    if (st.secs[at].flags & SEC_RLS) == 0u8 || is_superuser(st, snap, snap.role) { return .None }
+    if find_role(st, snap.self_xid, snap.role, "") is .Some(r) && st.roles[r].bypass_rls { return .None }
+    if (st.secs[at].flags & SEC_FORCE) == 0u8 && role_closure(st, snap.self_xid, snap.role, true).contains(st.secs[at].owner) { return .None }
+    .Some(at)
+}
+
+/// The policies for each of the commands in `cmds` (0: none), which must all let a row pass, as one program
+/// over the columns of table `ti`. It is empty if row security does not hold the current role back. With
+/// `check` it is about rows to be stored rather than those there.
+pub fn row_security(mut pl: Planner, st: EngineState, ti: u64, cmds: [u32; 2], check: bool) -> ExprProg fails { PgError } {
+    let table = st.tables[ti].oid
+    if pl.describe { return empty_prog() }
+    let .Some(at) = row_security_record(st, pl.env.snap, table) else { return empty_prog() }
+    let s: view ObjSec = st.secs[at]
+    let mine = role_closure(st, pl.env.snap.self_xid, pl.env.snap.role, true)
+
+    // ((p1) or (p2)) and (r1) and ..., and without a permissive one (false) and ...
+    let toks: Vec<Token> = []
+    for cmd in cmds {
+        if cmd == 0u32 { continue }
+        for restrictive in [false, true] {
+            let any = false
+            for q in s.policies {
+                if q.restrictive != restrictive || (q.cmds & cmd) == 0u32 { continue }
+                let applies = false
+                for r in q.roles { if r == 0u32 || mine.contains(r) { applies = true } }
+                let body: view Vec<Token> = if check && cmd != PRIV_SELECT && q.check_toks.len() > 0u64 { q.check_toks } else { q.using_toks }
+                if !applies || body.len() == 0u64 { continue }
+                let glue = if restrictive || !any { if toks.len() == 0u64 { "" } else { "and" } } else { "or" }
+                if glue.len() > 0u64 { push_tok(mut toks, TOK_IDENT, glue, 0i64) }
+                push_tok(mut toks, TOK_SYM, "(", 0i64)
+                if !restrictive && !any { push_tok(mut toks, TOK_SYM, "(", 0i64) }
+                for i in 0u64..body.len() { if body[i].kind != TOK_EOF { toks.push(body[i].clone()) } }
+                push_tok(mut toks, TOK_SYM, ")", 0i64)
+                any = true
+            }
+            if !restrictive {
+                if !any {
+                    if toks.len() > 0u64 { push_tok(mut toks, TOK_IDENT, "and", 0i64) }
+                    push_tok(mut toks, TOK_SYM, "(", 0i64)
+                    push_tok(mut toks, TOK_IDENT, "false", 0i64)
+                }
+                push_tok(mut toks, TOK_SYM, ")", 0i64)
+            }
+        }
+    }
+    push_tok(mut toks, TOK_EOF, "", 0i64)
+
+    if pl.guarding.contains(table) { fail pg_err_of(custom_state("42P17"), "infinite recursion detected in policy for relation \"%\"", st.tables[ti].name) }
+    pl.guarding.push(table)
+    // By itself, as the body of a view is planned.
+    let scopes = std.mem.take(mut pl.scopes)
+    let ctes = std.mem.take(mut pl.ctes)
+    let locks = std.mem.take(mut pl.lock_clauses)
+    let vars = std.mem.take(mut pl.vars)
+    let floor = std.mem.replace(mut pl.from_floor, 0u64)
+    let agg = std.mem.replace(mut pl.agg_allowed, false)
+    let post = std.mem.replace(mut pl.post_allowed, false)
+    pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+    let p = Parser { toks: move toks, pos: 0u64 }
+    let prog = compile_expr(mut p, mut pl, st)?
+    expect_statement_end(p)?
+    pl.scopes = move scopes
+    pl.ctes = move ctes
+    pl.lock_clauses = move locks
+    pl.vars = move vars
+    pl.from_floor = floor
+    pl.agg_allowed = agg
+    pl.post_allowed = post
+    let _ = pl.guarding.pop() catch { NotFound => 0u32 }
+    move prog
+}
+
+/// Table `ti` as the policies for `cmds` let the current role see it, if they hold it back: a subquery, so that
+/// nothing else is asked of a row before they are. Its rows end like those of the table read for itself.
+pub fn guarded_table(mut pl: Planner, st: EngineState, ti: u64, cmds: [u32; 2], with_xmin: bool, lock: u8) -> Vec<QueryPlan> fails { PgError } {
+    let guard = row_security(mut pl, st, ti, cmds, false)?
+    if guard.code.len() == 0u64 { return [] }
+    let cols: Vec<ColDesc> = []
+    for c in st.tables[ti].cols { cols.push(col_desc_new(c.name.clone(), c.oid)) }
+    for extra in [with_xmin, lock != 0u8] { if extra { cols.push(col_desc_new("", OID_INT8)) } }
+    let targets: Vec<ExprProg> = []
+    for i in 0u64..cols.len() { targets.push(ExprProg { code: [Instr { op: OP_LOAD_COL, aux: 0u8, arg: i.to_u32() }], consts: [], result_oid: cols[i].type_oid, subs: [] }) }
+    let width = cols.len()
+    let item = FromItem { join: JOIN_CROSS, on: empty_prog(), src: SRC_TABLE, index: ti, sub: [], width, offset: 0u64, call: [], lock, with_xmin }
+    let core = CorePlan { from: [move item], where_prog: move guard, has_agg: false, input_width: width, group: [], aggs: [], having: empty_prog(), targets: move targets, cols: cols.clone(), distinct: DISTINCT_NONE, distinct_on: [], const_rows: [] }
+    [wrap_set_node(SetNode { op: SET_LEAF, all: false, core: [move core], query: [], kids: [] }, move cols)]
+}
+
+// What a data-modifying statement asks of the rows of its table: places in the list `target_guards` makes.
+pub const GUARD_SEEN: u64 = 0u64        // of those there, to find them
+pub const GUARD_INSERT: u64 = 1u64      // of new ones
+pub const GUARD_NEW: u64 = 2u64         // of changed ones
+pub const GUARD_CONFLICT: u64 = 3u64    // of those ON CONFLICT DO UPDATE is to change
+pub const GUARD_UPDATE: u64 = 4u64      // of those MERGE is to change
+pub const GUARD_DELETE: u64 = 5u64      // or to delete
+
+/// Check that the current role has the privileges `want` on table `ti`, and get the policies that hold it
+/// back: `cmds` has the commands of each place. The list is empty if none do.
+pub fn target_guards(mut pl: Planner, st: EngineState, ti: u64, want: u32, cmds: [[u32; 2]; 6]) -> Vec<ExprProg> fails { PgError } {
+    let out: Vec<ExprProg> = []
+    if pl.describe { return move out }
+    need_table(pl, st, ti, want)?
+    if row_security_record(st, pl.env.snap, st.tables[ti].oid) is .None { return move out }
+    for i in 0u64..6u64 { out.push(if cmds[i][0u64] == 0u32 { empty_prog() } else { row_security(mut pl, st, ti, cmds[i], i == GUARD_INSERT || i == GUARD_NEW)? }) }
+    move out
+}
+
+/// Does a statement read columns of its target, the first `width` in its scope?
+pub fn reads_target(width: u64, returning: Vec<ExprProg>, assigns: Vec<SetAssign>, cond: ExprProg) -> bool {
+    for r in returning { if prog_loads_below(r, 0u64, width) { return true } }
+    for a in assigns { if prog_loads_below(a.prog, 0u64, width) { return true } }
+    prog_loads_below(cond, 0u64, width)
+}
+
+/// Fail unless `row`, whose columns are first those of the table, passes the policies at `place`.
+pub fn hold_row(guards: Vec<ExprProg>, place: u64, row: Vec<Val>, st: EngineState, ti: u64, env: QueryEnv, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
+    if guards.len() == 0u64 || eval_pred(guards[place], row, st, env, mut cx)? { return }
+    fail denied("${if place > GUARD_CONFLICT { "target" } else { "new" }} row violates row-level security policy ${if place >= GUARD_CONFLICT { "(USING expression) " } else { "" }}for table \"${st.tables[ti].name}\"")
+}
+
+// --- In the log and in db.bg ---
+// OP_SECURITY and the section "BGSC" have the same contents: all roles and records there are once the
+// transaction has committed. They take the place of those known before.
+
+pub fn security_changed(st: EngineState, xid: u64) -> bool {
+    for r in st.roles { if r.created_xid == xid || r.dropped_xid == xid { return true } }
+    for s in st.secs { if s.created_xid == xid || s.dropped_xid == xid { return true } }
+    false
+}
+
+/// Is there anything a new engine does not have?
+@overflow(wrap)
+pub fn has_security(st: EngineState) -> bool {
+    if st.roles.len() != 1u64 || st.secs.len() > 0u64 { return true }
+    let r: view RoleDef = st.roles[0u64]
+    !r.inherit || !r.create_role || !r.create_db || !r.can_login || !r.bypass_rls || r.conn_limit != -1i32 || r.password.len() + r.member_of.len() + r.admin_of.len() > 0u64 || !text_is(r.name, "postgres")
+}
+
+fn put_oids(mut out: std.bytes.Bytes, oids: Vec<u32>) {
+    put_uv(mut out, oids.len())
+    for oid in oids { out.push_u32_le(oid) }
+}
+
+fn get_oids(mut r: std.bytes.Reader) -> Vec<u32> fails { PgError } {
+    let out: Vec<u32> = []
+    for _ in 0u64..get_uv(mut r)? { out.push(get_u32(mut r)?) }
+    move out
+}
+
+pub fn put_security(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64) {
+    out.push_byte(SECURITY_VERSION)
+    let live: Vec<u64> = []
+    for i in 0u64..st.roles.len() { if object_live(st, st.roles[i].created_xid, st.roles[i].dropped_xid, self_xid) { live.push(i) } }
+    put_uv(mut out, live.len())
+    for i in live {
+        let r: view RoleDef = st.roles[i]
+        out.push_u32_le(r.oid)
+        put_str(mut out, r.name)
+        out.push_byte(flag(r.is_superuser, 1u8) | flag(r.inherit, 2u8) | flag(r.create_role, 4u8) | flag(r.create_db, 8u8) | flag(r.can_login, 16u8) | flag(r.bypass_rls, 32u8))
+        out.push_u32_le(r.conn_limit.to_u32())
+        put_str(mut out, r.password)
+        put_oids(mut out, r.member_of)
+        put_oids(mut out, r.admin_of)
+    }
+    live.truncate(0u64)
+    // Not those of objects the transaction itself has dropped; an image (0) has no such transaction.
+    let xid = if self_xid == 0u64 { std.u64.MAX } else { self_xid }
+    for i in 0u64..st.secs.len() { if object_live(st, st.secs[i].created_xid, st.secs[i].dropped_xid, self_xid) && !(sec_object(st, st.secs[i], xid, true) && !sec_object(st, st.secs[i], xid, false)) { live.push(i) } }
+    put_uv(mut out, live.len())
+    for i in live {
+        let s: view ObjSec = st.secs[i]
+        out.push_byte(s.kind)
+        out.push_u32_le(s.oid)
+        put_str(mut out, s.db)
+        out.push_u32_le(s.owner)
+        out.push_byte(s.flags)
+        put_uv(mut out, s.acl.len())
+        for a in s.acl { for x in [a.grantee, a.privs, a.grantable, a.grantor] { out.push_u32_le(x) } }
+        put_uv(mut out, s.policies.len())
+        for q in s.policies {
+            out.push_u32_le(q.oid)
+            put_str(mut out, q.name)
+            out.push_byte(q.cmds.to_u8() | flag(q.restrictive, 16u8))
+            put_oids(mut out, q.roles)
+            put_tokens(mut out, q.using_toks)
+            put_tokens(mut out, q.check_toks)
+        }
+    }
+}
+
+pub fn apply_security(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let version = get_u8(mut r)?
+    if version != SECURITY_VERSION { fail pg_err(SqlState.FeatureNotSupported, "roles and privileges have format version ${version}, which is not supported") }
+    let roles: Vec<RoleDef> = []
+    for _ in 0u64..get_uv(mut r)? {
+        let oid = get_u32(mut r)?
+        let name = get_str(mut r)?
+        let flags = get_u8(mut r)?
+        if (flags & 192u8) != 0u8 || oid == 0u32 || name.len() == 0u64 { fail corrupted("invalid role") }
+        for o in roles { if o.oid == oid || o.name == name { fail corrupted("a role is there twice") } }
+        if oid >= FIRST_USER_OID && oid >= st.next_oid { fail corrupted("a role has an OID out of range") }
+        roles.push(RoleDef {
+            oid, name: move name, is_superuser: (flags & 1u8) != 0u8, inherit: (flags & 2u8) != 0u8, create_role: (flags & 4u8) != 0u8, create_db: (flags & 8u8) != 0u8,
+            can_login: (flags & 16u8) != 0u8, bypass_rls: (flags & 32u8) != 0u8, conn_limit: get_u32(mut r)?.to_i32(), password: get_str(mut r)?,
+            member_of: get_oids(mut r)?, admin_of: get_oids(mut r)?,
+        })
+    }
+    let boss = false
+    for o in roles { if o.oid == ROLE_POSTGRES && o.is_superuser { boss = true } }
+    if !boss { fail corrupted("there is no bootstrap superuser") }
+    let secs: Vec<ObjSec> = []
+    for _ in 0u64..get_uv(mut r)? {
+        let kind = get_u8(mut r)?
+        let oid = get_u32(mut r)?
+        let db = get_str(mut r)?
+        if kind > SEC_TYPE || oid == 0u32 || (kind == SEC_SCHEMA) != (db.len() > 0u64) { fail corrupted("privileges on an unknown kind of object") }
+        for o in secs { if o.kind == kind && o.oid == oid && o.db == db { fail corrupted("the privileges on an object are there twice") } }
+        let s = ObjSec { kind, oid, db: move db, owner: get_u32(mut r)?, flags: get_u8(mut r)?, acl: [], policies: [], created_xid: 1u64 }
+        if (s.flags & 248u8) != 0u8 || ((s.flags & SEC_DEFINER) != 0u8 && kind != SEC_FUNCTION) || ((s.flags & 3u8) != 0u8 && kind != SEC_RELATION) { fail corrupted("unknown security flags") }
+        for _ in 0u64..get_uv(mut r)? {
+            let a = Acl { grantee: get_u32(mut r)?, privs: get_u32(mut r)?, grantable: get_u32(mut r)?, grantor: get_u32(mut r)? }
+            if (a.privs & ~(1023u32 | PRIVS_SEQUENCE << 12u32)) != 0u32 || (a.grantable & a.privs) != a.grantable { fail corrupted("unknown privileges") }
+            s.acl.push(a)
+        }
+        for _ in 0u64..get_uv(mut r)? {
+            let policy_oid = get_u32(mut r)?
+            let name = get_str(mut r)?
+            let how = get_u8(mut r)?
+            if (how & 15u8) == 0u8 || how > 31u8 || kind != SEC_RELATION { fail corrupted("invalid policy") }
+            s.policies.push(PolicyDef { oid: policy_oid, name: move name, restrictive: how > 15u8, cmds: (how & 15u8).to_u32(), roles: get_oids(mut r)?, using_toks: get_optional_expression(mut r)?, check_toks: get_optional_expression(mut r)? })
+        }
+        secs.push(move s)
+    }
+    st.roles = move roles
+    st.secs = move secs
+}
+
+// --- Catalogs ---
+
+/// The last columns of a row of pg_class or pg_proc: the owner of the object, and whether its record has
+/// each of `flags`.
+pub fn add_security_columns(st: EngineState, snap: Snapshot, kind: u8, oid: u32, flags: [u8], mut rows: Vec<Vec<Val>>) {
+    let last = rows.len() - 1u64
+    let (owner, has) = if find_sec(st, snap, kind, oid) is .Some(at) { (st.secs[at].owner, st.secs[at].flags) } else { (ROLE_POSTGRES, 0u8) }
+    rows[last].push(Val.Int(owner.to_i64()))
+    for f in flags { rows[last].push(Val.Bool((has & f) != 0u8)) }
+}
+
+fn toks_or_null(toks: Vec<Token>) -> Val { if toks.len() == 0u64 { Val.Null } else { Val.Text("(${view_definition(toks)})") } }
+
+pub fn owner_name(st: EngineState, snap: Snapshot, kind: u8, oid: u32) -> str {
+    role_name(st, snap.self_xid, owner_of(st, snap, kind, oid))
+}
+
+/// The catalog relations of this file, as for materialize_virtual_table. `name` has no schema.
+@overflow(wrap)
+pub fn security_catalog_table(st: EngineState, snap: Snapshot, db_name: str, name: str) -> Option<(Vec<ColumnDef>, Vec<Vec<Val>>)> {
+    let rows: Vec<Vec<Val>> = []
+    let shown = text_is(name, "pg_authid")
+    if shown || text_is(name, "pg_roles") {
+        for r in st.roles {
+            if !object_live(st, r.created_xid, r.dropped_xid, snap.self_xid) { continue }
+            let password = if r.password.len() == 0u64 { Val.Null } else { Val.Text(if shown { r.password.clone() } else { "********" }) }
+            rows.push([Val.Int(r.oid.to_i64()), Val.Text(r.name.clone()), Val.Bool(r.is_superuser), Val.Bool(r.inherit), Val.Bool(r.create_role), Val.Bool(r.create_db), Val.Bool(r.can_login), Val.Bool(false), Val.Bool(r.bypass_rls), Val.Int(r.conn_limit.to_i64()), move password])
+        }
+        return .Some((catalog_columns("oid:o rolname:n rolsuper:b rolinherit:b rolcreaterole:b rolcreatedb:b rolcanlogin:b rolreplication:b rolbypassrls:b rolconnlimit:4 rolpassword:t"), move rows))
+    }
+    if text_is(name, "pg_auth_members") {
+        for r in st.roles {
+            if !object_live(st, r.created_xid, r.dropped_xid, snap.self_xid) { continue }
+            let groups = r.member_of.clone()
+            for g in r.admin_of { if !groups.contains(g) { groups.push(g) } }
+            for g in groups { rows.push([Val.Int(g.to_i64()), Val.Int(r.oid.to_i64()), Val.Int(ROLE_POSTGRES.to_i64()), Val.Bool(r.admin_of.contains(g))]) }
+        }
+        return .Some((catalog_columns("roleid:o member:o grantor:o admin_option:b"), move rows))
+    }
+    if text_is(name, "pg_policies") {
+        for ti in visible_relations(st, snap, db_name) {
+            let .Some(at) = find_sec(st, snap, SEC_RELATION, st.tables[ti].oid) else { continue }
+            for q in st.secs[at].policies {
+                let roles: Vec<Val> = []
+                for r in q.roles { roles.push(Val.Text(role_name(st, snap.self_xid, r))) }
+                let cmd = if q.cmds == 15u32 { "ALL" } else if q.cmds == PRIV_SELECT { "SELECT" } else if q.cmds == PRIV_INSERT { "INSERT" } else if q.cmds == PRIV_UPDATE { "UPDATE" } else { "DELETE" }
+                rows.push([Val.Text("public"), Val.Text(table_seen_name(st, snap, st.tables[ti])), Val.Text(q.name.clone()), Val.Text(if q.restrictive { "RESTRICTIVE" } else { "PERMISSIVE" }), Val.Array(OID_TEXT, move roles), Val.Text(cmd), toks_or_null(q.using_toks), toks_or_null(q.check_toks)])
+            }
+        }
+        let cols = catalog_columns("schemaname:n tablename:n policyname:n permissive:t roles:t cmd:t qual:t with_check:t")
+        cols[4u64].oid = elem_to_array_oid(OID_TEXT)
+        return .Some((move cols, move rows))
+    }
+    let user_only = name.starts_with("pg_stat_user_")
+    let what = if user_only { name[13u64..].clone() } else if name.starts_with("pg_stat_all_") { name[12u64..].clone() } else { "" }
+    if text_is(what, "tables") || text_is(what, "indexes") {
+        let indexes = text_is(what, "indexes")
+        for ti in visible_relations(st, snap, db_name) {
+            if st.tables[ti].relkind != REL_TABLE && st.tables[ti].relkind != REL_MATVIEW { continue }
+            let table = table_seen_name(st, snap, st.tables[ti])
+            let oid = st.tables[ti].oid
+            if indexes {
+                for ix in st.indexes {
+                    if ix.table_oid != oid || !index_visible(st, snap, ix) { continue }
+                    let row: Vec<Val> = [Val.Int(oid.to_i64()), Val.Int(ix.oid.to_i64()), Val.Text("public"), Val.Text(table.clone()), Val.Text(ix.name.clone())]
+                    for i in [COUNT_IDX_SCAN, COUNT_IDX_FETCH, COUNT_IDX_FETCH] { row.push(Val.Int(counted(st, ix.oid, i))) }
+                    rows.push(move row)
+                }
+            } else {
+                let row: Vec<Val> = [Val.Int(oid.to_i64()), Val.Text("public"), Val.Text(table.clone())]
+                for i in 0u64..8u64 { row.push(Val.Int(counted(st, oid, i))) }
+                rows.push(move row)
+            }
+        }
+        return .Some((catalog_columns(if indexes { "relid:o indexrelid:o schemaname:n relname:n indexrelname:n idx_scan:8 idx_tup_read:8 idx_tup_fetch:8" } else { "relid:o schemaname:n relname:n seq_scan:8 seq_tup_read:8 idx_scan:8 idx_tup_fetch:8 n_tup_ins:8 n_tup_upd:8 n_tup_del:8 analyze_count:8" }), move rows))
+    }
+    if text_is(name, "pg_stat_activity") {
+        let mine = role_closure(st, snap.self_xid, snap.role, true)
+        let all = is_superuser(st, snap, snap.role)
+        for a in st.activity {
+            let open = all || mine.contains(a.role)
+            let state = if a.state == ACTIVITY_ACTIVE { "active" } else if a.state == ACTIVITY_IDLE { "idle" } else if a.state == ACTIVITY_IN_TXN { "idle in transaction" } else { "idle in transaction (aborted)" }
+            rows.push([Val.Int(database_oid(st, a.db)), Val.Text(a.db.clone()), Val.Int(a.pid.to_i64()), Val.Int(a.role.to_i64()), Val.Text(role_name(st, snap.self_xid, a.role)), Val.Text(a.application_name.clone()), if open { Val.Text(state) } else { Val.Null }, Val.Text(if open { a.query.clone() } else { "<insufficient privilege>" })])
+        }
+        return .Some((catalog_columns("datid:o datname:n pid:4 usesysid:o usename:n application_name:t state:t query:t"), move rows))
+    }
+    if text_is(name, "pg_stat_database") {
+        for db in st.databases {
+            let n = [0u64; 8]
+            for c in st.counters { if c.oid == 0u32 && c.db == db { n = c.n } }
+            for t in st.tables {
+                if t.db_name != db { continue }
+                if counter_at(st, t.oid) is .Some(at) { n = table_totals(n, st.counters[at].n) }
+            }
+            let backends: i64 = 0i64
+            for a in st.activity { if a.db == db { backends = backends + 1i64 } }
+            let row: Vec<Val> = [Val.Int(database_oid(st, db)), Val.Text(db.clone()), Val.Int(backends)]
+            for x in n { row.push(Val.Int(x.to_i64())) }
+            rows.push(move row)
+        }
+        return .Some((catalog_columns("datid:o datname:n numbackends:4 xact_commit:8 xact_rollback:8 tup_returned:8 tup_fetched:8 tup_inserted:8 tup_updated:8 tup_deleted:8 deadlocks:8"), move rows))
+    }
+    .None
+}
+
+fn database_oid(st: EngineState, name: str) -> i64 {
+    for i in 0u64..st.databases.len() { if st.databases[i] == name { return 30000i64 + i.to_i64() } }
+    0i64
+}
+
+// --- Statistics of use ---
+// Kept in memory only and never undone, like those of PostgreSQL.
+
+/// What has happened to a table, index or database since pg_stat_reset.
+pub struct UseCount {
+    pub oid: u32        // 0 for a database
+    pub db: str = ""
+    pub n: [u64; 8]     // COUNT_*
+}
+
+pub const COUNT_SEQ_SCAN: u64 = 0u64
+pub const COUNT_SEQ_READ: u64 = 1u64
+pub const COUNT_IDX_SCAN: u64 = 2u64
+pub const COUNT_IDX_FETCH: u64 = 3u64
+pub const COUNT_INSERT: u64 = 4u64
+pub const COUNT_UPDATE: u64 = 5u64
+pub const COUNT_DELETE: u64 = 6u64
+pub const COUNT_ANALYZE: u64 = 7u64
+
+// Those of a database, in the order of pg_stat_database.
+pub const COUNT_COMMIT: u64 = 0u64
+pub const COUNT_ROLLBACK: u64 = 1u64
+pub const COUNT_DEADLOCK: u64 = 7u64
+
+/// A session, for pg_stat_activity.
+pub struct SessionInfo {
+    pub pid: u32
+    pub db: str
+    pub role: u32
+    pub application_name: str
+    pub state: u8 = ACTIVITY_IDLE
+    pub query: str = ""
+}
+
+pub const ACTIVITY_IDLE: u8 = 0u8
+pub const ACTIVITY_ACTIVE: u8 = 1u8
+pub const ACTIVITY_IN_TXN: u8 = 2u8
+pub const ACTIVITY_ABORTED: u8 = 3u8
+
+/// Place of the counters of `oid`, or of where they belong: `.counters` is ordered.
+@overflow(wrap)
+fn counter_place(st: EngineState, oid: u32) -> u64 {
+    let lo: u64 = 0u64
+    let hi = st.counters.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if st.counters[mid].oid < oid { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn counter_at(st: EngineState, oid: u32) -> Option<u64> {
+    let at = counter_place(st, oid)
+    if at < st.counters.len() && st.counters[at].oid == oid { .Some(at) } else { .None }
+}
+
+fn counted(st: EngineState, oid: u32, what: u64) -> i64 {
+    if counter_at(st, oid) is .Some(at) { st.counters[at].n[what].to_i64() } else { 0i64 }
+}
+
+@overflow(wrap)
+pub fn count_use(mut st: EngineState, oid: u32, what: u64, n: u64) {
+    let at = counter_place(st, oid)
+    if at == st.counters.len() || st.counters[at].oid != oid { st.counters.insert(at, UseCount { oid, n: [0u64; 8] }) catch { NotFound => return } }
+    st.counters[at].n[what] = st.counters[at].n[what] + n
+}
+
+@overflow(wrap)
+pub fn count_in_database(mut st: EngineState, db: str, what: u64) {
+    let at = database_place(mut st, db)
+    st.counters[at].n[what] = st.counters[at].n[what] + 1u64
+}
+
+/// Place of the counters of a database, made if there were none. Without those of the tables that are there.
+@overflow(wrap)
+fn database_place(mut st: EngineState, db: str) -> u64 {
+    let at: u64 = 0u64
+    while at < st.counters.len() && st.counters[at].oid == 0u32 {
+        if st.counters[at].db == db { return at }
+        at = at + 1u64
+    }
+    let _ = try st.counters.insert(at, UseCount { oid: 0u32, db: db.clone(), n: [0u64; 8] })
+    at
+}
+
+/// The counters of a database and those of one of its tables.
+@overflow(wrap)
+fn table_totals(db: [u64; 8], t: [u64; 8]) -> [u64; 8] {
+    [db[0], db[1], db[2] + t[1], db[3] + t[3], db[4] + t[4], db[5] + t[5], db[6] + t[6], db[7]]
+}
+
+/// Note `n` more uses `what` of a table or index. A query may not change the engine while it runs, and what
+/// has to wait runs again.
+@overflow(wrap)
+pub fn note_use(mut cx: ExecCx, oid: u32, what: u64, n: u64) {
+    let at: u64 = 0u64
+    while at < cx.uses.len() && cx.uses[at].oid != oid { at = at + 1u64 }
+    if at == cx.uses.len() { cx.uses.push(UseCount { oid, n: [0u64; 8] }) }
+    cx.uses[at].n[what] = cx.uses[at].n[what] + n
+}
+
+/// Note a scan of an index that gave `rows` rows, or of a table if `what` is COUNT_SEQ_SCAN.
+@overflow(wrap)
+pub fn note_scan(mut cx: ExecCx, oid: u32, what: u64, rows: u64) {
+    note_use(mut cx, oid, what, 1u64)
+    note_use(mut cx, oid, what + 1u64, rows)
+}
+
+/// Count what the running statement has noted.
+pub fn flush_scans(mut st: EngineState, mut cx: ExecCx) {
+    if cx.stat_reset {
+        cx.stat_reset = false
+        st.counters.truncate(0u64)
+    }
+    for u in cx.uses { for i in 0u64..8u64 { if u.n[i] != 0u64 { count_use(mut st, u.oid, i, u.n[i]) } } }
+    cx.uses.truncate(0u64)
+}
+
+/// Count a search of a table by its primary key.
+pub fn count_point(mut st: EngineState, table: u32, found: bool) {
+    let n = if found { 1u64 } else { 0u64 }
+    let key = primary_index(st, table)
+    for oid in [table, key] { if oid != 0u32 { count_use(mut st, oid, COUNT_IDX_SCAN, 1u64); count_use(mut st, oid, COUNT_IDX_FETCH, n) } }
+}
+
+/// The OID of the primary key's index on a table, or 0.
+pub fn primary_index(st: EngineState, table: u32) -> u32 {
+    for ix in st.indexes { if ix.table_oid == table && ix.dropped_xid == 0u64 && is_primary_index(ix) { return ix.oid } }
+    0u32
+}
+
+/// `xid` commits: what happened to the tables it dropped stays in the totals of their databases.
+pub fn drop_counters(mut st: EngineState, xid: u64) {
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].dropped_xid != xid { continue }
+        let .Some(at) = counter_at(st, st.tables[i].oid) else { continue }
+        let n = st.counters[at].n
+        let db = st.tables[i].db_name.clone()
+        let _ = try st.counters.remove(at)
+        let to = database_place(mut st, db)
+        st.counters[to].n = table_totals(st.counters[to].n, n)
+    }
+}
+
+/// What a session is doing now. Only the first kilobyte of a query is kept.
+@overflow(wrap)
+pub fn note_activity(mut st: EngineState, pid: u32, state: u8, query: str, gucs: Vec<(str, str)>) {
+    for a in mut st.activity {
+        if a.pid != pid { continue }
+        a.state = state
+        for g in gucs { if text_is(g.0, "application_name") && a.application_name != g.1 { a.application_name = g.1.clone() } }
+        if query.len() == 0u64 { return }
+        let end = if query.len() > 1024u64 { 1024u64 } else { query.len() }
+        while end < query.len() && (query.byte(end) & 192u8) == 128u8 { end = end - 1u64 }
+        a.query = query[0u64..end].clone()
+        return
+    }
+}
