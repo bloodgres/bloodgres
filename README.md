@@ -1,10 +1,12 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Bloodgres">
+<img src="assets/logo.svg" width="64" height="64" alt="Bloodgres">
 
 # Bloodgres
 
-**A clean-room, 10×-efficient, embeddable PostgreSQL-dialect database written in [Blood](https://github.com/anomalyco/blood).**
+**PostgreSQL semantics, inside your process — a clean-room, embeddable PostgreSQL-dialect database written in [Blood](https://github.com/anomalyco/blood) with zero `unsafe` in its core.**
 
-Bloodgres targets zero-fork drop-in compatibility with **Laravel for Rust (`0.5.0+`, including the AI SDK & `pgvector`)**, `tokio-postgres`, and standard PostgreSQL v3.0 clients—packaged as a Cargo crate (`bloodgres` + `bloodgres-sys`) with a freestanding WebAssembly target for npm/JSR.
+[Website & Guides](https://bloodgres.github.io/bloodgres/) · [Reference Docs (`llms.txt`)](https://bloodgres.github.io/bloodgres/llms.txt) · [crates.io](https://crates.io/crates/bloodgres) · [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) · [JSR](https://jsr.io/@bloodgres/bloodgres) · [PyPI](https://pypi.org/project/bloodgres/) · [Go](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) · [Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.5.0)
+
+Bloodgres is not a fork and contains no PostgreSQL code. Link it **in-process** (Rust, C11, C++20), ship it to browsers and edge workers as a **freestanding `< 1 MiB` gzipped WebAssembly module** with zero host imports (`@bloodgres/bloodgres`), or run `bloodgres serve` behind a standard **PostgreSQL v3.0 wire URL** so unmodified drivers and frameworks—including **Laravel for Rust (`0.5.0+`, with the AI SDK & `pgvector`)**, `tokio-postgres`, `sqlx`, `psycopg 3`, `asyncpg`, `pgx/v5`, JDBC, Prisma Client, Drizzle, `psql`, and `pg_dump`/`pg_restore`—connect directly.
 
 ---
 
@@ -25,6 +27,7 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 | **PK Lookup Latency (UDS, prepared)** | **28.1 µs** p50 / **59.8 µs** p99 | **26.6 µs** p50 / **50.0 µs** p99 | 47.5 µs p50 / 86.4 µs p99 | **1.69× – 1.79× faster** |
 | **WAL / Indexed 2-Col `UPDATE`** | **263.0 B** (200B bio) | **263.0 B** (200B bio) | 392.5 B (steady) / 665.6 B (post-ckpt) | **1.49× – 2.53× less WAL** |
 | **HNSW Top-10 (`2,000×64`, beam 128)** | **0.242 ms** p50 (`1.000` recall@10) | **0.415 ms** p50 (`1.000` recall@10) | 0.907 ms p50 (`0.998` recall@10) | **2.19× – 3.76× faster** (+ higher recall) |
+| **Exact Vector Scan (unindexed top-k)** | **0.220 ms** | **0.220 ms** | 0.390 ms | **1.77× faster** |
 | **HNSW Insert (`2,000×64`)** | **406 ms** | **463 ms** | 2,667 ms | **5.76× – 6.57× faster** |
 | **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,489 jobs/s** (`200.9 ms`) | **1,185 jobs/s** *(WAL group commit)* | 1,113 jobs/s (`449.3 ms`) | **1.06× – 2.24× faster** |
 | **Single Durable `UPDATE` (fsync)** | **0.051 ms** | **3.217 ms** *(prealloc + `fdatasync`)* | 3.358 ms | **1.04× – 65.4× faster** |
@@ -45,16 +48,28 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 
 ---
 
+## What Ships in `v0.5.0` (and Current Limits)
+
+- **SQL, Transactions & Indexes:** Joins, CTEs (`WITH` / `WITH RECURSIVE`, data-modifying CTEs), window functions, `LATERAL`, `ON CONFLICT`, `MERGE`, `JSONB`, exact `NUMERIC`, arrays, range types + `EXCLUDE`, `COPY` (text/CSV/binary), `LISTEN`/`NOTIFY`, PL/pgSQL functions & triggers, materialized views, declarative partitioning, cost-based planner (`ANALYZE`, `EXPLAIN ANALYZE`), true `SERIALIZABLE` (SSI) & `REPEATABLE READ`, multi-column B-trees, GIN, and persisted HNSW vector indexes.
+- **Storage, Security & Operations:** Out-of-core 8 KiB CRC32C slotted pages behind a bounded `shared_buffers` CLOCK pool, LZ4 TOAST compression, `work_mem` disk-spilling sorts & hash joins, `VACUUM`/autovacuum, roles & `GRANT`/`REVOKE`, Row-Level Security (`CREATE POLICY`), TLS 1.3, `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS`, live PostgreSQL 16 `pg_dump`/`pg_restore`, continuous WAL archiving + Point-in-Time Recovery (PITR), and physical/logical streaming replication.
+- **Not Yet (Planned for Phases 14–18 / `v1.0`):** Single `public` schema per database (`CREATE SCHEMA` lands in Phase 14), no third-party loadable C extensions (built-in `vector`/`unaccent`/`pg_trgm` work today; contrib extensions land in Phase 17), no automatic replica failover (manual `Server::promote()`), and remaining SQL/type/collation parity (window frames, composite types/domains, ICU collations, FDWs, 2PC). If you use Bloodgres to test an app deployed to production PostgreSQL, keep at least one real PostgreSQL instance in CI for query plans, extensions, and locale collations.
+
+See the full [Capabilities Matrix](https://bloodgres.github.io/bloodgres/roadmap.html#capabilities) and [Architecture & Comparison](https://bloodgres.github.io/bloodgres/architecture.html#choose).
+
+---
+
 ## Quick Start
 
 ### Install `v0.5.0` from Registries (No Blood Compiler Required)
 
 ```bash
-# Rust library or standalone CLI (zero-Blood prebuilt crates on Linux x86_64/arm64 & Apple Silicon)
+# Rust library or standalone CLI
+# (0.5.0 auto-links prebuilt crates on Linux x86_64/arm64 glibc & Apple Silicon;
+#  aarch64-musl & Windows x86_64 MSVC prebuilt crates are also on crates.io and wired on main)
 cargo add bloodgres
 cargo install bloodgres --locked
 
-# TypeScript / JavaScript / WebAssembly (Browser, Node 18+, Deno, Edge Workers)
+# TypeScript / JavaScript / WebAssembly (Browser + OPFS, Node 18+, Deno, Edge Workers)
 npm install @bloodgres/bloodgres
 deno add jsr:@bloodgres/bloodgres
 
@@ -65,27 +80,37 @@ pip install bloodgres
 go get github.com/bloodgres/bloodgres/connectors/go@v0.5.0
 ```
 
-Prebuilt native archives and `bloodgres.oz.wasm` are also attached to [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.5.0).
+Official **C11** (`connectors/c`), **C++20** (`connectors/cpp`), **Java 11+ / Spring Boot** (`connectors/java`), **Kotlin** (`connectors/kotlin`), and **JS/TS ORM** (`connectors/js-frameworks`) connectors—plus recipes for **.NET, PHP, Ruby, and Elixir**—are in [`connectors/`](connectors/README.md) (Maven Central publishing for Java/Kotlin is pending). Prebuilt native archives and `bloodgres.oz.wasm` are attached to [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.5.0).
 
 ### Prerequisites (Building From Source)
 - **Blood `0.0.23`** (`~/.blood/bin/blood`)
-- **Rust `1.99+`** (`cargo`, edition 2024)
+- **Rust `1.88+`** (`cargo`, edition 2024)
 - **Clang `16+`** (and optional `wasm-ld` + `wasm-opt` for WebAssembly builds)
 
 ### Build & Test
 
 ```bash
-# 1. Run native Blood tests & compile the prefixed staticlib
-cd blood
-blood test .
-blood build bloodgres_cabi --release --opt z --emit staticlib \
-    --rt-prefix bloodgres \
-    --emit-header target/include/bloodgres.h \
-    -o target/libbloodgres.a
+# 1. Run native Blood tests & build the compacted, prefix-verified staticlib
+(cd blood && blood test .)
+./scripts/build-native.sh
 
 # 2. Run Rust/Tokio integration tests & live PG-16 comparison benchmarks
-cd ..
 cargo test --release -- --nocapture --test-threads=1
+
+# Optional: build the freestanding zero-import WebAssembly module
+./scripts/build-wasm.sh
+```
+
+### Usage via Standalone CLI (`bloodgres`)
+
+```bash
+# Ephemeral in-memory PostgreSQL v3.0 server (0700 Unix socket + authenticated loopback TCP)
+bloodgres serve --memory --db app --ready-file /tmp/bg.env
+
+# Durable server, checksummed snapshots, SQL dumps, and PITR restore
+bloodgres serve --dir ./data --db app --archive-dir ./wal-archive
+bloodgres snapshot --dir ./data --out backup.bgimg && bloodgres verify backup.bgimg
+bloodgres dump --dir ./data --db app > dump.sql
 ```
 
 ### Usage in Laravel for Rust (`0.5.0+`)
@@ -137,12 +162,13 @@ bloodgres/
 │       ├── bloodgres_cabi/          # Native @export("bloodgres_*") C ABI (--rt-prefix bloodgres)
 │       └── bloodgres_wasm/          # Freestanding zero-import wasm32-unknown ABI
 ├── crates/
-│   ├── bloodgres-sys/               # Raw C-ABI bindings + 4-tier prebuilt/offline/from-source build.rs
+│   ├── bloodgres-sys/               # Raw C-ABI bindings + prebuilt/offline/from-source build.rs
 │   └── bloodgres/                   # Safe Rust API, UDS/TCP PG v3.0 server, flock owner, pure-std `bloodgres` CLI
 ├── js/                              # @bloodgres/bloodgres (npm & JSR, Node 18+ / Deno / Browser + OPFS)
 ├── connectors/                      # C11, C++20, Python (FastAPI/SQLAlchemy/Django), Java/Spring, Kotlin, Go, JS frameworks
-├── site/                            # GitHub Pages 3D blood-dot TUI site (`node site/build.mjs`)
-├── scripts/                         # build-native.sh, build-wasm.sh, package-prebuilt.sh
+├── site/                            # GitHub Pages site, reference docs (`site/src/docs/`), `llms.txt` (`node site/build.mjs`)
+├── assets/                          # Dot-matrix logo & lockup SVGs (`logo.svg`, `logo-mark.svg`, `logo-lockup.svg`)
+├── scripts/                         # build-native.sh, build-wasm.sh, package-prebuilt.sh, test-connectors.sh
 ├── docs/PACKAGING.md                # Cargo prebuilt distribution, CI matrix & WASM packaging guide
 ├── corpus/
 │   └── laravel_050_ai_corpus.sql    # Frozen SQL corpus captured from Laravel Rust 0.5.0 + AI SDK

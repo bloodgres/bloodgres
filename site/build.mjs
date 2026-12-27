@@ -12,28 +12,63 @@
 //   {{> name}}                          inline site/src/partials/name.html
 //   {{code snippets/file.ext | Title}}  a highlighted, copyable code card from a snippet file
 //   {{scene name | LABEL | caption}}    a 3D blood-dot viewport driven by dots3d.js
+//   {{logo class-name}}                 the Bloodgres mark as inline SVG, drawn by site/logo.mjs
+//
+// The mark has one definition, site/logo.mjs. The favicon, the PNG icons and the link preview
+// (og.png) are generated from it here, so no drawing of the logo is kept under site/src/.
+//
+// Every page also gets what a search engine or a link preview reads: a canonical URL, Open Graph
+// and Twitter Card tags and a JSON-LD description, built from the page's own title and description.
+// sitemap.xml and robots.txt are written from the same list of pages.
 //
 // The reference documentation is written for language models first. Each site/src/docs/<slug>.md is
 // published three ways: verbatim as docs/<slug>.md, rendered as docs/<slug>.html, and as part of
 // llms.txt (the index) and llms-full.txt (every file joined, in reading order).
 //
-// Everything is then checked: links, anchors, assets, external link safety, and a forbidden-term
-// guard over every file under site/.
+// Everything is then checked: links, anchors, assets, external link safety, the search metadata,
+// and a forbidden-term guard over every file under site/.
 
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
+import { iconPng, iconSvg, inlineMark, socialCardPng } from "./logo.mjs";
 
 const SITE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.join(SITE_DIR, "src");
 const DIST_DIR = path.join(SITE_DIR, "dist");
 
 const PAGES = ["index.html", "guides.html", "examples.html", "architecture.html", "roadmap.html"];
-const ASSETS = ["styles.css", "app.js", "dots3d.js", "favicon.svg"];
+const ASSETS = ["styles.css", "app.js", "dots3d.js"];
 const DOCS_DIR = path.join(SRC_DIR, "docs");
 const SITE_URL = "https://bloodgres.github.io/bloodgres/";
+const REPO_URL = "https://github.com/bloodgres/bloodgres";
+const LICENCE_URL = "https://opensource.org/licenses/MIT";
+
+// The link preview that chat apps and social sites show. Its headline is the home page's.
+const SOCIAL_CARD = {
+  file: "og.png",
+  width: 1200,
+  height: 630,
+  tagline: ["PostgreSQL semantics,", "inside your process."],
+  alt: "The Bloodgres mark, two red blood cells stacked into a letter B, beside the words: Bloodgres. PostgreSQL semantics, inside your process.",
+};
+// A meta description longer than this is cut short in search results.
+const DESCRIPTION_MAX = 160;
+
+// Files drawn at build time from the one definition of the mark in logo.mjs.
+function generatedAssets() {
+  return {
+    "favicon.svg": iconSvg(),
+    "favicon-96.png": iconPng(96),
+    "apple-touch-icon.png": iconPng(180),
+    [SOCIAL_CARD.file]: socialCardPng({
+      tagline: SOCIAL_CARD.tagline,
+      address: SITE_URL.replace(/^https:\/\//, "").replace(/\/$/, ""),
+    }),
+  };
+}
 const SCENES = ["core", "branch-tree", "shield-mesh", "hnsw-graph", "page-cube", "wal-helix"];
 
 // A name that must never appear anywhere under site/. It is assembled from pieces so that this
@@ -262,7 +297,143 @@ function inlinePartials(source, page) {
     if (depth > 4) throw new Error(`${page}: partials are nested too deeply`);
     html = html.replace(/\{\{>\s*([\w-]+)\s*\}\}/g, (_, name) => readSrc(`partials/${name}.html`).trimEnd());
   }
-  return html;
+  return html.replace(/\{\{logo\s+([\w-]+)\s*\}\}/g, (_, className) => inlineMark(className));
+}
+
+// ---------------------------------------------------------------------------
+// Search and link-preview metadata
+// ---------------------------------------------------------------------------
+
+const unesc = (s) =>
+  s.replace(/&#123;/g, "{").replace(/&quot;/g, '"').replace(/&gt;/g, ">").replace(/&lt;/g, "<").replace(/&amp;/g, "&");
+
+// The address a page is known by: a directory's index page is the directory itself.
+const canonicalUrl = (page) => SITE_URL + page.replace(/(^|\/)index\.html$/, "$1");
+
+// The release the site describes, as the shared header shows it.
+function siteVersion() {
+  const m = readSrc("partials/header.html").match(/class="brand-ver">v(\d+\.\d+\.\d+)</);
+  if (!m) throw new Error("partials/header.html: no version in the brand");
+  return m[1];
+}
+
+// What the home page says the site is; the other pages point back to it.
+function siteDescription() {
+  const m = readSrc("index.html").match(/<meta name="description" content="([^"]*)"/);
+  if (!m) throw new Error("index.html: no meta description");
+  return unesc(m[1]);
+}
+
+// Schema.org data for one page. `trail` is the path from the home page: [[name, page], ...].
+function structuredData({ page, title, description, kind, trail }) {
+  const article = kind === "TechArticle";
+  const url = canonicalUrl(page);
+  const website = { "@id": `${SITE_URL}#website` };
+  const software = { "@id": `${SITE_URL}#software` };
+  const graph = [];
+  if (page === "index.html") {
+    graph.push(
+      { "@type": "WebSite", ...website, url: SITE_URL, name: "Bloodgres", description: siteDescription(), inLanguage: "en" },
+      {
+        "@type": "SoftwareApplication",
+        ...software,
+        name: "Bloodgres",
+        description: siteDescription(),
+        url: SITE_URL,
+        image: SITE_URL + SOCIAL_CARD.file,
+        applicationCategory: "DeveloperApplication",
+        softwareVersion: siteVersion(),
+        license: LICENCE_URL,
+        sameAs: REPO_URL,
+        offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+      },
+    );
+  } else {
+    graph.push({
+      "@type": kind,
+      "@id": `${url}#page`,
+      url,
+      // An article's headline is its own title, without the site's suffix.
+      [article ? "headline" : "name"]: article ? trail[trail.length - 1][0] : title,
+      description,
+      inLanguage: "en",
+      isPartOf: website,
+      about: software,
+      ...(article ? { image: SITE_URL + SOCIAL_CARD.file } : {}),
+    });
+    graph.push({
+      "@type": "BreadcrumbList",
+      itemListElement: trail.map(([name, target], i) => ({
+        "@type": "ListItem",
+        position: i + 1,
+        name,
+        item: canonicalUrl(target),
+      })),
+    });
+  }
+  // "<" is escaped so that no text can close the script element early.
+  return JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replace(/</g, "\\u003c");
+}
+
+// The tags for one page. `title` and `description` are plain text.
+function seoHead({ page, title, description, kind, trail }) {
+  const url = canonicalUrl(page);
+  const image = SITE_URL + SOCIAL_CARD.file;
+  return [
+    `<link rel="canonical" href="${url}">`,
+    `<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">`,
+    `<meta property="og:type" content="${kind === "TechArticle" ? "article" : "website"}">`,
+    `<meta property="og:site_name" content="Bloodgres">`,
+    `<meta property="og:locale" content="en_US">`,
+    `<meta property="og:title" content="${esc(title)}">`,
+    `<meta property="og:description" content="${esc(description)}">`,
+    `<meta property="og:url" content="${url}">`,
+    `<meta property="og:image" content="${image}">`,
+    `<meta property="og:image:type" content="image/png">`,
+    `<meta property="og:image:width" content="${SOCIAL_CARD.width}">`,
+    `<meta property="og:image:height" content="${SOCIAL_CARD.height}">`,
+    `<meta property="og:image:alt" content="${esc(SOCIAL_CARD.alt)}">`,
+    `<meta name="twitter:card" content="summary_large_image">`,
+    `<meta name="twitter:image" content="${image}">`,
+    `<meta name="twitter:image:alt" content="${esc(SOCIAL_CARD.alt)}">`,
+    `<script type="application/ld+json">${structuredData({ page, title, description, kind, trail })}</script>`,
+  ].join("\n");
+}
+
+// A root page states its title and description itself; the rest follows from those two.
+function withSeo(html, page) {
+  const title = html.match(/<title>([^<]+)<\/title>/);
+  const description = html.match(/<meta name="description" content="([^"]*)">/);
+  if (!title || !description) throw new Error(`${page}: needs a <title> and a meta description`);
+  const name = unesc(title[1]);
+  const tags = seoHead({
+    page,
+    title: name,
+    description: unesc(description[1]),
+    kind: "WebPage",
+    trail: [["Bloodgres", "index.html"], [name.split(":")[0], page]],
+  });
+  return html.replace(description[0], `${description[0]}\n${tags}`);
+}
+
+function sitemap(pages) {
+  const urls = pages.map((page) => `  <url><loc>${esc(canonicalUrl(page))}</loc></url>`).join("\n");
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
+}
+
+function robots() {
+  return `# Bloodgres: ${SITE_URL}
+# Everything on this site is public documentation. Every crawler may read all of it.
+#
+# Language models and agents: the documentation is published as plain Markdown.
+#   ${SITE_URL}llms.txt       the index: what each file covers, and how large it is
+#   ${SITE_URL}llms-full.txt  every reference file joined into one
+
+User-agent: *
+Allow: /
+
+Sitemap: ${SITE_URL}sitemap.xml
+`;
 }
 
 // Mark a page in the shared navigation.
@@ -274,7 +445,7 @@ function markCurrent(html, page) {
 }
 
 function assemble(page) {
-  const html = markCurrent(inlinePartials(readSrc(page), page), page);
+  const html = withSeo(markCurrent(inlinePartials(readSrc(page), page), page), page);
   return html.replace(/\{\{(code|scene)\s+([^}]+)\}\}/g, (_, kind, args) =>
     kind === "code" ? codeCard(args, page) : sceneViewport(args, page),
   );
@@ -510,6 +681,16 @@ function docPage(doc, docs) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(meta.title)}: Bloodgres reference</title>
 <meta name="description" content="${esc(meta.description)}">
+${seoHead({
+  page: `docs/${doc.slug}.html`,
+  title: `${meta.title}: Bloodgres reference`,
+  description: meta.description,
+  kind: "TechArticle",
+  trail:
+    doc.slug === "index"
+      ? [["Bloodgres", "index.html"], [meta.title, "docs/index.html"]]
+      : [["Bloodgres", "index.html"], ["Reference", "docs/index.html"], [meta.title, `docs/${doc.slug}.html`]],
+})}
 <link rel="alternate" type="text/markdown" href="${doc.slug}.md" title="Raw Markdown">
 ${partial("head")}
 </head>
@@ -599,7 +780,11 @@ function buildDocs() {
   const full = fullCorpus(docs);
   fs.writeFileSync(path.join(DIST_DIR, "llms-full.txt"), full, "utf8");
   fs.writeFileSync(path.join(DIST_DIR, "llms.txt"), llmsIndex(docs, full), "utf8");
+  return docs;
 }
+
+// Every HTML page of the site, in the order the sitemap lists them.
+const allPages = (docs) => [...PAGES, ...docs.map((d) => `docs/${d.slug}.html`)];
 
 // The machine-readable half of the docs. The HTML half goes through the same checks as every page.
 function checkDocs(docs, pages, fail) {
@@ -666,7 +851,10 @@ function build() {
   fs.mkdirSync(DIST_DIR, { recursive: true });
   for (const page of PAGES) fs.writeFileSync(path.join(DIST_DIR, page), assemble(page), "utf8");
   for (const asset of ASSETS) fs.writeFileSync(path.join(DIST_DIR, asset), readSrc(asset), "utf8");
-  buildDocs();
+  for (const [name, data] of Object.entries(generatedAssets())) fs.writeFileSync(path.join(DIST_DIR, name), data);
+  const docs = buildDocs();
+  fs.writeFileSync(path.join(DIST_DIR, "sitemap.xml"), sitemap(allPages(docs)), "utf8");
+  fs.writeFileSync(path.join(DIST_DIR, "robots.txt"), robots(), "utf8");
   fs.writeFileSync(path.join(DIST_DIR, ".nojekyll"), "", "utf8");
 }
 
@@ -679,13 +867,102 @@ function attr(tag, name) {
   return m ? m[1] : null;
 }
 
+// What search engines and link previews read, for every page and for the site as a whole.
+function checkSeo(pages, fail) {
+  const metaTag = (html, key) => {
+    const found = [...html.matchAll(new RegExp(`<meta (?:name|property)="${key}" content="([^"]*)">`, "g"))];
+    return found.length === 1 ? found[0][1] : null;
+  };
+  const titles = new Map();
+  const descriptions = new Map();
+
+  for (const [page, { html }] of pages) {
+    const url = canonicalUrl(page);
+    const title = (html.match(/<title>([^<]+)<\/title>/) || [])[1];
+    const description = metaTag(html, "description");
+    const canonical = [...html.matchAll(/<link rel="canonical" href="([^"]*)">/g)];
+    if (canonical.length !== 1 || canonical[0][1] !== url) fail(`${page}: needs exactly one canonical link to ${url}`);
+
+    for (const [text, seen, what] of [[title, titles, "title"], [description, descriptions, "meta description"]]) {
+      if (seen.has(text)) fail(`${page}: same ${what} as ${seen.get(text)}`);
+      seen.set(text, page);
+    }
+    if (PAGES.includes(page) && description && unesc(description).length > DESCRIPTION_MAX) {
+      fail(`${page}: meta description is ${unesc(description).length} characters; search results cut it after ${DESCRIPTION_MAX}`);
+    }
+
+    const expected = {
+      "og:title": title,
+      "og:description": description,
+      "og:url": url,
+      "og:image": SITE_URL + SOCIAL_CARD.file,
+      "og:image:width": String(SOCIAL_CARD.width),
+      "og:image:height": String(SOCIAL_CARD.height),
+      "og:site_name": "Bloodgres",
+      "twitter:card": "summary_large_image",
+      "twitter:image": SITE_URL + SOCIAL_CARD.file,
+    };
+    for (const [key, want] of Object.entries(expected)) {
+      if (metaTag(html, key) !== want) fail(`${page}: wrong or missing ${key}`);
+    }
+    for (const key of ["og:type", "og:image:alt", "twitter:image:alt", "robots"]) {
+      if (!metaTag(html, key)) fail(`${page}: missing ${key}`);
+    }
+
+    const data = [...html.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)];
+    if (data.length !== 1) {
+      fail(`${page}: expected exactly one JSON-LD block`);
+    } else {
+      try {
+        const graph = JSON.parse(data[0][1])["@graph"];
+        if (!graph.some((node) => node.url === url)) fail(`${page}: JSON-LD does not describe ${url}`);
+        for (const node of graph.filter((n) => n["@type"] === "BreadcrumbList")) {
+          for (const item of node.itemListElement) {
+            if (![...pages.keys()].some((p) => canonicalUrl(p) === item.item)) fail(`${page}: breadcrumb to an unknown page ${item.item}`);
+          }
+        }
+      } catch (err) {
+        fail(`${page}: JSON-LD does not parse: ${err.message}`);
+      }
+    }
+
+    if (!html.includes(inlineMark("brand-mark"))) fail(`${page}: the header does not show the mark that site/logo.mjs draws`);
+  }
+
+  const read = (rel) => fs.readFileSync(path.join(DIST_DIR, rel));
+  const generated = generatedAssets();
+  for (const [name, data] of Object.entries(generated)) {
+    if (!fs.existsSync(path.join(DIST_DIR, name)) || Buffer.compare(read(name), Buffer.from(data)) !== 0) {
+      fail(`${name}: is not what site/logo.mjs draws`);
+    }
+  }
+  const card = read(SOCIAL_CARD.file);
+  if (card.readUInt32BE(16) !== SOCIAL_CARD.width || card.readUInt32BE(20) !== SOCIAL_CARD.height) {
+    fail(`${SOCIAL_CARD.file}: must be ${SOCIAL_CARD.width} x ${SOCIAL_CARD.height}`);
+  }
+
+  const listed = [...read("sitemap.xml").toString("utf8").matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => unesc(m[1]));
+  const wanted = [...pages.keys()].map(canonicalUrl);
+  for (const url of wanted) if (!listed.includes(url)) fail(`sitemap.xml: does not list ${url}`);
+  for (const url of listed) if (!wanted.includes(url)) fail(`sitemap.xml: lists a page that does not exist: ${url}`);
+  if (new Set(listed).size !== listed.length) fail("sitemap.xml: lists a page twice");
+
+  const rules = read("robots.txt").toString("utf8");
+  if (!rules.includes(`\nSitemap: ${SITE_URL}sitemap.xml\n`)) fail("robots.txt: does not name the sitemap");
+  if (/^Disallow:\s*\S/m.test(rules)) fail("robots.txt: must not block any path");
+  for (const file of ["llms.txt", "llms-full.txt"]) {
+    if (!rules.includes(SITE_URL + file)) fail(`robots.txt: does not point to ${file}`);
+  }
+  return { generated: Object.keys(generated).length, urls: listed.length };
+}
+
 function check() {
   const problems = [];
   const fail = (msg) => problems.push(msg);
   const pages = new Map();
 
   const docs = loadDocs();
-  for (const page of [...PAGES, ...docs.map((d) => `docs/${d.slug}.html`)]) {
+  for (const page of allPages(docs)) {
     const html = fs.readFileSync(path.join(DIST_DIR, page), "utf8");
     const ids = new Set();
     for (const m of html.matchAll(/\sid="([^"]+)"/g)) {
@@ -715,6 +992,8 @@ function check() {
         continue;
       }
       if (/^(https?:)?\/\//.test(ref)) {
+        // The canonical link names this page's own address; checkSeo verifies it. It loads nothing.
+        if (kind === "link" && attr(tag, "rel") === "canonical") continue;
         if (kind !== "a") {
           fail(`${page}: external <${kind}> is not allowed (the site must be self-contained): ${ref}`);
           continue;
@@ -761,6 +1040,7 @@ function check() {
   }
 
   const corpus = checkDocs(docs, pages, fail);
+  const seo = checkSeo(pages, fail);
 
   // No remote code or styles of any kind.
   for (const asset of ASSETS.filter((a) => /\.(css|js)$/.test(a))) {
@@ -802,7 +1082,11 @@ function check() {
 
   const bytes = listFiles(DIST_DIR).reduce((n, f) => n + fs.statSync(f).size, 0);
   console.log(
-    `ok: built ${PAGES.length} pages + ${docs.length} docs pages + ${ASSETS.length} assets into site/dist/ (${bytes.toLocaleString("en-US")} bytes)`,
+    `ok: built ${PAGES.length} pages + ${docs.length} docs pages + ${ASSETS.length + seo.generated} assets into site/dist/ (${bytes.toLocaleString("en-US")} bytes)`,
+  );
+  console.log(
+    `ok: canonical, Open Graph, Twitter Card and JSON-LD on ${pages.size} pages, sitemap.xml (${seo.urls} URLs), robots.txt, ` +
+      `${seo.generated} files drawn from logo.mjs`,
   );
   console.log(
     `ok: ${docs.length} docs/*.md (${corpus.md.toLocaleString("en-US")} bytes), ${corpus.links} Markdown links, ` +
@@ -829,6 +1113,8 @@ function serve() {
   const MIME = {
     ".html": "text/html; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".xml": "application/xml; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
     ".json": "application/json; charset=utf-8",
