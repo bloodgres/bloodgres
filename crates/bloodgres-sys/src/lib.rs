@@ -6,6 +6,19 @@
 
 #![allow(non_camel_case_types)]
 
+// Ensure Cargo sees the target-specific prebuilt metadata crates as used (they provide
+// DEP_BLOODGRES_PREBUILT_<TARGET>_LIB_DIR to build.rs rather than Rust symbols).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
+extern crate bloodgres_lib_x86_64_unknown_linux_gnu as _;
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+extern crate bloodgres_lib_aarch64_unknown_linux_gnu as _;
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
+extern crate bloodgres_lib_aarch64_unknown_linux_musl as _;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+extern crate bloodgres_lib_aarch64_apple_darwin as _;
+#[cfg(all(target_os = "windows", target_arch = "x86_64", target_env = "msvc"))]
+extern crate bloodgres_lib_x86_64_pc_windows_msvc as _;
+
 use std::ffi::c_char;
 
 /// Zero is ALWAYS reserved for Blood runtime traps on native `staticlib`/`cdylib` entries.

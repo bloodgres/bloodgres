@@ -47,6 +47,26 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 
 ## Quick Start
 
+### Install `v0.5.0` from Registries (No Blood Compiler Required)
+
+```bash
+# Rust library or standalone CLI (zero-Blood prebuilt crates on Linux x86_64/arm64 & Apple Silicon)
+cargo add bloodgres
+cargo install bloodgres --locked
+
+# TypeScript / JavaScript / WebAssembly (Browser, Node 18+, Deno, Edge Workers)
+npm install @bloodgres/bloodgres
+deno add jsr:@bloodgres/bloodgres
+
+# Python connector (FastAPI, SQLAlchemy 2, Django, psycopg 3, asyncpg, pytest)
+pip install bloodgres
+
+# Go connector (pgx/v5, database/sql, GORM, sqlc)
+go get github.com/bloodgres/bloodgres/connectors/go@v0.5.0
+```
+
+Prebuilt native archives and `bloodgres.oz.wasm` are also attached to [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.5.0).
+
 ### Prerequisites (Building From Source)
 - **Blood `0.0.23`** (`~/.blood/bin/blood`)
 - **Rust `1.99+`** (`cargo`, edition 2024)
@@ -86,7 +106,7 @@ let url = handle.url("app");
 ```ts
 import { Bloodgres } from "@bloodgres/bloodgres";
 
-const db = await Bloodgres.create(); // 602 KiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
+const db = await Bloodgres.create(); // ~1 MiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
 db.exec(`
   CREATE EXTENSION IF NOT EXISTS vector;
   CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, title TEXT, embedding vector(4));
@@ -141,7 +161,7 @@ bloodgres/
 - [x] **Phase 4:** Zero-Blood Cargo prebuilt distribution (`crates/bloodgres-sys/build.rs`, `DOCS_RS` & musl verified), GitHub Actions CI & release workflows, and freestanding zero-import WASM (`@bloodgres/bloodgres` for npm & JSR, verified on Node 18 & Deno).
 - [x] **Phase 5:** Leader/follower WAL group commit & 1 MiB WAL preallocation (durable `SKIP LOCKED` queue `1,273 jobs/s` and single durable commit `3.36 ms` beating PG 16.16; 1,290 simulated power-cut crashes), full foreign-key enforcement (`CASCADE`/`RESTRICT`/`SET NULL [(cols)]`), `DEFERRABLE` + `SET CONSTRAINTS`, partial & expression unique indexes + `NULLS NOT DISTINCT` + partial `ON CONFLICT WHERE`, custom session/tx GUCs, `COMMIT AND CHAIN`, savepoint lock release, `INTERVAL` + 73 IANA time zones + `AT TIME ZONE`/`EXTRACT`/`date_trunc`/`to_char`, POSIX regex (`~`/`regexp_replace`), Unicode case-folding + `unaccent` + `pg_trgm` (`similarity`) + Portuguese FTS, JSONB `-`/`||`/`jsonb_build_object`/`jsonb_path_query_array`, typed arrays, and table-free `DEFAULT` expressions.
 - [x] **Phase 6:** Full `LANGUAGE sql` & `LANGUAGE plpgsql` stored functions (including `RETURNS TABLE` / `RETURNS SETOF` implicitly `LATERAL` SRFs in `FROM`), `DO $$` blocks, `BEFORE`/`AFTER` row & statement & `DEFERRABLE CONSTRAINT` triggers, `GENERATED ALWAYS AS (...) STORED`, `nextval`/`setval`/`txid_current`/`hashtext`/live `clock_timestamp()`/subtransaction `SAVEPOINT` `xmin`, `UPDATE ... FROM`, `DELETE ... USING`, data-modifying `WITH` CTEs, row constructors & tuple comparisons, `LATERAL` & built-in SRFs (`generate_series`, multi-arg `unnest`, `jsonb_array_elements[_text]`, `WITH ORDINALITY`), window functions, 4-mode row locks (`KEY SHARE`/`SHARE`/`NO KEY UPDATE`/`UPDATE`) + multi-table `FOR UPDATE OF` + locking subqueries, `jsonb_agg`/`row_to_json`/`to_jsonb(rel)`/`jsonb_populate_record` + `(expr).*`, `JOIN ... USING`, `EXPLAIN [ANALYZE]`, `query_to_xml`/`xpath`, `COMMENT ON`, PG 16+ numeric literal underscores, seeded hash joins & single-table `WHERE` pushdown, standalone `serve_bloodgres` example, and full **100% ActaZ Laravel Rust 0.5.0 crucible pass** (176/176 migrations, 3,114/3,114 DB integration tests).
-- [x] **Phase 7:** Real wall-clock `statement_timeout` (`57014`) & `lock_timeout` (`55P03`), lock-free `CancelRequest` (`80877102`) + `BackendKeyData` + fast `SIGTERM` cancel-all, O(1) hash-chain row-lock indexing, `Engine::dump_image`/`from_image`/`restore_image_to_dir[_force]`, pure-std `bloodgres` CLI (`serve`/`snapshot`/`restore`/`verify`), dual-slot CRC32C browser OPFS persistence (`@bloodgres/bloodgres/opfs`), and full Opus 5.6 adversarial audit fixes (296/296 Blood+ASAN, 48/48 Rust, 32/32 Node, 33/33 Deno, `deno publish --dry-run` clean; crates.io/npm/JSR registry tokens pending user publish).
+- [x] **Phase 7:** Real wall-clock `statement_timeout` (`57014`) & `lock_timeout` (`55P03`), lock-free `CancelRequest` (`80877102`) + `BackendKeyData` + fast `SIGTERM` cancel-all, O(1) hash-chain row-lock indexing, `Engine::dump_image`/`from_image`/`restore_image_to_dir[_force]`, pure-std `bloodgres` CLI (`serve`/`snapshot`/`restore`/`verify`), dual-slot CRC32C browser OPFS persistence (`@bloodgres/bloodgres/opfs`), and full Opus 5.6 adversarial audit fixes (296/296 Blood+ASAN, 48/48 Rust, 32/32 Node, 33/33 Deno, `deno publish --dry-run` clean).
 - [x] **Phase 8:** Official multi-language & backend framework connectors under `connectors/` (in-process C-ABI + PG v3.0 wire, adversarially audited & live-verified): **C11** (`connectors/c/`, 10/10 live checks + ASan/UBSan), **C++20** (`connectors/cpp/`, 8/8 + CMake/CTest), **Python** (`connectors/python/` — FastAPI, SQLAlchemy 2, Django, `psycopg 3`, `asyncpg`, pytest, 14/14 live tests), **Java 11+ & Spring Boot** (`connectors/java/`, 10/10 live tests), **Kotlin** (`connectors/kotlin/` — Ktor, Exposed, Spring Boot, JUnit 5), **Go 1.22+** (`connectors/go/` — `pgx/v5`, `database/sql`, GORM, sqlc, Gin/Echo/Fiber), **JS/TS Frameworks** (`connectors/js-frameworks/` — Prisma, Drizzle, NestJS, TypeORM, 8/8 live Node PG-wire tests), plus polyglot guides for **.NET** (Npgsql/EF Core), **PHP** (Laravel/`pdo_pgsql`), **Ruby** (Rails/ActiveRecord), and **Elixir** (Phoenix/Ecto).
 - [x] **Phase 9:** Cost-based query optimizer (`ANALYZE` / `pg_statistic` / `pg_stats` / `pg_class.reltuples`, costed `EXPLAIN` & `EXPLAIN (FORMAT JSON)`, cost-based join ordering & index selection), multi-column B-tree prefix/range/`IN`/ordered (`ASC`/`DESC` `LIMIT`)/index-only scans, GIN inverted indexes (`jsonb_ops`, `jsonb_path_ops`, `tsvector_ops`, `array_ops`, `gin_trgm_ops`), backwards-compatible persisted HNSW graphs (`"BGHS"` trailer — 14.5×–24.5× faster HNSW warm restart), and 8-wide unrolled top-K unindexed vector scans (**`0.220 ms` vs PG 16 `0.390 ms` — 1.77× faster than PG 16**, flipping the previous 3.19× deficit; 332/332 Blood+ASAN, 48/48 Rust, 32/32 Node, 33/33 Deno, 0 unsafe/FFI in 49 core files).
 - [x] **Phase 10:** `COPY ... FROM/TO STDIN/STDOUT` (text, CSV, binary `PGCOPY` — 200K durable rows in 0.66s), transactional `LISTEN`/`NOTIFY`/`UNLISTEN`/`pg_notify` with real-time async `NotificationResponse ('A')` over Rust UDS/TCP (`20ms` idle poll + `write_all_checked` stall guard) and JS/WASM `onNotification`/`pollNotifications`, true `SERIALIZABLE` (SSI rw-conflict tracking, 0 violations across 9,000 randomized 3-tx histories) & `REPEATABLE READ` `40001`, `MERGE INTO` (full MVCC EPQ + triggers), `MATERIALIZED VIEW` (`REFRESH [CONCURRENTLY]`, `pg_matviews`), built-in range types (`int4range`/`int8range`/`numrange`/`daterange`/`tstzrange`) + `EXCLUDE USING` (`23P01`) + `inet`/`cidr`, PL/pgSQL cursors/`OUT`/`INOUT`/`VARIADIC`/`FOREACH`, and CI connector runner (`scripts/test-connectors.sh`) — all 42 Phase 10A+10B and 8 Phase 10C+10D audit findings fixed (`388/388` Blood+ASAN, `57/57` Rust, `40/40` Node, `42/42` Deno, 5/5 live connector suites, `0 unsafe/FFI` in 56 core files).

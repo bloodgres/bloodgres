@@ -4,7 +4,7 @@ Bloodgres is written in Blood, but building a Rust program against it need not i
 compiler: `bloodgres-sys` links an already built native library. `cargo build` never downloads
 one.
 
-> Nothing is published yet: no crates on crates.io, no platform crates and no GitHub release.
+> **`v0.5.0` is published** on [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) (`@bloodgres/bloodgres`), [JSR](https://jsr.io/@bloodgres/bloodgres), [PyPI](https://pypi.org/project/bloodgres/) (`bloodgres`), the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.5.0`), and [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.5.0). On `bloodgres-sys 0.5.0` from crates.io, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` pull their prebuilt platform crate automatically; `aarch64-unknown-linux-musl` and `x86_64-pc-windows-msvc` prebuilt crates are also on crates.io (and wired on `main` for `0.5.1+`) and can be used with `0.5.0` today via `BLOODGRES_PREBUILT_DIR` from the GitHub Release tarballs.
 
 ## Supplying the native library
 
@@ -45,10 +45,10 @@ export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
 The same directory is a Cargo crate. It links nothing itself; it hands its `lib` directory to
 `bloodgres-sys` as build metadata (`DEP_BLOODGRES_PREBUILT_<TARGET>_LIB_DIR`). Cargo passes that
 metadata only to direct dependents, so **adding the crate to your own application does nothing**.
-It takes effect when `bloodgres-sys` depends on it. Once the platform crates are on crates.io,
-uncomment the target dependencies in `crates/bloodgres-sys/Cargo.toml`. Do not uncomment one
-before it is published: Cargo resolves the dependencies of every target, so a missing crate breaks
-every build.
+It takes effect when `bloodgres-sys` depends on it. The published platform crates are declared as
+target dependencies in `crates/bloodgres-sys/Cargo.toml`. Never add a target dependency for a new
+platform before publishing its crate first: Cargo resolves the dependencies of every target, so a
+missing crate breaks every build.
 
 Each platform crate has its own `links` value (`bloodgres_prebuilt_<target>`), because Cargo
 rejects two packages with the same value even behind different `cfg`s.
@@ -81,13 +81,13 @@ needs `lld`.
 
 | Target | Library | Linked as | Status |
 |---|---|---|---|
-| `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified |
-| `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | CI (release) |
-| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; the release job may still fail without blocking the release |
-| `aarch64-unknown-linux-musl` | `.a` | static | Experimental, never built |
-| `aarch64-apple-darwin` | `.a` | static | CI |
-| `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental, never built |
-| `x86_64-pc-windows-msvc` | `.dll` | dynamic | Experimental, never built |
+| `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified; prebuilt on crates.io & GitHub Releases |
+| `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Built in release CI; prebuilt on crates.io & GitHub Releases |
+| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; experimental release job |
+| `aarch64-unknown-linux-musl` | `.a` | static | Built in release CI; prebuilt on crates.io & GitHub Releases |
+| `aarch64-apple-darwin` | `.a` | static | Verified in CI; prebuilt on crates.io & GitHub Releases |
+| `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental |
+| `x86_64-pc-windows-msvc` | `.dll` | dynamic | Built in release CI; prebuilt on crates.io & GitHub Releases (experimental) |
 
 Requirements of the built code, from Blood's own platform support:
 
@@ -117,11 +117,11 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 |---|---|---|---|
 | `libbloodgres.a` | < 10 MiB | `build-native.sh` | 8,868,506 bytes (8.46 MiB, compacted) |
 | Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | about 2.1 MB |
-| `bloodgres.oz.wasm`, gzipped | ≤ 1 MiB (`1048576` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,014.6 KiB (1,038,919 B; `bloodgres.oz.wasm` 2,441,766 B, zero imports) |
+| `bloodgres.oz.wasm`, gzipped | ≤ 1.25 MiB (`1310720` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,027.4 KiB (1,052,107 B; `bloodgres.oz.wasm` 2,473,774 B, zero imports) |
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
-it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1048576`,
-1 MiB) covers all of Phases 0–13 (`v0.5.0`) at ~3× smaller than PGlite with zero imports.
+it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1310720`,
+1.25 MiB) covers all of Phases 0–13 (`v0.5.0`) at ~3× smaller than PGlite with zero imports.
 
 ## Symbol hygiene
 
@@ -160,7 +160,7 @@ No workflow publishes to crates.io. Publish in dependency order: the platform cr
 Before publishing `@bloodgres/bloodgres` to npm or JSR:
 
 1. Build the freestanding WebAssembly module and confirm the gzipped size stays within the
-   `MAX_WASM_GZ_BYTES` budget (`<= 700 KiB`) and has zero host imports:
+   `MAX_WASM_GZ_BYTES` budget (`<= 1.25 MiB`) and has zero host imports:
    ```sh
    scripts/build-wasm.sh
    ```

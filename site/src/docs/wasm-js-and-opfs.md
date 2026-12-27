@@ -24,7 +24,14 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 
 ## Install {#install}
 
-The package is not on npm or JSR yet ([packaging state](c-abi-and-connectors.md#packaging)). Build it from the repository. `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node.
+`@bloodgres/bloodgres@0.5.0` is published on npm and JSR with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
+
+```sh
+npm install @bloodgres/bloodgres          # Node 18+, bundlers, browsers
+deno add jsr:@bloodgres/bloodgres         # Deno / JSR
+```
+
+To build the WebAssembly module from a repository checkout instead, `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node:
 
 ```sh
 git clone https://github.com/bloodgres/bloodgres

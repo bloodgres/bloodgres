@@ -130,7 +130,7 @@ Bloodgres is not a cluster manager, and has no automatic failover. A standby is 
 | Item | State |
 | --- | --- |
 | Release; manifests of crates, npm package and connectors | `0.5.0` |
-| Registries (crates.io, npm, JSR, PyPI, Maven Central) | Nothing published yet; [install from the repository](c-abi-and-connectors.md#packaging) |
+| Registries | **Published (`0.5.0`):** crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm (`@bloodgres/bloodgres`), JSR (`@bloodgres/bloodgres`), PyPI (`bloodgres`), Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.5.0`), GitHub Releases; Maven Central not published yet ([packaging details](c-abi-and-connectors.md#packaging)) |
 | Content | Phases 0 to 13, all shipped |
 | Planned | Phases 14 to 18, up to `v1.0`; [list with today's errors](wire-protocol-and-troubleshooting.md#boundaries) |
 | Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.5.0)` |

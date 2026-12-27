@@ -1,7 +1,6 @@
-# From a checkout: build the WebAssembly module, then install the package by path.
-./scripts/build-wasm.sh                  # -> js/dist/bloodgres.oz.wasm
-cd ../your-app && npm install ../bloodgres/js
+# Install from npm or JSR (includes prebuilt zero-import bloodgres.oz.wasm):
+npm install @bloodgres/bloodgres         # Node 18+, bundlers, browsers
+deno add jsr:@bloodgres/bloodgres        # Deno / JSR
 
-# Once 0.5.0 is on the registries:
-npm install @bloodgres/bloodgres         # npm
-deno add jsr:@bloodgres/bloodgres        # JSR
+# Or build the WebAssembly module from a checkout:
+./scripts/build-wasm.sh                  # -> js/dist/bloodgres.oz.wasm

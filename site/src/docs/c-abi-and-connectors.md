@@ -173,7 +173,18 @@ int32_t     bloodgres_test_trap(int32_t trigger);
 
 ## Packaging {#packaging}
 
-**Nothing is published** on crates.io, npm, JSR, PyPI, Maven Central or as binaries at this point. All manifests say `0.5.0`. Install from the repository.
+`0.5.0` is published across the public registries (only Maven Central for Java/Kotlin is not published yet):
+
+| Registry | Package(s) | Install |
+| --- | --- | --- |
+| crates.io | `bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-<target>` crates (`0.5.0`) | `cargo add bloodgres` / `cargo install bloodgres --locked` |
+| npm | `@bloodgres/bloodgres@0.5.0` | `npm install @bloodgres/bloodgres` |
+| JSR | `@bloodgres/bloodgres@0.5.0` | `deno add jsr:@bloodgres/bloodgres` |
+| PyPI | `bloodgres==0.5.0` | `pip install bloodgres` |
+| Go proxy | `github.com/bloodgres/bloodgres/connectors/go@v0.5.0` | `go get github.com/bloodgres/bloodgres/connectors/go@v0.5.0` |
+| GitHub Releases | `v0.5.0` (5 prebuilt target `.tar.gz`/`.crate` pairs, `bloodgres.oz.wasm`, `SHA256SUMS.txt`) | Download & set `BLOODGRES_PREBUILT_DIR` |
+
+On `bloodgres-sys 0.5.0` from crates.io, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` resolve their prebuilt platform crate automatically. `bloodgres-lib-aarch64-unknown-linux-musl` and `bloodgres-lib-x86_64-pc-windows-msvc` are also published on crates.io (and wired on `main` for `0.5.1+`) and work with `0.5.0` via `BLOODGRES_PREBUILT_DIR`.
 
 ### How the Rust build finds the library {#library-lookup}
 
@@ -194,14 +205,14 @@ cargo build --release -p bloodgres --bin bloodgres
 
 | Target | Library | State |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | Static | Verified. glibc 2.27 or later, CPU with x86-64-v3 |
-| `aarch64-unknown-linux-gnu` | Static | Covered by CI, not run yet. Armv8.2 with dot product |
-| `x86_64-unknown-linux-musl` | Static | Verified on Alpine |
-| `aarch64-unknown-linux-musl` | Static | Experimental, never built |
-| `aarch64-apple-darwin` | Static | Covered by CI, not run yet. macOS 15; set `MACOSX_DEPLOYMENT_TARGET=15.0` |
-| `x86_64-apple-darwin` | Dynamic | Experimental, never built |
-| `x86_64-pc-windows-msvc` | Dynamic | Experimental, never built |
-| `wasm32` | `bloodgres.oz.wasm` | Verified; see [WASM](wasm-js-and-opfs.md) |
+| `x86_64-unknown-linux-gnu` | Static | Verified; prebuilt on crates.io & GitHub Releases. glibc 2.27 or later, CPU with x86-64-v3 |
+| `aarch64-unknown-linux-gnu` | Static | Built in release CI; prebuilt on crates.io & GitHub Releases. Armv8.2 with dot product |
+| `x86_64-unknown-linux-musl` | Static | Verified on Alpine; experimental release job |
+| `aarch64-unknown-linux-musl` | Static | Built in release CI; prebuilt on crates.io & GitHub Releases |
+| `aarch64-apple-darwin` | Static | Verified in CI; prebuilt on crates.io & GitHub Releases. macOS 15; set `MACOSX_DEPLOYMENT_TARGET=15.0` |
+| `x86_64-apple-darwin` | Dynamic | Experimental |
+| `x86_64-pc-windows-msvc` | Dynamic | Built in release CI; prebuilt on crates.io & GitHub Releases (experimental) |
+| `wasm32` | `bloodgres.oz.wasm` | Verified; on npm, JSR & GitHub Releases; see [WASM](wasm-js-and-opfs.md) |
 
 On Linux, link `pthread`, `dl` and `m`. An older x86-64 CPU stops with an illegal instruction.
 
@@ -315,7 +326,7 @@ The Python, Go, Java, Kotlin and JavaScript connectors run `bloodgres serve` as 
 
 ### Python {#python}
 
-Python 3.10 or later; package `bloodgres` in `connectors/python`; standard library only.
+Python 3.10 or later; package `bloodgres` on PyPI (`pip install bloodgres`, source in `connectors/python`); standard library only.
 
 ```python
 from bloodgres import Bloodgres, BloodgresError
@@ -358,7 +369,7 @@ with Bloodgres.in_memory(db="app") as bg:
 
 ### Go {#go}
 
-Go 1.22; module `github.com/bloodgres/bloodgres/connectors/go`; standard library only.
+Go 1.22; module `github.com/bloodgres/bloodgres/connectors/go` (`go get github.com/bloodgres/bloodgres/connectors/go@v0.5.0`); standard library only.
 
 ```go
 package app

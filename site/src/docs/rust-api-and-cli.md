@@ -28,16 +28,18 @@ sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodg
 
 ## Add the crate {#cargo}
 
-No release is on crates.io yet ([packaging state](c-abi-and-connectors.md#packaging)). Use the git repository. The engine must then come from one of these places:
+`bloodgres 0.5.0` and `bloodgres-sys 0.5.0` are published on crates.io ([packaging state](c-abi-and-connectors.md#packaging)). On `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, `bloodgres-sys 0.5.0` links its prebuilt `bloodgres-lib-*` crate automatically with no Blood compiler needed. For other targets or custom builds, supply the engine from one of these places:
 
 | Way | What you need |
 | --- | --- |
-| Feature `from-source` | Blood `0.0.23` on `PATH`, Clang 16 or later; Linux or Apple arm64 |
-| Variable `BLOODGRES_LIB_DIR` | Absolute path of a directory with `libbloodgres.a` |
+| crates.io default (`bloodgres = "0.5.0"`) | Nothing extra on Linux glibc (`x86_64`/`aarch64`) and Apple Silicon macOS; CLI installs with `cargo install bloodgres --locked` |
+| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.5.0.tar.gz` from GitHub Releases (covers `aarch64-unknown-linux-musl` and `x86_64-pc-windows-msvc` on `0.5.0`) |
+| Variable `BLOODGRES_LIB_DIR` | Absolute path of a directory with `libbloodgres.a` (or `.dylib` / `.dll`) |
+| Feature `from-source` | Git checkout + Blood `0.0.23` on `PATH`, Clang 16 or later; Linux or Apple arm64 |
 
 ```toml Cargo.toml
 [dependencies]
-bloodgres = { git = "https://github.com/bloodgres/bloodgres", features = ["from-source"] }
+bloodgres = "0.5.0"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
 ```
