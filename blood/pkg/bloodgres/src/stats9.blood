@@ -1,0 +1,582 @@
+namespace bloodgres
+
+// Phase 9A: ANALYZE and what the planner knows about the data.
+//
+// Statistics are hints. They live in EngineState.stats, a new entry for every change, and are
+// transactional like the rest of the catalog: an entry counts once its transaction has committed, or
+// for that transaction itself, and the newest that counts wins. ROLLBACK and ROLLBACK TO remove the
+// entries made since. They are not written to disk: until a reopened database is analyzed again,
+// the planner goes by the size of its tables and by default selectivities.
+
+const STATS_SAMPLE_ROWS: u64 = 30000u64     // PostgreSQL's 300 * default_statistics_target
+const STATS_TARGET: u64 = 16u64             // most common values and histogram bounds kept
+const STATS_WIDE: u64 = 1024u64             // longer values count as distinct and are not kept
+
+pub struct ColumnStats {
+    pub analyzed: bool = false
+    pub null_frac: f64 = 0.0f64
+    pub avg_width: i32 = 0i32
+    pub n_distinct: f64 = 0.0f64            // negative: a fraction of the rows
+    pub most_common_vals: Vec<Val> = []
+    pub most_common_freqs: Vec<f64> = []
+    pub histogram_bounds: Vec<Val> = []     // of the values that are not among the most common
+}
+
+pub struct TableStats {
+    pub table_oid: u32
+    pub analyzed: bool                      // false: TRUNCATE has made what was known worthless
+    pub row_count: u64 = 0u64
+    pub versions: u64 = 0u64                // rows in the table then, those deleted included
+    pub cols: Vec<ColumnStats> = []         // by position
+    pub xid: u64 = 0u64
+    pub seq: u64 = 0u64                     // as RowLock.seq
+    pub commit_horizon: u64 = 0u64          // st.next_xid when committed (0 for snapshot/uncommitted)
+}
+
+// --- The entries ---
+
+/// Position in `st.stats` of what transaction `xid` goes by for a table, analyzed or not.
+/// Own uncommitted entries always win over committed ones.
+@overflow(wrap)
+priv fn stats_entry(st: EngineState, xid: u64, table_oid: u32) -> Option<u64> {
+    let own_best: Option<u64> = .None
+    let own_seq: u64 = 0u64
+    let comm_best: Option<u64> = .None
+    let comm_seq: u64 = 0u64
+    for i in 0u64..st.stats.len() {
+        let s: view TableStats = st.stats[i]
+        if s.table_oid != table_oid { continue }
+        if xid != 0u64 && s.xid == xid {
+            if own_best is .None || s.seq >= own_seq { own_best = .Some(i); own_seq = s.seq }
+        } else if !st.active_xids.contains(s.xid) {
+            if comm_best is .None || s.seq >= comm_seq { comm_best = .Some(i); comm_seq = s.seq }
+        }
+    }
+    if own_best is .Some(_) { own_best } else { comm_best }
+}
+
+/// Position in `st.stats` of the newest entry for `table_oid` visible to `snap`.
+@overflow(wrap)
+priv fn stats_entry_snap(st: EngineState, snap: Snapshot, table_oid: u32) -> Option<u64> {
+    let own_best: Option<u64> = .None
+    let own_seq: u64 = 0u64
+    let vis_best: Option<u64> = .None
+    let vis_seq: u64 = 0u64
+    for i in 0u64..st.stats.len() {
+        let s: view TableStats = st.stats[i]
+        if s.table_oid != table_oid { continue }
+        if snap.self_xid != 0u64 && s.xid == snap.self_xid {
+            if own_best is .None || s.seq >= own_seq { own_best = .Some(i); own_seq = s.seq }
+        } else if xid_visible(st, snap, s.xid) {
+            if vis_best is .None || s.seq >= vis_seq { vis_best = .Some(i); vis_seq = s.seq }
+        }
+    }
+    if own_best is .Some(_) { own_best } else { vis_best }
+}
+
+/// Position in `st.stats` of the statistics of a table that has been analyzed.
+pub fn table_stats(st: EngineState, xid: u64, table_oid: u32) -> Option<u64> {
+    let .Some(at) = stats_entry(st, xid, table_oid) else { return .None }
+    if st.stats[at].analyzed { .Some(at) } else { .None }
+}
+
+/// Position in `st.stats` of the analyzed statistics of `table_oid` visible to `snap`.
+pub fn table_stats_snap(st: EngineState, snap: Snapshot, table_oid: u32) -> Option<u64> {
+    let .Some(at) = stats_entry_snap(st, snap, table_oid) else { return .None }
+    if st.stats[at].analyzed { .Some(at) } else { .None }
+}
+
+/// Position in `st.stats` of the statistics of a table that has those of column `col`.
+priv fn column_stats(st: EngineState, xid: u64, table_oid: u32, col: u64) -> Option<u64> {
+    let .Some(at) = table_stats(st, xid, table_oid) else { return .None }
+    if col < st.stats[at].cols.len() && st.stats[at].cols[col].analyzed { .Some(at) } else { .None }
+}
+
+/// Re-stamp committing transaction `xid`'s stats entries so commit order wins and RR snapshots
+/// know whether they preceded this commit.
+@overflow(wrap)
+pub fn commit_stats(mut st: EngineState, xid: u64) {
+    let horizon = st.next_xid
+    for i in 0u64..st.stats.len() {
+        if st.stats[i].xid == xid {
+            st.lock_seq = st.lock_seq + 1u64
+            st.stats[i].seq = st.lock_seq
+            st.stats[i].commit_horizon = horizon
+        }
+    }
+}
+
+/// Make `s` what `tx` goes by. The entries nobody can go back to any more leave.
+@overflow(wrap)
+priv fn stats_push(mut st: EngineState, tx: TxnState, move s: TableStats) {
+    let committed = stats_entry(st, 0u64, s.table_oid) ?? std.u64.MAX
+    let oldest_other: u64 = 0u64
+    for ax in st.active_xids {
+        if ax != tx.xid && (oldest_other == 0u64 || ax < oldest_other) { oldest_other = ax }
+    }
+    let pre_other = std.u64.MAX
+    if oldest_other != 0u64 {
+        let best_seq: u64 = 0u64
+        for j in 0u64..st.stats.len() {
+            let e: view TableStats = st.stats[j]
+            if e.table_oid == s.table_oid && !st.active_xids.contains(e.xid) && e.commit_horizon <= oldest_other && (pre_other == std.u64.MAX || e.seq >= best_seq) {
+                pre_other = j
+                best_seq = e.seq
+            }
+        }
+    }
+    let mark = if tx.savepoints.len() > 0u64 { tx.savepoints[tx.savepoints.len() - 1u64].lock_mark } else { 0u64 }
+    let kept: Vec<TableStats> = Vec.with_capacity(st.stats.len() + 1u64)
+    let i: u64 = 0u64
+    for e in move std.mem.take(mut st.stats) {
+        let open = e.xid != tx.xid && st.active_xids.contains(e.xid)
+        let for_rr = oldest_other != 0u64 && !open && e.xid != tx.xid && (i == pre_other || e.commit_horizon > oldest_other)
+        if e.table_oid != s.table_oid || open || i == committed || for_rr || (e.xid == tx.xid && e.seq <= mark) { kept.push(move e) }
+        i = i + 1u64
+    }
+    st.lock_seq = st.lock_seq + 1u64
+    s.xid = tx.xid
+    s.seq = st.lock_seq
+    s.commit_horizon = 0u64
+    kept.push(move s)
+    st.stats = move kept
+}
+
+/// Transaction `xid` takes back what it has done since `mark`.
+pub fn undo_stats(mut st: EngineState, xid: u64, mark: u64) {
+    if st.stats.len() > 0u64 { st.stats.retain { s => s.xid != xid || s.seq <= mark } }
+}
+
+/// The newest committed statistics per table, normalized for a COW snapshot copy.
+@overflow(wrap)
+pub fn committed_stats(st: EngineState) -> Vec<TableStats> {
+    let seen: Vec<u32> = []
+    let out: Vec<TableStats> = []
+    for s in st.stats {
+        if seen.contains(s.table_oid) { continue }
+        seen.push(s.table_oid)
+        if stats_entry(st, 0u64, s.table_oid) is .Some(at) && st.stats[at].analyzed {
+            let c = st.stats[at].clone()
+            c.xid = 1u64
+            c.seq = 0u64
+            c.commit_horizon = 0u64
+            out.push(move c)
+        }
+    }
+    move out
+}
+
+/// TRUNCATE: the table has other contents from now on.
+pub fn stats_forget_table(mut st: EngineState, tx: TxnState, ti: u64) {
+    let oid = st.tables[ti].oid
+    if table_stats(st, tx.xid, oid) is .Some(_) { stats_push(mut st, tx, TableStats { table_oid: oid, analyzed: false }) }
+}
+
+/// Column `ci` has changed its type or, if `gone`, is dropped.
+pub fn stats_forget_column(mut st: EngineState, tx: TxnState, ti: u64, ci: u64, gone: bool) {
+    let .Some(at) = table_stats(st, tx.xid, st.tables[ti].oid) else { return }
+    if ci >= st.stats[at].cols.len() { return }
+    let s = st.stats[at].clone()
+    if gone { let _ = try s.cols.remove(ci) } else { s.cols[ci] = ColumnStats {} }
+    stats_push(mut st, tx, move s)
+}
+
+// --- ANALYZE ---
+
+/// Another active transaction holding an alter, rewrite, drop, or row lock on table `ti`, or 0.
+priv fn analyze_blocker(st: EngineState, ti: u64, xid: u64) -> u64 {
+    let by = table_altered_by_other(st, ti, xid)
+    if by != 0u64 { return by }
+    let rw = st.tables[ti].rewrite_xid
+    if rw != 0u64 && rw != xid && st.active_xids.contains(rw) { return rw }
+    let dr = st.tables[ti].dropped_xid
+    if dr != 0u64 && dr != xid && st.active_xids.contains(dr) { return dr }
+    let oid = st.tables[ti].oid
+    for lock in st.locks {
+        if lock.table_oid == oid && lock.owner_xid != xid && st.active_xids.contains(lock.owner_xid) { return lock.owner_xid }
+    }
+    0u64
+}
+
+/// `ANALYZE [(option, ...)] [VERBOSE] [table [(column, ...)], ...]`
+pub fn exec_analyze(mut st: EngineState, tx: TxnState, toks: Vec<Token>) -> ExecOutput needs { QueryWatch } fails { PgError } {
+    let skip_locked = false
+    let p = Parser { toks: toks.clone(), pos: 1u64 }
+    if p_eat_sym(mut p, "(") {
+        while true {
+            let name = ascii_lower(p_expect_ident(mut p)?)
+            if text_is(name, "skip_locked") {
+                skip_locked = if !p_is_sym(p, ",") && !p_is_sym(p, ")") { explain_bool(mut p) } else { true }
+            } else if text_is(name, "verbose") {
+                if !p_is_sym(p, ",") && !p_is_sym(p, ")") { let _ = explain_bool(mut p) }
+            } else {
+                fail pg_err_of(SqlState.SyntaxError, "unrecognized ANALYZE option \"%\"", name)
+            }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+    }
+    let _ = p_eat_kw(mut p, "verbose")
+    let targets: Vec<(u64, Vec<u64>)> = []      // tables and columns, none meaning all
+    if p_at_end(p) || p_is_sym(p, ";") {
+        for ti in visible_relations(st, tx.snapshot, tx.snapshot.db_name) { if st.tables[ti].relkind == REL_TABLE { targets.push((ti, [])) } }
+    } else {
+        while true {
+            let _ = p_eat_kw(mut p, "only")
+            let name = p_parse_qualified_name(mut p)?
+            let found = find_table_idx(st, tx.snapshot, name)
+            let sys: Option<(Vec<ColumnDef>, Vec<Vec<Val>>)> = if found < 0i64 { materialize_virtual_table(st, tx.snapshot, tx.snapshot.db_name, name) } else { .None }
+            let system = found < 0i64 && sys is .Some(_)
+            if found < 0i64 && !system { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
+            let cols: Vec<u64> = []
+            if p_eat_sym(mut p, "(") {
+                while true {
+                    let col = p_expect_ident(mut p)?
+                    if !system {
+                        let ci = find_col_idx(table_seen_cols(st, tx.snapshot, st.tables[found.to_u64()]), col)
+                        if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", col) }
+                        cols.push(ci.to_u64())
+                    } else if sys is .Some(vtab) {
+                        if find_col_idx(vtab.0, col) < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", col) }
+                    }
+                    if !p_eat_sym(mut p, ",") { break }
+                }
+                p_require_sym(mut p, ")")?
+            }
+            // Like PostgreSQL, pass over what has no rows of its own to look at.
+            if !system && st.tables[found.to_u64()].relkind == REL_TABLE { targets.push((found.to_u64(), move cols)) }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    expect_statement_end(p)?
+    let run_targets: Vec<(u64, Vec<u64>)> = []
+    for t in move targets {
+        let holder = analyze_blocker(st, t.0, tx.xid)
+        if holder != 0u64 {
+            if skip_locked { continue }
+            return exec_would_block(holder)
+        }
+        run_targets.push(move t)
+    }
+    let live: Vec<u32> = []
+    for t in st.tables { live.push(t.oid) }
+    st.stats.retain { s => live.contains(s.table_oid) }
+    for t in run_targets {
+        let s = analyze_table(st, tx, t.0, t.1)?
+        stats_push(mut st, tx, move s)
+    }
+    exec_tag_only("ANALYZE")
+}
+
+/// Statistics of the rows `tx` sees: an exact count, and the columns by a sample of one row from each
+/// of up to STATS_SAMPLE_ROWS stretches of the table.
+@overflow(wrap)
+priv fn analyze_table(st: EngineState, tx: TxnState, ti: u64, only: Vec<u64>) -> TableStats needs { QueryWatch } fails { PgError } {
+    let t: view TableDef = st.tables[ti]
+    let out = TableStats { table_oid: t.oid, analyzed: true, versions: t.rows.len() }
+    let stride = t.rows.len() / (STATS_SAMPLE_ROWS + 1u64) + 1u64
+    let picks: Vec<(u64, u64)> = []
+    let ticks: u64 = 0u64
+    for ri in 0u64..t.rows.len() {
+        tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+        let version = visible_version(st, tx.snapshot, t.rows[ri])
+        if version == NOT_VISIBLE { continue }
+        out.row_count = out.row_count + 1u64
+        if stride == 1u64 || ri % stride == fnv_mix_u64(2166136261u64, ri / stride) % stride { picks.push((ri, version)) }
+    }
+    let known = table_stats(st, tx.xid, t.oid)
+    for ci in 0u64..t.cols.len() {
+        if only.len() == 0u64 || only.contains(ci) {
+            out.cols.push(analyze_column(st, t, picks, ci, out.row_count)?)
+        } else {
+            out.cols.push(if known is .Some(at) && ci < st.stats[at].cols.len() { st.stats[at].cols[ci].clone() } else { ColumnStats {} })
+        }
+    }
+    move out
+}
+
+/// Bytes PostgreSQL would need for a value of variable length, or thereabouts.
+@overflow(wrap)
+priv fn stats_width(v: Val) -> u64 {
+    let n = match v {
+        Val.Text(s) => s.len(),
+        Val.Jsonb(s) => s.len(),
+        Val.Numeric(s) => s.len() / 2u64 + 2u64,
+        Val.Bytes(b) => b.len(),
+        Val.Vector(x) => x.len() * 4u64 + 4u64,
+        Val.Enum(_, _) => return 4u64,
+        Val.Array(_, items) => {
+            let sum: u64 = 20u64
+            for x in items { sum = sum + stats_width(x) }
+            sum
+        },
+        _ => 7u64,
+    }
+    if n < 127u64 { n + 1u64 } else { n + 4u64 }
+}
+
+/// Can values of this kind be told apart and put in order cheaply?
+priv fn stats_sortable(oid: u32, v: Val) -> bool {
+    match v {
+        Val.Text(_) => is_text_oid(oid) || oid == OID_TIME,
+        Val.Int(_) | Val.Float(_) | Val.Numeric(_) | Val.Bool(_) | Val.Uuid(_) | Val.Date(_) | Val.Timestamp(_) | Val.Enum(_, _) | Val.Interval(_, _, _) => true,
+        _ => false,
+    }
+}
+
+@overflow(wrap)
+priv fn analyze_column(st: EngineState, t: TableDef, picks: Vec<(u64, u64)>, ci: u64, live: u64) -> ColumnStats needs { QueryWatch } fails { PgError } {
+    let sampled = picks.len()
+    if sampled == 0u64 { return ColumnStats {} }
+    let out = ColumnStats { analyzed: true }
+    let oid = t.cols[ci].oid
+    let vals: Vec<Val> = []
+    let nulls: u64 = 0u64
+    let bytes: u64 = 0u64
+    let wide: u64 = 0u64                    // too long to keep, taken to be distinct
+    let sortable = true
+    let ticks: u64 = 0u64
+    for at in picks {
+        tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+        let row: view Vec<Val> = if at.1 == 0u64 { t.rows[at.0].cols } else { t.rows[at.0].undo[at.1 - 1u64].cols }
+        if ci >= row.len() || val_is_null(row[ci]) { nulls = nulls + 1u64; continue }
+        let width = stats_width(row[ci])
+        bytes = bytes + width
+        if !stats_sortable(oid, row[ci]) { sortable = false }
+        else if width > STATS_WIDE { wide = wide + 1u64 }
+        else { vals.push(row[ci].clone()) }
+    }
+    let filled = sampled - nulls
+    out.null_frac = nulls.to_f64() / sampled.to_f64()
+    let fixed = oid_typlen(oid).to_i32()
+    out.avg_width = if fixed > 0i32 { fixed } else if filled > 0u64 { (bytes / filled).to_i32() } else { 0i32 }
+    if !sortable || filled == 0u64 { return move out }
+
+    // Runs of equal values, and how many values occur more than once.
+    let order = merge_order(vals.len()) { a, b => val_cmp(vals[a], vals[b]) < 0i32 }
+    check_interrupt(st.stmt_deadline_ns)?
+    let runs: Vec<(u64, u64)> = []          // count and start in `order`
+    let repeated: u64 = 0u64
+    for i in 0u64..order.len() {
+        let last = runs.len()
+        if last > 0u64 && val_cmp(vals[order[i - 1u64]], vals[order[i]]) == 0i32 {
+            runs[last - 1u64].0 = runs[last - 1u64].0 + 1u64
+            if runs[last - 1u64].0 == 2u64 { repeated = repeated + 1u64 }
+        } else {
+            runs.push((1u64, i))
+        }
+    }
+    check_interrupt(st.stmt_deadline_ns)?
+    let once = runs.len() - repeated + wide
+    let rows = live.to_f64()
+    let total = rows * (1.0f64 - out.null_frac)
+    let distinct = (once + repeated).to_f64()
+    if repeated == 0u64 {
+        out.n_distinct = out.null_frac - 1.0f64
+    } else {
+        // Haas and Stokes: how many more there are where the sample did not look.
+        let n = filled.to_f64()
+        let f1 = once.to_f64()
+        let guess = n * distinct / (n - f1 + f1 * n / total)
+        if guess < distinct { guess = distinct }
+        if guess > total { guess = total }
+        out.n_distinct = if guess > 0.1f64 * rows { 0.0f64 - guess / rows } else { std.f64.floor(guess + 0.5f64) }
+    }
+
+    // The values far more common than the average one, or all of them if they are few.
+    let all = wide == 0u64 && runs.len() <= STATS_TARGET && out.n_distinct > 0.0f64
+    let floor = 1.25f64 * vals.len().to_f64() / runs.len().to_f64()
+    let common = Vec.filled(runs.len(), false)
+    let left = vals.len()
+    for r in (merge_order(runs.len()) { a, b => runs[a].0 > runs[b].0 }) {
+        if out.most_common_vals.len() >= STATS_TARGET || !(all || (runs[r].0 > 1u64 && runs[r].0.to_f64() > floor)) { break }
+        common[r] = true
+        left = left - runs[r].0
+        out.most_common_vals.push(vals[order[runs[r].1]].clone())
+        out.most_common_freqs.push(runs[r].0.to_f64() / sampled.to_f64())
+    }
+
+    // Bounds that divide the others into equal parts.
+    let others = runs.len() - out.most_common_vals.len()
+    let bounds = if others < STATS_TARGET { others } else { STATS_TARGET }
+    if bounds < 2u64 { return move out }
+    let seen: u64 = 0u64
+    let next: u64 = 0u64
+    for r in 0u64..runs.len() {
+        if common[r] { continue }
+        seen = seen + runs[r].0
+        let due = next * (left - 1u64) / (bounds - 1u64)
+        if next < bounds && seen > due {
+            out.histogram_bounds.push(vals[order[runs[r].1]].clone())
+            while next < bounds && next * (left - 1u64) / (bounds - 1u64) < seen { next = next + 1u64 }
+        }
+    }
+    move out
+}
+
+// --- What a condition lets through ---
+
+/// Rows of table `ti` that count, as ANALYZE left them and the table has grown since.
+pub fn estimate_table_rows(st: EngineState, xid: u64, ti: u64) -> f64 {
+    let now_u = st.tables[ti].rows.len()
+    let now = now_u.to_f64()
+    if table_stats(st, xid, st.tables[ti].oid) is .Some(at) && st.stats[at].versions > 0u64 {
+        let rc = st.stats[at].row_count
+        let ver = st.stats[at].versions
+        if rc == 0u64 {
+            return if now_u > ver { (now_u - ver).to_f64() } else { 0.0f64 }
+        }
+        return now * rc.to_f64() / ver.to_f64()
+    }
+    now
+}
+
+/// Is column `col` alone the key of table `ti`?
+priv fn column_is_unique(st: EngineState, ti: u64, col: u64) -> bool {
+    if st.tables[ti].pk_col == col.to_i32() { return true }
+    for ix in st.indexes {
+        if ix.unique && ix.table_oid == st.tables[ti].oid && ix.dropped_xid == 0u64 && ix.where_toks.len() == 0u64 && ix.col_names.len() == 1u64 && index_leads_with(ix, st.tables[ti], col) { return true }
+    }
+    false
+}
+
+/// How many different values column `col` has.
+pub fn estimate_distinct(st: EngineState, xid: u64, ti: u64, col: u64) -> f64 {
+    let rows = estimate_table_rows(st, xid, ti)
+    let n = rows
+    if column_stats(st, xid, st.tables[ti].oid, col) is .Some(at) {
+        n = st.stats[at].cols[col].n_distinct
+        if n < 0.0f64 { n = 0.0f64 - n * rows }
+    } else if !column_is_unique(st, ti, col) && n > 200.0f64 {
+        n = 200.0f64
+    }
+    if n < 1.0f64 { 1.0f64 } else { n }
+}
+
+priv fn stats_unit(x: f64) -> f64 { if x > 1.0f64 { 1.0f64 } else if x > 0.0f64 { x } else { 0.0f64 } }
+
+/// The part of the rows with `col = v`.
+pub fn estimate_eq_selectivity(st: EngineState, xid: u64, ti: u64, col: u64, v: Val) -> f64 {
+    if val_is_null(v) { return 0.0f64 }
+    let distinct = estimate_distinct(st, xid, ti, col)
+    let .Some(at) = column_stats(st, xid, st.tables[ti].oid, col) else { return 1.0f64 / distinct }
+    let s: view ColumnStats = st.stats[at].cols[col]
+    let rest = 1.0f64 - s.null_frac
+    for i in 0u64..s.most_common_vals.len() {
+        if val_cmp(s.most_common_vals[i], v) == 0i32 { return s.most_common_freqs[i] }
+        rest = rest - s.most_common_freqs[i]
+    }
+    let others = distinct - s.most_common_vals.len().to_f64()
+    stats_unit(if others > 1.0f64 { rest / others } else { rest })
+}
+
+/// The part of the rows whose `col` is one of `vals`, which are different.
+pub fn estimate_in_selectivity(st: EngineState, xid: u64, ti: u64, col: u64, vals: Vec<Val>) -> f64 {
+    let sum: f64 = 0.0f64
+    for v in vals { sum = sum + estimate_eq_selectivity(st, xid, ti, col, v) }
+    stats_unit(sum)
+}
+
+priv fn stats_number(v: Val) -> f64 {
+    match v {
+        Val.Date(d) => d.to_f64(),
+        Val.Timestamp(us) => us.to_f64(),
+        _ => val_as_f64(v),
+    }
+}
+
+/// The part of a histogram below `v`.
+@overflow(wrap)
+priv fn histogram_below(h: Vec<Val>, v: Val) -> f64 {
+    let i: u64 = 0u64
+    while i < h.len() && val_cmp(h[i], v) < 0i32 { i = i + 1u64 }
+    if i == 0u64 { return 0.0f64 }
+    if i == h.len() { return 1.0f64 }
+    // Between two bounds, by proportion if they are numbers.
+    let lo = stats_number(h[i - 1u64])
+    let part = (stats_number(v) - lo) / (stats_number(h[i]) - lo)
+    if !(part >= 0.0f64 && part <= 1.0f64) { part = 0.5f64 }
+    ((i - 1u64).to_f64() + part) / (h.len() - 1u64).to_f64()
+}
+
+/// The part of the rows whose `col` lies within the bounds of `range`.
+pub fn estimate_range_selectivity(st: EngineState, xid: u64, ti: u64, col: u64, range: KeyRange) -> f64 {
+    if (range.lo is .Some(v) && val_is_null(v)) || (range.hi is .Some(v) && val_is_null(v)) { return 0.0f64 }
+    let guess = if range.lo is .Some(_) && range.hi is .Some(_) { 0.005f64 } else { 1.0f64 / 3.0f64 }
+    let .Some(at) = column_stats(st, xid, st.tables[ti].oid, col) else { return guess }
+    let s: view ColumnStats = st.stats[at].cols[col]
+    if s.most_common_vals.len() + s.histogram_bounds.len() == 0u64 { return guess * (1.0f64 - s.null_frac) }
+    let sum: f64 = 0.0f64
+    let rest = 1.0f64 - s.null_frac
+    for i in 0u64..s.most_common_vals.len() {
+        rest = rest - s.most_common_freqs[i]
+        if range_holds(range, s.most_common_vals[i]) { sum = sum + s.most_common_freqs[i] }
+    }
+    if s.histogram_bounds.len() > 1u64 {
+        let below = if range.hi is .Some(v) { histogram_below(s.histogram_bounds, v) } else { 1.0f64 }
+        if range.lo is .Some(v) { below = below - histogram_below(s.histogram_bounds, v) }
+        sum = sum + stats_unit(rest) * stats_unit(below)
+    }
+    stats_unit(sum)
+}
+
+/// Is `v`, not NULL, within the bounds of `range`?
+priv fn range_holds(range: KeyRange, v: Val) -> bool {
+    if range.lo is .Some(lo) {
+        let c = val_cmp(v, lo)
+        if c < 0i32 || (c == 0i32 && !range.lo_inclusive) { return false }
+    }
+    if range.hi is .Some(hi) {
+        let c = val_cmp(v, hi)
+        if c > 0i32 || (c == 0i32 && !range.hi_inclusive) { return false }
+    }
+    true
+}
+
+/// Bytes of column `col` in a row, on average.
+pub fn estimate_width(st: EngineState, xid: u64, ti: u64, col: u64) -> f64 {
+    if column_stats(st, xid, st.tables[ti].oid, col) is .Some(at) { return st.stats[at].cols[col].avg_width.to_f64() }
+    type_width(if col < st.tables[ti].cols.len() { st.tables[ti].cols[col].oid } else { OID_INT8 })
+}
+
+pub fn type_width(oid: u32) -> f64 {
+    let fixed = oid_typlen(oid)
+    if fixed > 0i16 { fixed.to_f64() } else { 32.0f64 }
+}
+
+// --- pg_stats and pg_statistic ---
+
+priv fn stats_array(vals: Vec<Val>) -> Val {
+    if vals.len() == 0u64 { Val.Null } else { Val.Text(array_text(vals)) }
+}
+
+/// The rows of pg_stats or, with `raw`, of pg_statistic.
+@overflow(wrap)
+pub fn stats_rows(st: EngineState, snap: Snapshot, db_name: str, raw: bool) -> Vec<Vec<Val>> {
+    let rows: Vec<Vec<Val>> = []
+    for ti in visible_relations(st, snap, db_name) {
+        let .Some(at) = table_stats_snap(st, snap, st.tables[ti].oid) else { continue }
+        let cols = table_seen_cols(st, snap, st.tables[ti])
+        for ci in 0u64..cols.len() {
+            if ci >= st.stats[at].cols.len() || !st.stats[at].cols[ci].analyzed { continue }
+            let s: view ColumnStats = st.stats[at].cols[ci]
+            let freqs: Vec<Val> = []
+            for f in s.most_common_freqs { freqs.push(Val.Float(f)) }
+            let row: Vec<Val> = if raw { [Val.Int(st.tables[ti].oid.to_i64()), Val.Int((ci + 1u64).to_i64())] }
+                else { [Val.Text("public"), Val.Text(table_seen_name(st, snap, st.tables[ti])), Val.Text(cols[ci].name.clone())] }
+            row.push(Val.Bool(false))
+            row.push(Val.Float(s.null_frac))
+            row.push(Val.Int(s.avg_width.to_i64()))
+            row.push(Val.Float(s.n_distinct))
+            if raw {
+                row.push(Val.Int(if s.most_common_freqs.len() > 0u64 { 1i64 } else { 0i64 }))
+                row.push(Val.Int(if s.histogram_bounds.len() > 0u64 { 2i64 } else { 0i64 }))
+            }
+            row.push(stats_array(s.most_common_vals))
+            row.push(if freqs.len() > 0u64 { Val.Array(OID_FLOAT4, move freqs) } else { Val.Null })
+            row.push(stats_array(s.histogram_bounds))
+            rows.push(move row)
+        }
+    }
+    move rows
+}

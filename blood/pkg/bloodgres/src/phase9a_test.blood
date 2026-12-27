@@ -1,0 +1,797 @@
+namespace bloodgres
+
+// Phase 9A: ANALYZE and the statistics catalogs, range, IN, ordered and index-only scans, the
+// choice between them, join planning, and costed EXPLAIN.
+// Helpers: t_run, t_state, t_dump (catalog.blood), p1_ok, p1_eq, p1_steps (phase1_test.blood).
+
+/// `insert into <head> values (...), ...` with row i of 0..n made by `row`.
+fn p9a_rows(mut st: EngineState, mut tx: Option<TxnState>, head: str, n: u64, row: (u64) -> str) needs { std.sys.Fs } fails { PgError } {
+    let sql = "insert into ${head} values "
+    for i in 0u64..n {
+        if i > 0u64 { sql.push(", ") }
+        sql.push("(")
+        sql.push(row(i))
+        sql.push(")")
+    }
+    p1_ok(mut st, mut tx, [sql])?
+}
+
+fn p9a_near(got: f64, want: f64) -> bool { got > want * 0.8f64 && got < want * 1.25f64 }
+
+// --- ANALYZE ---
+
+test "ANALYZE fills pg_stats, pg_statistic and reltuples" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table s (id int primary key, kind text, n int, doc jsonb, empty text)", "create view sv as select id from s"])?
+    // 400 rows: three kinds, n is NULL in a quarter of them and otherwise 0..299 once each.
+    p9a_rows(mut st, mut tx, "s (id, kind, n, doc)", 400u64) { i =>
+        let kind = if i % 10u64 < 6u64 { "common" } else if i % 10u64 < 9u64 { "some" } else { "rare" }
+        let n = if i % 4u64 == 3u64 { "null" } else { "${i / 4u64 * 3u64 + i % 4u64}" }
+        "${i}, '${kind}', ${n}, '{\"a\": ${i}}'"
+    }?
+    p1_ok(mut st, mut tx, ["delete from s where id >= 400"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats", "0")?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "400.0")?
+    assert t_run(mut st, mut tx, P1_DB, "ANALYZE VERBOSE s")?.tag == "ANALYZE"
+    p1_eq(mut st, mut tx, "select schemaname, tablename, inherited, null_frac, avg_width, n_distinct, most_common_vals, most_common_freqs from pg_stats where attname = 'kind'", "public|s|f|0.0|6|3.0|{common,some,rare}|{0.6,0.3,0.1}")?
+    p1_eq(mut st, mut tx, "select null_frac, avg_width, n_distinct, most_common_vals, histogram_bounds from pg_stats where attname = 'n'", "0.25|4|-0.75|NULL|{0,19,39,59,79,99,119,139,159,179,199,219,239,259,279,299}")?
+    p1_eq(mut st, mut tx, "select null_frac, n_distinct from pg_catalog.pg_stats where attname = 'id'", "0.0|-1.0")?
+    // A type without an order has a width only; an empty column has nothing but NULLs.
+    p1_eq(mut st, mut tx, "select attname, null_frac, n_distinct, avg_width > 0, histogram_bounds is null from pg_stats where attname in ('doc', 'empty') order by 1", "doc|0.0|0.0|t|t;empty|1.0|0.0|f|t")?
+    p1_eq(mut st, mut tx, "select a.attname, s.stadistinct, s.stawidth, s.stakind1, s.stakind2 from pg_statistic s join pg_attribute a on a.attrelid = s.starelid and a.attnum = s.staattnum where s.starelid = 's'::regclass and s.staattnum < 4 order by s.staattnum", "id|-1.0|4|0|2;kind|3.0|6|1|0;n|-0.75|4|0|2")?
+
+    // reltuples is as of the last ANALYZE.
+    p1_ok(mut st, mut tx, ["delete from s where id >= 100"])?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "400.0")?
+    // Listing columns leaves the statistics of the others alone.
+    p1_ok(mut st, mut tx, ["analyze s (n)"])?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "100.0")?
+    p1_eq(mut st, mut tx, "select attname, n_distinct from pg_stats where attname in ('n', 'kind') order by 1", "kind|3.0;n|-0.75")?
+    // Spellings, and what has no statistics.
+    p1_ok(mut st, mut tx, ["create table s2 (a int)", "insert into s2 values (1), (1), (2)", "analyse", "analyze public.s, s2 (a);", "analyze (verbose, skip_locked off) s2", "analyze sv", "analyze pg_class"])?
+    p1_eq(mut st, mut tx, "select tablename, count(*) from pg_stats group by 1 order by 1", "s|5;s2|1")?
+    assert t_state(mut st, mut tx, P1_DB, "analyze nowhere") == "42P01"
+    assert t_state(mut st, mut tx, P1_DB, "analyze s (nothing)") == "42703"
+    assert t_state(mut st, mut tx, P1_DB, "analyze s nonsense") == "42601"
+    assert t_state(mut st, mut tx, P1_DB, "analyze (nonsense) s") == "42601"
+    assert t_state(mut st, mut tx, P1_DB, "analyze s (n") == "42601"
+} }
+
+test "statistics are transactional and do not outlive what they describe" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let other: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table s (id int primary key, a int, b text, c int)", "insert into s values (1, 5, 'x', 7), (2, 5, 'y', 7)", "analyze s"])?
+    let all = "select attname from pg_stats order by 1"
+    p1_eq(mut st, mut tx, all, "a;b;c;id")?
+    // Only the transaction that analyzes sees the result until it commits; rolling back undoes it.
+    p1_ok(mut st, mut tx, ["begin", "insert into s values (3, 6, 'z', 8)", "analyze s"])?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "3.0")?
+    p1_eq(mut st, mut other, "select reltuples from pg_class where relname = 's'", "2.0")?
+    p1_ok(mut st, mut tx, ["savepoint one", "insert into s values (4, 6, 'z', 8)", "analyze s", "rollback to one"])?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "3.0")?
+    p1_ok(mut st, mut tx, ["rollback"])?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "2.0")?
+    for _ in 0u64..5u64 { p1_ok(mut st, mut tx, ["analyze s"])? }
+    assert st.stats.len() <= 2u64
+    // DDL: taken back together with its effect on the statistics.
+    p1_ok(mut st, mut tx, ["begin", "alter table s drop column a", "alter table s alter column b type varchar(10)"])?
+    p1_eq(mut st, mut tx, all, "c;id")?
+    p1_ok(mut st, mut tx, ["rollback"])?
+    p1_eq(mut st, mut tx, all, "a;b;c;id")?
+    p1_ok(mut st, mut tx, ["alter table s drop column a"])?
+    p1_eq(mut st, mut tx, all, "b;c;id")?
+    p1_ok(mut st, mut tx, ["begin", "truncate s"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats", "0")?
+    p1_ok(mut st, mut tx, ["rollback"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats", "3")?
+    p1_ok(mut st, mut tx, ["truncate s"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats", "0")?
+    p1_eq(mut st, mut tx, "select reltuples from pg_class where relname = 's'", "0.0")?
+    p1_ok(mut st, mut tx, ["analyze s", "drop table s", "create table s (id int)", "analyze"])?
+    assert st.stats.len() == 1u64
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats", "0")?
+    p1_ok(mut st, mut tx, ["insert into s values (1)", "analyze s"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats", "1")?
+} }
+
+test "selectivity estimates follow the data, or defaults without ANALYZE" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table e (id int primary key, skew int, even int)"])?
+    p9a_rows(mut st, mut tx, "e", 1000u64) { i => "${i}, ${if i % 2u64 == 0u64 { 0u64 } else { i }}, ${i % 100u64}" }?
+    let one = Val.Int(1i64)
+    let low = KeyRange { hi: .Some(Val.Int(250i64)) }
+    let mid = KeyRange { lo: .Some(Val.Int(100i64)), lo_inclusive: true, hi: .Some(Val.Int(200i64)) }
+    assert p9a_near(estimate_table_rows(st, 0u64, 0u64), 1000.0f64)
+    assert p9a_near(estimate_eq_selectivity(st, 0u64, 0u64, 0u64, one), 0.001f64)
+    assert p9a_near(estimate_eq_selectivity(st, 0u64, 0u64, 1u64, one), 0.005f64)
+    assert p9a_near(estimate_range_selectivity(st, 0u64, 0u64, 0u64, low), 0.3333f64)
+    assert p9a_near(estimate_range_selectivity(st, 0u64, 0u64, 0u64, mid), 0.005f64)
+    p1_ok(mut st, mut tx, ["analyze e"])?
+    assert p9a_near(estimate_eq_selectivity(st, 0u64, 0u64, 1u64, Val.Int(0i64)), 0.5f64)
+    assert p9a_near(estimate_eq_selectivity(st, 0u64, 0u64, 1u64, one), 0.001f64)
+    assert p9a_near(estimate_eq_selectivity(st, 0u64, 0u64, 2u64, one), 0.01f64)
+    assert estimate_eq_selectivity(st, 0u64, 0u64, 2u64, Val.Null) == 0.0f64
+    assert p9a_near(estimate_in_selectivity(st, 0u64, 0u64, 2u64, [one, Val.Int(2i64), Val.Int(3i64)]), 0.03f64)
+    assert p9a_near(estimate_range_selectivity(st, 0u64, 0u64, 0u64, low), 0.25f64)
+    assert p9a_near(estimate_range_selectivity(st, 0u64, 0u64, 0u64, mid), 0.1f64)
+    assert p9a_near(estimate_range_selectivity(st, 0u64, 0u64, 1u64, low), 0.625f64)
+    p1_ok(mut st, mut tx, ["delete from e where id >= 500", "analyze e"])?
+    assert p9a_near(estimate_table_rows(st, 0u64, 0u64), 500.0f64)
+} }
+
+// --- Access paths ---
+
+const P9A_ON: str = ""
+const P9A_SCAN: str = "enable_indexscan"     // turned off, everything is read by scans and sorted
+const P9A_INDEX: str = "enable_seqscan"      // turned off, whatever index applies is used
+
+/// What `sql` returns with the planner setting `off` turned off.
+fn p9a_with(mut st: EngineState, mut tx: Option<TxnState>, off: str, sql: str) -> str needs { std.sys.Fs } fails { PgError } {
+    if off.len() > 0u64 { set_session_guc(mut st, off, .Some("off")) }
+    let out = t_run(mut st, mut tx, P1_DB, sql)?
+    if off.len() > 0u64 { set_session_guc(mut st, off, .None) }
+    t_dump(out.rows)
+}
+
+/// Queries on table x whose answers must not depend on how it is read.
+fn p9a_queries() -> Vec<str> {
+    [
+        "select id from x where a = 3",
+        "select id, b from x where a = 3 and b = 4",
+        "select id from x where a = 3 and b between 2 and 5",
+        "select id from x where a = 3 and b > 2 and b < 7 and b >= 3",
+        "select id from x where 3 = a and 5 >= b",
+        "select id from x where a = 3 and b > 5",
+        "select id from x where a > 8",
+        "select id from x where a <= 1",
+        "select id from x where a in (1, 4, null, 4, 7)",
+        "select id from x where a in (2, 5) and b = 3",
+        "select id from x where a = 2 and b in (9, 1, 5)",
+        "select id from x where a = any('{1,9}'::int[])",
+        "select id from x where a = any(array[2, 3]) and b < 4",
+        "select id from x where a in (null)",
+        "select id from x where a not in (1, 2)",
+        "select id from x where a = 3 and a = 4",
+        "select id from x where a > 5 and a < 5",
+        "select id from x where a > null",
+        "select id from x where a between 3 and 99999999999",
+        "select id from x where a > -99999999999 and a < 2",
+        "select id from x where t >= 'k3' and t < 'k5'",
+        "select id from x where t in ('k1', 'k17', 'nope')",
+        "select id from x where f > 2.5 and f <= 4",
+        "select id from x where f = 3",
+        "select id from x where id between 20 and 30",
+        "select id from x where id > 150 and id <= 9223372036854775807",
+        "select id from x where id < 5",
+        "select id from x where id in (7, 3, 500, 3, 90)",
+        "select id from x where a is null",
+        "select a, count(*), min(b), max(b) from x where a in (1, 2) group by a order by a",
+        "select count(*) from x where a = 3",
+        "select a, b from x where a = 4 and b > 1 order by b, a",
+        "select b from x where a = 3 order by b desc nulls last",
+        "select a from x order by a",
+        "select a from x order by a desc",
+        "select a from x order by a nulls first",
+        "select a from x order by a limit 7",
+        "select a from x order by a desc limit 40",
+        "select a from x order by a desc nulls last limit 7",
+        "select a from x order by a nulls first limit 7",
+        "select a, b from x order by a, b limit 25",
+        "select a, b from x order by a desc, b desc limit 45 offset 3",
+        "select a, b from x order by a desc, b limit 9",
+        "select id, a, b from x order by a desc, b desc, id limit 60",
+        "select b from x where a = 1 order by b desc limit 5",
+        "select b from x where a = 1 and b < 8 order by b desc limit 5 offset 2",
+        "select b from x where a = 1 and b > 3 order by b limit 5",
+        "select a, b from x where a > 2 and a <= 6 order by a, b limit 30",
+        "select a from x where a > 2 order by a desc limit 1",
+        "select id, t from x order by t desc limit 12",
+        "select id, t from x order by t limit 12",
+        "select id, t from x where b = 4 order by t desc limit 12",
+        "select id, f from x order by f desc limit 20 offset 1",
+        "select id from x order by id desc limit 3",
+        "select id, a from x where id > 10 and b = 2 order by id limit 4",
+        "select id, a from x where id < 100 order by id desc, a limit 4 offset 2",
+        "select id from x order by a limit 0",
+        "select count(*) from x where exists (select 1 from x z where z.a = x.b and z.b > x.a)",
+        "select (select z.b from x z where z.a = x.a order by z.b desc limit 1) from x where id < 30",
+        "select (select max(z.b) from x z where z.a = x.a and z.b <= x.b) from x where id < 30",
+    ]
+}
+
+/// Every query answers the same by scan, by the planner's choice and by index.
+fn p9a_agree(mut st: EngineState, mut tx: Option<TxnState>, when: str) needs { std.sys.Fs } fails { PgError } {
+    for sql in p9a_queries() {
+        let want = p9a_with(mut st, mut tx, P9A_SCAN, sql)?
+        let modes: Vec<str> = [P9A_ON, P9A_INDEX]
+        for off in modes {
+            let got = p9a_with(mut st, mut tx, off, sql)?
+            if got != want { dbg("${when}, ${off}: ${sql} -> ${got}, want ${want}") }
+            assert got == want
+        }
+    }
+}
+
+fn p9a_x(mut st: EngineState, mut tx: Option<TxnState>) needs { std.sys.Fs } fails { PgError } {
+    p1_ok(mut st, mut tx, ["create table x (id int primary key, a int, b int, t text, f float8)", "create index x_ab on x (a, b)", "create index x_t on x (t)", "create index x_f on x (f)"])?
+    p9a_rows(mut st, mut tx, "x", 200u64) { i =>
+        let a = if i % 17u64 == 0u64 { "null" } else { "${i % 11u64}" }
+        let b = if i % 13u64 == 0u64 { "null" } else { "${i * 7u64 % 10u64}" }
+        "${i}, ${a}, ${b}, 'k${i % 23u64}', ${i % 9u64}.5"
+    }?
+}
+
+test "range, IN and ordered index scans agree with a scan, whatever happened to the rows" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let other: Option<TxnState> = .None
+    let old: Option<TxnState> = .None
+    p9a_x(mut st, mut tx)?
+    p9a_agree(mut st, mut tx, "as inserted")?
+    p1_ok(mut st, mut old, ["begin isolation level repeatable read", "select count(*) from x"])?
+    let before = p9a_with(mut st, mut old, P9A_ON, "select a, b, id from x order by a, b, id")?
+    // Keys that move, in every column and back again; ids that return with another key.
+    p1_ok(mut st, mut tx, ["update x set a = a + 1 where id % 5 = 0", "update x set b = 9 - b where id % 4 = 1", "update x set a = a - 1 where id % 10 = 0", "update x set t = 'k3', f = 3 where id % 19 = 2",
+        "delete from x where id % 6 = 3", "insert into x values (3, 1, 1, 'k1', 3), (9, null, 5, 'zz', null), (201, 3, 4, null, 'NaN')", "update x set id = 300 where id = 12"])?
+    p9a_agree(mut st, mut tx, "changed")?
+    p9a_agree(mut st, mut old, "old snapshot")?
+    assert p9a_with(mut st, mut old, P9A_INDEX, "select a, b, id from x order by a, b, id")? == before
+    // An open transaction sees its own changes, nobody else does, and they can be taken back.
+    p1_ok(mut st, mut tx, ["begin", "update x set a = 3, b = b + 1 where id % 7 = 0", "delete from x where a = 1", "insert into x values (400, 3, 4, 'k4', 4), (3, 3, 3, 'k3', 1)"])?
+    p9a_agree(mut st, mut tx, "own changes")?
+    p9a_agree(mut st, mut other, "beside a writer")?
+    p1_ok(mut st, mut tx, ["savepoint s", "update x set a = 5, t = 'k17' where id % 3 = 0", "rollback to s"])?
+    p9a_agree(mut st, mut tx, "after ROLLBACK TO")?
+    p1_ok(mut st, mut tx, ["rollback"])?
+    p9a_agree(mut st, mut tx, "after ROLLBACK")?
+    p9a_agree(mut st, mut old, "old snapshot, later")?
+    p1_ok(mut st, mut old, ["commit"])?
+    p1_ok(mut st, mut tx, ["analyze x", "alter table x alter column a type bigint", "update x set b = b + 1 where id < 40"])?
+    p9a_agree(mut st, mut tx, "after ALTER")?
+} }
+
+test "UPDATE and DELETE find their rows by range and IN" { provide { std.sys.MemFs } {
+    let dumps: Vec<str> = []
+    let modes: Vec<str> = [P9A_SCAN, P9A_INDEX, P9A_ON]
+    for off in modes {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p9a_x(mut st, mut tx)?
+        if off.len() > 0u64 { set_session_guc(mut st, off, .Some("off")) }
+        p1_ok(mut st, mut tx, ["update x set b = b + 1 where a = 3 and b between 2 and 6", "update x set a = a + 1 where a in (5, 6)", "delete from x where id between 50 and 59", "delete from x where id in (1, 2, 2, 999)",
+            "update x set f = y.id from (select id from x where a > 8) y where x.a = y.id and x.b > 3", "delete from x where a > 9 and b < 3"])?
+        dumps.push(p9a_with(mut st, mut tx, P9A_ON, "select id, a, b, f from x order by id")?)
+        p9a_agree(mut st, mut tx, "after DML")?
+    }
+    assert dumps[0u64] == dumps[1u64] && dumps[0u64] == dumps[2u64]
+} }
+
+test "the planner reads few rows where an index helps, and scans where it does not" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table w (id int primary key, a int, b int not null, c int, d int)", "create index w_ab on w (a, b)", "create index w_c on w (c)"])?
+    p9a_rows(mut st, mut tx, "w", 1000u64) { i => "${i}, ${i % 10u64}, ${i / 10u64}, ${if i % 100u64 == 0u64 { "null" } else { "${i}" }}, ${i % 50u64}" }?
+    // Each row examined and each one returned is a step.
+    let few: Vec<(str, u64)> = [
+        ("select * from w where a = 1 and b between 10 and 20", 22u64),
+        ("select * from w where a = 1 and b in (10, 20, 2000)", 4u64),
+        ("select * from w where a = 1", 200u64),
+        ("select * from w where c > 100 and c < 111", 20u64),
+        ("select * from w where c in (5, 6, 7, 7)", 6u64),
+        ("select * from w where id between 10 and 19", 20u64),
+        ("select * from w where id in (1, 2, 5000)", 4u64),
+        ("select * from w order by c limit 5", 10u64),
+        ("select * from w order by c desc nulls last limit 5", 2000u64),
+        ("select * from w where c < 900 order by c desc nulls last limit 5", 10u64),
+        ("select * from w order by id desc limit 5 offset 5", 20u64),
+        ("select * from w where a = 1 order by b desc limit 5", 10u64),
+        ("select * from w where a = 1 order by b desc nulls last limit 5", 10u64),
+        ("select * from w where a = 1 and b < 50 order by b desc limit 5", 10u64),
+        ("select * from w where c > 100 order by c limit 5", 10u64),
+        ("select * from w limit 5", 10u64),
+        ("select * from w where a = 1 and c > null", 0u64),
+    ]
+    for q in few {
+        let steps = p1_steps(st, q.0)?
+        if steps > q.1 { dbg("${q.0}: ${steps} steps") }
+        assert steps <= q.1
+    }
+    // Most of the table, an index that knows no order, or a column that does not lead its index.
+    let many: Vec<str> = ["c > 100", "c between 50 and 950", "id > 100", "a in (0, 1, 2, 3, 4, 5, 6, 7, 8)", "a >= 1 and b > 5", "d > 40", "b = 5", "c is null"]
+    for w in many { assert p1_steps(st, "select * from w where ${w}")? >= 1000u64 }
+    // Unless scanning is off.
+    set_session_guc(mut st, "enable_seqscan", .Some("OFF"))
+    assert p1_steps(st, "select * from w where c > 100")? < 1800u64
+    assert p1_steps(st, "select * from w where a in (1, 2)")? == 400u64
+    // Only a condition every row must satisfy counts, and values of the column's own type.
+    let scans: Vec<str> = ["c = 5 or a = 1", "not (c < 5)", "c + 0 < 5", "c < id", "c < 5.5", "case when c < 5 then true else false end"]
+    for w in scans { assert p1_steps(st, "select * from w where ${w}")? >= 1000u64 }
+} }
+
+/// A clock that every deadline has passed on.
+layer QueryWatch.Late: QueryWatch {
+    fn now_ns() -> u64 { 1000u64 }
+    fn has_clock() -> bool { true }
+    fn is_canceled() -> bool { false }
+    fn clear_cancel() {}
+}
+
+fn p9a_times_out(st: EngineState, sql: str) -> bool fails { PgError } {
+    let p = Parser { toks: lex_sql(sql)?, pos: 0u64 }
+    let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, P1_DB), Vec.new(), false)
+    let plan = parse_query(mut p, mut pl, st)?
+    let cx = exec_cx_new()
+    cx.deadline_ns = 1u64
+    provide { QueryWatch.Late } { try run_query(plan, st, pl.env, mut cx, 0u64) } is .Err(e) && e.state == SqlState.QueryCanceled
+}
+
+test "index lookups, ordered scans, joins and ANALYZE stop at the statement timeout" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p9a_x(mut st, mut tx)?
+    p1_ok(mut st, mut tx, ["insert into x (id, a, b) select 1000 + i, 1, i from generate_series(1, 1000) i"])?
+    let all = KeyRange { eq: [Val.Int(1i64)] }
+    let two: Vec<Val> = [Val.Int(1i64), Val.Int(2i64)]
+    provide { QueryWatch.None } {
+        assert index_lookup_range(st.indexes[1u64], all, 0u64)? is .Some(ids) && ids.len() > 1000u64
+        assert index_lookup_in(st.indexes[1u64], [], two, 0u64)? is .Some(ids) && ids.len() > 1000u64
+        assert index_scan_ordered(st.indexes[1u64], KeyRange { eq: [Val.Int(1i64)], lo: .Some(Val.Int(900i64)) }, true, .Some(2u64), 0u64)? is .Some(ids) && ids.len() == 2u64 && ids[0u64] == 2000i64 && ids[1u64] == 1999i64
+    }
+    provide { QueryWatch.Late } {
+        assert (try { index_lookup_range(st.indexes[1u64], all, 1u64)? }) is .Err(_)
+        assert (try { index_lookup_in(st.indexes[1u64], [], two, 1u64)? }) is .Err(_)
+        assert (try { index_scan_ordered(st.indexes[1u64], all, true, .None, 1u64)? }) is .Err(_)
+        st.stmt_deadline_ns = 1u64
+        let owner = p9a_txn(st)
+        assert (try { exec_analyze(mut st, owner, lex_sql("analyze x")?)? }) is .Err(_)
+        assert st.stats.len() == 0u64
+        st.stmt_deadline_ns = 0u64
+    }
+    assert p9a_times_out(st, "select * from x where a = 1 and b > 200")?
+    assert p9a_times_out(st, "select * from x order by a, b")?
+    assert p9a_times_out(st, "select * from x order by id desc")?
+    assert p9a_times_out(st, "select count(*) from x join x y on x.b = y.b where y.a = 1")?
+} }
+
+// --- Joins ---
+
+/// Tables p, q and r of so many rows, joined by q.p_id and r.q_id, some of which lead nowhere.
+fn p9a_pqr(mut st: EngineState, mut tx: Option<TxnState>, p: u64, q: u64, r: u64) needs { std.sys.Fs } fails { PgError } {
+    p1_ok(mut st, mut tx, ["create table p (id int primary key, k int, v text)", "create table q (id int primary key, p_id int, w int)", "create table r (id int primary key, q_id int, z text)", "create index q_p on q (p_id)"])?
+    p9a_rows(mut st, mut tx, "p", p) { i => "${i}, ${if i % 9u64 == 0u64 { "null" } else { "${i % 7u64}" }}, 'v${i % 5u64}'" }?
+    p9a_rows(mut st, mut tx, "q", q) { i => "${i}, ${if i % 8u64 == 0u64 { "null" } else { "${i * 11u64 % (p + 10u64)}" }}, ${i % 6u64}" }?
+    p9a_rows(mut st, mut tx, "r", r) { i => "${i}, ${i * 7u64 % (q + 30u64)}, 'z${i % 4u64}'" }?
+}
+
+test "joins yield the same rows in the same order however they are done" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p9a_pqr(mut st, mut tx, 20u64, 30u64, 60u64)?
+    // A query, and one that asks the same but leaves the planner nothing to move.
+    let pairs: Vec<(str, str)> = [
+        ("select p.id, q.id from p, q where p.id = q.p_id", "select a, b from (select p.id a, q.p_id c, q.id b from p cross join q) s where a = c"),
+        ("select p.id, q.id from p join q on q.p_id = p.id and q.w > 2 and p.k = 3", "select a, b from (select p.id a, p.k k, q.p_id c, q.w w, q.id b from p cross join q) s where a = c and w > 2 and k = 3"),
+        ("select p.id, q.id from p left join q on q.p_id = p.id and q.w = 2", "select p.id, q.id from p left join q on coalesce(q.p_id = p.id and q.w = 2, false)"),
+        ("select p.id, q.id from p left join q on q.p_id = p.id and p.k = 2 where p.id > 3", "select a, b from (select p.id a, q.id b from p left join q on coalesce(q.p_id = p.id and p.k = 2, false)) s where a > 3"),
+        ("select p.id, q.id from p left join q on q.p_id = p.id where q.w = 2", "select a, b from (select p.id a, q.w w, q.id b from p left join q on coalesce(q.p_id = p.id, false)) s where w = 2"),
+        ("select p.id, q.id from p left join q on q.p_id = p.id where q.id is null", "select a, b from (select p.id a, q.id b from p left join q on coalesce(q.p_id = p.id, false)) s where b is null"),
+        ("select p.id, q.id from p right join q on q.p_id = p.id and q.w > 1 where p.k is null", "select a, b from (select p.id a, p.k k, q.id b from p right join q on coalesce(q.p_id = p.id and q.w > 1, false)) s where k is null"),
+        ("select p.id, q.id from p full join q on q.p_id = p.id and p.k = 1", "select p.id, q.id from p full join q on coalesce(q.p_id = p.id and p.k = 1, false)"),
+        ("select p.id, q.id, r.id from p join q on q.p_id = p.id right join r on r.q_id = q.id where r.z = 'z1' and (p.k = 1 or p.k is null)", "select a, b, c from (select p.id a, p.k k, q.id b, r.id c, r.z z from p join q on coalesce(q.p_id = p.id, false) right join r on coalesce(r.q_id = q.id, false)) s where z = 'z1' and (k = 1 or k is null)"),
+        ("select p.id, q.id, r.id from p left join q on q.p_id = p.id join r on r.q_id = q.id and p.k > 2", "select a, b, c from (select p.id a, p.k k, q.id b, r.id c, r.q_id d from p left join q on coalesce(q.p_id = p.id, false) cross join r) s where b = d and k > 2"),
+        ("select p.id, q.id, r.id from r, q, p where r.q_id = q.id and q.p_id = p.id and p.v = 'v1'", "select a, b, c from (select p.id a, p.v v, q.id b, q.p_id e, r.id c, r.q_id d from r cross join q cross join p) s where b = d and e = a and v = 'v1'"),
+        ("select p.id, q.id, r.id from r cross join p join q on r.q_id = q.id and q.p_id = p.id where p.id < 10 and r.z <> p.v", "select a, b, c from (select p.id a, p.v v, q.id b, q.p_id e, r.id c, r.q_id d, r.z z from r cross join p cross join q) s where b = d and e = a and a < 10 and z <> v"),
+        ("select p.id, x.id, y.id from p, q x, q y where x.p_id = p.id and y.w = x.w and y.id = p.k and y.id + x.id > 9", "select a, b, c from (select p.id a, p.k k, x.id b, x.w w, x.p_id e, y.id c, y.w u from p cross join q x cross join q y) s where e = a and u = w and c = k and c + b > 9"),
+        ("select p.id, g.n, q.id from p, generate_series(1, p.k) g(n), q where q.id = g.n and p.id < 20", "select a, n, b from (select p.id a, g.n n, q.id b from p cross join lateral generate_series(1, p.k) g(n) cross join q) s where b = n and a < 20"),
+        ("select p.id, s.m from p, lateral (select max(q.w) m from q where q.p_id = p.id) s where s.m > 3 and p.k > 1", "select a, m from (select p.id a, p.k k, s.m m from p cross join lateral (select max(q.w) m from q where q.p_id = p.id) s) t where m > 3 and k > 1"),
+        ("with c as (select * from q where w = 1) select p.id, c.id from c, p where p.id = c.p_id and p.k in (select 3 union select 4)", "with c as (select * from q where w = 1) select a, b from (select p.id a, p.k k, c.id b, c.p_id e from c cross join p) s where a = e and k in (3, 4)"),
+        ("select p.id, q.id from p, q where p.id = q.p_id and false", "select 1, 2 where false"),
+    ]
+    let modes: Vec<str> = [P9A_ON, "enable_hashjoin", P9A_SCAN, P9A_INDEX]
+    let wants: Vec<str> = []
+    for pair in pairs { wants.push(p9a_with(mut st, mut tx, "enable_hashjoin", pair.1)?) }
+    for analyzed in 0u64..2u64 {
+        for n in 0u64..pairs.len() {
+            let pair = pairs[n]
+            let want = wants[n].clone()
+            for off in modes {
+                let got = p9a_with(mut st, mut tx, off, pair.0)?
+                if got != want { dbg("${off}: ${pair.0} -> ${got}, want ${want}") }
+                assert got == want
+            }
+        }
+        if analyzed == 0u64 { p1_ok(mut st, mut tx, ["analyze"])? }
+    }
+    // As written, the first two relations have nothing in common.
+    let worst = "select count(*) from r, p, q where r.q_id = q.id and q.p_id = p.id"
+    let moved = p1_steps(st, worst)?
+    set_session_guc(mut st, "join_collapse_limit", .Some("1"))
+    assert moved * 10u64 < p1_steps(st, worst)?
+} }
+
+// --- EXPLAIN ---
+
+fn p9a_plan(mut st: EngineState, mut tx: Option<TxnState>, sql: str, want: str) needs { std.sys.Fs } fails { PgError } {
+    p1_eq(mut st, mut tx, "explain (costs off) ${sql}", want)?
+}
+
+fn p9a_big(mut st: EngineState, mut tx: Option<TxnState>) needs { std.sys.Fs } fails { PgError } {
+    p1_ok(mut st, mut tx, ["create table big (id int primary key, a int, b int not null, t text)", "create index big_ab on big (a, b)"])?
+    p9a_rows(mut st, mut tx, "big", 2000u64) { i => "${i}, ${i % 20u64}, ${i / 20u64}, 'text ${i}'" }?
+    p1_ok(mut st, mut tx, ["analyze"])?
+}
+
+test "EXPLAIN shows costs, conditions, directions and index-only scans" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p9a_big(mut st, mut tx)?
+    p1_eq(mut st, mut tx, "explain select * from big", "Seq Scan on big  (cost=0.00..41.48 rows=2000 width=44)")?
+    p1_eq(mut st, mut tx, "explain select t from big where a = 3 order by b desc limit 5", "Limit  (cost=0.13..0.51 rows=5 width=32);  ->  Index Scan Backward using big_ab on big  (cost=0.13..7.69 rows=100 width=32);        Index Cond: (a = 3)")?
+    p1_eq(mut st, mut tx, "explain delete from big where id = 3", "Delete on big  (cost=0.13..0.16 rows=0 width=0);  ->  Index Scan using big_pkey on big  (cost=0.13..0.16 rows=1 width=21);        Index Cond: (id = 3)")?
+    p9a_plan(mut st, mut tx, "select t from big where a = 3 and b between 5 and 9", "Index Scan using big_ab on big;  Index Cond: ((a = 3) AND (b >= 5) AND (b <= 9))")?
+    p9a_plan(mut st, mut tx, "select t from big where a in (2, 1) and 7 > b", "Index Scan using big_ab on big;  Index Cond: (a = ANY ('{1,2}'))")?
+    p9a_plan(mut st, mut tx, "select id from big where id > 1990", "Index Only Scan using big_pkey on big;  Index Cond: (id > 1990)")?
+    p9a_plan(mut st, mut tx, "select a, count(*), sum(b) from big where a < 3 group by a having max(b) > 5", "Aggregate;  ->  Index Only Scan using big_ab on big;        Index Cond: (a < 3)")?
+    // Not when a column is missing, or a subquery may want one.
+    p9a_plan(mut st, mut tx, "select id from big where a = 3", "Index Scan using big_ab on big;  Index Cond: (a = 3)")?
+    p9a_plan(mut st, mut tx, "select (select big.b) from big where a = 3", "Index Scan using big_ab on big;  Index Cond: (a = 3)")?
+    // Nine tenths of the table are scanned, unless in order for a LIMIT or if scans are off.
+    p9a_plan(mut st, mut tx, "select * from big where a > 1", "Seq Scan on big")?
+    p9a_plan(mut st, mut tx, "select * from big where a > 1 order by t", "Sort;  ->  Seq Scan on big")?
+    p9a_plan(mut st, mut tx, "select * from big where a > 1 order by a limit 5", "Limit;  ->  Index Scan using big_ab on big;        Index Cond: (a > 1)")?
+    p9a_plan(mut st, mut tx, "select * from big order by a desc limit 5", "Limit;  ->  Index Scan Backward using big_ab on big")?
+    p9a_plan(mut st, mut tx, "select * from big order by a nulls first limit 5", "Limit;  ->  Sort;        ->  Seq Scan on big")?
+    p1_ok(mut st, mut tx, ["begin", "set local enable_seqscan = off"])?
+    p9a_plan(mut st, mut tx, "select * from big where a > 1", "Index Scan using big_ab on big;  Index Cond: (a > 1)")?
+    p1_ok(mut st, mut tx, ["rollback", "set enable_indexonlyscan = off"])?
+    p9a_plan(mut st, mut tx, "select a from big where a = 3", "Index Scan using big_ab on big;  Index Cond: (a = 3)")?
+    assert t_state(mut st, mut tx, P1_DB, "explain (costs off, colour on) select 1") == "42601"
+} }
+
+test "EXPLAIN shows how relations are joined, and builds on the smaller side" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p9a_pqr(mut st, mut tx, 40u64, 90u64, 300u64)?
+    p1_ok(mut st, mut tx, ["analyze"])?
+    let hashed = "Hash Join;  Hash Cond: (r.q_id = q.id);  ->  Seq Scan on r;  ->  Hash;        ->  Seq Scan on q"
+    p9a_plan(mut st, mut tx, "select * from q join r on r.q_id = q.id", hashed)?
+    p9a_plan(mut st, mut tx, "select * from r, q where r.q_id = q.id", hashed)?
+    // A selective filter makes r the smaller side; it is applied before the join.
+    p9a_plan(mut st, mut tx, "select * from q join r on r.q_id = q.id and r.id < 5", "Hash Join;  Hash Cond: (q.id = r.q_id);  ->  Seq Scan on q;  ->  Hash;        ->  Index Scan using r_pkey on r;              Index Cond: (id < 5)")?
+    p9a_plan(mut st, mut tx, "select * from p left join q on q.p_id = p.id", "Hash Right Join;  Hash Cond: (q.p_id = p.id);  ->  Seq Scan on q;  ->  Hash;        ->  Seq Scan on p")?
+    p9a_plan(mut st, mut tx, "select * from q left join p on q.p_id = p.id", "Hash Left Join;  Hash Cond: (q.p_id = p.id);  ->  Seq Scan on q;  ->  Hash;        ->  Seq Scan on p")?
+    p9a_plan(mut st, mut tx, "select * from p left join q on q.p_id > p.id", "Nested Loop Left Join;  ->  Seq Scan on p;  ->  Seq Scan on q")?
+    // r and p have no condition in common, so q comes between them.
+    let worst = "select * from r, p, q where r.q_id = q.id and q.p_id = p.id"
+    p9a_plan(mut st, mut tx, worst, "Hash Join;  Hash Cond: (r.q_id = q.id);  ->  Seq Scan on r;  ->  Hash;        ->  Hash Join;              Hash Cond: (q.p_id = p.id);              ->  Seq Scan on q;              ->  Hash;                    ->  Seq Scan on p")?
+    p1_ok(mut st, mut tx, ["begin", "set local join_collapse_limit = 1", "set local enable_hashjoin = off"])?
+    p9a_plan(mut st, mut tx, worst, "Nested Loop;  ->  Nested Loop;        ->  Seq Scan on r;        ->  Seq Scan on p;  ->  Seq Scan on q")?
+    p1_ok(mut st, mut tx, ["rollback"])?
+    // ANALYZE tells what happened: here p yields nothing, so q is not read.
+    p1_eq(mut st, mut tx, "explain (analyze, costs off) select * from p, q where q.p_id = p.id and p.k = 77", "Hash Join (actual rows=0 loops=1);  Hash Cond: (q.p_id = p.id);  ->  Seq Scan on q (never executed);  ->  Hash;        ->  Seq Scan on p (actual rows=0 loops=1)")?
+    p1_eq(mut st, mut tx, "explain (analyze, costs off) select p.v, count(*) from p join q on q.p_id = p.id group by p.v order by 1 limit 2",
+        "Limit (actual rows=2 loops=1);  ->  Sort (actual rows=5 loops=1);        ->  Aggregate (actual rows=5 loops=1);              ->  Hash Join (actual rows=62 loops=1);                    Hash Cond: (q.p_id = p.id);                    ->  Seq Scan on q (actual rows=90 loops=1);                    ->  Hash;                          ->  Seq Scan on p (actual rows=40 loops=1)")?
+} }
+
+test "EXPLAIN (FORMAT JSON) and the times of EXPLAIN ANALYZE" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p9a_big(mut st, mut tx)?
+    p1_eq(mut st, mut tx, "explain (format json) select a, b from big where a = 3 order by b desc limit 5", "[{\"Plan\": {\"Node Type\": \"Limit\", \"Startup Cost\": 0.13, \"Total Cost\": 0.51, \"Plan Rows\": 5, \"Plan Width\": 8, \"Plans\": [{\"Node Type\": \"Index Only Scan\", \"Scan Direction\": \"Backward\", \"Index Name\": \"big_ab\", \"Relation Name\": \"big\", \"Alias\": \"big\", \"Startup Cost\": 0.13, \"Total Cost\": 7.69, \"Plan Rows\": 100, \"Plan Width\": 8, \"Index Cond\": \"(a = 3)\"}]}}]")?
+    let owner = p9a_txn(st)
+    provide { QueryWatch.Late } {
+        let text = t_dump(exec_explain(mut st, mut owner, lex_sql("explain analyze select id from big where id < 3")?, [])?.rows)
+        assert text == "Index Only Scan using big_pkey on big  (cost=0.13..0.21 rows=3 width=4) (actual time=0.000..0.000 rows=3 loops=1);  Index Cond: (id < 3);Planning Time: 0.000 ms;Execution Time: 0.000 ms"
+        let json = t_dump(exec_explain(mut st, mut owner, lex_sql("explain (analyze, costs off, format json) select id from big where id < 3")?, [])?.rows)
+        assert json == "[{\"Plan\": {\"Node Type\": \"Index Only Scan\", \"Index Name\": \"big_pkey\", \"Relation Name\": \"big\", \"Alias\": \"big\", \"Index Cond\": \"(id < 3)\", \"Actual Startup Time\": 0.000, \"Actual Total Time\": 0.000, \"Actual Rows\": 3, \"Actual Loops\": 1}, \"Planning Time\": 0.000, \"Execution Time\": 0.000}]"
+        let plain = t_dump(exec_explain(mut st, mut owner, lex_sql("explain (analyze, costs off, timing off, summary off) select id from big where id < 3")?, [])?.rows)
+        assert plain == "Index Only Scan using big_pkey on big (actual rows=3 loops=1);  Index Cond: (id < 3)"
+    }
+    assert fixed_text(12.345f64, 2u64) == "12.35" && fixed_text(0.0f64 / 0.0f64, 2u64) == "0.00" && fixed_text(-1.0f64, 3u64) == "0.000" && fixed_text(1.0e300f64, 2u64) == "1000000000000.00"
+} }
+
+/// A transaction of no particular origin.
+fn p9a_txn(st: EngineState) -> TxnState {
+    TxnState { xid: 0u64, iso: .ReadCommitted, aborted: false, snapshot: engine_take_snapshot_in(st, 0u64, P1_DB), ddl_backup: .None, ddl_types_backup: .None, ddl_indexes_backup: .None, ddl_ext_backup: .None, pending_wal: [], savepoints: [] }
+}
+
+test "indexes with expressions, partial ones and duplicates of a key never repeat or lose a row" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table u (id int primary key, a int, t text, live bool)",
+        "create unique index u_expr on u (a, lower(t))",
+        "insert into u select i, i % 5, 'T' || i, i % 2 = 0 from generate_series(1, 60) i",
+    ])?
+    // While somebody may still need them, the entries for old keys stay.
+    let old: Option<TxnState> = .None
+    p1_ok(mut st, mut old, ["begin isolation level repeatable read", "select count(*) from u"])?
+    p1_ok(mut st, mut tx, [
+        "update u set t = 'x' || t where id < 30",
+        "update u set live = not live, a = a + 1 where id % 3 = 0",
+    ])?
+    set_session_guc(mut st, "enable_seqscan", .Some("off"))
+    let sqls: Vec<str> = ["select a from u order by a", "select a from u order by a desc limit 50", "select id from u where a = 2", "select a, id from u where a > 1 order by a, id", "select count(*) from u where a = 3 and lower(t) = 'xt3'"]
+    for round in 0u64..2u64 {
+        for sql in sqls {
+            let got = p9a_with(mut st, mut tx, P9A_ON, sql)?
+            let want = p9a_with(mut st, mut tx, P9A_SCAN, sql)?
+            if got != want { dbg("${round}: ${sql} -> ${got}, want ${want}") }
+            assert got == want
+        }
+        if round == 0u64 { p1_ok(mut st, mut tx, ["create unique index u_live on u (a, id) where live", "update u set live = not live"])? }
+    }
+    p1_eq(mut st, mut tx, "explain (costs off) select * from u, lateral (select max(id) from u z where z.a = u.a) s where u.id = 4", "Nested Loop;  ->  Index Scan using u_pkey on u;        Index Cond: (id = 4);  ->  Subquery Scan")?
+    p1_eq(mut st, mut tx, "explain (costs off) select * from u where a = null", "Result")?
+} }
+
+test "ANALYZE and EXPLAIN over the wire" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let s = session_open_handle(eng)
+        let _ = p7_feed_raw(s, w_startup("postgres"))
+        let _ = p7_exec_ok(s, "CREATE TABLE w9 (id INT PRIMARY KEY, a INT); INSERT INTO w9 SELECT i, i % 3 FROM generate_series(1, 50) i")
+        assert std.text.from_utf8_lossy(p7_exec_ok(s, "ANALYZE VERBOSE w9;").view_of()).contains("ANALYZE")
+        let _ = p7_exec_ok(s, "BEGIN; ANALYZE; COMMIT")
+        assert p7_first_row(p7_exec_ok(s, "SELECT reltuples::int FROM pg_class WHERE relname = 'w9'").view_of()) == "50"
+        assert p7_first_row(p7_exec_ok(s, "EXPLAIN ANALYZE SELECT id FROM w9 WHERE id = 7").view_of()).starts_with("Index Only Scan using w9_pkey on w9  (cost=")
+        // Prepared: no rows to describe, and freqs and bounds arrive as arrays do.
+        let (st1, wire) = p7_feed_raw(s, w_extended("ANALYZE w9", .None))
+        assert st1 == FEED_OK && p7_first_error(wire.view_of()) is .None
+        assert p7_first_row(p7_exec_ok(s, "SELECT most_common_freqs[1] < 0.35 AND array_length(most_common_freqs, 1) = 3 FROM pg_stats WHERE attname = 'a'").view_of()) == "t"
+        assert session_close_handle(s) && engine_close_handle(eng)
+    }
+}
+
+// --- Phase 9A audit regression tests (#56) & Phase 9A+9B GIN integration ---
+
+test "audit #1: COW snapshot branching preserves post-branch DDL, TRUNCATE and ANALYZE stats" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table b (id int primary key, a int, txt text)",
+        "insert into b values (1, 10, 'alpha_long_value'), (2, 20, 'beta_long_value')",
+    ])?
+    // Raise lock_seq on parent via updates + ANALYZE before branching.
+    for i in 0u64..10u64 { p1_ok(mut st, mut tx, ["update b set a = a + 1 where id = 1"])? }
+    p1_ok(mut st, mut tx, ["analyze b"])?
+    assert st.lock_seq > 5u64
+    let snap_id = engine_create_db_snapshot(mut st)
+    let .Some(branch) = engine_state_from_snapshot(st, snap_id) else { assert false; return }
+    let btx: Option<TxnState> = .None
+    p1_eq(mut branch, mut btx, "select reltuples from pg_class where relname = 'b'", "2.0")?
+    // DROP COLUMN on branch must not leave `a`'s old INT4 stats under `txt`.
+    p1_ok(mut branch, mut btx, ["alter table b drop column a"])?
+    p1_eq(mut branch, mut btx, "select attname, avg_width > 4 from pg_stats where tablename = 'b' order by attname", "id|f;txt|t")?
+    // TRUNCATE on branch clears pg_stats & reltuples.
+    p1_ok(mut branch, mut btx, ["truncate b"])?
+    p1_eq(mut branch, mut btx, "select count(*) from pg_stats where tablename = 'b'", "0")?
+    p1_eq(mut branch, mut btx, "select reltuples from pg_class where relname = 'b'", "0.0")?
+    // Post-branch INSERT + ANALYZE supersedes parent stats.
+    p1_ok(mut branch, mut btx, ["insert into b select i, 'row_' || i from generate_series(1, 50) i", "analyze b"])?
+    p1_eq(mut branch, mut btx, "select reltuples from pg_class where relname = 'b'", "50.0")?
+} }
+
+test "audit #2 & #10: LIMIT/OFFSET evaluated once, LIMIT 0 short-circuits, ordered scan skips Sort" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create sequence lim_seq start 1",
+        "create table vl (id int primary key, v int)",
+        "insert into vl select i, i * 10 from generate_series(1, 20) i",
+    ])?
+    // LIMIT 5 OFFSET nextval('lim_seq'): evaluates OFFSET once (1), returns 5 rows (2..6).
+    p1_eq(mut st, mut tx, "select id from vl limit 5 offset nextval('lim_seq')", "2;3;4;5;6")?
+    p1_eq(mut st, mut tx, "select nextval('lim_seq')", "2")?
+    // Ordered scan with LIMIT nextval: evaluates LIMIT once (3), returns 3 rows (1..3).
+    p1_eq(mut st, mut tx, "select id from vl order by id limit nextval('lim_seq')", "1;2;3")?
+    p1_eq(mut st, mut tx, "select nextval('lim_seq')", "4")?
+    // EXPLAIN ANALYZE evaluates LIMIT once (5), NOT 3x; plain EXPLAIN does not advance sequence.
+    p1_eq(mut st, mut tx, "explain (analyze, costs off) select id from vl order by id limit nextval('lim_seq')", "Limit (actual rows=5 loops=1);  ->  Index Only Scan using vl_pkey on vl (actual rows=5 loops=1)")?
+    let _ = t_run(mut st, mut tx, P1_DB, "explain select id from vl order by id limit nextval('lim_seq')")?
+    p1_eq(mut st, mut tx, "select nextval('lim_seq')", "6")?
+    // LIMIT 0 short-circuits without scanning or projecting 1/0, after validating OFFSET >= 0.
+    p1_eq(mut st, mut tx, "select 1 / 0 from vl limit 0", "")?
+    assert t_state(mut st, mut tx, P1_DB, "select 1 / 0 from vl limit 0 offset -1") == "22023"
+    assert p1_steps(st, "select id from vl order by id limit 0")? == 0u64
+    // Ordered scan skips redundant sort_rows + TRACE_SORT.
+    let p = Parser { toks: lex_sql("select id from vl order by id limit 5")?, pos: 0u64 }
+    let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, P1_DB), Vec.new(), false)
+    let plan = parse_query(mut p, mut pl, st)?
+    let cx = exec_cx_new()
+    cx.tracing = true
+    provide { QueryWatch.None } { let _ = run_query(plan, st, pl.env, mut cx, 0u64)? }
+    let saw_sort = false
+    for tr in cx.trace { if tr.id == TRACE_SORT { saw_sort = true } }
+    assert !saw_sort
+} }
+
+test "audit #3 & #10: concurrent ANALYZE/TRUNCATE isolation, RR stability, and SKIP_LOCKED" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx_a: Option<TxnState> = .None
+    let tx_b: Option<TxnState> = .None
+    let tx_rr: Option<TxnState> = .None
+    p1_ok(mut st, mut tx_a, [
+        "create table ct (id int primary key, v int)",
+        "create table ct2 (id int primary key, v int)",
+        "insert into ct select i, i from generate_series(1, 50) i",
+        "insert into ct2 select i, i from generate_series(1, 10) i",
+        "analyze ct",
+    ])?
+    // Tx A truncates ct; Tx B ANALYZE ct blocks, while ANALYZE (SKIP_LOCKED) skips ct and analyzes ct2.
+    p1_ok(mut st, mut tx_a, ["begin", "truncate ct"])?
+    let blk = t_run(mut st, mut tx_b, P1_DB, "analyze ct")?
+    assert blk.would_block
+    p1_ok(mut st, mut tx_b, ["analyze (skip_locked) ct, ct2"])?
+    p1_eq(mut st, mut tx_b, "select count(*) from pg_stats where tablename = 'ct2'", "2")?
+    p1_ok(mut st, mut tx_a, ["commit"])?
+    p1_eq(mut st, mut tx_b, "select count(*) from pg_stats where tablename = 'ct'", "0")?
+    p1_eq(mut st, mut tx_b, "select reltuples from pg_class where relname = 'ct'", "0.0")?
+
+    // Tx A inserts 150 rows + ANALYZE; Tx B commits ANALYZE (50 rows); Tx A keeps 200 before & after COMMIT.
+    p1_ok(mut st, mut tx_a, ["insert into ct select i, i from generate_series(1, 50) i", "analyze ct"])?
+    p1_ok(mut st, mut tx_a, ["begin", "insert into ct select 100 + i, i from generate_series(1, 150) i", "analyze ct"])?
+    p1_ok(mut st, mut tx_b, ["analyze ct"])?
+    p1_eq(mut st, mut tx_a, "select reltuples from pg_class where relname = 'ct'", "200.0")?
+    p1_ok(mut st, mut tx_a, ["commit"])?
+    p1_eq(mut st, mut tx_b, "select reltuples from pg_class where relname = 'ct'", "200.0")?
+
+    // REPEATABLE READ snapshot does not see reltuples jump when concurrent sessions commit ANALYZE.
+    p1_ok(mut st, mut tx_rr, ["begin isolation level repeatable read", "select count(*) from ct"])?
+    p1_eq(mut st, mut tx_rr, "select reltuples from pg_class where relname = 'ct'", "200.0")?
+    p1_ok(mut st, mut tx_b, ["insert into ct select 300 + i, i from generate_series(1, 100) i", "analyze ct"])?
+    p1_ok(mut st, mut tx_b, ["insert into ct select 500 + i, i from generate_series(1, 100) i", "analyze ct"])?
+    p1_eq(mut st, mut tx_b, "select reltuples from pg_class where relname = 'ct'", "400.0")?
+    p1_eq(mut st, mut tx_rr, "select reltuples from pg_class where relname = 'ct'", "200.0")?
+    p1_ok(mut st, mut tx_rr, ["commit"])?
+} }
+
+test "audit #4: ANALYZE on empty or all-deleted tables does not poison planner estimates" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table e0 (id int primary key, v int)", "analyze e0"])?
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats where tablename = 'e0'", "0")?
+    p9a_rows(mut st, mut tx, "e0", 1000u64) { i => "${i}, ${i % 50u64}" }?
+    assert p9a_near(estimate_table_rows(st, 0u64, 0u64), 1000.0f64)
+    assert p9a_near(estimate_distinct(st, 0u64, 0u64, 0u64), 1000.0f64)
+    assert p9a_near(estimate_eq_selectivity(st, 0u64, 0u64, 0u64, Val.Int(1i64)), 0.001f64)
+    assert estimate_width(st, 0u64, 0u64, 0u64) > 0.0f64
+
+    p1_ok(mut st, mut tx, ["create table e1 (id int primary key, v int)", "insert into e1 values (1, 1), (2, 2)", "delete from e1", "analyze e1"])?
+    assert estimate_table_rows(st, 0u64, 1u64) == 0.0f64
+    p1_eq(mut st, mut tx, "select count(*) from pg_stats where tablename = 'e1'", "0")?
+    p9a_rows(mut st, mut tx, "e1", 1000u64) { i => "${100u64 + i}, ${i}" }?
+    assert p9a_near(estimate_table_rows(st, 0u64, 1u64), 1000.0f64)
+} }
+
+test "audit #5 & #6: RR ordered_scan after ALTER COLUMN TYPE and partial index rejection" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    let rr: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table atype (id int primary key, a text)",
+        "create index atype_a on atype (a)",
+        "insert into atype values (1, '10'), (2, '2')",
+    ])?
+    p1_ok(mut st, mut rr, ["begin isolation level repeatable read", "select count(*) from atype"])?
+    p1_ok(mut st, mut tx, ["update atype set a = a", "alter table atype alter column a type int"])?
+    // Under TEXT order on the pre-update undo versions, '10' < '2', so RR snapshot must return (1, '10') even with index scan enabled.
+    p1_eq(mut st, mut rr, "select id, a from atype order by a limit 1", "1|10")?
+    assert p9a_with(mut st, mut rr, P9A_SCAN, "select id, a from atype order by a limit 1")? == "1|10"
+    assert p9a_with(mut st, mut rr, P9A_INDEX, "select id, a from atype order by a limit 1")? == "1|10"
+    p1_ok(mut st, mut rr, ["commit"])?
+    // Committed caller sees INT order: 2 < 10 -> (2, 2).
+    p1_eq(mut st, mut tx, "select id, a from atype order by a limit 1", "2|2")?
+
+    // Partial index must not be chosen by searchable_columns.
+    p1_ok(mut st, mut tx, [
+        "create table m (id int primary key, b int, live bool)",
+        "create index m_part_plain on m (b) where live",
+        "insert into m select i, i % 10, i % 2 = 0 from generate_series(1, 200) i",
+    ])?
+    p9a_plan(mut st, mut tx, "select id from m where b = 0", "Seq Scan on m")?
+    set_session_guc(mut st, "enable_seqscan", .Some("off"))
+    p9a_plan(mut st, mut tx, "select id from m where b = 0", "Seq Scan on m")?
+    set_session_guc(mut st, "enable_seqscan", .None)
+} }
+
+test "audit #7: EXPLAIN LIMIT 0, small HNSW gating, and single-quote escaping in Index Cond" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create extension vector",
+        "create table q7 (id int primary key, name text)",
+        "create index q7_name on q7 (name)",
+        "insert into q7 select i, 'n' || i from generate_series(1, 50) i",
+        "insert into q7 values (51, 'O''Brien')",
+    ])?
+    // LIMIT 0 stays distinct in EXPLAIN ANALYZE (Sort + Seq Scan never executed).
+    p1_eq(mut st, mut tx, "explain (analyze, costs off) select id from q7 order by name limit 0", "Limit (actual rows=0 loops=1);  ->  Sort (never executed);        ->  Seq Scan on q7 (never executed)")?
+    // Single quotes escaped in Index Cond (equality and ANY list).
+    p9a_plan(mut st, mut tx, "select id from q7 where name = 'O''Brien'", "Index Scan using q7_name on q7;  Index Cond: (name = 'O''Brien'::text)")?
+    p9a_plan(mut st, mut tx, "select id from q7 where name in ('O''Brien', 'n1')", "Index Scan using q7_name on q7;  Index Cond: (name = ANY ('{O''Brien,n1}'))")?
+
+    // Small HNSW table (< 256 rows) must not falsely report HNSW Index Scan.
+    p1_ok(mut st, mut tx, [
+        "create table vs (id int primary key, v vector(2))",
+        "insert into vs select i, ('[' || i || ',1]')::vector from generate_series(1, 30) i",
+        "create index vs_hnsw on vs using hnsw (v vector_cosine_ops)",
+    ])?
+    p9a_plan(mut st, mut tx, "select id from vs order by v <=> '[1,1]' limit 5", "Limit;  ->  Sort;        ->  Seq Scan on vs")?
+    p1_eq(mut st, mut tx, "explain (analyze, costs off) select id from vs order by v <=> '[1,1]' limit 5", "Limit (actual rows=5 loops=1);  ->  Sort (actual rows=5 loops=1);        ->  Seq Scan on vs (actual rows=30 loops=1)")?
+    // Larger HNSW table (>= 256 rows) uses Index Scan unless enable_indexscan = off.
+    p1_ok(mut st, mut tx, [
+        "insert into vs select i, ('[' || i || ',1]')::vector from generate_series(31, 300) i",
+    ])?
+    p9a_plan(mut st, mut tx, "select id from vs order by v <=> '[1,1]' limit 5", "Limit;  ->  Index Scan using vs_hnsw on vs")?
+    set_session_guc(mut st, "enable_indexscan", .Some("off"))
+    p9a_plan(mut st, mut tx, "select id from vs order by v <=> '[1,1]' limit 5", "Limit;  ->  Sort;        ->  Seq Scan on vs")?
+    set_session_guc(mut st, "enable_indexscan", .None)
+} }
+
+test "audit #8: statement_timeout fires in PK range, IN lookup, index_terms, and NULL hash join" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table t8 (id int primary key, a int, k int)",
+        "create index t8_a on t8 (a)",
+        "insert into t8 select i, i % 3, null from generate_series(1, 1000) i",
+    ])?
+    assert p9a_times_out(st, "select * from t8 where id between 1 and 1000")?
+    assert p9a_times_out(st, "select * from t8 where a in (0, 1)")?
+    assert p9a_times_out(st, "select * from t8 where a = (select count(*)::int from generate_series(1, 1000))")?
+    assert p9a_times_out(st, "select count(*) from t8 x join t8 y on x.k = y.k")?
+} }
+
+test "audit #10 & GIN merge: OID_FLOAT4 stats, catalog column error, array_text whitespace, join_collapse_limit, GIN EXPLAIN" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table g10 (id int primary key, cat int, doc jsonb, txt text)",
+        "create index g10_cat on g10 (cat)",
+        "create index g10_doc_gin on g10 using gin (doc)",
+        "insert into g10 select i, i % 10, ('{\"k\":' || (i % 50) || ',\"t\":' || i || '}')::jsonb, 'line\nwith\ttab\r' || i from generate_series(1, 200) i",
+        "analyze g10",
+    ])?
+    // OID_FLOAT4 (700) on pg_stats and pg_statistic.
+    let ps = t_run(mut st, mut tx, P1_DB, "select null_frac, n_distinct from pg_stats where tablename = 'g10' and attname = 'cat'")?
+    assert ps.cols[0u64].type_oid == OID_FLOAT4 && ps.cols[1u64].type_oid == OID_FLOAT4
+    let pst = t_run(mut st, mut tx, P1_DB, "select stanullfrac, stadistinct from pg_statistic limit 1")?
+    assert pst.cols[0u64].type_oid == OID_FLOAT4 && pst.cols[1u64].type_oid == OID_FLOAT4
+
+    // ANALYZE pg_class (bad_col) fails 42703; valid column succeeds.
+    assert t_state(mut st, mut tx, P1_DB, "analyze pg_class (bad_col)") == "42703"
+    p1_ok(mut st, mut tx, ["analyze pg_class (relname)"])?
+
+    // array_text quotes \n, \t, \r so pg_stats arrays round-trip cleanly.
+    let atxt = array_text([Val.Text("a\nb"), Val.Text("c\td"), Val.Text("e\rf")])
+    assert atxt == "{\"a\nb\",\"c\td\",\"e\rf\"}"
+    let parsed = parse_pg_array_text(OID_TEXT, atxt)?
+    assert parsed.len() == 3u64 && val_to_str(parsed[0u64]) == "a\nb" && val_to_str(parsed[1u64]) == "c\td" && val_to_str(parsed[2u64]) == "e\rf"
+
+    // join_collapse_limit honors values 2..11 (2 blocks 3-way reorder, 3 allows it).
+    p9a_pqr(mut st, mut tx, 40u64, 90u64, 300u64)?
+    p1_ok(mut st, mut tx, ["analyze"])?
+    let worst = "select * from r, p, q where r.q_id = q.id and q.p_id = p.id"
+    set_session_guc(mut st, "join_collapse_limit", .Some("2"))
+    let plan2 = t_dump(t_run(mut st, mut tx, P1_DB, "explain (costs off) ${worst}")?.rows)
+    assert plan2.contains("Nested Loop")
+    set_session_guc(mut st, "join_collapse_limit", .Some("3"))
+    let plan3 = t_dump(t_run(mut st, mut tx, P1_DB, "explain (costs off) ${worst}")?.rows)
+    assert !plan3.contains("Nested Loop")
+    set_session_guc(mut st, "join_collapse_limit", .None)
+
+    // GIN scan surfaces in EXPLAIN & EXPLAIN ANALYZE, respects enable_indexscan, and intersects with B-tree.
+    p9a_plan(mut st, mut tx, "select id from g10 where doc @> '{\"k\": 7}'", "Bitmap Index Scan using g10_doc_gin on g10")?
+    p1_eq(mut st, mut tx, "explain (analyze, costs off) select id from g10 where doc @> '{\"k\": 7}'", "Bitmap Index Scan using g10_doc_gin on g10 (actual rows=4 loops=1)")?
+    set_session_guc(mut st, "enable_indexscan", .Some("off"))
+    p9a_plan(mut st, mut tx, "select id from g10 where doc @> '{\"k\": 7}'", "Seq Scan on g10")?
+    let seq_res = t_dump(t_run(mut st, mut tx, P1_DB, "select id from g10 where cat = 7 and doc @> '{\"k\": 7}' order by id")?.rows)
+    set_session_guc(mut st, "enable_indexscan", .None)
+    let mix_res = t_dump(t_run(mut st, mut tx, P1_DB, "select id from g10 where cat = 7 and doc @> '{\"k\": 7}' order by id")?.rows)
+    assert mix_res == seq_res && mix_res == "7;57;107;157"
+    assert p1_steps(st, "select id from g10 where cat = 7 and doc @> '{\"k\": 7}'")? < 10u64
+} }

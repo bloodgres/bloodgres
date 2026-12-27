@@ -1,0 +1,628 @@
+namespace bloodgres
+
+// Phase 9A: joins.
+//
+// Conditions go where they save most: those on one relation filter it as it is read, and the others
+// join as soon as their relations are there, so that a comma join with an equality in WHERE is a
+// hash join as well. Three and more relations that are all inner-joined may be joined in another
+// order than written. Whatever is done, the rows come out in the order the written joins, read left
+// to right, would yield them, and WHERE is checked again at the end.
+
+const JOIN_HASH_PAIRS: u64 = 256u64         // fewer pairs of rows are compared one by one
+const JOIN_REORDER_MAX: u64 = 12u64         // relations
+const JOIN_REORDER_MIN: f64 = 1000.0f64     // what the written order costs, in rows handled
+
+const HOW_LOOP: u8 = 1u8
+const HOW_BUILD_RIGHT: u8 = 2u8
+const HOW_BUILD_LEFT: u8 = 3u8
+const HOW_KNN: u8 = 4u8
+
+/// How the relations of a FROM clause are put together.
+struct JoinPlan {
+    order: Vec<u64>             // relations in the order they are joined
+    filters: Vec<ExprProg>      // by relation: conditions on it alone, by its own columns
+    ons: Vec<ExprProg>          // by place in `order`: the condition, by the columns joined so far
+    rows: Vec<f64>              // by relation: how many pass its filter
+    joined: Vec<f64>            // by place in `order`: how many there are then
+    moved: bool                 // `order` is not the written one; each row ends in its number then
+}
+
+/// An AND-joined condition of WHERE (`on` < 0) or of the ON clause of a relation.
+struct JoinTerm {
+    on: i64
+    start: u64
+    end: u64
+    items: u64                  // the relations whose columns it reads, as bits
+}
+
+/// Top-level `AND`-joined `left_col = right_col` pairs from a join's ON predicate.
+@overflow(wrap)
+fn equijoin_pairs(prog: ExprProg, left_width: u64, right_width: u64) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = Vec.new()
+    let todo: Vec<(u64, u64)> = [(0u64, prog.code.len())]
+    while todo.len() > 0u64 {
+        let (start, end) = todo.pop() catch { NotFound => break }
+        if end <= start { continue }
+        let op = prog.code[end - 1u64].op
+        if op == OP_AND {
+            if operand_start(prog, end - 1u64) is .Some(mid) {
+                todo.push((start, mid))
+                todo.push((mid, end - 1u64))
+            }
+        } else if op == OP_EQ && end - start == 3u64 && prog.code[start].op == OP_LOAD_COL && prog.code[start + 1u64].op == OP_LOAD_COL {
+            let a = prog.code[start].arg.to_u64()
+            let b = prog.code[start + 1u64].arg.to_u64()
+            if a < left_width && b >= left_width && b < left_width + right_width {
+                pairs.push((a, b - left_width))
+            } else if b < left_width && a >= left_width && a < left_width + right_width {
+                pairs.push((b, a - left_width))
+            }
+        }
+    }
+    move pairs
+}
+
+@overflow(wrap)
+fn fnv_mix_u32(h: u64, w: u64) -> u64 {
+    ((h ^ (w & 4294967295u64)) * 16777619u64) & 4294967295u64
+}
+
+@overflow(wrap)
+fn fnv_mix_u64(h: u64, u: u64) -> u64 {
+    fnv_mix_u32(fnv_mix_u32(h, u & 4294967295u64), u >> 32u64)
+}
+
+/// Tag (0 = NULL, 1..6 = exact-hashable class, 255 = bail to nested loop) and 32-bit FNV-1a hash.
+/// Enum values bail to nested loop so cross-enum comparisons always match `val_cmp` exactly.
+@overflow(wrap)
+fn join_key_hash(v: Val, h: u64) -> (u8, u64) {
+    match v {
+        Val.Null => (0u8, h),
+        Val.Int(n) => (1u8, fnv_mix_u64(h, n.to_u64())),
+        Val.Text(s) => {
+            let x = h
+            for i in 0u64..s.len() { x = fnv_mix_u32(x, s.byte(i).to_u64()) }
+            (2u8, fnv_mix_u32(x, s.len()))
+        },
+        Val.Uuid(bs) => {
+            let x = h
+            for b in bs { x = fnv_mix_u32(x, b.to_u64()) }
+            (3u8, x)
+        },
+        Val.Bool(b) => (4u8, fnv_mix_u32(h, if b { 1u64 } else { 0u64 })),
+        Val.Date(d) => (5u8, fnv_mix_u64(h, d.to_i64().to_u64())),
+        Val.Timestamp(t) => (6u8, fnv_mix_u64(h, t.to_u64())),
+        _ => (255u8, h),
+    }
+}
+
+/// Top-level `AND`-joined instruction spans of `prog`, in left-to-right order.
+@overflow(wrap)
+fn and_conjuncts(prog: ExprProg) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let todo: Vec<(u64, u64)> = [(0u64, prog.code.len())]
+    while todo.len() > 0u64 {
+        let (start, end) = todo.pop() catch { NotFound => break }
+        if end <= start { continue }
+        if prog.code[end - 1u64].op == OP_AND {
+            if operand_start(prog, end - 1u64) is .Some(mid) {
+                todo.push((mid, end - 1u64))
+                todo.push((start, mid))
+                continue
+            }
+        }
+        out.push((start, end))
+    }
+    move out
+}
+
+/// May `[start, end)`, a condition of its own, be evaluated earlier and for other rows than written?
+@overflow(wrap)
+fn is_movable(prog: ExprProg, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let ins = prog.code[i]
+        if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB || ins.op == OP_ROW_SUB { return false }
+        if ins.op == OP_CALL_FN && (ins.arg == FN_GEN_RANDOM_UUID || ins.arg == FN_CLOCK_TIMESTAMP || ins.arg >= FN_SESSION_BASE || is_fn6b(ins.arg)) { return false }
+        if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < start || ins.arg.to_u64() > end) { return false }
+    }
+    true
+}
+
+/// AND the condition `[start, end)` of `prog` to `out`, with column c read from `place[c]`.
+@overflow(wrap)
+fn and_term(mut out: ExprProg, prog: ExprProg, start: u64, end: u64, place: Vec<u64>) {
+    let base = out.code.len()
+    for i in start..end {
+        let ins = prog.code[i]
+        if ins.op == OP_PUSH_CONST {
+            emit_const(mut out, prog.consts[ins.arg.to_u64()].clone())
+        } else if ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE {
+            emit_op(mut out, ins.op, ins.aux, (ins.arg.to_u64() - start + base).to_u32())
+        } else if ins.op == OP_LOAD_COL {
+            emit_op(mut out, ins.op, ins.aux, place[ins.arg.to_u64()].to_u32())
+        } else {
+            out.code.push(ins)
+        }
+    }
+    if base > 0u64 { emit_op(mut out, OP_AND, 0u8, 0u32) }
+    out.result_oid = OID_BOOL
+}
+
+/// The relation that column `col` of the joined row comes from.
+@overflow(wrap)
+fn item_of(from: Vec<FromItem>, col: u64) -> u64 {
+    for i in 0u64..from.len() { if col < from[i].offset + from[i].width { return i } }
+    0u64
+}
+
+@overflow(wrap)
+fn items_read(from: Vec<FromItem>, prog: ExprProg, start: u64, end: u64) -> u64 {
+    let bits: u64 = 0u64
+    for i in start..end {
+        if prog.code[i].op == OP_LOAD_COL { bits = bits | (1u64 << item_of(from, prog.code[i].arg.to_u64())) }
+    }
+    bits
+}
+
+fn is_inner(join: u8) -> bool { join != JOIN_LEFT && join != JOIN_RIGHT && join != JOIN_FULL }
+
+fn reads_left(item: FromItem) -> bool { item.src == SRC_FUNC || item.lateral }
+
+/// About how many values column `col` of the joined row has among the rows its relation yields.
+fn join_distinct(from: Vec<FromItem>, st: EngineState, xid: u64, rows: Vec<f64>, col: u64) -> f64 {
+    let i = item_of(from, col)
+    let n = rows[i]
+    if from[i].src == SRC_TABLE && col - from[i].offset < st.tables[from[i].index].cols.len() {
+        let d = estimate_distinct(st, xid, from[i].index, col - from[i].offset)
+        if d < n { n = d }
+    }
+    if n < 1.0f64 { 1.0f64 } else { n }
+}
+
+/// How many rows joining relation `next` to `left` rows of the relations `placed` yields, and whether
+/// some equality allows it to be done by hashing.
+@overflow(wrap)
+fn join_estimate(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, rows: Vec<f64>, left: f64, placed: u64, next: u64) -> (f64, bool) {
+    let out = left * rows[next]
+    let hashed = false
+    let bit = 1u64 << next
+    for t in terms {
+        if (t.items & bit) == 0u64 || (t.items & ~(placed | bit)) != 0u64 || t.items == bit || t.items == 0u64 { continue }
+        let prog: view ExprProg = if t.on < 0i64 { core.where_prog } else { core.from[t.on.to_u64()].on }
+        if prog.code[t.end - 1u64].op == OP_EQ && t.end - t.start == 3u64 && prog.code[t.start].op == OP_LOAD_COL && prog.code[t.start + 1u64].op == OP_LOAD_COL {
+            let a = join_distinct(core.from, st, xid, rows, prog.code[t.start].arg.to_u64())
+            let b = join_distinct(core.from, st, xid, rows, prog.code[t.start + 1u64].arg.to_u64())
+            out = out / (if a > b { a } else { b })
+            hashed = true
+        } else {
+            out = out / 3.0f64
+        }
+    }
+    let join = core.from[next].join
+    if (join == JOIN_LEFT || join == JOIN_FULL) && out < left { out = left }
+    if (join == JOIN_RIGHT || join == JOIN_FULL) && out < rows[next] { out = rows[next] }
+    (out, hashed)
+}
+
+/// What joining in the given order costs, in rows handled, and the sizes of the results.
+@overflow(wrap)
+fn order_cost(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, rows: Vec<f64>, order: Vec<u64>) -> (f64, Vec<f64>) {
+    let left = rows[order[0u64]]
+    let sizes: Vec<f64> = [left]
+    let placed = 1u64 << order[0u64]
+    let cost: f64 = 0.0f64
+    for p in 1u64..order.len() {
+        let (out, hashed) = join_estimate(core, st, xid, terms, rows, left, placed, order[p])
+        cost = cost + out + (if hashed { left + rows[order[p]] } else { left * rows[order[p]] })
+        placed = placed | (1u64 << order[p])
+        left = out
+        sizes.push(out)
+    }
+    (cost, move sizes)
+}
+
+/// The smallest relation first, then always the one that leaves the fewest rows, joined ones before
+/// those that share no condition.
+@overflow(wrap)
+fn greedy_order(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, rows: Vec<f64>) -> Vec<u64> {
+    let first: u64 = 0u64
+    for i in 1u64..rows.len() { if rows[i] < rows[first] { first = i } }
+    let order: Vec<u64> = [first]
+    let placed = 1u64 << first
+    let left = rows[first]
+    while order.len() < rows.len() {
+        let best: Option<u64> = .None
+        let best_out: f64 = 0.0f64
+        let best_hashed = false
+        for i in 0u64..rows.len() {
+            if (placed & (1u64 << i)) != 0u64 { continue }
+            let (out, hashed) = join_estimate(core, st, xid, terms, rows, left, placed, i)
+            if best is .None || (hashed && !best_hashed) || (hashed == best_hashed && out < best_out) {
+                best = .Some(i)
+                best_out = out
+                best_hashed = hashed
+            }
+        }
+        let next = best ?? 0u64
+        order.push(next)
+        placed = placed | (1u64 << next)
+        left = best_out
+    }
+    move order
+}
+
+@overflow(wrap)
+fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> JoinPlan needs { QueryWatch } fails { PgError } {
+    let from: view Vec<FromItem> = core.from
+    let n = from.len()
+    let xid = env.snap.self_xid
+    let plan = JoinPlan { order: Vec.with_capacity(n), filters: Vec.with_capacity(n), ons: Vec.with_capacity(n), rows: Vec.with_capacity(n), joined: [], moved: false }
+    let same: Vec<u64> = []                 // column c of the joined row is there, and c of its relation
+    let own: Vec<u64> = []
+    let jcl = join_collapse_limit(st, cx)
+    let max_reorder = if jcl < JOIN_REORDER_MAX { jcl } else { JOIN_REORDER_MAX }
+    let free = n <= max_reorder
+    for i in 0u64..n {
+        plan.order.push(i)
+        plan.filters.push(empty_prog())
+        plan.ons.push(from[i].on.clone())
+        for c in 0u64..from[i].width { same.push(from[i].offset + c); own.push(c) }
+        if !is_inner(from[i].join) || reads_left(from[i]) { free = false }
+    }
+
+    // Padded with NULLs by its own join (or, for all before it, by a RIGHT or FULL one), a relation must
+    // be joined before WHERE looks at it.
+    let last_right: u64 = 0u64
+    for i in 1u64..n { if from[i].join == JOIN_RIGHT || from[i].join == JOIN_FULL { last_right = i } }
+    let terms: Vec<JoinTerm> = []
+    for k in 0u64..n + 1u64 {
+        let on = if k == 0u64 { -1i64 } else { (k - 1u64).to_i64() }
+        let prog: view ExprProg = if k == 0u64 { core.where_prog } else { from[k - 1u64].on }
+        if prog.code.len() == 0u64 || n > 63u64 { continue }
+        for span in and_conjuncts(prog) {
+            let (start, end) = span
+            if !is_movable(prog, start, end) { if k > 0u64 { free = false }; continue }
+            let items = items_read(from, prog, start, end)
+            if k > 0u64 && (!is_inner(from[k - 1u64].join) || last_right >= k) {
+                // The ON clause of an outer join decides about padding. Only what it asks of a relation
+                // that is not kept can be asked earlier.
+                if (from[k - 1u64].join == JOIN_LEFT) && items == (1u64 << (k - 1u64)) && !reads_left(from[k - 1u64]) { and_term(mut plan.filters[k - 1u64], prog, start, end, own) }
+                else { terms.push(JoinTerm { on, start, end, items }) }     // for the estimate
+                continue
+            }
+            let last: u64 = 0u64
+            for i in 0u64..n { if (items & (1u64 << i)) != 0u64 { last = i } }
+            if last_right >= last && last_right > 0u64 { continue }
+            if last > 0u64 && !is_inner(from[last].join) { continue }
+            if items == 0u64 || items == (1u64 << last) {
+                if !reads_left(from[last]) { and_term(mut plan.filters[last], prog, start, end, own) }
+                else if k == 0u64 && last > 0u64 { and_term(mut plan.ons[last], prog, start, end, same) }
+                continue
+            }
+            terms.push(JoinTerm { on, start, end, items })
+            if on != last.to_i64() { and_term(mut plan.ons[last], prog, start, end, same) }
+        }
+    }
+
+    if !explained && (!free || n < 3u64) { return move plan }     // the sizes would decide nothing
+    for i in 0u64..n {
+        let rows: f64 = 1000.0f64
+        if from[i].src == SRC_TABLE { rows = estimate_table_rows(st, xid, from[i].index) * filter_selectivity(st, env, mut cx, from[i].index, plan.filters[i])? }
+        else if from[i].src == SRC_VIRTUAL { rows = env.vrels[from[i].index].rows.len().to_f64() }
+        else if from[i].src == SRC_CTE && from[i].index < cx.ctes.len() { rows = cx.ctes[from[i].index].len().to_f64() }
+        plan.rows.push(if rows < 1.0f64 { 1.0f64 } else { rows })
+    }
+    if n > 63u64 {
+        plan.joined = plan.rows.clone()
+        return move plan
+    }
+    let (written, sizes) = order_cost(core, st, xid, terms, plan.rows, plan.order)
+    plan.joined = move sizes
+    if !free || n < 3u64 || written < JOIN_REORDER_MIN || (planner_flags(st, mut cx) & PLAN_NO_REORDER) != 0u8 { return move plan }
+    let order = greedy_order(core, st, xid, terms, plan.rows)
+    let (cost, better) = order_cost(core, st, xid, terms, plan.rows, order)
+    // Putting the rows back in order must pay as well.
+    let last = better[n - 1u64]
+    if cost + last * log2_rows(last) > 0.7f64 * written { return move plan }
+
+    plan.moved = true
+    plan.joined = move better
+    plan.ons = []
+    let place: Vec<u64> = Vec.filled(same.len(), 0u64)
+    let width: u64 = 0u64
+    let placed: u64 = 0u64
+    for i in order {
+        for c in 0u64..from[i].width { place[from[i].offset + c] = width + c }
+        width = width + from[i].width + 1u64
+        placed = placed | (1u64 << i)
+        let on = empty_prog()
+        for t in terms {
+            if (t.items & (1u64 << i)) == 0u64 || (t.items & ~placed) != 0u64 { continue }
+            let prog: view ExprProg = if t.on < 0i64 { core.where_prog } else { from[t.on.to_u64()].on }
+            and_term(mut on, prog, t.start, t.end, place)
+        }
+        plan.ons.push(move on)
+    }
+    plan.order = move order
+    move plan
+}
+
+/// The rows of relation `item` that pass `filter`.
+fn filtered_source(item: FromItem, filter: ExprProg, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    if filter.code.len() == 0u64 { return scan_source(item, st, env, mut cx)? }
+    if item.src == SRC_TABLE {
+        let ids: Vec<i64> = []
+        let path = choose_access(st, env, mut cx, item.index, filter)?
+        let found = read_table(st, env, mut cx, item.index, path, [], filter, 0u64, mut ids, item.with_xmin)?
+        if item.lock != 0u8 { append_row_ids(mut found, ids) }
+        return move found
+    }
+    let out: Vec<Vec<Val>> = []
+    for r in move scan_source(item, st, env, mut cx)? {
+        charge_steps(mut cx, 1u64)?
+        if eval_pred(filter, r, st, env, mut cx)? { out.push(move r) }
+    }
+    move out
+}
+
+/// The joined relations of `core`, each row in the columns of the written order.
+@overflow(wrap)
+fn joined_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    let plan = plan_joins(core, false, st, env, mut cx)?
+    let from: view Vec<FromItem> = core.from
+    let rows: Vec<Vec<Val>> = []
+    let width: u64 = 0u64
+    let tail = if plan.moved { 1u64 } else { 0u64 }
+    for p in 0u64..plan.order.len() {
+        let i = plan.order[p]
+        rows = join_item(from[i], (i, p), plan.filters[i], plan.ons[p], plan.moved, move rows, width, st, env, mut cx)?
+        width = width + from[i].width + tail
+    }
+    if !plan.moved || rows.len() == 0u64 { return move rows }
+
+    // Where each relation's columns start, by the written order; its row number follows them.
+    let starts = Vec.filled(from.len(), 0u64)
+    let at: u64 = 0u64
+    for i in plan.order {
+        starts[i] = at
+        at = at + from[i].width + 1u64
+    }
+    let keys: Vec<SortKey> = []
+    for i in 0u64..from.len() { keys.push(SortKey { col: starts[i] + from[i].width, desc: false, nulls_first: false }) }
+    check_interrupt(cx.deadline_ns)?
+    let out: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for r in sort_indices(rows, keys) {
+        tick_cx(mut cx)?
+        let row: Vec<Val> = Vec.with_capacity(width)
+        for i in 0u64..from.len() { for c in 0u64..from[i].width { row.push(std.mem.replace(mut rows[r][starts[i] + c], Val.Null)) } }
+        out.push(move row)
+    }
+    move out
+}
+
+/// Join `item`, relation `at.0` of FROM, to `rows`, which are `width` columns wide. At place `at.1` 0
+/// there are none yet. If `numbered`, its rows end in their number.
+fn join_item(item: FromItem, at: (u64, u64), filter: ExprProg, on: ExprProg, numbered: bool, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    let first = at.1 == 0u64
+    if !first && rows.len() == 0u64 && item.join != JOIN_RIGHT && item.join != JOIN_FULL { return move rows }
+    if !first && reads_left(item) { return join_dependent(item, on, move rows, width, st, env, mut cx)? }
+    let began = trace_now(cx)
+    let right = filtered_source(item, filter, st, env, mut cx)?
+    trace_node(mut cx, TRACE_ITEM + at.0, right.len(), began, 0u8)
+    if numbered { for k in 0u64..right.len() { right[k].push(Val.Int(k.to_i64())) } }
+    if first { return move right }
+    let how = HOW_LOOP
+    let out = join_rows(rows, width, right, item.width + (if numbered { 1u64 } else { 0u64 }), item.join, on, st, env, mut cx, mut how)?
+    trace_node(mut cx, TRACE_JOIN + at.1, out.len(), began, how)
+    move out
+}
+
+/// Join each row to those a function or LATERAL subquery makes of it.
+fn join_dependent(item: FromItem, on: ExprProg, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    let joined: Vec<Vec<Val>> = []
+    for l in move rows {
+        tick_cx(mut cx)?
+        let right = dependent_rows(item, l, st, env, mut cx)?
+        let how: u8 = 0u8
+        let part = join_rows([move l], width, right, item.width, item.join, on, st, env, mut cx, mut how)?
+        for r in move part { joined.push(move r) }
+        if joined.len() > MAX_JOIN_ROWS { fail join_too_large() }
+    }
+    move joined
+}
+
+/// Join the FROM items on to `rows`, which are `width` columns wide, as written.
+fn join_from(from: Vec<FromItem>, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    let w = width
+    for item in from {
+        rows = join_item(item, (0u64, 1u64), empty_prog(), item.on, false, move rows, w, st, env, mut cx)?
+        w = w + item.width
+    }
+    move rows
+}
+
+fn join_too_large() -> PgError { pg_err(SqlState.ProgramLimitExceeded, "join result is too large") }
+
+const HASH_NULL: u64 = 18446744073709551615u64      // the others have 32 bits
+
+/// Hashes of the join keys of `rows`, HASH_NULL for a key with a NULL, which equals nothing. All keys
+/// of a pair must be of one kind that is equal exactly when its hash input is; otherwise .None.
+@overflow(wrap)
+fn join_hashes(rows: Vec<Vec<Val>>, cols: Vec<u64>, seed: u64, mut kinds: Vec<u8>, mut cx: ExecCx) -> Option<Vec<u64>> needs { QueryWatch } fails { PgError } {
+    let out: Vec<u64> = Vec.with_capacity(rows.len())
+    charge_steps(mut cx, rows.len())?
+    for row in rows {
+        tick_cx(mut cx)?
+        let h = seed
+        let any_null = false
+        for k in 0u64..cols.len() {
+            let key: view Val = row[cols[k]]
+            if key is Val.Text(s) && s.len() >= 64u64 { charge_steps(mut cx, s.len() / 64u64)? }
+            let (tag, nh) = join_key_hash(key, h)
+            h = nh
+            if tag == 255u8 { return .None }
+            if tag == 0u8 { any_null = true }
+            else if kinds[k] == 0u8 { kinds[k] = tag }
+            else if kinds[k] != tag { return .None }
+        }
+        out.push(if any_null { HASH_NULL } else { fnv_mix_u32(h, seed) })
+    }
+    .Some(move out)
+}
+
+/// The pairs of rows for which `on` holds, by a hash table of the smaller side, or .None if `on` has
+/// no equality to hash by. Also the left row and the right row each came from.
+fn hash_matches(
+    left: Vec<Vec<Val>>,
+    left_width: u64,
+    right: Vec<Vec<Val>>,
+    right_width: u64,
+    on: ExprProg,
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut of: Vec<(u64, u64)>,
+) -> Option<Vec<Vec<Val>>> needs { QueryWatch } fails { PgError } {
+    if left.len() * right.len() < JOIN_HASH_PAIRS || on.code.len() == 0u64 || (planner_flags(st, mut cx) & PLAN_NO_HASHJOIN) != 0u8 { return .None }
+    let lcols: Vec<u64> = []
+    let rcols: Vec<u64> = []
+    for pair in equijoin_pairs(on, left_width, right_width) {
+        lcols.push(pair.0)
+        rcols.push(pair.1)
+    }
+    if lcols.len() == 0u64 { return .None }
+
+    // Per-query non-constant FNV-1a seed to defeat unseeded hash-collision DoS.
+    let now_bits: u64 = if env.now_pg_us < 0i64 { (0i64 - (env.now_pg_us + 1i64)).to_u64() } else { env.now_pg_us.to_u64() }
+    let seed = fnv_mix_u64(2166136261u64, now_bits)
+    seed = fnv_mix_u64(seed, st.next_xid)
+    seed = fnv_mix_u64(seed, st.wal_salt ^ st.wal_seed)
+    seed = fnv_mix_u64(seed, st.stmt_seq)
+
+    let kinds = Vec.filled(lcols.len(), 0u8)
+    let .Some(rhashes) = join_hashes(right, rcols, seed, mut kinds, mut cx)? else { return .None }
+    let .Some(lhashes) = join_hashes(left, lcols, seed, mut kinds, mut cx)? else { return .None }
+    let build_left = left.len() < right.len()
+    let built: view Vec<u64> = if build_left { lhashes } else { rhashes }
+    let probes: view Vec<u64> = if build_left { rhashes } else { lhashes }
+
+    let nbuckets: u64 = 32u64
+    while nbuckets < built.len() * 2u64 && nbuckets < 262144u64 { nbuckets = nbuckets * 2u64 }
+    let mask = nbuckets - 1u64
+    let buckets: Vec<Vec<u64>> = Vec.with_capacity(nbuckets)
+    for _ in 0u64..nbuckets { buckets.push(Vec.new()) }
+    for i in 0u64..built.len() {
+        tick_cx(mut cx)?
+        if built[i] != HASH_NULL { buckets[built[i] & mask].push(i) }
+    }
+
+    let out: Vec<Vec<Val>> = []
+    for i in 0u64..probes.len() {
+        tick_cx(mut cx)?
+        let h = probes[i]
+        if h == HASH_NULL { continue }
+        for b in 0u64..buckets[h & mask].len() {
+            charge_steps(mut cx, 1u64)?
+            let li = if build_left { buckets[h & mask][b] } else { i }
+            let ri = if build_left { i } else { buckets[h & mask][b] }
+            let joined = concat_rows(left[li], right[ri])
+            if eval_pred(on, joined, st, env, mut cx)? {
+                of.push((li, ri))
+                out.push(move joined)
+                if out.len() > MAX_JOIN_ROWS { fail join_too_large() }
+            }
+        }
+    }
+    .Some(move out)
+}
+
+/// `left JOIN right ON on`: the matches of each left row in the order of `right`, padded where the kind
+/// of join asks for it, and then the right rows it keeps. `how` tells the method.
+@overflow(wrap)
+fn join_rows(
+    left: Vec<Vec<Val>>,
+    left_width: u64,
+    right: Vec<Vec<Val>>,
+    right_width: u64,
+    join: u8,
+    on: ExprProg,
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut how: u8,
+) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    let of: Vec<(u64, u64)> = []
+    let matches: Vec<Vec<Val>> = []
+    if hash_matches(left, left_width, right, right_width, on, st, env, mut cx, mut of)? is .Some(found) {
+        how = if left.len() < right.len() { HOW_BUILD_LEFT } else { HOW_BUILD_RIGHT }
+        matches = move found
+    } else {
+        how = HOW_LOOP
+        for li in 0u64..left.len() {
+            tick_cx(mut cx)?
+            for ri in 0u64..right.len() {
+                charge_steps(mut cx, 1u64)?
+                let joined = concat_rows(left[li], right[ri])
+                if eval_pred(on, joined, st, env, mut cx)? {
+                    of.push((li, ri))
+                    matches.push(move joined)
+                    if matches.len() > MAX_JOIN_ROWS { fail join_too_large() }
+                }
+            }
+        }
+    }
+    if is_inner(join) && how != HOW_BUILD_LEFT { return move matches }
+
+    let order = merge_order(of.len()) { a, b => of[a].0 < of[b].0 }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(matches.len())
+    let next: u64 = 0u64
+    for li in 0u64..left.len() {
+        if next < order.len() && of[order[next]].0 == li {
+            while next < order.len() && of[order[next]].0 == li {
+                out.push(std.mem.take(mut matches[order[next]]))
+                next = next + 1u64
+            }
+        } else if join == JOIN_LEFT || join == JOIN_FULL {
+            charge_steps(mut cx, 1u64)?
+            out.push(concat_rows(left[li], null_row(right_width)))
+        }
+    }
+    if join == JOIN_RIGHT || join == JOIN_FULL {
+        let used = Vec.filled(right.len(), false)
+        for pair in of { used[pair.1] = true }
+        let pad = null_row(left_width)
+        for ri in 0u64..right.len() {
+            if used[ri] { continue }
+            charge_steps(mut cx, 1u64)?
+            out.push(concat_rows(pad, right[ri]))
+        }
+    }
+    if out.len() > MAX_JOIN_ROWS { fail join_too_large() }
+    move out
+}
+
+/// The rows a SELECT core works on: those of its FROM clause that satisfy WHERE.
+fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_rows: u64) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
+        let ids: Vec<i64> = Vec.new()
+        let early = if core.has_agg || core.distinct != DISTINCT_NONE { 0u64 } else { max_rows }
+        let ti = core.from[0u64].index
+        let path = choose_access(st, env, mut cx, ti, core.where_prog)?
+        let keys = covering_columns(core, st, mut cx, ti, path)
+        let began = trace_now(cx)
+        let found = read_table(st, env, mut cx, ti, path, keys, core.where_prog, early, mut ids, core.from[0u64].with_xmin)?
+        trace_node(mut cx, TRACE_ITEM, found.len(), began, 0u8)
+        if core.from[0u64].lock != 0u8 { append_row_ids(mut found, ids) }
+        return move found
+    }
+    let rows: Vec<Vec<Val>> = Vec.new()
+    if core.from.len() == 0u64 { rows.push(Vec.new()) } else { rows = joined_rows(core, st, env, mut cx)? }
+    if core.where_prog.code.len() > 0u64 {
+        let kept: Vec<Vec<Val>> = Vec.new()
+        for r in move rows {
+            if eval_pred(core.where_prog, r, st, env, mut cx)? { kept.push(move r) }
+        }
+        rows = move kept
+    }
+    move rows
+}

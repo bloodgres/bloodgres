@@ -1,13 +1,20 @@
 namespace bloodgres
 
-// Phase 6B: EXPLAIN. The nodes are what the executor does: a single table is read through the
-// index candidate_rows or the vector search picks, joined tables are scanned. There are no cost
-// estimates; ANALYZE counts the rows of the statement and of its scan.
+// Phase 6B and 9A: EXPLAIN. The nodes are what the executor does: this asks the same functions that
+// choose its access paths and joins (access9.blood, join9.blood), whose estimates become the costs.
+// ANALYZE runs the query with ExecCx.tracing set and adds what each part of it noted. Every part
+// hands on its rows all at once, so the times to the first and the last one are the same.
 
 struct ExplainOptions {
     analyze: bool
     json: bool
+    costs: bool = true
+    timing: bool = true
+    summary: bool = true
 }
+
+const ACTUAL_NONE: i64 = -1i64          // not known
+const ACTUAL_NEVER: i64 = -2i64         // never executed
 
 struct PlanNode {
     kind: str                   // "Index Scan", "Sort", ...
@@ -15,7 +22,16 @@ struct PlanNode {
     index: str = ""
     cond: str = ""              // the index condition
     operation: str = ""         // of a ModifyTable
-    rows: i64 = -1i64           // actual rows, when counted
+    hash_cond: str = ""
+    join: str = ""              // "Inner", "Left", ... of a join
+    backward: bool = false
+    startup: f64 = 0.0f64       // estimates
+    total: f64 = 0.0f64
+    rows: f64 = 0.0f64
+    width: f64 = 0.0f64
+    actual: i64 = -1i64         // rows it yielded, or ACTUAL_*
+    began_ns: u64 = 0u64
+    ended_ns: u64 = 0u64
     kids: Vec<PlanNode> = []
 }
 
@@ -25,6 +41,10 @@ fn plan_node(move kind: str) -> PlanNode {
 
 fn over(move kind: str, move child: PlanNode) -> PlanNode {
     let n = plan_node(move kind)
+    n.startup = child.startup
+    n.total = child.total
+    n.rows = child.rows
+    n.width = child.width
     n.kids.push(move child)
     move n
 }
@@ -57,7 +77,13 @@ fn parse_explain_options(mut p: Parser) -> ExplainOptions fails { PgError } {
             let format = ascii_lower(p_expect_ident(mut p)?)
             if text_is(format, "json") { o.json = true }
             else if !text_is(format, "text") { fail pg_err_of(SqlState.FeatureNotSupported, "EXPLAIN format % is not supported", format) }
-        } else if text_is(name, "verbose") || text_is(name, "costs") || text_is(name, "buffers") || text_is(name, "timing") || text_is(name, "summary") || text_is(name, "settings") || text_is(name, "wal") {
+        } else if text_is(name, "costs") {
+            o.costs = explain_bool(mut p)
+        } else if text_is(name, "timing") {
+            o.timing = explain_bool(mut p)
+        } else if text_is(name, "summary") {
+            o.summary = explain_bool(mut p)
+        } else if text_is(name, "verbose") || text_is(name, "buffers") || text_is(name, "settings") || text_is(name, "wal") {
             let _ = explain_bool(mut p)
         } else {
             fail pg_err_of(SqlState.SyntaxError, "unrecognized EXPLAIN option '%'", name)
@@ -81,155 +107,680 @@ fn explain_output_col(json: bool) -> ColDesc {
     col_desc_new("QUERY PLAN", if json { OID_JSON } else { OID_TEXT })
 }
 
-fn cond_literal(v: Val) -> str {
-    match v {
-        Val.Null => "NULL",
-        Val.Int(_) => val_to_str(v),
-        Val.Bool(b) => if b { "true" } else { "false" },
-        Val.Text(s) => "'${s}'::text",
-        _ => "'${val_to_str(v)}'",
+// --- Formatting helpers (shared Bytes buffer, minimal codegen) ---
+
+@overflow(wrap)
+fn bytes_to_str(move b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+@overflow(wrap)
+fn push_u64(mut b: std.bytes.Bytes, n: u64) {
+    if n == 0u64 { b.push_byte(48u8); return }
+    let digits: Vec<u8> = Vec.with_capacity(20u64)
+    let x = n
+    while x > 0u64 {
+        digits.push((48u64 + x % 10u64).to_u8())
+        x = x / 10u64
+    }
+    let i = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        b.push_byte(digits[i])
     }
 }
 
-fn index_cond(st: EngineState, ti: u64, choice: IndexChoice) -> str {
-    let out = ""
-    for i in 0u64..choice.cols.len() {
-        if i > 0u64 { out.push(" AND ") }
-        out.push("(${st.tables[ti].cols[choice.cols[i]].name} = ${cond_literal(choice.key[i])})")
+@overflow(wrap)
+fn push_i64(mut b: std.bytes.Bytes, n: i64) {
+    if n < 0i64 {
+        b.push_byte(45u8)
+        let mag = (0i64 - (n + 1i64)).to_u64() + 1u64
+        push_u64(mut b, mag)
+    } else {
+        push_u64(mut b, n.to_u64())
     }
-    if choice.cols.len() > 1u64 { return "(${out})" }
-    move out
+}
+
+@overflow(wrap)
+fn push_spaces(mut b: std.bytes.Bytes, n: u64) {
+    let i: u64 = 0u64
+    while i < n { b.push_byte(32u8); i += 1u64 }
+}
+
+@overflow(wrap)
+fn push_sql_quoted(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(39u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 39u8 { b.push_byte(39u8) }
+        b.push_byte(c)
+        i += 1u64
+    }
+    b.push_byte(39u8)
+}
+
+@overflow(wrap)
+fn push_fixed(mut b: std.bytes.Bytes, x: f64, places: u64) {
+    let unit: u64 = 1u64
+    for _ in 0u64..places { unit = unit * 10u64 }
+    let v = if x > 0.0f64 { if x < 1000000000000.0f64 { x } else { 1000000000000.0f64 } } else { 0.0f64 }
+    let n = std.f64.floor(v * unit.to_f64() + 0.5f64).to_u64()
+    push_u64(mut b, n / unit)
+    b.push_byte(46u8)
+    let frac = n % unit
+    let div = unit / 10u64
+    while div > 0u64 {
+        b.push_byte((48u64 + (frac / div) % 10u64).to_u8())
+        div = div / 10u64
+    }
+}
+
+/// `x` with `places` decimals, for a cost or a time.
+fn fixed_text(x: f64, places: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    push_fixed(mut b, x, places)
+    bytes_to_str(move b)
+}
+
+/// A count of rows as PostgreSQL shows it: whole, and never less than one.
+@overflow(wrap)
+fn push_count(mut b: std.bytes.Bytes, x: f64) {
+    let v = if x > 1.0f64 { if x < 1000000000000.0f64 { x } else { 1000000000000.0f64 } } else { 1.0f64 }
+    push_u64(mut b, std.f64.floor(v + 0.5f64).to_u64())
+}
+
+@overflow(wrap)
+fn push_time(mut b: std.bytes.Bytes, from_ns: u64, to_ns: u64) {
+    push_fixed(mut b, (if to_ns > from_ns { to_ns - from_ns } else { 0u64 }).to_f64() / 1000000.0f64, 3u64)
+}
+
+// --- Building the tree ---
+
+fn col_name(st: EngineState, ti: u64, col: u64) -> str { st.tables[ti].cols[col].name.clone() }
+
+fn push_cond_literal(mut b: std.bytes.Bytes, v: Val) {
+    match v {
+        Val.Null => b.push_str("NULL"),
+        Val.Int(_) => b.push_str(val_to_str(v)),
+        Val.Bool(flag) => b.push_str(if flag { "true" } else { "false" }),
+        Val.Text(s) => { push_sql_quoted(mut b, s); b.push_str("::text") },
+        _ => push_sql_quoted(mut b, val_to_str(v)),
+    }
+}
+
+@overflow(wrap)
+fn push_cond_sep(mut b: std.bytes.Bytes, count: u64) {
+    if count > 0u64 { b.push_str(" AND ") }
+}
+
+@overflow(wrap)
+fn wrap_conds(move b: std.bytes.Bytes, count: u64) -> str {
+    let inner = bytes_to_str(move b)
+    if count <= 1u64 { return move inner }
+    let w = std.bytes.Bytes.with_capacity(inner.len() + 2u64)
+    w.push_byte(40u8)
+    w.push_str(inner)
+    w.push_byte(41u8)
+    bytes_to_str(move w)
+}
+
+@overflow(wrap)
+fn index_cond(st: EngineState, ti: u64, path: AccessPath) -> str {
+    let b = std.bytes.Bytes.new()
+    let count: u64 = 0u64
+    for i in 0u64..path.cols.len() {
+        push_cond_sep(mut b, count)
+        b.push_byte(40u8)
+        b.push_str(col_name(st, ti, path.cols[i]))
+        b.push_str(" = ")
+        push_cond_literal(mut b, path.range.eq[i])
+        b.push_byte(41u8)
+        count += 1u64
+    }
+    if path.vals.len() > 0u64 {
+        push_cond_sep(mut b, count)
+        b.push_byte(40u8)
+        b.push_str(col_name(st, ti, path.next))
+        b.push_str(" = ANY (")
+        push_sql_quoted(mut b, array_text(path.vals))
+        b.push_str("))")
+        count += 1u64
+    }
+    if path.range.lo is .Some(v) {
+        push_cond_sep(mut b, count)
+        b.push_byte(40u8)
+        b.push_str(col_name(st, ti, path.next))
+        b.push_str(if path.range.lo_inclusive { " >= " } else { " > " })
+        push_cond_literal(mut b, v)
+        b.push_byte(41u8)
+        count += 1u64
+    }
+    if path.range.hi is .Some(v) {
+        push_cond_sep(mut b, count)
+        b.push_byte(40u8)
+        b.push_str(col_name(st, ti, path.next))
+        b.push_str(if path.range.hi_inclusive { " <= " } else { " < " })
+        push_cond_literal(mut b, v)
+        b.push_byte(41u8)
+        count += 1u64
+    }
+    wrap_conds(move b, count)
 }
 
 fn pkey_name(st: EngineState, ti: u64) -> str {
     for ix in st.indexes {
         if ix.table_oid == st.tables[ti].oid && ix.name.ends_with("_pkey") && ix.dropped_xid == 0u64 { return ix.name.clone() }
     }
-    "${st.tables[ti].name}_pkey"
+    let b = std.bytes.Bytes.new()
+    b.push_str(st.tables[ti].name)
+    b.push_str("_pkey")
+    bytes_to_str(move b)
 }
 
-/// How a statement reads the one table `ti` through `filter`.
-fn table_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> PlanNode needs { QueryWatch } {
+/// Reading table `ti` through `filter` by `path`; with `keys`, from the index alone.
+@overflow(wrap)
+fn access_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, path: AccessPath, keys: Vec<u64>) -> PlanNode needs { QueryWatch } fails { PgError } {
     let n = plan_node("Seq Scan")
+    if path.kind == ACCESS_NONE { return plan_node("Result") }
+    let xid = env.snap.self_xid
     n.relation = st.tables[ti].name.clone()
-    if pinned_columns(st, env, mut cx, ti, filter) is .Some(pinned) {
-        if choose_index(st, ti, pinned) is .Some(choice) {
-            n.kind = "Index Scan"
-            n.index = if choice.pk { pkey_name(st, ti) } else { st.indexes[choice.at].name.clone() }
-            n.cond = index_cond(st, ti, choice)
+    n.total = path.cost
+    n.rows = estimate_table_rows(st, xid, ti) * filter_selectivity(st, env, mut cx, ti, filter)?
+    if path.kind == ACCESS_PK || path.kind == ACCESS_INDEX {
+        n.kind = if keys.len() > 0u64 { "Index Only Scan" } else { "Index Scan" }
+        n.backward = path.desc
+        n.index = if path.kind == ACCESS_PK { pkey_name(st, ti) } else { st.indexes[path.at].name.clone() }
+        n.cond = index_cond(st, ti, path)
+        n.startup = COST_PROBE + COST_OP * log2_rows(st.tables[ti].rows.len().to_f64())
+        // An ordered scan was chosen for the rows a LIMIT needs. Like PostgreSQL, show it as a whole.
+        if path.ordered { n.total = index_cost(st, ti, path.kind == ACCESS_PK, 1.0f64, path.entries, and_conjuncts(filter).len()) }
+        if n.rows > path.entries { n.rows = path.entries }
+    } else if filter.code.len() > 0u64 && (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) == 0u8 {
+        let gi = gin_plan_index(st, env, mut cx, ti, filter)?
+        if gi >= 0i64 {
+            n.kind = "Bitmap Index Scan"
+            n.index = st.indexes[gi.to_u64()].name.clone()
+            n.startup = COST_PROBE + COST_OP * log2_rows(st.tables[ti].rows.len().to_f64())
+            n.total = index_cost(st, ti, false, 1.0f64, n.rows, and_conjuncts(filter).len())
         }
+    }
+    for c in 0u64..st.tables[ti].cols.len() { if keys.len() == 0u64 || keys.contains(c) { n.width = n.width + estimate_width(st, xid, ti, c) } }
+    move n
+}
+
+fn table_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> PlanNode needs { QueryWatch } fails { PgError } {
+    let path = choose_access(st, env, mut cx, ti, filter)?
+    access_node(st, env, mut cx, ti, filter, path, [])?
+}
+
+fn source_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, item: FromItem, filter: ExprProg, rows: f64) -> PlanNode needs { QueryWatch } fails { PgError } {
+    if item.src == SRC_TABLE { return table_scan(st, env, mut cx, item.index, filter)? }
+    let n = plan_node(if item.src == SRC_FUNC { "Function Scan" } else if item.src == SRC_CTE { "CTE Scan" } else if item.src == SRC_SUB { "Subquery Scan" } else { "Seq Scan" })
+    n.rows = rows
+    n.width = item.width.to_f64() * 32.0f64
+    // What LATERAL does depends on the row to its left, and there is none here.
+    if item.sub.len() > 0u64 && !item.lateral {
+        let child = query_node(st, env, mut cx, item.sub[0u64], false)?
+        n.rows = child.rows
+        n.width = child.width
+        n.startup = child.startup
+        n.total = child.total
+        n.kids.push(move child)
+    }
+    n.total = n.total + n.rows * COST_ROW
+    move n
+}
+
+/// The names of the columns of a joined row, relation by relation in the order they are joined.
+@overflow(wrap)
+fn joined_names(core: CorePlan, st: EngineState, plan: JoinPlan) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in plan.order {
+        let item: view FromItem = core.from[i]
+        for c in 0u64..item.width {
+            if item.src == SRC_TABLE && c < st.tables[item.index].cols.len() {
+                let b = std.bytes.Bytes.new()
+                b.push_str(st.tables[item.index].name)
+                b.push_byte(46u8)
+                b.push_str(st.tables[item.index].cols[c].name)
+                out.push(bytes_to_str(move b))
+            } else if item.sub.len() > 0u64 && c < item.sub[0u64].cols.len() {
+                out.push(item.sub[0u64].cols[c].name.clone())
+            } else {
+                let b = std.bytes.Bytes.new()
+                b.push_str("column")
+                push_u64(mut b, c + 1u64)
+                out.push(bytes_to_str(move b))
+            }
+        }
+        if plan.moved { out.push("") }
+    }
+    move out
+}
+
+@overflow(wrap)
+fn joins_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, core: CorePlan, traced: bool) -> PlanNode needs { QueryWatch } fails { PgError } {
+    let plan = plan_joins(core, true, st, env, mut cx)?
+    let names = joined_names(core, st, plan)
+    let hashing = (planner_flags(st, mut cx) & PLAN_NO_HASHJOIN) == 0u8
+    let node = plan_node("Result")
+    let width: u64 = 0u64
+    for p in 0u64..plan.order.len() {
+        let i = plan.order[p]
+        let item: view FromItem = core.from[i]
+        let right = source_node(st, env, mut cx, item, plan.filters[i], plan.rows[i])?
+        if traced { add_actual(mut right, cx, TRACE_ITEM + i, reads_left(item)) }
+        if p == 0u64 {
+            node = move right
+        } else {
+            let pairs = if reads_left(item) { [] } else { equijoin_pairs(plan.ons[p], width, item.width) }
+            let how = if hashing && pairs.len() > 0u64 && node.rows * right.rows >= JOIN_HASH_PAIRS.to_f64() { if node.rows < right.rows { HOW_BUILD_LEFT } else { HOW_BUILD_RIGHT } } else { HOW_LOOP }
+            // What it was in fact, if it has run.
+            if traced { for t in cx.trace { if t.id == TRACE_JOIN + p { how = t.how } } }
+            node = join_node(move node, move right, item.join, how, plan.joined[p])
+            if how != HOW_LOOP {
+                let hb = std.bytes.Bytes.new()
+                let hc: u64 = 0u64
+                for pair in pairs {
+                    push_cond_sep(mut hb, hc)
+                    let probe = if how == HOW_BUILD_LEFT { width + pair.1 } else { pair.0 }
+                    hb.push_byte(40u8)
+                    hb.push_str(names[probe])
+                    hb.push_str(" = ")
+                    hb.push_str(names[pair.0 + width + pair.1 - probe])
+                    hb.push_byte(41u8)
+                    hc += 1u64
+                }
+                node.hash_cond = wrap_conds(move hb, hc)
+            }
+            if traced { add_actual(mut node, cx, TRACE_JOIN + p, reads_left(item)) }
+        }
+        width = width + item.width + (if plan.moved { 1u64 } else { 0u64 })
+    }
+    move node
+}
+
+fn join_node(move left: PlanNode, move right: PlanNode, join: u8, how: u8, rows: f64) -> PlanNode {
+    let n = plan_node(if how == HOW_LOOP { "Nested Loop" } else { "Hash Join" })
+    n.rows = rows
+    n.width = left.width + right.width
+    // The hashed side comes second. If that is the left one, left and right change places.
+    let swap = how == HOW_BUILD_LEFT
+    n.join = if join == JOIN_FULL { "Full" } else if join == JOIN_LEFT { if swap { "Right" } else { "Left" } } else if join == JOIN_RIGHT { if swap { "Left" } else { "Right" } } else { "Inner" }
+    if swap { std.mem.swap(mut left, mut right) }
+    n.startup = left.startup + right.startup
+    n.total = left.total + right.total + rows * COST_ROW
+    if how == HOW_LOOP {
+        n.total = n.total + left.rows * right.rows * COST_OP
+        n.kids.push(move left)
+        n.kids.push(move right)
+    } else {
+        let hash = over("Hash", move right)
+        hash.startup = hash.total
+        n.startup = left.startup + hash.total + hash.rows * COST_OP
+        n.total = n.total + (left.rows + hash.rows) * COST_OP
+        n.kids.push(move left)
+        n.kids.push(move hash)
     }
     move n
 }
 
-fn source_node(st: EngineState, item: FromItem) -> PlanNode {
-    if item.src == SRC_TABLE {
-        let n = plan_node("Seq Scan")
-        n.relation = st.tables[item.index].name.clone()
-        return move n
-    }
-    plan_node(if item.src == SRC_FUNC { "Function Scan" } else if item.src == SRC_CTE { "CTE Scan" } else if item.src == SRC_SUB { "Subquery Scan" } else { "Seq Scan" })
+/// How many different values an expression over the input of `core` has.
+fn value_estimate(st: EngineState, xid: u64, core: CorePlan, prog: ExprProg) -> f64 {
+    if prog.code.len() != 1u64 || prog.code[0u64].op != OP_LOAD_COL || prog.code[0u64].arg.to_u64() >= core.input_width { return 200.0f64 }
+    let col = prog.code[0u64].arg.to_u64()
+    let item: view FromItem = core.from[item_of(core.from, col)]
+    if item.src == SRC_TABLE && col - item.offset < st.tables[item.index].cols.len() { estimate_distinct(st, xid, item.index, col - item.offset) } else { 200.0f64 }
 }
 
-fn query_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, plan: QueryPlan) -> PlanNode needs { QueryWatch } fails { PgError } {
-    let node = plan_node("Result")
-    if plan.body.op != SET_LEAF || plan.body.core.len() == 0u64 {
-        node = plan_node(if plan.body.op == SET_LEAF { "Subquery Scan" } else { "Append" })
+/// How many rows GROUP BY or DISTINCT makes of `rows`.
+@overflow(wrap)
+fn group_estimate(st: EngineState, xid: u64, core: CorePlan, rows: f64, distinct: bool) -> f64 {
+    let groups: f64 = 1.0f64
+    if !distinct {
+        for g in core.group { groups = groups * value_estimate(st, xid, core, if g.target >= 0i64 { core.targets[g.target.to_u64()] } else { g.prog }) }
+    } else if core.distinct == DISTINCT_ON_KEYS {
+        for k in core.distinct_on { groups = groups * value_estimate(st, xid, core, core.targets[k]) }
     } else {
-        let core: view CorePlan = plan.body.core[0u64]
-        if core.const_rows.len() > 0u64 {
-            node = plan_node("Values Scan")
-        } else if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
-            let ti = core.from[0u64].index
-            let knn = knn_index(plan, st)
-            if knn >= 0i64 {
-                node = source_node(st, core.from[0u64])
-                node.kind = "Index Scan"
-                node.index = st.indexes[knn.to_u64()].name.clone()
-            } else {
-                node = table_scan(st, env, mut cx, ti, core.where_prog)
-            }
-        } else if core.from.len() == 1u64 {
-            node = source_node(st, core.from[0u64])
-        } else if core.from.len() > 1u64 {
-            node = plan_node("Nested Loop")
-            for item in core.from { node.kids.push(source_node(st, item)) }
-        }
-        if core.has_agg { node = over("Aggregate", move node) }
-        if core.post.len() > 0u64 { node = over("WindowAgg", move node) }
-        if core.distinct != DISTINCT_NONE { node = over("Unique", move node) }
+        for k in 0u64..core.cols.len() { groups = groups * value_estimate(st, xid, core, core.targets[k]) }
     }
-    if plan.order.len() > 0u64 && knn_index(plan, st) < 0i64 { node = over("Sort", move node) }
-    if plan.for_update { node = over("LockRows", move node) }
-    if plan.limit.code.len() > 0u64 || plan.offset.code.len() > 0u64 { node = over("Limit", move node) }
+    if groups < rows || (core.group.len() == 0u64 && !distinct) { groups } else { rows }
+}
+
+/// A node that has all rows of `child` before it yields its first.
+fn blocking(move kind: str, move child: PlanNode, cost: f64) -> PlanNode {
+    let n = over(move kind, move child)
+    n.startup = n.total + cost
+    n.total = n.startup + n.rows * COST_OP
+    move n
+}
+
+fn set_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, node: SetNode, mut out: PlanNode) needs { QueryWatch } fails { PgError } {
+    if node.op == SET_LEAF {
+        let child = if node.core.len() > 0u64 { core_node(st, env, mut cx, node.core[0u64], false)? } else { query_node(st, env, mut cx, node.query[0u64], false)? }
+        out.rows = out.rows + child.rows
+        out.total = out.total + child.total
+        if child.width > out.width { out.width = child.width }
+        out.kids.push(move child)
+        return
+    }
+    for kid in node.kids { set_node(st, env, mut cx, kid, mut out)? }
+}
+
+/// A SELECT core without its DISTINCT, which follows the sort.
+@overflow(wrap)
+fn core_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, core: CorePlan, traced: bool) -> PlanNode needs { QueryWatch } fails { PgError } {
+    let node = plan_node("Result")
+    node.rows = 1.0f64
+    node.total = COST_ROW
+    if core.const_rows.len() > 0u64 {
+        node.kind = "Values Scan"
+        node.rows = core.const_rows.len().to_f64()
+        node.total = node.rows * COST_ROW
+    } else if core.from.len() == 1u64 && core.from[0u64].src == SRC_TABLE {
+        let ti = core.from[0u64].index
+        let path = choose_access(st, env, mut cx, ti, core.where_prog)?
+        let keys = covering_columns(core, st, mut cx, ti, path)
+        node = access_node(st, env, mut cx, ti, core.where_prog, path, keys)?
+        if traced { add_actual(mut node, cx, TRACE_ITEM, false) }
+    } else if core.from.len() > 0u64 {
+        node = joins_node(st, env, mut cx, core, traced)?
+    }
+    if core.has_agg {
+        let groups = group_estimate(st, env.snap.self_xid, core, node.rows, false)
+        let work = node.rows * COST_OP * (core.aggs.len() + core.group.len()).to_f64()
+        node = blocking("Aggregate", move node, work)
+        node.rows = groups
+        node.total = node.startup + groups * COST_ROW
+        if traced { add_actual(mut node, cx, TRACE_GROUP, false) }
+    }
+    if core.post.len() > 0u64 {
+        let work = sort_cost(node.rows)
+        node = blocking("WindowAgg", move node, work)
+        if traced { add_actual(mut node, cx, TRACE_POST, false) }
+    }
+    node.width = 0.0f64
+    for col in core.cols { node.width = node.width + type_width(col.type_oid) }
     move node
 }
 
-fn json_field(mut out: str, name: str, value: str) {
-    if value.len() == 0u64 { return }
-    out.push(", ")
-    out.push(json_quote(name))
-    out.push(": ")
-    out.push(json_quote(value))
+fn explain_count_value(prog: ExprProg, what: str, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> i64 needs { QueryWatch } fails { PgError } {
+    if prog.code.len() == 0u64 || !is_movable(prog, 0u64, prog.code.len()) { return -1i64 }
+    let res: Result<i64, PgError> = try { Result.Ok(row_count_value(prog, what, st, env, mut cx)?) } catch {
+        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+    }
+    match move res {
+        .Ok(n) => n,
+        .Err(PgError { state, message }) => {
+            if state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
+            -1i64
+        },
+    }
 }
 
-fn node_json(n: PlanNode) -> str {
-    let out = "{\"Node Type\": "
-    out.push(json_quote(n.kind))
-    json_field(mut out, "Operation", n.operation)
-    json_field(mut out, "Index Name", n.index)
-    json_field(mut out, "Relation Name", n.relation)
-    json_field(mut out, "Alias", n.relation)
-    json_field(mut out, "Index Cond", n.cond)
-    if n.rows >= 0i64 { out.push(", \"Actual Rows\": ${n.rows}, \"Actual Loops\": 1") }
-    if n.kids.len() > 0u64 {
-        out.push(", \"Plans\": [")
-        for i in 0u64..n.kids.len() {
-            if i > 0u64 { out.push(", ") }
-            out.push(node_json(n.kids[i]))
-        }
-        out.push("]")
+fn eval_explain_bounds(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> LimitBounds needs { QueryWatch } fails { PgError } {
+    let off = explain_count_value(plan.offset, "OFFSET", st, env, mut cx)?
+    let lim = explain_count_value(plan.limit, "LIMIT", st, env, mut cx)?
+    LimitBounds {
+        has_limit: lim >= 0i64,
+        limit: if lim >= 0i64 { lim.to_u64() } else { 0u64 },
+        skip: if off > 0i64 { off.to_u64() } else { 0u64 },
     }
-    out.push("}")
-    move out
+}
+
+fn query_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, plan: QueryPlan, traced: bool) -> PlanNode needs { QueryWatch } fails { PgError } {
+    let node = plan_node("Append")
+    let bounds = if traced && cx.traced_bounds is .Some(b) {
+        b
+    } else if plan.limit.code.len() > 0u64 || plan.offset.code.len() > 0u64 {
+        eval_explain_bounds(plan, st, env, mut cx)?
+    } else {
+        LimitBounds {}
+    }
+    let limit_zero = bounds.has_limit && bounds.limit == 0u64
+    let want = bounds_want(bounds, MAX_EXEC_STEPS)
+    let sorted = plan.order.len() == 0u64
+    if plan.body.op != SET_LEAF || plan.body.core.len() == 0u64 {
+        set_node(st, env, mut cx, plan.body, mut node)?
+        if traced { add_actual(mut node, cx, TRACE_BODY, false) }
+    } else {
+        let core: view CorePlan = plan.body.core[0u64]
+        let flags = planner_flags(st, mut cx)
+        let knn = if !limit_zero && bounds.has_limit && bounds.limit > 0u64 && (flags & PLAN_NO_INDEXSCAN) == 0u8 { knn_index(plan, st) } else { -1i64 }
+        if knn >= 0i64 {
+            let ti = core.from[0u64].index
+            let total = st.tables[ti].rows.len()
+            if bounds.limit > total || bounds.skip > total {
+                knn = -1i64
+            } else {
+                let need = sat_add_u64(bounds.skip, bounds.limit)
+                let fetch = if need * 4u64 > KNN_MIN_FETCH { need * 4u64 } else { KNN_MIN_FETCH }
+                if fetch > total / 4u64 { knn = -1i64 }
+            }
+            if traced && knn >= 0i64 {
+                let ran_knn = false
+                for t in cx.trace { if t.id == TRACE_ITEM && t.how == HOW_KNN { ran_knn = true } }
+                if !ran_knn { knn = -1i64 }
+            }
+        }
+        if knn >= 0i64 {
+            let ti = core.from[0u64].index
+            node = table_scan(st, env, mut cx, ti, core.where_prog)?
+            node.kind = "Index Scan"
+            node.index = st.indexes[knn.to_u64()].name.clone()
+            node.cond = ""
+            node.total = index_cost(st, ti, false, 1.0f64, node.rows, 1u64)
+            if traced { add_actual(mut node, cx, TRACE_ITEM, false) }
+            sorted = true
+        } else if !limit_zero && choose_ordered(plan, st, env, mut cx, want)? is .Some(path) {
+            let ti = core.from[0u64].index
+            let keys = covering_columns(core, st, mut cx, ti, path)
+            node = access_node(st, env, mut cx, ti, core.where_prog, path, keys)?
+            if traced { add_actual(mut node, cx, TRACE_ITEM, false) }
+            sorted = true
+        } else {
+            node = core_node(st, env, mut cx, core, traced)?
+        }
+        node.width = 0.0f64
+        for col in core.cols { node.width = node.width + type_width(col.type_oid) }
+    }
+    if !sorted {
+        let work = sort_cost(node.rows)
+        node = blocking("Sort", move node, work)
+        if traced { add_actual(mut node, cx, TRACE_SORT, false) }
+    }
+    if plan.body.op == SET_LEAF && plan.body.core.len() > 0u64 && plan.body.core[0u64].distinct != DISTINCT_NONE {
+        let work = sort_cost(node.rows)
+        let left = group_estimate(st, env.snap.self_xid, plan.body.core[0u64], node.rows, true)
+        node = blocking("Unique", move node, work)
+        node.rows = left
+        if traced { add_actual(mut node, cx, TRACE_DISTINCT, false) }
+    }
+    if plan.for_update {
+        node = over("LockRows", move node)
+        node.total = node.total + node.rows * COST_ROW
+    }
+    if plan.limit.code.len() > 0u64 || plan.offset.code.len() > 0u64 {
+        node = over("Limit", move node)
+        if limit_zero {
+            node.total = node.startup
+            node.rows = 0.0f64
+        } else if want > 0u64 && want.to_f64() < node.rows {
+            node.total = node.startup + (node.total - node.startup) * want.to_f64() / node.rows
+            node.rows = want.to_f64()
+        }
+        if traced { add_actual(mut node, cx, TRACE_LIMIT, false) }
+    }
+    move node
+}
+
+// --- What happened ---
+
+/// Add what the run noted under `id`. What reads its left neighbour runs once for each row of that
+/// and is not timed by itself.
+@overflow(wrap)
+fn add_actual(mut n: PlanNode, cx: ExecCx, id: u64, untimed: bool) {
+    if !cx.tracing || untimed { return }
+    n.actual = ACTUAL_NEVER
+    for t in cx.trace {
+        if t.id != id { continue }
+        n.actual = t.rows.to_i64()
+        // A scan has its own time, everything above it the time since the query began.
+        n.began_ns = if id >= TRACE_ITEM && id < TRACE_JOIN { t.began_ns } else { cx.trace[0u64].began_ns }
+        n.ended_ns = t.ended_ns
+    }
+}
+
+// --- Output ---
+
+fn json_key(mut b: std.bytes.Bytes, name: str) {
+    b.push_str(", \"")
+    b.push_str(name)
+    b.push_str("\": ")
+}
+
+fn json_field(mut b: std.bytes.Bytes, name: str, value: str) {
+    if value.len() == 0u64 { return }
+    json_key(mut b, name)
+    b.push_str(json_quote(value))
+}
+
+@overflow(wrap)
+fn node_json_into(mut b: std.bytes.Bytes, n: PlanNode, o: ExplainOptions) {
+    b.push_str("{\"Node Type\": ")
+    b.push_str(json_quote(n.kind))
+    json_field(mut b, "Operation", n.operation)
+    json_field(mut b, "Join Type", n.join)
+    if n.backward { json_field(mut b, "Scan Direction", "Backward") }
+    json_field(mut b, "Index Name", n.index)
+    json_field(mut b, "Relation Name", n.relation)
+    json_field(mut b, "Alias", n.relation)
+    if o.costs {
+        json_key(mut b, "Startup Cost")
+        push_fixed(mut b, n.startup, 2u64)
+        json_key(mut b, "Total Cost")
+        push_fixed(mut b, n.total, 2u64)
+        json_key(mut b, "Plan Rows")
+        if n.operation.len() > 0u64 { b.push_byte(48u8) } else { push_count(mut b, n.rows) }
+        json_key(mut b, "Plan Width")
+        push_u64(mut b, n.width.to_u64())
+    }
+    json_field(mut b, "Index Cond", n.cond)
+    json_field(mut b, "Hash Cond", n.hash_cond)
+    if n.actual != ACTUAL_NONE {
+        let ran = n.actual >= 0i64
+        if o.timing {
+            json_key(mut b, "Actual Startup Time")
+            push_time(mut b, n.began_ns, n.ended_ns)
+            json_key(mut b, "Actual Total Time")
+            push_time(mut b, n.began_ns, n.ended_ns)
+        }
+        json_key(mut b, "Actual Rows")
+        push_i64(mut b, if ran { n.actual } else { 0i64 })
+        json_key(mut b, "Actual Loops")
+        b.push_byte(if ran { 49u8 } else { 48u8 })
+    }
+    if n.kids.len() > 0u64 {
+        b.push_str(", \"Plans\": [")
+        for i in 0u64..n.kids.len() {
+            if i > 0u64 { b.push_str(", ") }
+            node_json_into(mut b, n.kids[i], o)
+        }
+        b.push_byte(93u8)
+    }
+    b.push_byte(125u8)
+}
+
+fn push_node_title(mut b: std.bytes.Bytes, n: PlanNode) {
+    if n.operation.len() > 0u64 {
+        b.push_str(n.operation)
+        b.push_str(" on ")
+        b.push_str(n.relation)
+        return
+    }
+    if n.join.len() > 0u64 && !text_is(n.join, "Inner") {
+        // "Hash Left Join", but "Nested Loop Left Join".
+        b.push_str(if n.hash_cond.len() > 0u64 { "Hash " } else { n.kind })
+        if n.hash_cond.len() == 0u64 { b.push_byte(32u8) }
+        b.push_str(n.join)
+        b.push_str(" Join")
+    } else {
+        b.push_str(n.kind)
+    }
+    if n.backward { b.push_str(" Backward") }
+    if n.index.len() > 0u64 { b.push_str(" using "); b.push_str(n.index) }
+    if n.relation.len() > 0u64 { b.push_str(" on "); b.push_str(n.relation) }
+}
+
+@overflow(wrap)
+fn push_cond_line(mut out: Vec<Vec<Val>>, indent: u64, label: str, val: str) {
+    if val.len() == 0u64 { return }
+    let b = std.bytes.Bytes.with_capacity(indent + label.len() + val.len() + 2u64)
+    push_spaces(mut b, indent)
+    b.push_str(label)
+    b.push_str(": ")
+    b.push_str(val)
+    out.push([Val.Text(bytes_to_str(move b))])
 }
 
 /// The lines of FORMAT TEXT, indented as PostgreSQL indents them.
-fn node_text(n: PlanNode, depth: u64, mut out: Vec<Vec<Val>>) {
-    let line = ""
-    let indent: u64 = 0u64
+@overflow(wrap)
+fn node_text(n: PlanNode, o: ExplainOptions, depth: u64, mut out: Vec<Vec<Val>>) {
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    let indent = if depth > 0u64 { depth * 6u64 + 2u64 } else { 2u64 }
     if depth > 0u64 {
-        for _ in 0u64..depth * 6u64 - 4u64 { line.push(" ") }
-        line.push("->  ")
-        indent = depth * 6u64 + 2u64
-    } else {
-        indent = 2u64
+        push_spaces(mut b, depth * 6u64 - 4u64)
+        b.push_str("->  ")
     }
-    if n.operation.len() > 0u64 {
-        line.push("${n.operation} on ${n.relation}")
-    } else {
-        line.push(n.kind)
-        if n.index.len() > 0u64 { line.push(" using ${n.index}") }
-        if n.relation.len() > 0u64 { line.push(" on ${n.relation}") }
+    push_node_title(mut b, n)
+    if o.costs {
+        b.push_str("  (cost=")
+        push_fixed(mut b, n.startup, 2u64)
+        b.push_str("..")
+        push_fixed(mut b, n.total, 2u64)
+        b.push_str(" rows=")
+        if n.operation.len() > 0u64 { b.push_byte(48u8) } else { push_count(mut b, n.rows) }
+        b.push_str(" width=")
+        push_u64(mut b, n.width.to_u64())
+        b.push_byte(41u8)
     }
-    if n.rows >= 0i64 { line.push(" (actual rows=${n.rows} loops=1)") }
-    out.push([Val.Text(move line)])
-    if n.cond.len() > 0u64 {
-        let cond = ""
-        for _ in 0u64..indent { cond.push(" ") }
-        cond.push("Index Cond: ${n.cond}")
-        out.push([Val.Text(move cond)])
+    if n.actual == ACTUAL_NEVER {
+        b.push_str(" (never executed)")
+    } else if n.actual >= 0i64 {
+        b.push_str(" (actual ")
+        if o.timing {
+            b.push_str("time=")
+            push_time(mut b, n.began_ns, n.ended_ns)
+            b.push_str("..")
+            push_time(mut b, n.began_ns, n.ended_ns)
+            b.push_byte(32u8)
+        }
+        b.push_str("rows=")
+        push_i64(mut b, n.actual)
+        b.push_str(" loops=1)")
     }
-    for k in n.kids { node_text(k, depth + 1u64, mut out) }
+    out.push([Val.Text(bytes_to_str(move b))])
+    push_cond_line(mut out, indent, "Index Cond", n.cond)
+    push_cond_line(mut out, indent, "Hash Cond", n.hash_cond)
+    for k in n.kids { node_text(k, o, depth + 1u64, mut out) }
 }
 
 fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params: Vec<Val>) -> ExecOutput needs { QueryWatch } fails { PgError } {
+    let began = QueryWatch.now_ns()
     let p = Parser { toks: toks.clone(), pos: 1u64 }
     let options = parse_explain_options(mut p)?
+    // Without a clock there are no times to tell.
+    if !options.analyze || !QueryWatch.has_clock() {
+        options.timing = false
+        options.summary = false
+    }
     let pl = planner_new(st, tx.snapshot, params, false)
     let cx = exec_cx_for(st)
     let root = plan_node("Result")
     let head = main_head(explained_tokens(toks)?)
+    let planned = began
+    let ended = began
     if is_dml_head(head) {
         if options.analyze { fail pg_err(SqlState.FeatureNotSupported, "EXPLAIN ANALYZE of a data-modifying statement is not supported") }
         let _ = parse_with_list(mut p, mut pl, st)?
@@ -237,23 +788,30 @@ fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params:
         expect_statement_end(p)?
         let ti = dml_table(plan)
         let child = plan_node("Result")
-        if plan.kind == DML_UPDATE { child = table_scan(st, pl.env, mut cx, ti, plan.update[0u64].where_prog) }
-        if plan.kind == DML_DELETE { child = table_scan(st, pl.env, mut cx, ti, plan.delete[0u64].where_prog) }
+        child.total = COST_ROW
+        if plan.kind == DML_UPDATE { child = table_scan(st, pl.env, mut cx, ti, plan.update[0u64].where_prog)? }
+        if plan.kind == DML_DELETE { child = table_scan(st, pl.env, mut cx, ti, plan.delete[0u64].where_prog)? }
         root = over("ModifyTable", move child)
+        root.width = 0.0f64
         root.operation = if plan.kind == DML_INSERT { "Insert" } else if plan.kind == DML_UPDATE { "Update" } else { "Delete" }
         root.relation = st.tables[ti].name.clone()
     } else if is_query_head(head) {
         let plan = parse_query(mut p, mut pl, st)?
         expect_statement_end(p)?
-        let rows: i64 = -1i64
+        planned = QueryWatch.now_ns()
+        let rows: i64 = ACTUAL_NONE
         if options.analyze {
             if plan.for_update || pl.hoisted.len() > 0u64 || needs_driver(plan.ctes) {
                 fail pg_err(SqlState.FeatureNotSupported, "EXPLAIN ANALYZE of a statement that locks or changes rows is not supported")
             }
+            cx.tracing = true
             rows = run_query(plan, st, pl.env, mut cx, 0u64)?.len().to_i64()
         }
-        root = query_node(st, pl.env, mut cx, plan)?
-        root.rows = rows
+        ended = QueryWatch.now_ns()
+        root = query_node(st, pl.env, mut cx, plan, options.analyze)?
+        root.actual = rows
+        root.began_ns = planned
+        root.ended_ns = ended
         flush_gucs(mut st, mut cx)
     } else {
         fail pg_err(SqlState.SyntaxError, "EXPLAIN needs a SELECT, INSERT, UPDATE or DELETE statement")
@@ -261,9 +819,31 @@ fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params:
 
     let lines: Vec<Vec<Val>> = Vec.new()
     if options.json {
-        lines.push([Val.Text("[{\"Plan\": ${node_json(root)}}]")])
+        let b = std.bytes.Bytes.with_capacity(256u64)
+        b.push_str("[{\"Plan\": ")
+        node_json_into(mut b, root, options)
+        if options.summary {
+            json_key(mut b, "Planning Time")
+            push_time(mut b, began, planned)
+            json_key(mut b, "Execution Time")
+            push_time(mut b, planned, ended)
+        }
+        b.push_str("}]")
+        lines.push([Val.Text(bytes_to_str(move b))])
     } else {
-        node_text(root, 0u64, mut lines)
+        node_text(root, options, 0u64, mut lines)
+        if options.summary {
+            let pb = std.bytes.Bytes.new()
+            pb.push_str("Planning Time: ")
+            push_time(mut pb, began, planned)
+            pb.push_str(" ms")
+            lines.push([Val.Text(bytes_to_str(move pb))])
+            let eb = std.bytes.Bytes.new()
+            eb.push_str("Execution Time: ")
+            push_time(mut eb, planned, ended)
+            eb.push_str(" ms")
+            lines.push([Val.Text(bytes_to_str(move eb))])
+        }
     }
     ExecOutput { tag: "EXPLAIN", cols: [explain_output_col(options.json)], rows: move lines, has_rows: true, would_block: false }
 }
