@@ -546,7 +546,7 @@ priv fn toast_seek(spots: Vec<ToastSpot>, id: u64) -> u64 {
     lo
 }
 
-priv fn toast_find(spots: Vec<ToastSpot>, id: u64) -> Option<ToastSpot> {
+pub fn toast_find(spots: Vec<ToastSpot>, id: u64) -> Option<ToastSpot> {
     let at = toast_seek(spots, id)
     if at < spots.len() && spots[at].id == id { .Some(spots[at]) } else { .None }
 }
@@ -854,6 +854,122 @@ pub fn apply_toast_op(mut st: EngineState, tag: u8, mut r: std.bytes.Reader) fai
     }
     let at = get_u64(mut r)?
     toast_place(mut st, ToastSpot { id, at, stored: get_u32(mut r)?, xid: 0u64 })?
+}
+
+/// Read raw stored bytes of a single external TOAST value from `<path>/toast.bg` (for PITR/streaming).
+pub fn toast_read_raw_spot(path: str, id: u64, at: u64, stored: u32) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+    toast_read_spot(path, ToastSpot { id, at, stored, xid: 0u64 })?
+}
+
+/// Replay OP_TOAST_INLINE (`[flags:u8][id:u64][stored:u32][raw:stored]`):
+/// - If `stage_only && is_durable(st)`: holds payload in RAM (`toast_held` + `staged_toasts`) without
+///   touching `toast.bg` until the whole standby replay batch validates and commits atomically (C5/M2).
+/// - If `!stage_only && is_durable(st)`: durably appends to local `toast.bg` unless already placed.
+/// - If `!is_durable(st)`: stages payload in `inline_ids`/`inline_vals` for inline row resolution.
+pub fn toast_apply_inline(
+    mut st: EngineState,
+    mut r: std.bytes.Reader,
+    mut inline_ids: Vec<u64>,
+    mut inline_vals: Vec<Val>,
+    mut staged_toasts: Vec<(u64, Vec<u8>)>,
+    stage_only: bool,
+) needs { std.sys.Fs } fails { PgError } {
+    let flags = get_u8(mut r)?
+    if flags > 1u8 { fail corrupted("invalid OP_TOAST_INLINE flags") }
+    let id = get_u64(mut r)?
+    let stored = get_u32(mut r)?
+    if id == 0u64 || id >= XID_LIMIT || stored == 0u32 || stored.to_u64() > MAX_DECOMPRESSED_BYTES {
+        fail corrupted("invalid OP_TOAST_INLINE header")
+    }
+    let .Some(part) = r.take(stored.to_u64()) else { fail corrupted("truncated OP_TOAST_INLINE payload") }
+    if is_durable(st) {
+        if toast_find(st.toast_spots, id) is .Some(existing) && existing.stored == stored && (existing.at >= TOAST_HEADER_BYTES || stage_only) {
+            return
+        }
+        if stage_only {
+            let bs = std.bytes.Bytes.with_capacity(part.len())
+            bs.push_bytes(part)
+            let raw = std.bytes.Bytes.into_vec(move bs)
+            // Place a temporary at=0 spot and hold payload in RAM so detoast_val works during index updates.
+            let si = toast_seek(st.toast_spots, id)
+            let tmp_spot = ToastSpot { id, at: 0u64, stored, xid: 0u64 }
+            if si < st.toast_spots.len() && st.toast_spots[si].id == id { st.toast_spots[si] = tmp_spot }
+            else { st.toast_spots.insert(si, tmp_spot) catch { NotFound => fail corrupted("a toasted value has no place") } }
+            if id >= st.toast_next { st.toast_next = id + 1u64; st.toast_open_from = st.toast_next }
+            let hi = toast_held_at(st, id)
+            if hi is .Some(at_h) {
+                st.toast_held[at_h] = Val.Bytes(raw.clone())
+            } else {
+                // Keep toast_held_ids sorted ascending for binary search in toast_held_at!
+                let lo: u64 = 0u64
+                let hi_b = st.toast_held_ids.len()
+                while lo < hi_b {
+                    let mid = lo + (hi_b - lo) / 2u64
+                    if st.toast_held_ids[mid] < id { lo = mid + 1u64 } else { hi_b = mid }
+                }
+                st.toast_held_ids.insert(lo, id) catch { NotFound => {} }
+                st.toast_held.insert(lo, Val.Bytes(raw.clone())) catch { NotFound => {} }
+            }
+            staged_toasts.push((id, move raw))
+            return
+        }
+        let out = std.bytes.Bytes.with_capacity(toast_span(stored.to_u64()))
+        toast_put_chunks(mut out, id, part)
+        try { toast_append(mut st, out.view_of())? } catch {
+            std.sys.IoError { kind, path } => fail io_error(kind, path),
+            _ => ?,
+        }
+        toast_place(mut st, ToastSpot { id, at: st.toast_end - out.len(), stored, xid: 0u64 })?
+        return
+    }
+    let bs = std.bytes.Bytes.with_capacity(part.len())
+    bs.push_bytes(part)
+    let lo: u64 = 0u64
+    let hi = inline_ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if inline_ids[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < inline_ids.len() && inline_ids[lo] == id {
+        inline_vals[lo] = Val.Bytes(std.bytes.Bytes.into_vec(move bs))
+    } else {
+        inline_ids.insert(lo, id) catch { NotFound => {} }
+        inline_vals.insert(lo, Val.Bytes(std.bytes.Bytes.into_vec(move bs))) catch { NotFound => {} }
+    }
+}
+
+/// Persist all staged standby OP_TOAST_INLINE payloads to local `toast.bg` and update `st.toast_spots`.
+pub fn toast_commit_staged(mut st: EngineState, staged: Vec<(u64, Vec<u8>)>) needs { std.sys.Fs } fails { PgError } {
+    if !is_durable(st) || staged.len() == 0u64 { return }
+    for item in staged {
+        let id = item.0
+        let raw: view Vec<u8> = item.1
+        let stored = raw.len().to_u32()
+        let already = toast_find(st.toast_spots, id) is .Some(ex) && ex.at >= TOAST_HEADER_BYTES && ex.stored == stored
+        if !already {
+            let out = std.bytes.Bytes.with_capacity(toast_span(raw.len()))
+            toast_put_chunks(mut out, id, raw.view_of())
+            try { toast_append(mut st, out.view_of())? } catch {
+                std.sys.IoError { kind, path } => fail io_error(kind, path),
+                _ => ?,
+            }
+            toast_place(mut st, ToastSpot { id, at: st.toast_end - out.len(), stored, xid: 0u64 })?
+        }
+        if toast_held_at(st, id) is .Some(at_h) {
+            let _ = st.toast_held_ids.remove(at_h) catch { NotFound => 0u64 }
+            let _ = st.toast_held.remove(at_h) catch { NotFound => Val.Null }
+        }
+    }
+}
+
+/// Resolve any external TOAST pointers in `vals` using inlined payloads (in-memory standby replay).
+pub fn toast_resolve_inline_vals(mut vals: Vec<Val>, inline_ids: Vec<u64>, inline_vals: Vec<Val>) fails { PgError } {
+    if inline_ids.len() == 0u64 { return }
+    for c in 0u64..vals.len() {
+        if vals[c] is Val.Toast(flags, data) && (flags & TOAST_EXTERNAL) != 0u8 {
+            vals[c] = toast_from_list(flags, data, inline_ids, inline_vals)?
+        }
+    }
 }
 
 const TOAST_PLACES: u8 = 1u8        // the section says where in toast.bg the values are

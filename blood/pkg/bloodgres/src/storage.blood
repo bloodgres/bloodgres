@@ -367,6 +367,7 @@ pub struct TxnState {
     pub deferred_triggers: Vec<DeferredTrigger> = []    // queued by constraint triggers, and which of
     pub fired_triggers: Vec<u64> = []                   // them have run (both only grow, for savepoints)
     pub sub_xid: u64 = 0u64                             // current savepoint subtransaction XID for display xmin (0 = top-level)
+    pub logical_ops: Vec<LogicalChange> = []            // logical CDC changes staged for commit (repl13.blood)
 }
 
 /// The XID displayed as `xmin` for rows written by `tx` (its active savepoint subtransaction XID if any).
@@ -379,6 +380,7 @@ pub struct StagedCommit {
     pub tx: TxnState                // to roll it back if that fails
     pub frame: std.bytes.Bytes      // see encode_ops
     pub ops: u32
+    pub commit_ts_pg_us: i64 = 0i64
 }
 
 /// Note that `tx` writes rows of table `oid`. Rollback looks for them nowhere else, and what it leaves
@@ -416,7 +418,11 @@ pub struct SavepointState {
     pub deferred_len: u64 = 0u64    // TxnState.deferred_triggers.len() then
     pub fired_len: u64 = 0u64       // TxnState.fired_triggers.len() then
     pub sub_xid: u64 = 0u64         // TxnState.sub_xid before this savepoint
+    pub logical_len: u64 = 0u64     // TxnState.logical_ops.len() then
+    pub pending_repl_len: u64 = 0u64 // EngineState.pending_repl_ops.len() then
 }
+
+pub const EXCLUSIVE_WAIT_XID: u64 = 18446744073709551615u64
 
 /// Immutable COW snapshot for O(1) Laravel test slot branching.
 pub struct DbSnapshot {
@@ -434,6 +440,11 @@ pub struct DbSnapshot {
     pub roles: Vec<RoleDef>
     pub secs: Vec<ObjSec>
     pub partitions: Vec<PartitionRec> = []
+    pub repl_slots: Vec<ReplSlot> = []
+    pub wal_lsn: u64 = 0u64
+    pub timeline: u32 = 1u32
+    pub archived_through_lsn: u64 = 0u64
+    pub last_replay_lsn: u64 = 0u64
 }
 
 /// A transaction that rolled back, for as long as somebody may come across its XID.
@@ -508,6 +519,7 @@ pub struct EngineState {
     pub stmt_start_hint_set: bool = false       // when resuming a wait or after mutex queue, preserve start
     pub stmt_start_hint_ns: u64 = 0u64
     pub lock_timeout_fired: bool = false        // one-shot flag: turn next WouldBlock into 55P03 in statement
+    pub stmt_clean_fail: bool = false           // failed statement left zero uncommitted row writes in st.tables
     pub suppress_interrupt: bool = false        // suppress timeout/cancel checks during commit/rollback/recovery
     pub stats: Vec<TableStats> = []             // what ANALYZE found (stats9.blood)
     pub listeners: Vec<Listener> = []           // sessions that have run LISTEN (notify10.blood)
@@ -537,6 +549,23 @@ pub struct EngineState {
     pub bufpool: BufferPool = BufferPool {}     // out-of-core pages.bg CLOCK buffer pool (bufpool12.blood)
     pub comments: Vec<PgTypeEntry> = []         // MVCC object comments (pgdump_cat13.blood)
     pub sql_prepared: Vec<Vec<Token>> = []      // SQL PREPARE/EXECUTE statements (pgdump_cat13.blood)
+    // Phase 13A: WAL v3 monotonic LSN, continuous archiving, PITR, physical & logical replication.
+    pub wal_lsn: u64 = 0u64                     // globally monotonic LSN across checkpoints
+    pub timeline: u32 = 1u32                    // WAL timeline ID (starts at 1, bumped on PITR/promote)
+    pub archived_through_lsn: u64 = 0u64        // highest LSN archived to archive_dir
+    pub archive_dir: str = ""                   // configured via C-ABI only (read-only in SQL)
+    pub standby: bool = false                   // read-only standby recovery mode
+    pub last_receive_lsn: u64 = 0u64            // latest validated LSN received on standby
+    pub last_replay_lsn: u64 = 0u64             // latest LSN replayed on standby
+    pub wal_ring: Vec<WalRingFrame> = []        // bounded recent WAL v3 frames for physical streaming
+    pub wal_ring_bytes: u64 = 0u64
+    pub repl_slots: Vec<ReplSlot> = []          // physical & logical replication slots
+    pub logical_log: Vec<LogicalTx> = []        // committed logical CDC changes for active logical slots
+    pub logical_log_bytes: u64 = 0u64
+    pub pending_repl_ops: Vec<ReplExecOp> = []  // statement-level replication mutations flushed via ExecCx
+    pub repl_senders: Vec<ReplSenderInfo> = []  // active physical senders for pg_stat_replication
+    pub wal_upgrading: bool = false             // true during open-time WAL v1/v2 -> v3 checkpoint upgrade
+    pub standby_conflict_xids: Vec<u64> = []    // active standby txns canceled by conflicting DDL replay (40001)
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -963,6 +992,7 @@ fn remove_active_xid_watched(mut st: EngineState, xid: u64) needs { std.sys.Fs, 
     st.xid_horizons.retain { p => p.0 != xid }
     st.ddl_xids.retain { x => x != xid }
     if st.committing.len() > 0u64 { st.committing.retain { x => x != xid } }
+    if st.standby_conflict_xids.len() > 0u64 { st.standby_conflict_xids.retain { x => x != xid } }
     st.xid_sessions.retain { x => x.0 != xid }
     prune_aborted(mut st)
     prune_dead_tables(mut st)
@@ -1067,6 +1097,7 @@ pub fn engine_commit_txn_watched(mut st: EngineState, pending_wal: Vec<PendingWa
         // Statements other sessions prepared against the old catalog are stale from now on.
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
+    if has_repl_slot_op(pending_wal) { prune_repl_slots(mut st, xid) }
     finish_commit_watched(mut st, xid)
     bp_maybe_spill(mut st)
     checkpoint_if_due(mut st)
@@ -1129,6 +1160,7 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
         else if had_ddl { t.est_bytes = bp_est_table_bytes(t) }
     }
     toast_end_txn(mut st, xid, false)
+    undo_repl_slots(mut st, xid, 0u64)
     if had_ddl {
         undo_routines(mut st, xid, 0u64)
         maintain_partitions(mut st, 0u8, xid, 0u64, [], 0u64)
@@ -1361,6 +1393,24 @@ fn sorted_ids_contain(ids: Vec<i64>, id: i64) -> bool {
 
 /// A row as it is without transaction `xid`'s uncommitted changes, or .None if `xid` inserted it.
 fn row_without_xid(move r: RowRecord, xid: u64) -> Option<RowRecord> {
+    if r.undo.len() > 0u64 {
+        let has_in_undo = false
+        for u in r.undo { if u.xmin == xid || u.xmax == xid { has_in_undo = true; break } }
+        if has_in_undo {
+            let kept: Vec<UndoVersion> = Vec.with_capacity(r.undo.len())
+            for u in move std.mem.take(mut r.undo) {
+                if u.xmin == xid {
+                    let klen = kept.len()
+                    if klen > 0u64 && kept[klen - 1u64].xmax == xid {
+                        kept[klen - 1u64].xmax = u.xmax
+                    }
+                    continue
+                }
+                kept.push(move u)
+            }
+            r.undo = move kept
+        }
+    }
     if r.xmin == xid {
         // Only the first of several updates kept a prior version.
         let prev = r.undo.pop() catch { NotFound => return .None }
@@ -1376,7 +1426,11 @@ fn row_without_xid(move r: RowRecord, xid: u64) -> Option<RowRecord> {
 
 fn undo_rows_of(mut rows: Vec<RowRecord>, xid: u64) {
     let wrote = false
-    for r in rows { if r.xmin == xid || r.xmax == xid { wrote = true; break } }
+    for r in rows {
+        if r.xmin == xid || r.xmax == xid { wrote = true; break }
+        for u in r.undo { if u.xmin == xid || u.xmax == xid { wrote = true; break } }
+        if wrote { break }
+    }
     if !wrote { return }
     let kept: Vec<RowRecord> = Vec.with_capacity(rows.len())
     for r in move std.mem.take(mut rows) { if row_without_xid(move r, xid) is .Some(old) { kept.push(move old) } }
@@ -1639,6 +1693,11 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } fails 
         roles: move roles,
         secs: move secs,
         partitions: committed_partitions(st),
+        repl_slots: committed_repl_slots(st),
+        wal_lsn: st.wal_lsn,
+        timeline: st.timeline,
+        archived_through_lsn: st.archived_through_lsn,
+        last_replay_lsn: if has_repl_section(st) && st.wal_lsn > st.last_replay_lsn { st.wal_lsn } else { st.last_replay_lsn },
     }
 }
 
@@ -1718,7 +1777,7 @@ pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Opti
 pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     let aborted: Vec<AbortedXid> = []
     for xid in copy.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, partitions, .. } = move copy
+    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, partitions, repl_slots, wal_lsn, timeline, archived_through_lsn, last_replay_lsn, .. } = move copy
     EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
@@ -1745,6 +1804,12 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
         roles: move roles,
         secs: move secs,
         partitions: move partitions,
+        repl_slots: move repl_slots,
+        wal_lsn,
+        timeline,
+        archived_through_lsn,
+        last_receive_lsn: last_replay_lsn,
+        last_replay_lsn,
     }
 }
 
