@@ -70,9 +70,8 @@ fn build_index(mut st: EngineState, at: u64, xid: u64) needs { std.sys.Fs, Query
     if index_build(mut st, at, xid)? != 0u64 { fail pg_err(SqlState.ObjectInUse, "table is being changed by another transaction") }
 }
 
-/// Another open transaction with uncommitted changes to table `ti`, or 0. Statements that rewrite
-/// or index the whole table wait for it, before they change anything.
-fn foreign_writer(st: EngineState, ti: u64, xid: u64) -> u64 {
+/// Another open transaction with uncommitted row/DDL changes (excluding table locks) to `ti`, or 0.
+pub fn foreign_row_writer(st: EngineState, ti: u64, xid: u64) -> u64 {
     let by = table_altered_by_other(st, ti, xid)
     if by != 0u64 { return by }
     let dropped = st.tables[ti].dropped_xid
@@ -82,6 +81,13 @@ fn foreign_writer(st: EngineState, ti: u64, xid: u64) -> u64 {
         if row.xmax != 0u64 && row.xmax != xid && st.active_xids.contains(row.xmax) { return row.xmax }
     }
     0u64
+}
+
+/// Another open transaction with uncommitted changes or any table lock on `ti`, or 0.
+fn foreign_writer(st: EngineState, ti: u64, xid: u64) -> u64 {
+    let tl = check_table_lock(st, st.tables[ti].oid, xid, TLOCK_ACCESS_EXCL)
+    if tl != 0u64 { return tl }
+    foreign_row_writer(st, ti, xid)
 }
 
 /// Refuse DDL on a table whose DROP has already committed while an older snapshot still sees it.
@@ -925,7 +931,7 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
     let idx_name = ""
     if !p_is_kw(p, "on") { idx_name = p_expect_ident(mut p)? }
     p_require_kw(mut p, "on")?
-    let _ = p_eat_kw(mut p, "only")
+    let only_parent = p_eat_kw(mut p, "only")
     let tbl_name = parse_object_name(mut p)?
     let tidx = find_table_idx(st, tx.snapshot, tbl_name)
     if tidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", tbl_name) }
@@ -1039,7 +1045,7 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
         where_toks: move where_toks,
         nulls_not_distinct: opts.nulls_not_distinct,
     })?
-    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE && !only_parent {
         let _ = part_handle_index(mut st, mut tx, ti, (st.indexes.len() - 1u64).to_i64())?
     }
     wal_catalog_change(mut tx)
@@ -1458,6 +1464,7 @@ fn drop_types(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
     for i in 0u64..st.types.len() {
         if doomed.contains(st.types[i].oid) && st.types[i].dropped_xid == 0u64 { st.types[i].dropped_xid = tx.xid }
     }
+    for toid in doomed { drop_comments_for(mut st, tx, CLASS_PG_TYPE.to_u32(), toid, -1i32) }
     catalog_changed(mut st, mut tx)
     exec_tag_only("DROP TYPE")
 }
@@ -1470,6 +1477,9 @@ fn drop_relation_oids(mut st: EngineState, mut tx: TxnState, mut doomed: Vec<u32
     let i: u64 = 0u64
     while i < doomed.len() {
         for t in st.tables {
+            if t.db_name == db && t.relkind == REL_SEQUENCE && t.owner_table_oid == doomed[i] && relation_visible(st, tx.snapshot, t) && !doomed.contains(t.oid) {
+                doomed.push(t.oid)
+            }
             if t.db_name == db && (t.relkind == REL_VIEW || t.relkind == REL_MATVIEW) && relation_visible(st, tx.snapshot, t) && t.view_deps.contains(doomed[i]) && !doomed.contains(t.oid) {
                 if !cascade {
                     let dep = t.name.clone()
@@ -1523,7 +1533,22 @@ fn drop_relation_oids(mut st: EngineState, mut tx: TxnState, mut doomed: Vec<u32
     let ti: u64 = 0u64
     while ti < st.tables.len() {
         if st.tables[ti].db_name == db && doomed.contains(st.tables[ti].oid) && relation_visible(st, fresh, st.tables[ti]) {
+            let doid = st.tables[ti].oid
             st.tables[ti].dropped_xid = tx.xid
+            drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), doid, -1i32)
+            let con_oids: Vec<u32> = []
+            let ix_oids: Vec<u32> = []
+            for ix in st.indexes {
+                if ix.table_oid == doid && index_visible(st, fresh, ix) {
+                    ix_oids.push(ix.oid)
+                    if ix.unique && (is_primary_index(ix) || is_unique_constraint(ix)) { con_oids.push(pk_constraint_oid(ix).to_u32()) }
+                }
+            }
+            for ci in 0u64..st.tables[ti].checks.len() { con_oids.push(check_constraint_oid(doid, ci).to_u32()) }
+            for fk in st.tables[ti].fks { if fk_live(fk) { con_oids.push(fk.oid) } }
+            for ex in st.tables[ti].excludes { if exclude_live(ex) { con_oids.push(ex.oid) } }
+            for ioid in ix_oids { drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), ioid, -1i32) }
+            for coid in con_oids { drop_comments_for(mut st, tx, 2606u32, coid, -1i32) }
             wal_catalog_change(mut tx)
         }
         ti = ti + 1u64
@@ -1613,6 +1638,7 @@ fn drop_indexes(mut st: EngineState, mut tx: TxnState, mut p: Parser, implicit_t
         release_referenced_key(mut st, mut tx, i, cascade)?
         begin_alter(mut st, mut tx, table_with_oid(st, st.indexes[i].table_oid))?
         st.indexes[i].dropped_xid = tx.xid
+        drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), st.indexes[i].oid, -1i32)
         catalog_changed(mut st, mut tx)
     }
     part_manage_drop_indexes(mut st, tx.snapshot, tx.xid, mut doomed, true)?
@@ -1649,7 +1675,9 @@ fn drop_extension(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecO
         }
     }
     ensure_ddl_backup(mut st, mut tx)
+    let ext_oid = pgdump_comment_aux_oid(st, tx.snapshot, 101u8, name, 0u32).1
     for e in mut st.extensions { if e.db_name == db && e.name == name && e.dropped_xid == 0u64 { e.dropped_xid = tx.xid } }
+    if ext_oid != 0u32 { drop_comments_for(mut st, tx, CLASS_PG_EXTENSION.to_u32(), ext_oid, -1i32) }
     catalog_changed(mut st, mut tx)
     exec_tag_only("DROP EXTENSION")
 }
@@ -1776,6 +1804,12 @@ fn exec_truncate(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -
         if restart {
             let start = st.tables[ti].seq_start
             restart_sequence(mut st, mut tx, ti, start)
+            for si in 0u64..st.tables.len() {
+                if st.tables[si].relkind == REL_SEQUENCE && st.tables[si].owner_table_oid == table_oid && relation_visible(st, tx.snapshot, st.tables[si]) {
+                    let sstart = st.tables[si].seq_start
+                    restart_sequence(mut st, mut tx, si, sstart)
+                }
+            }
         }
     }
     wal_catalog_change(mut tx)
@@ -1801,6 +1835,8 @@ fn begin_alter(mut st: EngineState, mut tx: TxnState, ti: u64) needs { std.sys.F
         st.tables[ti].prior_populated = st.tables[ti].populated
         st.tables[ti].prior_pk_col = st.tables[ti].pk_col
         st.tables[ti].prior_seq_start = st.tables[ti].seq_start
+        st.tables[ti].prior_owner_table_oid = st.tables[ti].owner_table_oid
+        st.tables[ti].prior_owner_attnum = st.tables[ti].owner_attnum
         let own: Vec<IndexDef> = []
         for ix in st.indexes { if ix.table_oid == st.tables[ti].oid { own.push(index_def_only(ix)) } }
         st.tables[ti].prior_indexes = move own
@@ -1879,11 +1915,7 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
 fn find_sequence(st: EngineState, snap: Snapshot, name: str) -> i64 {
     let at = find_table_idx(st, snap, name)
     if at >= 0i64 && st.tables[at.to_u64()].relkind == REL_SEQUENCE { return at }
-    for i in 0u64..st.tables.len() {
-        if st.tables[i].db_name != snap.db_name || !is_table_rel(st.tables[i].relkind) || !relation_visible(st, snap, st.tables[i]) { continue }
-        for c in st.tables[i].cols { if c.auto_inc && "${st.tables[i].name}_${c.name}_seq" == name { return i.to_i64() } }
-    }
-    -1i64
+    serial_sequence_table(st, snap, name)
 }
 
 /// Set the counter of relation `ti`, forwards or back.
@@ -1893,13 +1925,15 @@ fn restart_sequence(mut st: EngineState, mut tx: TxnState, ti: u64, next: i64) {
     if st.tables[ti].restart_xid != tx.xid {
         st.tables[ti].restart_xid = tx.xid
         st.tables[ti].prior_next_seq = st.tables[ti].next_seq
+        st.tables[ti].prior_seq_called = st.tables[ti].seq_called
     }
     st.tables[ti].next_seq = next
+    st.tables[ti].seq_called = false
     wal_sequence_restart(mut tx, st.tables[ti].oid)
 }
 
 /// `ALTER SEQUENCE [IF EXISTS] name { RESTART [[WITH] n] | OWNED BY column | OWNER TO role }`.
-fn alter_sequence(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput fails { PgError } {
+fn alter_sequence(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
     let if_exists = parse_if_exists(mut p)
     let name = parse_object_name(mut p)?
     let at = find_sequence(st, tx.snapshot, name)
@@ -1923,25 +1957,85 @@ fn alter_sequence(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecO
         if st.tables[ti].relkind == REL_SEQUENCE { change_owner(mut st, mut tx, mut p, SEC_RELATION, sequence_oid)? } else { skip_element(mut p) }
         expect_statement_end(p)?
     } else if p_eat_kw(mut p, "owned") && p_eat_kw(mut p, "by") {
-        skip_element(mut p)
+        if st.tables[ti].relkind != REL_SEQUENCE {
+            skip_element(mut p)
+            expect_statement_end(p)?
+            return exec_tag_only("ALTER SEQUENCE")
+        }
+        let new_ow_tbl: u32 = 0u32
+        let new_ow_att: i32 = 0i32
+        let ow_ti: i64 = -1i64
+        if !p_eat_kw(mut p, "none") {
+            let p1 = p_expect_ident(mut p)?
+            p_require_sym(mut p, ".")?
+            let p2 = p_expect_ident(mut p)?
+            let tbl_part = p1.clone()
+            let col_part = p2.clone()
+            if p_eat_sym(mut p, ".") {
+                if !text_is(p1, "public") { fail pg_err_of(SqlState.UndefinedSchema, "schema '%' does not exist", p1) }
+                tbl_part = move p2
+                col_part = p_expect_ident(mut p)?
+            }
+            if p_is_sym(p, ".") { fail pg_err(SqlState.SyntaxError, "improper qualified name in OWNED BY") }
+            let oti = find_table_idx(st, tx.snapshot, tbl_part)
+            if oti < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", tbl_part) }
+            let ot = oti.to_u64()
+            if !is_table_rel(st.tables[ot].relkind) { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", tbl_part) }
+            let oci = find_col_idx(st.tables[ot].cols, col_part)
+            if oci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' of relation does not exist", col_part) }
+            need_right(st, tx.snapshot, SEC_RELATION, st.tables[ot].oid, PRIV_OWNER)?
+            if owner_of(st, tx.snapshot, SEC_RELATION, sequence_oid) != owner_of(st, tx.snapshot, SEC_RELATION, st.tables[ot].oid) {
+                fail pg_err(custom_state("55000"), "sequence must have same owner as table it is linked to")
+            }
+            new_ow_tbl = st.tables[ot].oid
+            new_ow_att = (oci + 1i64).to_i32()
+            ow_ti = ot.to_i64()
+        }
         expect_statement_end(p)?
+        let holder = table_altered_by_other(st, ti, tx.xid)
+        if holder != 0u64 { return exec_would_block(holder) }
+        let rebind_col = false
+        if ow_ti >= 0i64 {
+            let ot = ow_ti.to_u64()
+            let oci = (new_ow_att - 1i32).to_u64()
+            let seq_expect = pgdump_cat2(st.tables[ot].name, pgdump_cat2("_", pgdump_cat2(st.tables[ot].cols[oci].name, "_seq")))
+            if st.tables[ot].cols[oci].auto_inc && st.tables[ot].cols[oci].default_seq == 0u32 && ascii_lower(st.tables[ti].name) == ascii_lower(seq_expect) {
+                let oh = table_altered_by_other(st, ot, tx.xid)
+                if oh != 0u64 { return exec_would_block(oh) }
+                rebind_col = true
+            }
+        }
+        ensure_ddl_backup(mut st, mut tx)
+        begin_alter(mut st, mut tx, ti)?
+        st.tables[ti].owner_table_oid = new_ow_tbl
+        st.tables[ti].owner_attnum = new_ow_att
+        if rebind_col {
+            let ot = ow_ti.to_u64()
+            let oci = (new_ow_att - 1i32).to_u64()
+            begin_alter(mut st, mut tx, ot)?
+            st.tables[ot].cols[oci].default_seq = sequence_oid
+            st.tables[ot].cols[oci].auto_inc = false
+        }
+        catalog_changed(mut st, mut tx)
     } else {
         fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER SEQUENCE action")
     }
     exec_tag_only("ALTER SEQUENCE")
 }
 
-/// `ALTER INDEX [IF EXISTS] name RENAME TO name`.
+/// `ALTER INDEX [IF EXISTS] name { RENAME TO name | ATTACH PARTITION name }`.
 fn alter_index(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
     let if_exists = parse_if_exists(mut p)
     let name = parse_object_name(mut p)?
-    if p_eat_kw(mut p, "attach") && p_eat_kw(mut p, "partition") {
-        let _ = parse_object_name(mut p)?
-        expect_statement_end(p)?
-        return exec_tag_only("ALTER INDEX")
+    let attaching = p_eat_kw(mut p, "attach")
+    let target_name = ""
+    if attaching {
+        p_require_kw(mut p, "partition")?
+        target_name = parse_object_name(mut p)?
+    } else {
+        if !(p_eat_kw(mut p, "rename") && p_eat_kw(mut p, "to")) { fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER INDEX action") }
+        target_name = p_expect_ident(mut p)?
     }
-    if !(p_eat_kw(mut p, "rename") && p_eat_kw(mut p, "to")) { fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER INDEX action") }
-    let new_name = p_expect_ident(mut p)?
     expect_statement_end(p)?
     let at = find_index(st, tx.snapshot, name)
     if at < 0i64 {
@@ -1949,14 +2043,30 @@ fn alter_index(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutp
     }
     let ti = table_with_oid(st, st.indexes[at.to_u64()].table_oid)
     need_right(st, tx.snapshot, SEC_RELATION, st.tables[ti].oid, PRIV_OWNER)?
+    if attaching {
+        let cat = find_index(st, tx.snapshot, target_name)
+        if cat < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "index '%' does not exist", target_name) }
+        let cti = table_with_oid(st, st.indexes[cat.to_u64()].table_oid)
+        need_right(st, tx.snapshot, SEC_RELATION, st.tables[cti].oid, PRIV_OWNER)?
+        let poid = st.indexes[at.to_u64()].oid
+        let coid = st.indexes[cat.to_u64()].oid
+        let linked = false
+        for r in st.partitions { if r.kind == PART_IDX_LINK && r.parent_oid == poid && r.child_oid == coid && rec_vis(st, tx.snapshot, r) { linked = true; break } }
+        if !linked {
+            ensure_ddl_backup(mut st, mut tx)
+            st.partitions.push(PartitionRec { parent_oid: poid, child_oid: coid, db_name: tx.snapshot.db_name.clone(), kind: PART_IDX_LINK, created_xid: tx.xid, created_seq: next_seq_mark(mut st) })
+            catalog_changed(mut st, mut tx)
+        }
+        return exec_tag_only("ALTER INDEX")
+    }
     let holder = foreign_writer(st, ti, tx.xid)
     if holder != 0u64 { return exec_would_block(holder) }
     refuse_committed_dropped_table(st, ti)?
     refuse_table_in_use(st, tx, st.tables[ti].oid, "ALTER INDEX")?
-    if relation_name_taken(st, tx.snapshot, new_name) { fail pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", new_name) }
+    if relation_name_taken(st, tx.snapshot, target_name) { fail pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", target_name) }
     ensure_ddl_backup(mut st, mut tx)
     begin_alter(mut st, mut tx, ti)?
-    st.indexes[at.to_u64()].name = move new_name
+    st.indexes[at.to_u64()].name = move target_name
     catalog_changed(mut st, mut tx)
     exec_tag_only("ALTER INDEX")
 }
@@ -2376,8 +2486,25 @@ fn drop_column(mut st: EngineState, mut tx: TxnState, ti: u64, col: u64, cascade
         if g < ci { ci = ci - 1u64 }
     }
     for i in 0u64..st.indexes.len() {
-        if st.indexes[i].table_oid == oid && st.indexes[i].dropped_xid == 0u64 && index_uses_col(st.tables[ti].cols, st.indexes[i], ci) { st.indexes[i].dropped_xid = tx.xid }
+        if st.indexes[i].table_oid == oid && st.indexes[i].dropped_xid == 0u64 && index_uses_col(st.tables[ti].cols, st.indexes[i], ci) {
+            st.indexes[i].dropped_xid = tx.xid
+            drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), st.indexes[i].oid, -1i32)
+        }
     }
+    let att_drop = (ci + 1u64).to_i32()
+    for si in 0u64..st.tables.len() {
+        if st.tables[si].relkind == REL_SEQUENCE && st.tables[si].owner_table_oid == oid && relation_visible(st, tx.snapshot, st.tables[si]) {
+            if st.tables[si].owner_attnum == att_drop {
+                let soid = st.tables[si].oid
+                st.tables[si].dropped_xid = tx.xid
+                drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), soid, -1i32)
+            } else if st.tables[si].owner_attnum > att_drop {
+                begin_alter(mut st, mut tx, si)?
+                st.tables[si].owner_attnum = st.tables[si].owner_attnum - 1i32
+            }
+        }
+    }
+    drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), oid, att_drop)
     let _ = try st.tables[ti].cols.remove(ci)
     stats_forget_column(mut st, tx, ti, ci, true)
     st.tables[ti].rewrite_xid = tx.xid
@@ -2581,6 +2708,7 @@ pub fn exec_comment(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>
         p_require_kw(mut p, "on")?
         let toid = st.tables[commented_table(st, tx.snapshot, parse_object_name(mut p)?)?].oid
         let (co, oo) = pgdump_comment_aux_oid(st, tx.snapshot, tag, oname, toid)
+        if oo == 0u32 { fail pg_err_of(SqlState.UndefinedObject, "object '%' does not exist", oname) }
         classoid = co; objoid = oo
     } else if tag == 102u8 {
         let (_, found) = parse_function_name(mut p, st, tx.snapshot)?
@@ -2597,10 +2725,19 @@ pub fn exec_comment(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>
             objoid = st.indexes[at.to_u64()].oid
         } else if tag == 121u8 {
             let at = find_user_type(st, tx.snapshot, name)
+            if at < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "type '%' does not exist", name) }
             classoid = CLASS_PG_TYPE.to_u32()
-            if at >= 0i64 { need_right(st, tx.snapshot, SEC_TYPE, st.types[at.to_u64()].oid, PRIV_OWNER)?; objoid = st.types[at.to_u64()].oid }
+            need_right(st, tx.snapshot, SEC_TYPE, st.types[at.to_u64()].oid, PRIV_OWNER)?
+            objoid = st.types[at.to_u64()].oid
         } else {
             let (co, oo) = pgdump_comment_aux_oid(st, tx.snapshot, tag, name, 0u32)
+            if oo == 0u32 {
+                if tag == 100u8 { fail pg_err_of(SqlState.InvalidCatalogName, "database '%' does not exist", name) }
+                if tag == 115u8 { fail pg_err_of(SqlState.UndefinedSchema, "schema '%' does not exist", name) }
+                fail pg_err_of(SqlState.UndefinedObject, "extension '%' does not exist", name)
+            }
+            if tag == 115u8 && oo == NS_PUBLIC.to_u32() { need_right(st, tx.snapshot, SEC_SCHEMA, oo, PRIV_OWNER)? }
+            else { need_superuser(st, tx.snapshot, "comment on this object")? }
             classoid = co; objoid = oo
         }
     } else {
@@ -2615,6 +2752,9 @@ pub fn exec_comment(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>
         p.pos = p.pos + 1u64
     }
     expect_statement_end(p)?
-    if objoid != 0u32 { record_comment(mut st, mut tx, classoid, objoid, objsubid, desc) }
+    if objoid != 0u32 {
+        let holder = record_comment(mut st, mut tx, classoid, objoid, objsubid, desc)
+        if holder != 0u64 { return exec_would_block(holder) }
+    }
     exec_tag_only("COMMENT")
 }
