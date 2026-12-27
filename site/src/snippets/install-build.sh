@@ -1,4 +1,4 @@
-git clone https://github.com/luisfelipeluis49/bloodgres.git
+git clone https://github.com/bloodgres/bloodgres.git
 cd bloodgres
 
 # 1. The engine: a static library with a C header (needs Blood 0.0.23 and Clang 16+).

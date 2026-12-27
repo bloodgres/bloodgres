@@ -1,7 +1,7 @@
 ---
 title: Security, authentication and row-level security
 description: Roles, GRANT and REVOKE, SET ROLE, privilege functions, row-level security, cleartext and SCRAM login, TLS 1.3, Unix socket trust, files on disk and connection limits in Bloodgres.
-canonical_url: https://luis-silva.me/bloodgres/docs/security-auth-and-rls.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/security-auth-and-rls.md
 order: 7
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
 scope: Role statements and options, object privileges, membership, RLS policies, authentication modes, channel binding, TLS, socket trust, credential files, admission limits

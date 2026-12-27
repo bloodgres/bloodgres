@@ -1,7 +1,7 @@
 ---
 title: Functions and aggregates
 description: Complete inventory of the built-in Bloodgres functions, aggregates, window functions and set-returning functions, with return types, and the PostgreSQL functions that are absent.
-canonical_url: https://luis-silva.me/bloodgres/docs/functions-and-aggregates.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.md
 order: 4
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Text, regex, math, date, JSON, array, range, network, full-text, trigram, vector, hash, XML, catalog, privilege, advisory and replication functions; aggregates; window functions; absent functions

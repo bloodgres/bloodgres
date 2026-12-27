@@ -1,7 +1,7 @@
 ---
 title: DDL and schema
 description: Every CREATE, ALTER, DROP, TRUNCATE and COMMENT form in Bloodgres, with constraint rules, index methods, partitioning, ignored options and exact SQLSTATEs.
-canonical_url: https://luis-silva.me/bloodgres/docs/ddl-and-schema.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/ddl-and-schema.md
 order: 2
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Databases, tables, columns, constraints, sequences, indexes (B-tree, GIN, HNSW), views, materialized views, enums, extensions, partitioning, ALTER, DROP, TRUNCATE, COMMENT

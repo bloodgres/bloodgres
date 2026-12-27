@@ -1,7 +1,7 @@
 ---
 title: Rust API and command-line tool
 description: Every public item of the bloodgres and bloodgres-sys crates with signatures, limits and errors, Laravel for Rust 0.5.0 wiring, and every subcommand, flag, output line and exit code of the bloodgres CLI.
-canonical_url: https://luis-silva.me/bloodgres/docs/rust-api-and-cli.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/rust-api-and-cli.md
 order: 11
 applies_to: Crates bloodgres and bloodgres-sys, version 0.5.0 (Phases 0-13), Rust edition 2024, rustc 1.88 or later
 scope: Cargo setup, Server, ServerBuilder, ServerConfig, shared, Engine, Session, Snapshot, PITR, auth and TLS types, errors, raw FFI, Laravel wiring, CLI serve, snapshot, dump, restore, verify
@@ -37,7 +37,7 @@ No release is on crates.io yet ([packaging state](c-abi-and-connectors.md#packag
 
 ```toml Cargo.toml
 [dependencies]
-bloodgres = { git = "https://github.com/luisfelipeluis49/bloodgres", features = ["from-source"] }
+bloodgres = { git = "https://github.com/bloodgres/bloodgres", features = ["from-source"] }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
 ```

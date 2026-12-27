@@ -1,7 +1,7 @@
 ---
 title: C ABI, packaging and language connectors
 description: The 25 functions of Bloodgres C ABI version 1, build and platform rules, the C, C++, Python, Go, Java, Kotlin and JavaScript connectors, recipes for other languages, and tested driver and ORM compatibility.
-canonical_url: https://luis-silva.me/bloodgres/docs/c-abi-and-connectors.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/c-abi-and-connectors.md
 order: 13
 applies_to: C ABI version 1, engine and connectors 0.5.0 (Phases 0-13)
 scope: Status codes, ownership and threading rules, function signatures, trap handling, library lookup, platforms, connector APIs, driver settings that are needed, drivers that fail
@@ -358,7 +358,7 @@ with Bloodgres.in_memory(db="app") as bg:
 
 ### Go {#go}
 
-Go 1.22; module `github.com/luisfelipeluis49/bloodgres/connectors/go`; standard library only.
+Go 1.22; module `github.com/bloodgres/bloodgres/connectors/go`; standard library only.
 
 ```go
 package app
@@ -367,7 +367,7 @@ import (
 	"context"
 	"testing"
 
-	bloodgres "github.com/luisfelipeluis49/bloodgres/connectors/go"
+	bloodgres "github.com/bloodgres/bloodgres/connectors/go"
 )
 
 func TestInsert(t *testing.T) {

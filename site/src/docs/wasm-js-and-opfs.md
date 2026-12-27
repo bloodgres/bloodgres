@@ -1,7 +1,7 @@
 ---
 title: JavaScript, WebAssembly and OPFS
 description: The npm and JSR package @bloodgres/bloodgres for Node, Deno, browsers and workers, with every export, type mapping, limit and error, OPFS persistence, the wire helpers and the raw WebAssembly ABI.
-canonical_url: https://luis-silva.me/bloodgres/docs/wasm-js-and-opfs.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/wasm-js-and-opfs.md
 order: 12
 applies_to: Package @bloodgres/bloodgres, version 0.5.0 (Phases 0-13), Node 18 or later, Deno, current browsers
 scope: Install, Bloodgres, BloodgresSession, type decoding and parameters, transactions, branches, images, OPFS storage, wire module, WASM ABI, differences from the native engine
@@ -27,7 +27,7 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 The package is not on npm or JSR yet ([packaging state](c-abi-and-connectors.md#packaging)). Build it from the repository. `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node.
 
 ```sh
-git clone https://github.com/luisfelipeluis49/bloodgres
+git clone https://github.com/bloodgres/bloodgres
 cd bloodgres
 ./scripts/build-wasm.sh        # writes js/dist/bloodgres.oz.wasm
 npm install ./js               # in your project, give the full path

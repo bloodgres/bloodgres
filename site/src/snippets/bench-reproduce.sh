@@ -1,6 +1,6 @@
 # Linux only (memory is read from /proc). Needs initdb, pg_ctl and postgres on PATH,
 # with the pgvector extension installed.
-git clone https://github.com/luisfelipeluis49/bloodgres.git && cd bloodgres
+git clone https://github.com/bloodgres/bloodgres.git && cd bloodgres
 ./scripts/build-native.sh
 
 # Starts a private PostgreSQL cluster with fsync=on, runs every workload against all

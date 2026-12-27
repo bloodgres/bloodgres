@@ -25,7 +25,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/labstack/echo/v4"
-	bloodgres "github.com/luisfelipeluis49/bloodgres/connectors/go"
+	bloodgres "github.com/bloodgres/bloodgres/connectors/go"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )

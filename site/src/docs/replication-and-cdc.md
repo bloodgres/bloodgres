@@ -1,7 +1,7 @@
 ---
 title: Replication, standbys and change data capture
 description: Physical streaming to read-only Bloodgres standbys, promotion, replication slots, test_decoding and pgoutput change streams, the walsender protocol, and what differs from PostgreSQL.
-canonical_url: https://luis-silva.me/bloodgres/docs/replication-and-cdc.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/replication-and-cdc.md
 order: 9
 applies_to: Bloodgres engine 0.5.0 (Phase 13). Streaming needs the native Rust server or CLI; slot functions work in every engine
 scope: Standby setup, promotion, read-only errors, slots, logical decoding by SQL and by protocol, replication commands, message layouts, limits

@@ -119,7 +119,7 @@ fn main() {
         assert!(
             in_checkout,
             "the `from-source` feature needs the Blood sources, which are only in a git checkout \
-             of https://github.com/luisfelipeluis49/bloodgres (they are not in the published \
+             of https://github.com/bloodgres/bloodgres (they are not in the published \
              crate). Use a git or path dependency, or set BLOODGRES_LIB_DIR."
         );
         let out_dir = build_from_source(&blood_dir, &target);

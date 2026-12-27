@@ -1,7 +1,7 @@
 ---
 title: SQL syntax and DML
 description: Every SQL statement, clause and expression form the Bloodgres parser accepts, what it accepts but ignores, and the SQLSTATE of everything it rejects.
-canonical_url: https://luis-silva.me/bloodgres/docs/sql-syntax-and-dml.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/sql-syntax-and-dml.md
 order: 1
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Lexical rules, SELECT, INSERT, UPDATE, DELETE, MERGE, COPY, EXPLAIN, PREPARE and EXECUTE, utility statements, hard limits, unsupported grammar

@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	bloodgres "github.com/luisfelipeluis49/bloodgres/connectors/go"
+	bloodgres "github.com/bloodgres/bloodgres/connectors/go"
 )
 
 func TestOrders(t *testing.T) {

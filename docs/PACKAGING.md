@@ -56,7 +56,7 @@ rejects two packages with the same value even behind different `cfg`s.
 ### `from-source`
 
 ```toml
-bloodgres = { git = "https://github.com/luisfelipeluis49/bloodgres", features = ["from-source"] }
+bloodgres = { git = "https://github.com/bloodgres/bloodgres", features = ["from-source"] }
 ```
 
 The build script runs `blood build ... --emit staticlib --rt-prefix bloodgres` into `OUT_DIR`. It

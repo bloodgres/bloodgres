@@ -1,7 +1,7 @@
 ---
 title: Types and operators
 description: Every Bloodgres data type with OID, array OID, wire formats, literals and limits, plus every operator, vector distance, interval rule and time zone name.
-canonical_url: https://luis-silva.me/bloodgres/docs/types-and-operators.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/types-and-operators.md
 order: 3
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: Data types, OIDs, text and binary encodings, casts, literal formats, operators by type, vector distances, time zones, missing types and operators

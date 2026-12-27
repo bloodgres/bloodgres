@@ -5,7 +5,7 @@ import (
 	"log"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	bloodgres "github.com/luisfelipeluis49/bloodgres/connectors/go"
+	bloodgres "github.com/bloodgres/bloodgres/connectors/go"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )

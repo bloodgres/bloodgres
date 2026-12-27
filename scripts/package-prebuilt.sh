@@ -121,7 +121,7 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 description = "Prebuilt Bloodgres native library for $TARGET"
-repository = "https://github.com/luisfelipeluis49/bloodgres"
+repository = "https://github.com/bloodgres/bloodgres"
 readme = "README.md"
 links = "bloodgres_prebuilt_${TARGET//-/_}"
 build = "build.rs"
@@ -148,7 +148,7 @@ EOF
 cat >"$OUT/README.md" <<EOF
 # $NAME
 
-The prebuilt [Bloodgres](https://github.com/luisfelipeluis49/bloodgres) native library for
+The prebuilt [Bloodgres](https://github.com/bloodgres/bloodgres) native library for
 \`$TARGET\`. Unpack this package and set \`BLOODGRES_PREBUILT_DIR\` to its absolute path.
 Check the files with \`sha256sum -c SHA256SUMS.txt\`.
 EOF

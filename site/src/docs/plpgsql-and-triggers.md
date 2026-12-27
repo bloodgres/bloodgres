@@ -1,7 +1,7 @@
 ---
 title: PL/pgSQL, SQL functions and triggers
 description: How to write functions, DO blocks and triggers for Bloodgres, with every supported statement, exact limits, condition names and the SQLSTATE of each unsupported form.
-canonical_url: https://luis-silva.me/bloodgres/docs/plpgsql-and-triggers.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/plpgsql-and-triggers.md
 order: 5
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
 scope: CREATE FUNCTION, LANGUAGE sql and plpgsql, DO, PL/pgSQL statements, cursors, exceptions, diagnostics, triggers, constraint triggers, limits

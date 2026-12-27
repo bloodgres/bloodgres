@@ -1,7 +1,7 @@
 ---
 title: Storage, durability, backup and point-in-time recovery
 description: Files of a Bloodgres database directory, WAL and page formats, checkpoints, group commit, TOAST, VACUUM, snapshots, images, WAL archiving and point-in-time recovery, with exact limits.
-canonical_url: https://luis-silva.me/bloodgres/docs/storage-durability-and-pitr.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/storage-durability-and-pitr.md
 order: 8
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13). Files and archiving need the native engine with a directory; snapshots and images work on every target
 scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, pg_dump and pg_restore, archive, PITR

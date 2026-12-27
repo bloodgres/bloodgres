@@ -33,7 +33,7 @@ const DIST_DIR = path.join(SITE_DIR, "dist");
 const PAGES = ["index.html", "guides.html", "examples.html", "architecture.html", "roadmap.html"];
 const ASSETS = ["styles.css", "app.js", "dots3d.js", "favicon.svg"];
 const DOCS_DIR = path.join(SRC_DIR, "docs");
-const SITE_URL = "https://luis-silva.me/bloodgres/";
+const SITE_URL = "https://bloodgres.github.io/bloodgres/";
 const SCENES = ["core", "branch-tree", "shield-mesh", "hnsw-graph", "page-cube", "wal-helix"];
 
 // A name that must never appear anywhere under site/. It is assembled from pieces so that this

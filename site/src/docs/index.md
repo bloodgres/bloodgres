@@ -1,7 +1,7 @@
 ---
 title: Bloodgres reference for LLMs and agents
 description: Entry point of the Bloodgres reference. States what Bloodgres is, which file answers which question, how to run it, what it does not do, and the rules to follow when you write SQL or code for it.
-canonical_url: https://luis-silva.me/bloodgres/docs/index.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/index.md
 order: 0
 applies_to: Bloodgres 0.5.0 (Phases 0-13), all targets
 scope: Routing table, execution modes, architecture facts, capability summary, versions, rules for generated code

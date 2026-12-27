@@ -1,7 +1,7 @@
 ---
 title: System catalogs, settings and SQLSTATE codes
 description: Every pg_catalog and information_schema relation of Bloodgres with its exact columns and types, the relations that exist but are always empty, the relations that are missing, every setting with default and range, and every SQLSTATE the engine sends.
-canonical_url: https://luis-silva.me/bloodgres/docs/system-catalogs-and-gucs.md
+canonical_url: https://bloodgres.github.io/bloodgres/docs/system-catalogs-and-gucs.md
 order: 10
 applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets
 scope: Object, comment, role, statistics and replication catalogs, information_schema, empty and missing relations and what to use, SET, SHOW and RESET, planner settings, error codes with cause and fix
