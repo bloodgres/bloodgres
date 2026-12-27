@@ -559,6 +559,144 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
       assert.deepEqual(rows(db, "SELECT cursor_sum()"), [[40]]);
     }),
 
+    "Phase 11A: roles, GRANT/REVOKE, RLS policies, SECURITY DEFINER and catalog views": withDb((db) => {
+      db.exec(`
+        CREATE ROLE app_user LOGIN;
+        CREATE TABLE docs (id INT4 PRIMARY KEY, owner TEXT NOT NULL, body TEXT);
+        INSERT INTO docs VALUES (1, 'app_user', 'mine'), (2, 'postgres', 'secret');
+        GRANT SELECT, INSERT ON docs TO app_user;
+        ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY docs_own ON docs FOR ALL TO app_user
+          USING (owner = current_user)
+          WITH CHECK (owner = current_user);
+        CREATE FUNCTION doc_total() RETURNS INT4 LANGUAGE plpgsql SECURITY DEFINER AS $$
+        DECLARE n INT4;
+        BEGIN
+          SELECT count(*)::int4 INTO n FROM docs;
+          RETURN n;
+        END;
+        $$;
+        GRANT EXECUTE ON FUNCTION doc_total() TO app_user;
+      `);
+
+      const app = db.openSession();
+      app.exec("SET ROLE app_user");
+      assert.deepEqual(rows(app, "SELECT id, body FROM docs ORDER BY id"), [[1, "mine"]]);
+      throwsCode("42501", () => app.exec("INSERT INTO docs VALUES (3, 'postgres', 'forged')"));
+      app.exec("INSERT INTO docs VALUES (3, 'app_user', 'added')");
+      assert.deepEqual(rows(app, "SELECT id FROM docs ORDER BY id"), [[1], [3]]);
+      assert.deepEqual(rows(app, "SELECT doc_total()"), [[3]]);
+
+      db.exec("REVOKE INSERT ON docs FROM app_user");
+      throwsCode("42501", () => app.exec("INSERT INTO docs VALUES (4, 'app_user', 'blocked')"));
+      app.close();
+
+      assert.deepEqual(
+        rows(db, "SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname"),
+        [["app_user", false, true], ["postgres", true, true]],
+      );
+      assert.deepEqual(
+        rows(db, "SELECT policyname, permissive, roles, cmd FROM pg_policies WHERE tablename = 'docs'"),
+        [["docs_own", "PERMISSIVE", ["app_user"], "ALL"]],
+      );
+      const stat = db.query("SELECT relname, n_tup_ins FROM pg_stat_user_tables WHERE relname = 'docs'").rows;
+      assert.equal(stat.length, 1);
+      assert.equal(stat[0].relname, "docs");
+      assert.equal(stat[0].n_tup_ins, 3);
+    }),
+
+    "Phase 11B: declarative RANGE/LIST/HASH partitioning, routing, pruning, catalogs and image round-trip": withDb(async (db) => {
+      db.exec(`
+        CREATE TABLE events (k INT4 NOT NULL, v TEXT) PARTITION BY RANGE (k);
+        CREATE TABLE events_lo PARTITION OF events FOR VALUES FROM (0) TO (100);
+        CREATE TABLE events_hi PARTITION OF events FOR VALUES FROM (100) TO (200);
+        CREATE TABLE events_def PARTITION OF events DEFAULT;
+        CREATE INDEX events_v_idx ON events (v);
+        INSERT INTO events VALUES (10, 'early'), (120, 'mid'), (500, 'overflow');
+
+        CREATE TABLE regions (r TEXT, n INT4) PARTITION BY LIST (r);
+        CREATE TABLE regions_us PARTITION OF regions FOR VALUES IN ('us', 'ca');
+        CREATE TABLE regions_eu PARTITION OF regions FOR VALUES IN ('de', 'fr');
+        INSERT INTO regions VALUES ('us', 1), ('de', 2);
+
+        CREATE TABLE shards (id INT4, tag TEXT) PARTITION BY HASH (id);
+        CREATE TABLE shards_0 PARTITION OF shards FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+        CREATE TABLE shards_1 PARTITION OF shards FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+        INSERT INTO shards VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd');
+      `);
+
+      assert.deepEqual(rows(db, "SELECT k, v FROM events_lo"), [[10, "early"]]);
+      assert.deepEqual(rows(db, "SELECT k, v FROM events_hi"), [[120, "mid"]]);
+      assert.deepEqual(rows(db, "SELECT k, v FROM events_def"), [[500, "overflow"]]);
+      assert.deepEqual(rows(db, "SELECT r, n FROM regions_us"), [["us", 1]]);
+      assert.deepEqual(rows(db, "SELECT r, n FROM regions_eu"), [["de", 2]]);
+      assert.deepEqual(rows(db, "SELECT count(*) FROM shards"), [[4]]);
+      assert.equal(
+        rows(db, "SELECT count(*) FROM shards_0")[0][0] + rows(db, "SELECT count(*) FROM shards_1")[0][0],
+        4,
+      );
+
+      // Cross-partition UPDATE moves row from events_lo to events_hi
+      assert.deepEqual(
+        rows(db, "UPDATE events SET k = 150 WHERE k = 10 RETURNING k, v"),
+        [[150, "early"]],
+      );
+      assert.deepEqual(rows(db, "SELECT count(*) FROM events_lo"), [[0]]);
+      assert.deepEqual(rows(db, "SELECT k, v FROM events_hi ORDER BY k"), [[120, "mid"], [150, "early"]]);
+
+      // EXPLAIN Append static partition pruning
+      const plan = rows(db, "EXPLAIN SELECT * FROM events WHERE k = 150").map((r) => r[0]).join("\n");
+      assert.match(plan, /Append/);
+      assert.match(plan, /events_hi/);
+      assert.doesNotMatch(plan, /events_lo/);
+      assert.doesNotMatch(plan, /events_def/);
+
+      // Virtual catalogs: pg_partitioned_table & pg_inherits
+      assert.deepEqual(
+        rows(
+          db,
+          `SELECT c.relname, p.partstrat, p.partnatts, p.partattrs
+           FROM pg_partitioned_table p JOIN pg_class c ON c.oid = p.partrelid
+           ORDER BY c.relname`,
+        ),
+        [
+          ["events", "r", 1, [1]],
+          ["regions", "l", 1, [1]],
+          ["shards", "h", 1, [1]],
+        ],
+      );
+      assert.deepEqual(
+        rows(
+          db,
+          `SELECT p.relname AS parent, c.relname AS child
+           FROM pg_inherits i
+           JOIN pg_class p ON p.oid = i.inhparent
+           JOIN pg_class c ON c.oid = i.inhrelid
+           WHERE p.relname = 'events'
+           ORDER BY c.relname`,
+        ),
+        [["events", "events_def"], ["events", "events_hi"], ["events", "events_lo"]],
+      );
+
+      // dumpImage / fromImage round-trip preserves partitioning, routing, pruning and catalogs
+      const restored = await Bloodgres.fromImage(db.dumpImage());
+      try {
+        assert.deepEqual(rows(restored, "SELECT k, v FROM events ORDER BY k"), [[120, "mid"], [150, "early"], [500, "overflow"]]);
+        assert.deepEqual(rows(restored, "SELECT count(*) FROM regions"), [[2]]);
+        assert.deepEqual(rows(restored, "SELECT count(*) FROM shards"), [[4]]);
+        restored.exec("UPDATE events SET k = 25 WHERE k = 150");
+        assert.deepEqual(rows(restored, "SELECT k, v FROM events_lo"), [[25, "early"]]);
+        const plan2 = rows(restored, "EXPLAIN SELECT * FROM events WHERE k = 25").map((r) => r[0]).join("\n");
+        assert.match(plan2, /Append/);
+        assert.match(plan2, /events_lo/);
+        assert.doesNotMatch(plan2, /events_hi/);
+        assert.deepEqual(rows(restored, "SELECT count(*) FROM pg_partitioned_table"), [[3]]);
+        assert.deepEqual(rows(restored, "SELECT count(*) FROM pg_inherits"), [[7]]);
+      } finally {
+        restored.close();
+      }
+    }),
+
     "onNotification and pollNotifications on Bloodgres and BloodgresSession": withDb((db) => {
       assert.deepEqual(db.pollNotifications(), []);
       const received = [];
