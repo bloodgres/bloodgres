@@ -8,11 +8,13 @@
 export declare const Oid: {
     readonly BOOL: 16;
     readonly BYTEA: 17;
+    readonly NAME: 19;
     readonly INT8: 20;
     readonly INT2: 21;
     readonly INT4: 23;
     readonly TEXT: 25;
     readonly OID: 26;
+    readonly XID: 28;
     readonly JSON: 114;
     readonly CIDR: 650;
     readonly FLOAT4: 700;
@@ -106,7 +108,7 @@ export declare function readNotification(body: Uint8Array): PgNotification;
  * | PostgreSQL | JavaScript (`format = 1` binary) | JavaScript (`format = 0` text) |
  * |---|---|---|
  * | `bool` | `boolean` | `boolean` |
- * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` | `number` |
+ * | `int2`, `int4`, `float4`, `float8`, `oid`, `xid` | `number` | `number` |
  * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` | `number` or `bigint` |
  * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` | `string` |
  * | `json`, `jsonb` | the parsed value | the parsed value |

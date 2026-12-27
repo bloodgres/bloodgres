@@ -67,14 +67,21 @@ fn sqlstate(err: &tokio_postgres::Error) -> &str {
         .unwrap_or("<missing SQLSTATE>")
 }
 
-/// Slow query with tiny memory footprint (100M nested-loop pairs, ~160 KB RAM).
+/// Slow CPU-bound query with tiny memory footprint that materializes zero join rows
+/// (4M nested-loop pairs, ~8M exec steps < MAX_EXEC_STEPS=20M, ~32 KB RAM, >2s pure CPU
+/// without ever triggering 54000 join/step caps).
 const SLOW_CPU_QUERY: &str =
-    "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b";
+    "SELECT count(*) FROM generate_series(1, 2000) a, generate_series(1, 2000) b \
+     WHERE md5(a.a::text || b.b::text) = ''";
 
-/// Slow recursive CTE query for statement_timeout & cancel testing.
+/// Slow recursive CTE query for statement_timeout testing (stays strictly below
+/// MAX_RECURSIVE_ROWS=100000 so fast CPUs never hit 54000 before statement_timeout fires).
 const SLOW_RECURSIVE_QUERY: &str =
-    "WITH RECURSIVE r(n) AS (SELECT 1::bigint UNION ALL SELECT n + 1 FROM r WHERE n < 20000000) \
-     SELECT count(*) FROM r";
+    "WITH RECURSIVE r(n) AS ( \
+       SELECT 1::bigint \
+       UNION ALL \
+       SELECT n + 1 FROM r WHERE n < 80000 AND md5(repeat(n::text, 200)) <> '' \
+     ) SELECT count(*) FROM r";
 
 async fn assert_cancel_works_over(url: &str, label: &str) {
     // 1. Cancel an active CPU-bound recursive CTE / cross-join query.

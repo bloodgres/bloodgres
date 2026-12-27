@@ -865,7 +865,7 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
 }
 
 export function wireCases(wire) {
-  const { Oid, decodeValue, readFields, readMessages, readNotification, readRow } = wire;
+  const { Oid, decodeValue, encodeParam, readFields, readMessages, readNotification, readRow } = wire;
   const concat = (...parts) => {
     const total = parts.reduce((n, p) => n + p.length, 0);
     const out = new Uint8Array(total);
@@ -1023,6 +1023,54 @@ export function wireCases(wire) {
       assert.throws(() => decodeValue(concat(u16(1), u16(0), u16(0xc000), u16(0), u16(1)), Oid.NUMERIC), RangeError);
       assert.throws(() => decodeValue(concat(u16(1), u16(0), u16(0x0000), u16(0), u16(10000)), Oid.NUMERIC), RangeError);
       assert.throws(() => decodeValue(concat(u16(0), u16(0), u16(0x0000), u16(0x4000)), Oid.NUMERIC), RangeError);
+    },
+
+    "wire: Phase 11 catalog OIDs and array decoding": () => {
+      const u32 = (v) => {
+        const b = new Uint8Array(4);
+        new DataView(b.buffer).setUint32(0, v);
+        return b;
+      };
+      const i16 = (v) => {
+        const b = new Uint8Array(2);
+        new DataView(b.buffer).setInt16(0, v);
+        return b;
+      };
+      const arrBin = (elemOid, items) => {
+        const parts = [i32(1), i32(items.some((x) => x === null) ? 1 : 0), u32(elemOid), i32(items.length), i32(1)];
+        for (const item of items) {
+          if (item === null) parts.push(i32(-1));
+          else parts.push(i32(item.length), item);
+        }
+        return concat(...parts);
+      };
+
+      assert.equal(Oid.NAME, 19);
+      assert.equal(Oid.OID, 26);
+      assert.equal(Oid.XID, 28);
+
+      // Scalar name, oid, xid (binary & text, including unsigned uint32 > 2^31)
+      assert.equal(decodeValue(text.encode("postgres"), Oid.NAME), "postgres");
+      assert.equal(decodeValue(text.encode("postgres"), Oid.NAME, 0), "postgres");
+      assert.equal(decodeValue(u32(16384), Oid.OID), 16384);
+      assert.equal(decodeValue(u32(0x80000001), Oid.XID), 2147483649);
+      assert.equal(decodeValue(text.encode("2147483649"), Oid.XID, 0), 2147483649);
+
+      // Binary arrays used by Phase 11 catalogs (name[], int2[], text[], xid[], oid[])
+      assert.deepEqual(
+        decodeValue(arrBin(Oid.NAME, [text.encode("public"), text.encode("app_role")]), 1003),
+        ["public", "app_role"],
+      );
+      assert.deepEqual(decodeValue(arrBin(Oid.INT2, [i16(1), i16(2)]), 1005), [1, 2]);
+      assert.deepEqual(decodeValue(arrBin(Oid.TEXT, [text.encode("a"), null, text.encode("b")]), 1009), ["a", null, "b"]);
+      assert.deepEqual(decodeValue(arrBin(Oid.XID, [u32(3), u32(0x80000005)]), 1011), [3, 2147483653]);
+      assert.deepEqual(decodeValue(arrBin(Oid.OID, [u32(10), u32(16385)]), 1028), [10, 16385]);
+
+      // Parameter encoding for catalog arrays
+      assert.equal(plain(encodeParam(["public", "app_role"], 1003).data), '{"public","app_role"}');
+      assert.equal(plain(encodeParam([1, 2], 1005).data), '{"1","2"}');
+      assert.equal(plain(encodeParam([3, 4], 1011).data), '{"3","4"}');
+      assert.equal(plain(encodeParam([10, 16385], 1028).data), '{"10","16385"}');
     },
   };
 }

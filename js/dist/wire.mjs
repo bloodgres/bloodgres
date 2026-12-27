@@ -10,11 +10,13 @@ const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 export const Oid = {
     BOOL: 16,
     BYTEA: 17,
+    NAME: 19,
     INT8: 20,
     INT2: 21,
     INT4: 23,
     TEXT: 25,
     OID: 26,
+    XID: 28,
     JSON: 114,
     CIDR: 650,
     FLOAT4: 700,
@@ -40,10 +42,11 @@ const ARRAY_ELEMENT = new Map([
     [651, Oid.CIDR],
     [1000, Oid.BOOL],
     [1001, Oid.BYTEA],
-    [1003, 19],
+    [1003, Oid.NAME],
     [1005, Oid.INT2],
     [1007, Oid.INT4],
     [1009, Oid.TEXT],
+    [1011, Oid.XID],
     [1015, 1043],
     [1016, Oid.INT8],
     [1021, Oid.FLOAT4],
@@ -586,6 +589,7 @@ function decodeTextValue(bytes, oid) {
         case Oid.INT2:
         case Oid.INT4:
         case Oid.OID:
+        case Oid.XID:
         case Oid.FLOAT4:
         case Oid.FLOAT8:
             return Number(text);
@@ -641,7 +645,7 @@ function decodeTime(us) {
  * | PostgreSQL | JavaScript (`format = 1` binary) | JavaScript (`format = 0` text) |
  * |---|---|---|
  * | `bool` | `boolean` | `boolean` |
- * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` | `number` |
+ * | `int2`, `int4`, `float4`, `float8`, `oid`, `xid` | `number` | `number` |
  * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` | `number` or `bigint` |
  * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` | `string` |
  * | `json`, `jsonb` | the parsed value | the parsed value |
@@ -662,6 +666,7 @@ export function decodeValue(bytes, oid, format = 1) {
         case Oid.INT4:
             return view.getInt32(0);
         case Oid.OID:
+        case Oid.XID:
             return view.getUint32(0);
         case Oid.INT8:
             return exactNumber(view.getBigInt64(0));
