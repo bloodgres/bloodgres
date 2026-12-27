@@ -1,0 +1,581 @@
+namespace bloodgres
+
+// Phase 12A: compressed and out-of-line values (toast12.blood), and sorts, groups and joins by way of
+// temporary files (spill12.blood). Helpers are in phase1_test.blood, catalog.blood and persist_test.blood.
+
+const T12_PATH: str = "/data/t12"
+const T12_FILE: str = "/data/t12/toast.bg"
+const T12_TMP: str = "/data/t12/tmp"
+
+priv fn t12_open() -> EngineState needs { std.sys.Fs } fails { PgError } { engine_state_open(T12_PATH.clone())? }
+
+const NOISE: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
+
+/// Text without repetitions, which does not get smaller. Another one for each `seed`.
+@overflow(wrap)
+priv fn t12_noise(seed: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let x: u64 = 0u64
+    for i in 0u64..n {
+        if i % 8u64 == 0u64 { x = mix64(seed * 1000003u64 + i) }
+        out.push_byte(NOISE.byte(x & 63u64))
+        x = x >> 8u64
+    }
+    bytes_to_str(move out)
+}
+
+priv fn t12_text(mut st: EngineState, mut tx: Option<TxnState>, sql: str) -> str needs { std.sys.Fs } fails { PgError } { t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows) }
+
+priv fn t12_files() -> u64 needs { std.sys.Fs } { (std.sys.Fs.list(T12_TMP) catch { _ => return 0u64 }).len() }
+
+/// The flags of column `col` of row `row` as it is stored, or 0 if it is not toasted.
+priv fn t12_flags(st: EngineState, row: u64, col: u64) -> u8 { if st.tables[0u64].rows[row].cols[col] is Val.Toast(flags, _) { flags } else { 0u8 } }
+
+test "12A LZ4 blocks: round trips, what does not get smaller, and damage" {
+    let cases: Vec<Vec<u8>> = [
+        [], [7u8], std.bytes.of_str("abcdefgh".repeat(8u64)), std.bytes.of_str("x".repeat(2048u64)),
+        std.bytes.of_str("the quick brown fox ".repeat(5000u64)), std.bytes.of_str(t12_noise(1u64, 100000u64)),
+        std.bytes.of_str("${t12_noise(2u64, 70000u64)}${t12_noise(2u64, 70000u64)}${"y".repeat(1000u64)}"),
+    ]
+    let packed: Vec<bool> = [false, false, true, true, true, false, true]
+    for i in 0u64..cases.len() {
+        let small = lz4_compress(cases[i].view_of())
+        assert (small is .Some(_)) == packed[i]
+        if small is .Some(block) {
+            assert block.len() + 16u64 < cases[i].len()
+            assert lz4_decompress(block.view_of(), cases[i].len())? == cases[i]
+            for wrong in [0u64, 1u64, cases[i].len() - 1u64, cases[i].len() + 1u64, MAX_DECOMPRESSED_BYTES + 1u64, std.u64.MAX] { assert (try lz4_decompress(block.view_of(), wrong)).is_err() }
+        }
+    }
+    // Any bytes at all give an error or as many bytes as were asked for.
+    let .Some(block) = lz4_compress(std.bytes.of_str("${t12_noise(3u64, 40u64)}abcabcabc${t12_noise(4u64, 300u64)}".repeat(3u64)).view_of()) else { assert false; return }
+    let failed: u64 = 0u64
+    let seed: u64 = 99u64
+    for n in 0u64..6000u64 {
+        let bad = block.clone()
+        if n < block.len() { bad.truncate(n) }
+        else { for _ in 0u64..=n % 4u64 { bad[pt_random(mut seed, bad.len())] = pt_random(mut seed, 256u64).to_u8() } }
+        match try lz4_decompress(bad.view_of(), 1047u64) {
+            .Ok(out) => assert out.len() == 1047u64,
+            .Err(PgError { state, .. }) => { assert state == SqlState.DataCorrupted; failed = failed + 1u64 },
+        }
+    }
+    assert failed > block.len()
+}
+
+test "12A large values are compressed in the row, in memory too" { provide { std.sys.MemFs } {
+    for path in [":memory:", T12_PATH] {
+        let st = engine_state_open(path.clone())?
+        let tx: Option<TxnState> = .None
+        let doc = "{\"k\": [${"1, 2, 3, ".repeat(900u64)}4]}"
+        let vec = "[${"0.5,".repeat(999u64)}1]"
+        p1_ok(mut st, mut tx, ["create table t (id int4 primary key, a text, b bytea, j jsonb, v vector, n int8)", "create index on t (n)"])?
+        p1_ok(mut st, mut tx, ["insert into t values (1, repeat('ab', 5000), '\\x${"00ff".repeat(3000u64)}', '${doc}', '${vec}', 5)", "insert into t values (2, 'small', '\\x01', '{}', '[1]', 6), (3, null, null, null, null, null)"])?
+        for c in 1u64..=4u64 { assert t12_flags(st, 0u64, c) & 240u8 == TOAST_LZ4 && t12_flags(st, 1u64, c) == 0u8 }
+        // The sizes are those of what is stored.
+        p1_eq(mut st, mut tx, "select pg_column_size(a) < 100, pg_column_size(b) < 100, pg_column_size(j) < 1000, pg_column_size(v) < 100, pg_column_size(n), pg_column_size(id) from t where id = 1", "t|t|t|t|8|4")?
+        p1_eq(mut st, mut tx, "select pg_column_size(a), pg_column_size(repeat('x', 5000)), pg_column_size(1::int2), pg_column_size(null) is null from t where id = 2", "5|5000|2|t")?
+        assert (try t12_text(mut st, mut tx, "select pg_column_size(1, 2)")).is_err()
+        for sql in ["", "BEGIN", "CHECKPOINT"] {
+            if sql.len() > 0u64 { p1_ok(mut st, mut tx, [sql.clone()])? }
+            p1_eq(mut st, mut tx, "select a = repeat('ab', 5000), length(b::text) = 12002, length(a), jsonb_array_length(j -> 'k'), v <-> v, n from t where id = 1", "t|t|10000|2701|0.0|5")?
+            p1_eq(mut st, mut tx, "select id from t where a like '%baba%' or a = 'small' order by a desc", "2;1")?
+            p1_eq(mut st, mut tx, "select count(distinct a), max(length(a)) from (select a from t union all select a || '' from t) s", "2|10000")?
+            p1_eq(mut st, mut tx, "select x.id, y.id from t x join t y on x.a = y.a and x.j = y.j order by 1", "1|1;2|2")?
+            if sql == "BEGIN" { p1_ok(mut st, mut tx, ["COMMIT"])? }
+        }
+        p1_ok(mut st, mut tx, ["update t set n = 7 where id = 1", "create unique index on t (a)", "update t set a = a || 'c' where id = 1"])?
+        assert t_state(mut st, mut tx, P1_DB, "insert into t (id, a) values (9, repeat('ab', 5000) || 'c')") == "23505"
+        p1_eq(mut st, mut tx, "select length(a), n from t where a = repeat('ab', 5000) || 'c'", "10001|7")?
+        // In memory what does not get smaller stays as it is.
+        p1_ok(mut st, mut tx, ["insert into t (id, a) values (4, '${t12_noise(5u64, 5000u64)}')"])?
+        assert t12_flags(st, 3u64, 1u64) == (if is_durable(st) { TOAST_EXTERNAL | TOAST_KIND_TEXT } else { 0u8 })
+        p1_eq(mut st, mut tx, "select pg_column_size(a), a = '${t12_noise(5u64, 5000u64)}' from t where id = 4", "5000|t")?
+        if !is_durable(st) { assert std.sys.Fs.list("/")?.len() == 0u64 }
+    }
+} }
+
+test "12A toast_tuple_target says from when on, and a function sees whole values" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table t (id int4 primary key, a text)", "insert into t values (1, repeat('x', 1500))", "set toast_tuple_target = 1000", "insert into t values (2, repeat('x', 1500))"])?
+    assert t12_flags(st, 0u64, 1u64) == 0u8 && t12_flags(st, 1u64, 1u64) == TOAST_LZ4 | TOAST_KIND_TEXT
+    p1_ok(mut st, mut tx, [
+        "create table seen (n int8)",
+        "create function f() returns trigger language plpgsql as 'begin insert into seen values (length(old.a) * 100000 + length(new.a)); return new; end'",
+        "create trigger tr before update on t for each row execute function f()",
+        "update t set a = a || 'yy' where id = 2",
+        "create view w as select id, a from t",
+    ])?
+    p1_eq(mut st, mut tx, "select n from seen", "150001502")?
+    p1_eq(mut st, mut tx, "select sum(length(a)) from w", "3002")?
+    // Another type of column, and one more, rewrite the rows.
+    p1_ok(mut st, mut tx, ["alter table t add column c int4 default 3", "alter table t alter column a type varchar(4000)"])?
+    p1_eq(mut st, mut tx, "select id, length(a), c from t order by id", "1|1500|3;2|1502|3")?
+    assert t12_flags(st, 1u64, 1u64) != 0u8
+} }
+
+test "12A values out of line: only read when wanted, kept by UPDATE, gone after ROLLBACK" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table t (id int4 primary key, a text, n int4 default 0)"])?
+    assert !std.sys.Fs.exists(T12_FILE)?
+    for i in 1u64..=4u64 { p1_ok(mut st, mut tx, ["insert into t values (${i}, '${t12_noise(i, 9000u64)}')"])? }
+    assert t12_flags(st, 0u64, 1u64) == TOAST_EXTERNAL | TOAST_KIND_TEXT
+    let size = std.sys.Fs.read(T12_FILE)?.len()
+    assert size == 32u64 + 4u64 * (9000u64 + 5u64 * 20u64) && std.sys.Fs.read("${T12_PATH}/wal.bg")?.len() >= WAL_ROOM_STEP
+    assert st.wal_file_bytes < 2000u64
+
+    // An UPDATE of another column takes the pointer along.
+    let before = st.tables[0u64].rows[0u64].cols[1u64].clone()
+    p1_ok(mut st, mut tx, ["update t set n = n + 1", "update t set a = a, n = n + 1 where id = 1"])?
+    let Val.Toast(_, was) = before else { assert false; return }
+    let Val.Toast(_, now) = st.tables[0u64].rows[0u64].cols[1u64] else { assert false; return }
+    assert was == now && std.sys.Fs.read(T12_FILE)?.len() == size
+
+    // Rolled back, wholly or to a savepoint, nothing is left behind, and nothing was written.
+    let spots = st.toast_spots.len()
+    p1_ok(mut st, mut tx, ["BEGIN", "insert into t values (10, '${t12_noise(10u64, 5000u64)}')"])?
+    p1_eq(mut st, mut tx, "select a = '${t12_noise(10u64, 5000u64)}' from t where id = 10", "t")?
+    p1_ok(mut st, mut tx, ["ROLLBACK"])?
+    assert st.toast_spots.len() == spots && st.toast_held.len() == 0u64 && std.sys.Fs.read(T12_FILE)?.len() == size
+    p1_ok(mut st, mut tx, ["BEGIN", "insert into t values (11, '${t12_noise(11u64, 5000u64)}')", "savepoint s", "insert into t values (12, '${t12_noise(12u64, 5000u64)}')", "update t set a = '${t12_noise(13u64, 5000u64)}' where id = 11", "rollback to savepoint s"])?
+    assert st.toast_spots.len() == spots + 1u64 && st.toast_held.len() == 1u64
+    p1_eq(mut st, mut tx, "select id, a = '${t12_noise(11u64, 5000u64)}' from t where id > 10", "11|t")?
+    p1_ok(mut st, mut tx, ["COMMIT"])?
+    assert std.sys.Fs.read(T12_FILE)?.len() == size + 5000u64 + 3u64 * 20u64
+    // A statement that fails takes its values with it.
+    assert t_state(mut st, mut tx, P1_DB, "insert into t values (20, '${t12_noise(20u64, 5000u64)}'), (1, 'taken')") == "23505"
+    assert st.toast_spots.len() == spots + 1u64 && st.toast_held.len() == 0u64
+
+    // Who does not ask for the column does not need the file.
+    let file = std.sys.Fs.read(T12_FILE)?
+    std.sys.Fs.remove(T12_FILE)?
+    p1_eq(mut st, mut tx, "select id, n, pg_column_size(a) from t order by id", "1|2|9000;2|1|9000;3|1|9000;4|1|9000;11|0|5000")?
+    p1_eq(mut st, mut tx, "select count(*) from t where a is not null and n < 9", "5")?
+    p1_ok(mut st, mut tx, ["update t set n = 7 where id = 3"])?
+    assert t_state(mut st, mut tx, P1_DB, "select a from t where id = 1") == "XX001"
+    // Nor can it be damaged unnoticed, wherever that is.
+    let bad: u64 = 0u64
+    for at in 0u64..file.len() {
+        if at % 97u64 != 0u64 && at > 300u64 { continue }
+        let changed = file.clone()
+        changed[at] = changed[at] ^ 16u8
+        std.sys.Fs.write(T12_FILE, changed)?
+        let got = t_state(mut st, mut tx, P1_DB, "select length(string_agg(a, '')) from t")
+        assert got == (if at < 32u64 { "ok" } else { "XX001" })
+        bad = bad + 1u64
+    }
+    assert bad > 300u64
+    for n in [0u64, 31u64, 32u64, 5000u64, file.len() - 1u64] {
+        std.sys.Fs.write(T12_FILE, pt_prefix(file, n))?
+        assert t_state(mut st, mut tx, P1_DB, "select length(string_agg(a, '')) from t") == "XX001"
+        assert (try t12_open()).is_err()
+    }
+    std.sys.Fs.write(T12_FILE, file)?
+    p1_eq(mut st, mut tx, "select length(string_agg(a, '')) from t", "41000")?
+} }
+
+/// Both the engine and one that opens its files have `n` rows with the values they were given.
+priv fn t12_check(mut st: EngineState, n: u64) needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let back = t12_open()?
+    for i in 1u64..=n {
+        let sql = "select a = '${t12_noise(i, 3000u64 + i)}', j ->> 'k' = '${t12_noise(i + 50u64, 3000u64)}', length(c) from t where id = ${i}"
+        p1_eq(mut st, mut tx, sql, "t|t|20000")?
+        p1_eq(mut back, mut tx, sql, "t|t|20000")?
+    }
+    p1_eq(mut back, mut tx, "select count(*) from t", "${n}")?
+}
+
+test "12A values survive a crash, checkpoints that pack toast.bg, and a dump" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table t (id int4 primary key, a text, j jsonb, c text)"])?
+    for i in 1u64..=6u64 { p1_ok(mut st, mut tx, ["insert into t values (${i}, '${t12_noise(i, 3000u64 + i)}', '{\"k\": \"${t12_noise(i + 50u64, 3000u64)}\"}', repeat('compress me ', 1666) || 'now ${i}!!!')", "update t set c = substr(c, 1, 20000) || '' where id = ${i}"])? }
+    p1_ok(mut st, mut tx, ["update t set c = rpad(c, 20000, 'z')"])?
+    t12_check(mut st, 6u64)?
+    p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+    t12_check(mut st, 6u64)?
+    let full = std.sys.Fs.read(T12_FILE)?.len()
+
+    // An open transaction still sees the values that another has deleted: they cannot be packed away.
+    let old: Option<TxnState> = .None
+    p1_ok(mut st, mut old, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+    p1_eq(mut st, mut old, "select count(*) from t", "6")?
+    p1_ok(mut st, mut tx, ["delete from t where id > 3", "CHECKPOINT"])?
+    assert std.sys.Fs.read(T12_FILE)?.len() == full
+    p1_eq(mut st, mut old, "select sum(length(a) + length(j ->> 'k')) from t", "36021")?
+    p1_ok(mut st, mut old, ["COMMIT"])?
+    p1_ok(mut st, mut tx, ["insert into t values (7, '', '{}', '')", "delete from t where id = 7", "CHECKPOINT"])?
+    let packed = std.sys.Fs.read(T12_FILE)?.len()
+    assert packed < full * 2u64 / 3u64
+    t12_check(mut st, 3u64)?
+    for i in 4u64..=5u64 { p1_ok(mut st, mut tx, ["insert into t values (${i}, '${t12_noise(i, 3000u64 + i)}', '{\"k\": \"${t12_noise(i + 50u64, 3000u64)}\"}', repeat('z', 20000))"])? }
+    t12_check(mut st, 5u64)?
+
+    // An image holds the values themselves, and an engine without files unpacks them.
+    let image = engine_image(st)
+    let loaded = provide { std.sys.Fs.Empty } { engine_state_from_image(image.view_of())? }
+    assert loaded.toast_spots.len() == 0u64 && !is_durable(loaded)
+    for i in 1u64..=5u64 { p1_eq(mut loaded, mut tx, "select a = '${t12_noise(i, 3000u64 + i)}', j ->> 'k' = '${t12_noise(i + 50u64, 3000u64)}', length(c) from t where id = ${i}", "t|t|20000")? }
+    let again = engine_state_from_image(engine_image(loaded).view_of())?
+    p1_eq(mut again, mut tx, "select count(*), sum(length(a)) from t", "5|15015")?
+
+    // Every checkpoint that packs moves the values again.
+    p1_ok(mut st, mut tx, ["update t set a = '${t12_noise(77u64, 90000u64)}' where id = 5", "update t set a = '${t12_noise(5u64, 3005u64)}' where id = 5", "CHECKPOINT"])?
+    t12_check(mut st, 5u64)?
+} }
+
+test "12A damaged pointers, log records and sections are errors" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table t (id int4 primary key, a text, b text)", "insert into t values (1, '${t12_noise(1u64, 5000u64)}', repeat('z', 9000)), (2, '${t12_noise(2u64, 5000u64)}', repeat('y', 9000))", "CHECKPOINT"])?
+    let seed: u64 = 5u64
+    // Values: decoded, and then resolved if that worked.
+    for c in 1u64..=2u64 {
+        let enc = std.bytes.Bytes.new()
+        encode_val(mut enc, st.tables[0u64].rows[0u64].cols[c])
+        let good = std.bytes.Bytes.into_vec(move enc)
+        let resolved: u64 = 0u64
+        for n in 0u64..3000u64 {
+            let bad = good.clone()
+            if n < good.len() { bad.truncate(n) } else { bad[pt_random(mut seed, bad.len())] = pt_random(mut seed, 256u64).to_u8() }
+            let r = std.bytes.Reader.new(bad.view_of())
+            let v = decode_val(mut r) catch { PgError { state, .. } => { assert state == SqlState.DataCorrupted; continue } }
+            match try detoast_val(st, v) {
+                .Ok(_) => resolved = resolved + 1u64,
+                .Err(PgError { state, .. }) => assert state == SqlState.DataCorrupted,
+            }
+        }
+        assert resolved > 0u64 && resolved < 1500u64
+    }
+    let lengths: Vec<Vec<u8>> = [[], Vec.filled(3u64, 0u8), Vec.filled(20u64, 255u8), Vec.filled(24u64, 255u8)]
+    for data in lengths {
+        for flags in 0u32..256u32 { assert (try detoast_val(st, Val.Toast(flags.to_u8(), data.clone()))) is .Err(_) }
+    }
+
+    // The section, as in db.bg and as in an image.
+    for places in [true, false] {
+        let enc = std.bytes.Bytes.new()
+        put_toast_section(st, places, mut enc)
+        let good = std.bytes.Bytes.into_vec(move enc)
+        let refused: u64 = 0u64
+        for n in 0u64..1500u64 {
+            let back = t12_open()?
+            let bad = good.clone()
+            if n < 60u64 { bad.truncate(n) }
+            else { bad[4u64 + pt_random(mut seed, 40u64)] = pt_random(mut seed, 256u64).to_u8() }
+            let r = std.bytes.Reader.new(bad.view_of()[if bad.len() < 4u64 { bad.len() } else { 4u64 }..bad.len()])
+            if (try apply_toast_section(mut back, mut r)) is .Err(PgError { .. }) { refused = refused + 1u64; continue }
+            let _ = t_state(mut back, mut tx, P1_DB, "select length(a) from t")
+        }
+        assert refused > 60u64
+    }
+    let bodies: Vec<Vec<u8>> = [[], Vec.filled(19u64, 1u8), Vec.filled(20u64, 0u8), Vec.filled(20u64, 255u8), Vec.filled(20u64, 1u8)]
+    for body in bodies {
+        for tag in [OP_TOAST_PUT, OP_TOAST_DROP] {
+            let back = t12_open()?
+            let r = std.bytes.Reader.new(body.view_of())
+            assert (try apply_toast_op(mut back, tag, mut r)) is .Err(e) && e.state == SqlState.DataCorrupted
+        }
+    }
+} }
+
+/// Rows with values of their own out of line, checkpoints among them. Returns how many commits were acknowledged.
+priv fn t12_workload() -> u64 needs { std.sys.Fs } {
+    let st = pt_open() catch { PgError { .. } => return 0u64 }
+    let tx: Option<TxnState> = .None
+    if t_state(mut st, mut tx, P1_DB, "create table t (id int4 primary key, a text)") != "ok" { return 0u64 }
+    for i in 1u64..=5u64 {
+        if t_state(mut st, mut tx, P1_DB, "insert into t values (${i}, '${t12_noise(i, 2500u64)}'), (${i + 100u64}, '${t12_noise(i + 100u64, 2500u64)}')") != "ok" { return i }
+        if i == 2u64 || i == 4u64 {
+            // What the second row had is dead now, and the checkpoint packs the file.
+            if t_state(mut st, mut tx, P1_DB, "update t set a = 'short' where id > 100") != "ok" { return i + 1u64 }
+            let _ = t_state(mut st, mut tx, P1_DB, "CHECKPOINT")
+        }
+    }
+    6u64
+}
+
+test "12A power cut at every disk operation keeps every value whole" { provide { std.sim.SimDisk, std.sys.SimFs } {
+    assert t12_workload() == 6u64
+    let edges = pt_cut_state()?.0
+    let checks: u64 = 0u64
+    for at in 1u64..=edges {
+        for before in [true, false] {
+            for seed in 0u64..4u64 {
+                let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before })?
+                let done = t12_workload()
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+                let back = pt_open()?
+                let tx: Option<TxnState> = .None
+                if back.tables.len() == 0u64 { assert done == 0u64; continue }
+                let rows = t_run(mut back, mut tx, P1_DB, "select id, a from t order by id")?.rows
+                assert rows.len() % 2u64 == 0u64 && rows.len() / 2u64 + 1u64 >= done
+                for r in rows {
+                    let id = val_as_i64(r[0u64]).to_u64()
+                    let Val.Text(a) = r[1u64] else { assert false; return }
+                    assert a == t12_noise(id, 2500u64) || (id > 100u64 && a == "short")
+                }
+                p1_ok(mut back, mut tx, ["insert into t values (999, '${t12_noise(999u64, 4000u64)}')", "CHECKPOINT"])?
+                let more = pt_open()?
+                p1_eq(mut more, mut tx, "select a = '${t12_noise(999u64, 4000u64)}' from t where id = 999", "t")?
+                checks = checks + 1u64
+            }
+        }
+    }
+    dbg("power cuts with toast.bg: ${edges} disk operations, ${checks} crashes")
+    assert checks > 200u64
+} }
+
+test "12A a commit whose values cannot be written fails, and the next one does not" {
+    let failed: u64 = 0u64
+    let went: u64 = 0u64
+    for kind in 0u64..3u64 {
+        for n in 1u64..=24u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let st = pt_open()?
+                let tx: Option<TxnState> = .None
+                p1_ok(mut st, mut tx, ["create table t (id int4 primary key, a text)"])?
+                // With and without a toast.bg to begin with.
+                if n % 2u64 == 0u64 { p1_ok(mut st, mut tx, ["insert into t values (1, '${t12_noise(1u64, 3000u64)}')"])? }
+                let at = (n + 1u64) / 2u64
+                let had = if n % 2u64 == 0u64 { 1u64 } else { 0u64 }
+                let ops = pt_cut_state()?.0
+                std.sim.Disk.faults(match kind {
+                    0u64 => std.sim.SimFsFaults { eio_at: ops + at, space: std.u64.MAX },
+                    1u64 => std.sim.SimFsFaults { eio_at: 0u64, short_write_at: at, space: std.u64.MAX },
+                    _ => std.sim.SimFsFaults { eio_at: 0u64, space: at * 700u64 },
+                })
+                let got = t_state(mut st, mut tx, P1_DB, "insert into t values (2, '${t12_noise(2u64, 6000u64)}')")
+                std.sim.Disk.faults(PT_ROOM)
+                let look = "select count(*), count(*) filter (where a = '${t12_noise(2u64, 6000u64)}'), count(*) filter (where a = '${t12_noise(1u64, 3000u64)}') from t"
+                if got != "ok" {
+                    assert got == "58030" && st.toast_held.len() == 0u64 && st.toast_spots.len() == had
+                    failed = failed + 1u64
+                    p1_eq(mut st, mut tx, look, "${had}|0|${had}")?
+                    let back = pt_open()?
+                    p1_eq(mut back, mut tx, look, "${had}|0|${had}")?
+                    p1_ok(mut st, mut tx, ["insert into t values (2, '${t12_noise(2u64, 6000u64)}')"])?
+                } else { went = went + 1u64 }
+                p1_eq(mut st, mut tx, look, "${had + 1u64}|1|${had}")?
+                let back = pt_open()?
+                p1_eq(mut back, mut tx, look, "${had + 1u64}|1|${had}")?
+                p1_ok(mut back, mut tx, ["CHECKPOINT"])?
+                p1_eq(mut back, mut tx, look, "${had + 1u64}|1|${had}")?
+            }
+        }
+    }
+    assert failed > 12u64 && went > 12u64
+}
+
+// --- Temporary files ---
+
+const T12_ROWS: u64 = 2000u64
+
+/// Two tables of more than 64 kB. Every key of `u` is there several times, one very often.
+priv fn t12_fill(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table t (id int4 primary key, k int4, f float8, s text, big text)", "create table u (id int4 primary key, k int4, s text)"])?
+    for start in 0u64..T12_ROWS / 200u64 {
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        for i in start * 200u64..(start + 1u64) * 200u64 {
+            let sep = if i % 200u64 == 0u64 { "" } else { ", " }
+            let k = i * 7919u64 % 701u64
+            a.push_str("${sep}(${i}, ${if k % 50u64 == 0u64 { "null" } else { "${k}" }}, ${if i % 9u64 == 0u64 { "'NaN'" } else if i % 5u64 == 0u64 { "'-0'" } else { "${i % 13u64}" }}, '${t12_noise(i % 400u64, 40u64)}', ${if i % 100u64 == 0u64 { "repeat('${i}', 3000)" } else { "null" }})")
+            b.push_str("${sep}(${i}, ${if i % 4u64 == 0u64 { "7" } else if i % 31u64 == 0u64 { "null" } else { "${i % 900u64}" }}, '${t12_noise(i % 300u64 + 100u64, 40u64)}')")
+        }
+        p1_ok(mut st, mut tx, ["insert into t values ${bytes_to_str(move a)}", "insert into u values ${bytes_to_str(move b)}"])?
+    }
+}
+
+/// `sql` gives the same with little work_mem as in memory. Returns whether it went by files.
+priv fn t12_same(mut st: EngineState, mut memory: EngineState, sql: str) -> bool needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let want = t12_text(mut memory, mut tx, sql)?
+    let got = t12_text(mut st, mut tx, sql)?
+    if got != want { dbg("differs: ${sql}") }
+    assert got == want && want.len() > 0u64 && t12_files() == 0u64
+    let plan = t12_text(mut st, mut tx, "explain (analyze, costs off) ${sql}")?
+    assert !t12_text(mut memory, mut tx, "explain (analyze, costs off) ${sql}")?.contains("Disk:")
+    plan.contains("Disk:")
+}
+
+test "12A sorts, DISTINCT, set operations and GROUP BY by way of files change nothing" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let memory = engine_state_new(":memory:")
+    t12_fill(mut st)?
+    t12_fill(mut memory)?
+    set_session_guc(mut st, "work_mem", .Some("64kB"))
+    set_session_guc(mut memory, "work_mem", .Some("64kB"))
+    let sqls: Vec<str> = [
+        "select id, k, f, s from t order by k desc nulls last, f",
+        "select id, s from t order by s",
+        "select id, big from t order by big desc nulls first, id desc",
+        "select id, s, k from t order by k nulls first limit 1500 offset 100",
+        "select f, k, s from t order by f, k",
+        "select distinct s from t",
+        "select distinct on (k) k, id, s from t order by k, id desc",
+        "select distinct s, k from t order by s limit 5",
+        "select s, k from t union select s, k from u",
+        "select s from t intersect select s from u",
+        "select s from t intersect all select s from u",
+        "select s, k from t except select s, k from u",
+        "select s from t except all select s from u where k = 7",
+        "select s, count(*), sum(k), min(id), max(big) from t group by s",
+        "select k, f, string_agg(s, ',' order by id desc) from t group by k, f having count(*) > 0",
+        "select f, count(distinct s), array_agg(id order by s, id) from t group by f",
+        "select count(distinct s) from t",
+        "select array[k, id], id from t order by 1",
+    ]
+    for sql in sqls { if !t12_same(mut st, mut memory, sql)? { dbg("in memory: ${sql}"); assert false } }
+    // The first few of many are found without a file.
+    assert !t12_same(mut st, mut memory, "select id, s, k from t order by k desc, s limit 10 offset 5")?
+    assert !t12_same(mut st, mut memory, "select k from t where id < 20 order by k")?
+    let tx: Option<TxnState> = .None
+    assert t12_text(mut st, mut tx, "select id from t order by s, id for update")? == t12_text(mut memory, mut tx, "select id from t order by s, id")?
+
+    // More than one pass: four runs at most are merged at a time.
+    let cx = exec_cx_for(st)
+    let rows: Vec<Vec<Val>> = []
+    for i in 0u64..20000u64 { rows.push([Val.Int((mix64(i) & 1023u64).to_i64()), Val.Int(i.to_i64()), Val.Null]) }
+    let want = rows.clone()
+    let keys: Vec<SortKey> = [SortKey { col: 0u64, desc: true, nulls_first: false }]
+    sort_rows(mut want, keys)
+    provide { QueryWatch.None } { sort_all(st, mut cx, mut rows, keys, std.u64.MAX)? }
+    assert cx.sort_runs > 16u64 && cx.spill_files == 3u64 && cx.sort_spill_kb > 100u64 && t12_files() == 0u64
+    for i in 0u64..rows.len() { assert val_as_i64(rows[i][1u64]) == val_as_i64(want[i][1u64]) }
+} }
+
+test "12A joins by way of files change nothing, however often a key is there" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let memory = engine_state_new(":memory:")
+    t12_fill(mut st)?
+    t12_fill(mut memory)?
+    set_session_guc(mut st, "work_mem", .Some("64kB"))
+    for join in ["join", "left join", "right join", "full join"] {
+        // A third of the rows on both sides have one key in the last of these.
+        for on in ["t.k = u.k", "t.s = u.s and t.id > u.id", "t.k = u.k and t.id + u.id < 900", "t.k = u.id"] {
+            assert t12_same(mut st, mut memory, "select t.id, u.id, t.s, u.k from t ${join} u on ${on}")?
+        }
+        assert t12_same(mut st, mut memory, "select a.id, b.id, a.s from (select id, s, case when id % 3 = 0 then 1 else id end k from t) a ${join} (select id, s, case when id % 4 = 0 then 1 else id end k from u) b on a.k = b.k and a.id = b.id")?
+    }
+    assert t12_same(mut st, mut memory, "select t.id, u.id, v.id from t join u on t.id = u.id left join t v on v.k = u.k and v.id = t.k where t.id % 3 > 0")?
+    let tx: Option<TxnState> = .None
+    let sql = "select t.id, u.id from t join u on t.s = u.s order by t.s, u.id, t.id"
+    let text = t12_text(mut st, mut tx, "explain (analyze, costs off) ${sql}")?
+    assert text.contains("Hash Batches: 8  Disk: ") && text.contains("Sort Method: external merge  Disk: ") && text.contains(" kB")
+    let json = t12_text(mut st, mut tx, "explain (analyze, costs off, format json) ${sql}")?
+    assert json.contains("\"Hash Batches\": 8, \"Disk Usage\": ") && json.contains("\"Sort Method\": \"external merge\", \"Sort Space Type\": \"Disk\", \"Sort Space Used\": ")
+    assert !t12_text(mut st, mut tx, "explain ${sql}")?.contains("Disk")
+} }
+
+test "12A CREATE INDEX by way of files" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    let memory = engine_state_new(":memory:")
+    t12_fill(mut st)?
+    t12_fill(mut memory)?
+    set_session_guc(mut st, "work_mem", .Some("64kB"))
+    let tx: Option<TxnState> = .None
+    for ddl in ["create index t_s on t (s, k)", "create index t_e on t (lower(s))", "create unique index t_u on t (s, id)"] { p1_ok(mut st, mut tx, [ddl.clone()])?; p1_ok(mut memory, mut tx, [ddl.clone()])? }
+    assert std.sys.Fs.exists(T12_TMP)? && t12_files() == 0u64
+    assert t_state(mut st, mut tx, P1_DB, "create unique index on t (s)") == "23505" && t12_files() == 0u64
+    p1_ok(mut st, mut tx, ["set enable_seqscan = off"])?
+    for n in [0u64, 17u64, 399u64] {
+        let sql = "select id, k from t where s = '${t12_noise(n, 40u64)}'"
+        let want = t12_text(mut memory, mut tx, "${sql} order by id")?
+        assert want.len() > 0u64 && t12_text(mut st, mut tx, "${sql} order by id")? == want
+    }
+    // Ids of rows are those of their keys, which may be negative.
+    p1_ok(mut st, mut tx, ["create table n (id int8 primary key, s text)", "insert into n select 1500 - i, md5(i::text) from generate_series(1, 3000) i", "create index n_s on n (s)"])?
+    p1_eq(mut st, mut tx, "select id from n where s in (md5('77'), md5('3000')) order by id", "-1500;1423")?
+    assert t12_text(mut st, mut tx, "explain select id from t where s = 'x'")?.contains("using t_s")
+    p1_ok(mut st, mut tx, ["insert into t values (5000, 1, 1, 'new', null)", "delete from t where id < 100"])?
+    p1_eq(mut st, mut tx, "select id from t where s = 'new'", "5000")?
+} }
+
+/// Run `sql`. Returns whether it was finished rather than stopped, and whether it had made a file.
+priv fn t12_stopped(st: EngineState, sql: str, deadline_ns: u64) -> (bool, bool) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let p = Parser { toks: lex_sql(sql)?, pos: 0u64 }
+    let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, P1_DB), Vec.new(), false)
+    let plan = parse_query(mut p, mut pl, st)?
+    let cx = exec_cx_new()
+    cx.deadline_ns = deadline_ns
+    let res = try run_query(plan, st, pl.env, mut cx, 0u64)
+    if res is .Err(e) { assert e.state == SqlState.QueryCanceled }
+    (res is .Ok(_), cx.spill_files > 0u64)
+}
+
+/// Somebody asks for the statement to be canceled at that time.
+layer QueryWatch.CancelAt(at: u64): QueryWatch needs { std.sys.Clock } {
+    fn now_ns() -> u64 { 0u64 }
+    fn has_clock() -> bool { false }
+    fn is_canceled() -> bool { std.sys.Clock.now() >= at }
+    fn clear_cancel() {}
+}
+
+test "12A a statement that is stopped leaves no temporary files" { provide { std.sys.MemFs } {
+    let st = t12_open()?
+    t12_fill(mut st)?
+    set_session_guc(mut st, "work_mem", .Some("64kB"))
+    let sqls: Vec<str> = ["select id from t order by s", "select distinct s, id from t", "select s, count(*) from t group by s, id", "select t.id, u.id from t full join u on t.s = u.s", "select s, id from t except select s, id from u"]
+    for sql in sqls {
+        for cancel in [false, true] {
+            let stopped: u64 = 0u64
+            let limit: u64 = 1u64
+            while true {
+                // The clock moves on by a microsecond whenever somebody looks.
+                let (finished, files) = provide { std.sys.Clock.Test } {
+                    std.sys.Clock.Test.set_step(std.time.Duration { ns: 1000i64 })
+                    if cancel { provide { QueryWatch.CancelAt(limit * 1000u64) } { t12_stopped(st, sql, 0u64)? } }
+                    else { provide { QueryWatch.ClockOnly } { t12_stopped(st, sql, limit * 1000u64)? } }
+                }
+                assert t12_files() == 0u64
+                if finished { break }
+                if files { stopped = stopped + 1u64 }
+                limit = limit + 1u64 + limit / 16u64
+            }
+            assert stopped > 3u64
+        }
+    }
+} }
+
+test "12A a disk that fails or is full leaves no temporary files, and a start removes old ones" {
+    let failed: u64 = 0u64
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let st = t12_open()?
+        let tx: Option<TxnState> = .None
+        t12_fill(mut st)?
+        set_session_guc(mut st, "work_mem", .Some("64kB"))
+        for sql in ["select id from t order by s", "select t.id, u.id from t left join u on t.s = u.s", "select s, count(*) from t group by s"] {
+            let want = t12_text(mut st, mut tx, sql)?
+            for n in 0u64..60u64 {
+                std.sim.Disk.faults(if n < 32u64 { std.sim.SimFsFaults { eio_at: pt_cut_state()?.0 + n + 1u64, space: std.u64.MAX } } else if n < 40u64 { std.sim.SimFsFaults { eio_at: 0u64, space: (n - 32u64) * 5000u64 } } else { std.sim.SimFsFaults { eio_at: 0u64, short_write_at: n - 39u64, space: std.u64.MAX } })
+                let got = try { if t12_text(mut st, mut tx, sql)? == want { "ok" } else { "other rows" } } catch { PgError { state, .. } => sqlstate_code(state).clone() }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: std.u64.MAX })
+                assert (got == "ok" || got == "58030") && t12_files() == 0u64
+                if got != "ok" { failed = failed + 1u64 }
+            }
+        }
+        assert failed > 20u64
+        std.sys.Fs.write("${T12_TMP}/spill-1-2-3.tmp", [1u8, 2u8])?
+        std.sys.Fs.write("${T12_TMP}/spill-7-7-7.tmp", [])?
+        std.sys.Fs.write("${T12_TMP}/other.txt", [3u8])?
+        let back = t12_open()?
+        p1_eq(mut back, mut tx, "select count(*) from t", "2000")?
+        assert t12_files() == 1u64 && std.sys.Fs.exists("${T12_TMP}/other.txt")?
+    }
+}
+
+test "12A in memory work_mem makes no difference" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    t12_fill(mut st)?
+    set_session_guc(mut st, "work_mem", .Some("64kB"))
+    p1_eq(mut st, mut tx, "select count(*) from (select distinct s, id from t order by s) x", "2000")?
+    p1_eq(mut st, mut tx, "select count(*) from t join u on t.id = u.id", "2000")?
+    assert std.sys.Fs.list("/")?.len() == 0u64
+} }

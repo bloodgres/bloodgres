@@ -1,0 +1,755 @@
+namespace bloodgres
+
+// Phase 12A: sorts and hash joins of more rows than work_mem has room for. A durable engine then works by
+// way of files in <path>/tmp, which are gone when the statement ends. Results are those of the same work in
+// memory, in the same order. An engine in memory never gets here past `spill_room`.
+//
+// A file holds records [length u32][number of values][values as in db.bg], in spans: a sorted run, or some
+// of the rows of a partition. Files are opened for each piece that is read or written, so there is no
+// descriptor to keep; whoever lets files be made drops them (`spill_drop`), whether it succeeds or not.
+
+const SPILL_DIR_MODE: u32 = 448u32          // 0700
+const SPILL_WRITE_BYTES: u64 = 65536u64     // records are gathered up to this before they are written
+const SPILL_RUN_BYTES: u64 = 16384u64       // of work_mem for each run that is merged
+const SPILL_MAX_RUNS: u64 = 64u64           // merged at once
+const SPILL_MAX_PARTS: u64 = 64u64
+const SPILL_MAX_DEPTH: u64 = 3u64           // a partition too large is split this often
+const SPILL_MAX_NESTING: u64 = 8u64         // of arrays, for decode_val
+
+@derive(Copy)
+struct SpillSpan {
+    at: u64             // what is still to be read of the file
+    end: u64
+    pos: u64 = 0u64     // and of the buffer
+    part: u64 = 0u64    // the partition
+}
+
+/// The runs of a file being merged.
+struct SpillMerge {
+    path: str
+    spans: Vec<SpillSpan>
+    bufs: Vec<std.bytes.Bytes> = []
+    heads: Vec<Vec<Val>> = []       // the first record of each
+    heap: Vec<u64> = []             // the runs that are not at their end, least head first
+    chunk: u64
+}
+
+// --- When ---
+
+/// work_mem in bytes, or .None if this engine may not spill now.
+pub fn spill_room(st: EngineState, cx: ExecCx) -> Option<u64> {
+    if !is_durable(st) || st.suppress_interrupt { return .None }
+    .Some(active_work_mem(st, cx.gucs))
+}
+
+priv fn spill_nesting(v: Val) -> u64 {
+    let most: u64 = 0u64
+    if v is Val.Array(_, items) {
+        for it in items {
+            let n = spill_nesting(it)
+            if n >= most { most = n + 1u64 }
+        }
+    }
+    most
+}
+
+/// About how many bytes a row takes in memory.
+@overflow(wrap)
+priv fn row_weight(row: Vec<Val>) -> u64 {
+    let n: u64 = 24u64
+    for v in row { n = n + 16u64 + if is_external(v) { TOAST_POINTER_BYTES } else { val_stored_bytes(v) } }
+    n
+}
+
+/// The weight of all of `rows`, or 0 if they cannot go to a file.
+@overflow(wrap)
+priv fn rows_weight(rows: Vec<Vec<Val>>) -> u64 {
+    let n: u64 = 0u64
+    for r in rows {
+        n = n + row_weight(r)
+        for v in r { if v is Val.Array(_, _) && spill_nesting(v) > SPILL_MAX_NESTING { return 0u64 } }
+    }
+    n
+}
+
+/// About how many bytes the keys of an index on `cols` take, or enough of them to be over `room`. A key that
+/// an expression makes (-1) counts as much as its row.
+@overflow(wrap)
+fn index_weight(rows: Vec<RowRecord>, cols: Vec<i64>, room: u64) -> u64 {
+    let n: u64 = 0u64
+    for r in rows {
+        if n > room { break }
+        if r.xmax != 0u64 { continue }
+        n = n + 40u64
+        for c in cols {
+            if c < 0i64 { n = n + row_weight(r.cols) }
+            else if c.to_u64() < r.cols.len() { n = n + 16u64 + val_stored_bytes(r.cols[c.to_u64()]) }
+        }
+    }
+    n
+}
+
+/// Do `rows` have to go through a file?
+priv fn spill_due(st: EngineState, cx: ExecCx, rows: Vec<Vec<Val>>) -> bool {
+    if rows.len() < 2u64 { return false }
+    if spill_room(st, cx) is .Some(room) { rows_weight(rows) > room } else { false }
+}
+
+/// Note for EXPLAIN ANALYZE what a sort took. One node may sort more than once.
+@overflow(wrap)
+priv fn spill_note_sort(mut cx: ExecCx, runs: u64, bytes: u64) {
+    if cx.tracing && cx.nest != 1u64 { return }
+    if runs > cx.sort_runs { cx.sort_runs = runs }
+    cx.sort_spill_kb = cx.sort_spill_kb + (bytes + 1023u64) / 1024u64
+}
+
+// --- Files ---
+
+priv fn spill_dir(path: str) -> str { "${path}/tmp" }
+
+/// Make an empty file, and add it to `files`.
+priv fn spill_file(st: EngineState, mut cx: ExecCx, mut files: Vec<str>) -> str needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    try {
+        let dir = spill_dir(st.path)
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, SPILL_DIR_MODE)? }
+    } catch { std.sys.IoError { kind, path } => { if !(kind is std.sys.IoKind.Exists) { fail io_error(kind, path) } } }
+    while true {
+        tick_cx(mut cx)?
+        cx.spill_files = cx.spill_files + 1u64
+        let file = "${spill_dir(st.path)}/spill-${st.running_session}-${st.stmt_seq}-${cx.spill_files}.tmp"
+        try {
+            let fd = open_file(file, std.sys.OpenHow.ReadWriteCreateNew)?
+            std.sys.Fs.close_quiet(move fd)
+        } catch {
+            std.sys.IoError { kind, path } => {
+                // A query inside a function of this statement may be at the same number.
+                if kind is std.sys.IoKind.Exists { continue }
+                fail io_error(kind, path)
+            },
+        }
+        files.push(file.clone())
+        return move file
+    }
+    ""
+}
+
+fn spill_drop(files: Vec<str>) needs { std.sys.Fs } { for f in files { let _ = try std.sys.Fs.remove(f) } }
+
+/// Remove what a crash has left in <path>/tmp.
+pub fn spill_sweep(path: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(spill_dir(path)) catch { std.sys.IoError { .. } => return }
+    for e in entries { if e.name.starts_with("spill-") && e.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove("${spill_dir(path)}/${e.name}") } }
+}
+
+/// Write `buf` at the end of the file, which is at `len`, and empty it.
+priv fn spill_append(path: str, mut len: u64, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { PgError } {
+    if buf.len() == 0u64 { return }
+    try {
+        let fd = open_file(path, std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_at(fd, len, buf.view_of())?
+    } catch { std.sys.IoError { kind, path: file } => fail io_error(kind, file) }
+    len = len + buf.len()
+    buf.clear()
+}
+
+priv fn spill_put(mut buf: std.bytes.Bytes, row: Vec<Val>) {
+    let at = buf.len()
+    buf.push_u32_le(0u32)
+    put_uv(mut buf, row.len())
+    for v in row { encode_val(mut buf, v) }
+    buf.put_u32_le(at, (buf.len() - at - 4u64).to_u32())
+}
+
+/// Have the next `need` bytes of the span in `buf`, and `chunk` if there are as many.
+@overflow(wrap)
+priv fn spill_load(path: str, mut span: SpillSpan, mut buf: std.bytes.Bytes, need: u64, chunk: u64) needs { std.sys.Fs } fails { PgError } {
+    if buf.len() - span.pos >= need { return }
+    buf.consume(span.pos)
+    span.pos = 0u64
+    let want = if need > chunk { need } else { chunk }
+    want = want - buf.len()
+    if want > span.end - span.at { want = span.end - span.at }
+    let had = buf.len()
+    try {
+        let fd = open_file(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        read_fully(fd, span.at, want, mut buf)?
+    } catch { std.sys.IoError { kind, path: file } => fail io_error(kind, file) }
+    span.at = span.at + want
+    if buf.len() != had + want || buf.len() < need { fail corrupted("a temporary file ends early") }
+}
+
+/// The next record of the span, or .None at its end.
+@overflow(wrap)
+priv fn spill_next(path: str, mut span: SpillSpan, mut buf: std.bytes.Bytes, chunk: u64) -> Option<Vec<Val>> needs { std.sys.Fs } fails { PgError } {
+    if span.at == span.end && span.pos == buf.len() { return .None }
+    spill_load(path, mut span, mut buf, 4u64, chunk)?
+    let len = std.bytes.load_u32_le(buf.view_of(), span.pos).to_u64()
+    spill_load(path, mut span, mut buf, len + 4u64, chunk)?
+    let r = std.bytes.Reader.new(buf.view_of()[span.pos + 4u64..span.pos + 4u64 + len])
+    let row: Vec<Val> = []
+    for _ in 0u64..get_uv(mut r)? { row.push(decode_val(mut r)?) }
+    if !r.is_empty() { fail corrupted("a temporary file is damaged") }
+    span.pos = span.pos + 4u64 + len
+    .Some(move row)
+}
+
+// --- External merge sort ---
+
+/// A sort being given its rows.
+struct SpillSort {
+    keys: Vec<SortKey>
+    room: u64
+    files: Vec<str> = []            // all that were made, for spill_drop
+    path: str = ""
+    len: u64 = 0u64
+    spans: Vec<SpillSpan> = []
+    batch: Vec<Vec<Val>> = []
+    weight: u64 = 0u64
+}
+
+fn spill_sort_new(move keys: Vec<SortKey>, room: u64) -> SpillSort { SpillSort { keys: move keys, room } }
+
+@overflow(wrap)
+fn spill_sort_add(st: EngineState, mut cx: ExecCx, mut s: SpillSort, move row: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    s.weight = s.weight + row_weight(row)
+    s.batch.push(move row)
+    if s.weight > s.room { spill_run(st, mut cx, mut s)? }
+}
+
+/// Write the rows gathered so far in order, as another run.
+priv fn spill_run(st: EngineState, mut cx: ExecCx, mut s: SpillSort) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if s.batch.len() == 0u64 { return }
+    if s.files.len() == 0u64 { s.path = spill_file(st, mut cx, mut s.files)? }
+    let batch = std.mem.take(mut s.batch)
+    s.weight = 0u64
+    let start = s.len
+    let buf = std.bytes.Bytes.new()
+    for i in sort_indices(batch, s.keys) {
+        tick_cx(mut cx)?
+        spill_put(mut buf, batch[i])
+        if buf.len() >= SPILL_WRITE_BYTES { spill_append(s.path, mut s.len, mut buf)? }
+    }
+    spill_append(s.path, mut s.len, mut buf)?
+    s.spans.push(SpillSpan { at: start, end: s.len })
+}
+
+@overflow(wrap)
+priv fn merge_before(m: SpillMerge, a: u64, b: u64, keys: Vec<SortKey>) -> bool {
+    // Of equal rows those of the earlier run come first.
+    let c = compare_rows(m.heads[a], m.heads[b], keys)
+    c < 0i32 || (c == 0i32 && a < b)
+}
+
+@overflow(wrap)
+priv fn merge_sift(mut m: SpillMerge, from: u64, keys: Vec<SortKey>) {
+    let i = from
+    while true {
+        let least = i
+        for kid in 2u64 * i + 1u64..=2u64 * i + 2u64 { if kid < m.heap.len() && merge_before(m, m.heap[kid], m.heap[least], keys) { least = kid } }
+        if least == i { return }
+        m.heap.swap(i, least)
+        i = least
+    }
+}
+
+@overflow(wrap)
+priv fn merge_start(path: str, move spans: Vec<SpillSpan>, keys: Vec<SortKey>, room: u64) -> SpillMerge needs { std.sys.Fs } fails { PgError } {
+    let chunk = room / (spans.len() + 1u64)
+    let m = SpillMerge { path: path.clone(), spans: move spans, chunk: if chunk < SPILL_WRITE_BYTES { chunk } else { SPILL_WRITE_BYTES } }
+    for i in 0u64..m.spans.len() {
+        m.bufs.push(std.bytes.Bytes.new())
+        let head: Vec<Val> = []
+        if spill_next(m.path, mut m.spans[i], mut m.bufs[i], m.chunk)? is .Some(row) {
+            head = move row
+            m.heap.push(i)
+        }
+        m.heads.push(move head)
+    }
+    let i = m.heap.len() / 2u64
+    while i > 0u64 {
+        i = i - 1u64
+        merge_sift(mut m, i, keys)
+    }
+    move m
+}
+
+/// The least row of all that are left.
+fn merge_next(mut m: SpillMerge, keys: Vec<SortKey>, mut cx: ExecCx) -> Option<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    tick_cx(mut cx)?
+    if m.heap.len() == 0u64 { return .None }
+    let top = m.heap[0u64]
+    let out = std.mem.take(mut m.heads[top])
+    match spill_next(m.path, mut m.spans[top], mut m.bufs[top], m.chunk)? {
+        .Some(row) => m.heads[top] = move row,
+        .None => {
+            m.bufs[top] = std.bytes.Bytes.new()
+            let _ = try m.heap.swap_remove(0u64)
+        },
+    }
+    merge_sift(mut m, 0u64, keys)
+    .Some(move out)
+}
+
+/// No more rows. Merge the runs until there are few enough for a last merge, which is the result.
+@overflow(wrap)
+fn spill_sort_end(st: EngineState, mut cx: ExecCx, mut s: SpillSort) -> SpillMerge needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    spill_run(st, mut cx, mut s)?
+    spill_note_sort(mut cx, s.spans.len(), s.len)
+    let most = s.room / SPILL_RUN_BYTES
+    if most < 2u64 { most = 2u64 }
+    if most > SPILL_MAX_RUNS { most = SPILL_MAX_RUNS }
+    while s.spans.len() > most {
+        let next = spill_file(st, mut cx, mut s.files)?
+        let next_len: u64 = 0u64
+        let merged: Vec<SpillSpan> = []
+        let first: u64 = 0u64
+        while first < s.spans.len() {
+            let last = if first + most < s.spans.len() { first + most } else { s.spans.len() }
+            let m = merge_start(s.path, s.spans.slice(first, last), s.keys, s.room)?
+            let start = next_len
+            let buf = std.bytes.Bytes.new()
+            while merge_next(mut m, s.keys, mut cx)? is .Some(row) {
+                spill_put(mut buf, row)
+                if buf.len() >= SPILL_WRITE_BYTES { spill_append(next, mut next_len, mut buf)? }
+            }
+            spill_append(next, mut next_len, mut buf)?
+            merged.push(SpillSpan { at: start, end: next_len })
+            first = last
+        }
+        let _ = try std.sys.Fs.remove(s.path)
+        s.path = move next
+        s.spans = move merged
+    }
+    merge_start(s.path, s.spans.clone(), s.keys, s.room)?
+}
+
+/// The first `keep` of the sorted `rows`. With `once`, only the first of those that are equal.
+priv fn spill_sort_into(st: EngineState, mut cx: ExecCx, mut s: SpillSort, move rows: Vec<Vec<Val>>, keep: u64, once: bool) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    for r in move rows { spill_sort_add(st, mut cx, mut s, move r)? }
+    let m = spill_sort_end(st, mut cx, mut s)?
+    let out: Vec<Vec<Val>> = []
+    while out.len() < keep {
+        let .Some(row) = merge_next(mut m, s.keys, mut cx)? else { break }
+        if once && out.len() > 0u64 && compare_rows(out[out.len() - 1u64], row, s.keys) == 0i32 { continue }
+        out.push(move row)
+    }
+    move out
+}
+
+/// Sort through files, which are gone afterwards.
+priv fn spill_sort_rows(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>, keep: u64, once: bool) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let s = spill_sort_new(keys.clone(), active_work_mem(st, cx.gucs))
+    let res = try spill_sort_into(st, mut cx, mut s, std.mem.take(mut rows), keep, once)
+    spill_drop(s.files)
+    match move res {
+        .Ok(sorted) => rows = move sorted,
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
+}
+
+/// The first `keep` rows, in order, by a heap of as many with the greatest on top.
+@overflow(wrap)
+priv fn top_rows(mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>, keep: u64, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
+    let heap: Vec<u64> = Vec.with_capacity(keep)
+    for i in 0u64..rows.len() {
+        tick_cx(mut cx)?
+        let at = heap.len()
+        if at < keep {
+            heap.push(i)
+            while at > 0u64 && compare_rows(rows[heap[at]], rows[heap[(at - 1u64) / 2u64]], keys) >= 0i32 {
+                heap.swap(at, (at - 1u64) / 2u64)
+                at = (at - 1u64) / 2u64
+            }
+            continue
+        }
+        // A row equal to one that is there comes after it.
+        if compare_rows(rows[i], rows[heap[0u64]], keys) >= 0i32 { continue }
+        heap[0u64] = i
+        at = 0u64
+        while true {
+            let most = at
+            for kid in 2u64 * at + 1u64..=2u64 * at + 2u64 {
+                if kid >= keep { continue }
+                let c = compare_rows(rows[heap[kid]], rows[heap[most]], keys)
+                if c > 0i32 || (c == 0i32 && heap[kid] > heap[most]) { most = kid }
+            }
+            if most == at { break }
+            heap.swap(at, most)
+            at = most
+        }
+    }
+    let order = merge_order(heap.len()) { a, b =>
+        let c = compare_rows(rows[heap[a]], rows[heap[b]], keys)
+        c < 0i32 || (c == 0i32 && heap[a] < heap[b])
+    }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(keep)
+    for i in order { out.push(std.mem.take(mut rows[heap[i]])) }
+    rows = move out
+}
+
+/// Sort `rows`, of which only the first `keep` are wanted: others may be left out.
+@overflow(wrap)
+pub fn sort_all(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>, keep: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if !spill_due(st, cx, rows) { sort_rows(mut rows, keys); return }
+    let each = rows_weight(rows) / rows.len()
+    if keep > 0u64 && keep < rows.len() && keep * each <= active_work_mem(st, cx.gucs) { top_rows(mut rows, keys, keep, mut cx)? }
+    else { spill_sort_rows(st, mut cx, mut rows, keys, keep, false)? }
+}
+
+/// Give each row its number as another column, and `extra` before that if there is one.
+priv fn number_rows(mut rows: Vec<Vec<Val>>, extra: Option<Val>) {
+    for i in 0u64..rows.len() {
+        if extra is .Some(v) { rows[i].push(v.clone()) }
+        rows[i].push(Val.Int(i.to_i64()))
+    }
+}
+
+/// Put numbered rows back in their order, and take the number away.
+priv fn unnumber_rows(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, at: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    sort_all(st, mut cx, mut rows, [SortKey { col: at, desc: false, nulls_first: false }], std.u64.MAX)?
+    for r in mut rows { r.truncate(at) }
+}
+
+/// Remove rows equal on `keys`, keeping the first occurrence in the current order.
+pub fn dedupe_all(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if !spill_due(st, cx, rows) { dedupe_by_keys(mut rows, keys); return }
+    let width = rows[0u64].len()
+    number_rows(mut rows, .None)
+    spill_sort_rows(st, mut cx, mut rows, keys, std.u64.MAX, true)?
+    unnumber_rows(st, mut cx, mut rows, width)?
+}
+
+/// INTERSECT and EXCEPT as subtract_rows does them, or false if `left` and `right` have room in memory.
+pub fn spill_subtract_rows(st: EngineState, mut cx: ExecCx, mut left: Vec<Vec<Val>>, mut right: Vec<Vec<Val>>, keep_matched: bool, all: bool) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let .Some(room) = spill_room(st, cx) else { return false }
+    let lw = rows_weight(left)
+    let rw = rows_weight(right)
+    if lw == 0u64 || rw == 0u64 || sat_add_u64(lw, rw) <= room { return false }
+    let width = left[0u64].len()
+    number_rows(mut left, .Some(Val.Int(1i64)))
+    number_rows(mut right, .Some(Val.Int(0i64)))
+    let both = std.mem.take(mut right)
+    both.append_move(std.mem.take(mut left))
+    let s = spill_sort_new(all_columns_keys(width + 1u64), room)
+    let res = try spill_subtract_into(st, mut cx, mut s, move both, width, keep_matched, all)
+    spill_drop(s.files)
+    match move res {
+        .Ok(rows) => left = move rows,
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
+    unnumber_rows(st, mut cx, mut left, width)?
+    true
+}
+
+priv fn spill_subtract_into(st: EngineState, mut cx: ExecCx, mut s: SpillSort, move both: Vec<Vec<Val>>, width: u64, keep_matched: bool, all: bool) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let same = all_columns_keys(width)
+    for r in move both { spill_sort_add(st, mut cx, mut s, move r)? }
+    let m = spill_sort_end(st, mut cx, mut s)?
+    let out: Vec<Vec<Val>> = []
+    // The rows of the right side that are equal to `last` come before those of the left side.
+    let last: Vec<Val> = []
+    let there: u64 = 0u64
+    while merge_next(mut m, s.keys, mut cx)? is .Some(row) {
+        if last.len() == 0u64 || compare_rows(last, row, same) != 0i32 {
+            last = row.clone()
+            there = 0u64
+        }
+        if row[width] is Val.Int(0i64) { there = there + 1u64; continue }
+        let matched = there > 0u64
+        if matched && all { there = there - 1u64 }
+        if matched != keep_matched { continue }
+        let kept = move row
+        let _ = try kept.remove(width)
+        out.push(move kept)
+    }
+    move out
+}
+
+// --- GROUP BY ---
+
+/// aggregate_rows with the groups together in a file, or .None if `rows` have room in memory.
+pub fn spill_group_rows(core: CorePlan, mut rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if core.group.len() == 0u64 || !spill_due(st, cx, rows) { return .None }
+    let width = rows[0u64].len()
+    let keys: Vec<SortKey> = []
+    for i in 0u64..core.group.len() { keys.push(SortKey { col: width + i, desc: false, nulls_first: false }) }
+    let s = spill_sort_new(move keys, active_work_mem(st, cx.gucs))
+    let res = try spill_groups_into(core, std.mem.take(mut rows), width, st, env, mut cx, mut s)
+    spill_drop(s.files)
+    match move res {
+        .Ok(found) => {
+            // By their first members, which are numbered behind all else.
+            if found.len() > 0u64 { unnumber_rows(st, mut cx, mut found, found[0u64].len() - 1u64)? }
+            .Some(move found)
+        },
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
+}
+
+priv fn spill_groups_into(core: CorePlan, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: SpillSort) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let n: i64 = 0i64
+    for r in move rows {
+        tick_cx(mut cx)?
+        let key = group_key(core, r, st, env, mut cx)?
+        r.append_move(move key)
+        r.push(Val.Int(n))
+        n = n + 1i64
+        spill_sort_add(st, mut cx, mut s, move r)?
+    }
+    let m = spill_sort_end(st, mut cx, mut s)?
+
+    let out: Vec<Vec<Val>> = []
+    let ahead = merge_next(mut m, s.keys, mut cx)?
+    while move ahead is .Some(first) {
+        let number = first[first.len() - 1u64].clone()
+        let group: Vec<Vec<Val>> = [first.clone()]
+        ahead = .None
+        while merge_next(mut m, s.keys, mut cx)? is .Some(row) {
+            if compare_rows(first, row, s.keys) != 0i32 { ahead = .Some(move row); break }
+            group.push(move row)
+        }
+        let members: Vec<u64> = []
+        for i in 0u64..group.len() {
+            group[i].truncate(width)
+            members.push(i)
+        }
+        if group_row(core, group, members, st, env, mut cx)? is .Some(row) {
+            let kept = move row
+            kept.push(move number)
+            out.push(move kept)
+        }
+    }
+    move out
+}
+
+// --- Hash join ---
+
+/// The records of `rows` that are in partition `part`, one after the other.
+priv fn part_next(path: str, mut spans: Vec<SpillSpan>, mut at: u64, mut buf: std.bytes.Bytes, chunk: u64) -> Option<Vec<Val>> needs { std.sys.Fs } fails { PgError } {
+    while at < spans.len() {
+        if spill_next(path, mut spans[at], mut buf, chunk)? is .Some(row) { return .Some(move row) }
+        buf.clear()
+        at = at + 1u64
+    }
+    .None
+}
+
+/// Take the last value of a record, a number.
+fn take_number(mut row: Vec<Val>) -> u64 fails { PgError } {
+    let v = row.pop() catch { NotFound => fail corrupted("a temporary file is damaged") }
+    let Val.Int(n) = v else { fail corrupted("a temporary file is damaged") }
+    n.to_u64()
+}
+
+/// How many partitions to make of a side that weighs `weight`: a power of two.
+@overflow(wrap)
+priv fn part_count(weight: u64, room: u64) -> u64 {
+    let n: u64 = 4u64
+    while n < SPILL_MAX_PARTS && weight / n > room / 2u64 { n = n * 2u64 }
+    n
+}
+
+/// Add a record, which ends in the number and the hash of its row, to its partition.
+@overflow(wrap)
+priv fn part_put(path: str, mut len: u64, mut bufs: Vec<std.bytes.Bytes>, mut weights: Vec<u64>, mut spans: Vec<SpillSpan>, row: Vec<Val>, hash: u64, depth: u64, room: u64) needs { std.sys.Fs } fails { PgError } {
+    let p = mix64(hash ^ depth) & (bufs.len() - 1u64)
+    spill_put(mut bufs[p], row)
+    weights[p] = weights[p] + row_weight(row)
+    if bufs[p].len() * bufs.len() >= room && bufs[p].len() >= 4096u64 { part_flush(path, mut len, mut bufs, mut spans, p)? }
+}
+
+priv fn part_flush(path: str, mut len: u64, mut bufs: Vec<std.bytes.Bytes>, mut spans: Vec<SpillSpan>, p: u64) needs { std.sys.Fs } fails { PgError } {
+    if bufs[p].len() == 0u64 { return }
+    let start = len
+    spill_append(path, mut len, mut bufs[p])?
+    spans.push(SpillSpan { at: start, end: len, part: p })
+}
+
+priv fn part_buffers(n: u64) -> Vec<std.bytes.Bytes> {
+    let bufs: Vec<std.bytes.Bytes> = []
+    for _ in 0u64..n { bufs.push(std.bytes.Bytes.new()) }
+    move bufs
+}
+
+/// Move the rows of one side that have a key into partitions.
+priv fn part_rows(path: str, mut len: u64, mut rows: Vec<Vec<Val>>, hashes: Vec<u64>, parts: u64, mut weights: Vec<u64>, room: u64, mut cx: ExecCx) -> Vec<SpillSpan> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let bufs = part_buffers(parts)
+    let spans: Vec<SpillSpan> = []
+    for i in 0u64..rows.len() {
+        tick_cx(mut cx)?
+        if hashes[i] == HASH_NULL { continue }
+        let row = std.mem.take(mut rows[i])
+        row.push(Val.Int(i.to_i64()))
+        row.push(Val.Int(hashes[i].to_i64()))
+        part_put(path, mut len, mut bufs, mut weights, mut spans, row, hashes[i], 0u64, room)?
+    }
+    for p in 0u64..parts { part_flush(path, mut len, mut bufs, mut spans, p)? }
+    move spans
+}
+
+/// Split one side of a partition further.
+priv fn part_split(path: str, mut len: u64, move from: Vec<SpillSpan>, parts: u64, mut weights: Vec<u64>, depth: u64, room: u64, mut cx: ExecCx) -> Vec<SpillSpan> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let bufs = part_buffers(parts)
+    let spans: Vec<SpillSpan> = []
+    let at: u64 = 0u64
+    let buf = std.bytes.Bytes.new()
+    while part_next(path, mut from, mut at, mut buf, SPILL_RUN_BYTES)? is .Some(row) {
+        tick_cx(mut cx)?
+        let hash = val_as_i64(row[row.len() - 1u64]).to_u64()
+        part_put(path, mut len, mut bufs, mut weights, mut spans, row, hash, depth, room)?
+    }
+    for p in 0u64..parts { part_flush(path, mut len, mut bufs, mut spans, p)? }
+    move spans
+}
+
+priv fn part_spans(spans: Vec<SpillSpan>, p: u64) -> Vec<SpillSpan> {
+    let out: Vec<SpillSpan> = []
+    for s in spans { if s.part == p { out.push(s) } }
+    move out
+}
+
+/// Join a partition: `lw` and `rw` are the weights of its sides.
+@overflow(wrap)
+priv fn part_join(path: str, mut len: u64, move lspans: Vec<SpillSpan>, move rspans: Vec<SpillSpan>, lw: u64, rw: u64, depth: u64, room: u64, on: ExprProg, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut of: Vec<(u64, u64)>, mut out: Vec<Vec<Val>>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if lspans.len() == 0u64 || rspans.len() == 0u64 { return }
+    let least = if lw < rw { lw } else { rw }
+    if least > room && depth < SPILL_MAX_DEPTH {
+        let parts = part_count(least, room)
+        let lws = Vec.filled(parts, 0u64)
+        let rws = Vec.filled(parts, 0u64)
+        let ls = part_split(path, mut len, lspans.clone(), parts, mut lws, depth + 1u64, room, mut cx)?
+        let rs = part_split(path, mut len, rspans.clone(), parts, mut rws, depth + 1u64, room, mut cx)?
+        // Rows of one key cannot be told apart, however often they are split.
+        let stuck = false
+        for p in 0u64..parts { if lws[p] == lw && rws[p] == rw { stuck = true } }
+        if !stuck {
+            for p in 0u64..parts { part_join(path, mut len, part_spans(ls, p), part_spans(rs, p), lws[p], rws[p], depth + 1u64, room, on, st, env, mut cx, mut of, mut out)? }
+            return
+        }
+    }
+
+    // As much of the smaller side at a time as there is room for, and all of the other for each.
+    let build_left = lw < rw
+    let built: Vec<SpillSpan> = if build_left { lspans.clone() } else { rspans.clone() }
+    let probes: Vec<SpillSpan> = if build_left { move rspans } else { move lspans }
+    let limit = if least > room { room / 2u64 } else { room }
+    let bat: u64 = 0u64
+    let bbuf = std.bytes.Bytes.new()
+    let more = true
+    while more {
+        let rows: Vec<Vec<Val>> = []
+        let numbers: Vec<u64> = []
+        let hashes: Vec<u64> = []
+        let weight: u64 = 0u64
+        more = false
+        while part_next(path, mut built, mut bat, mut bbuf, SPILL_RUN_BYTES)? is .Some(row) {
+            tick_cx(mut cx)?
+            let r = move row
+            hashes.push(take_number(mut r)?)
+            numbers.push(take_number(mut r)?)
+            weight = weight + row_weight(r)
+            rows.push(move r)
+            if weight > limit { more = true; break }
+        }
+        if rows.len() == 0u64 { return }
+        // Rows of one bucket are linked, by their places plus one.
+        let nbuckets: u64 = 32u64
+        while nbuckets < rows.len() { nbuckets = nbuckets * 2u64 }
+        let heads = Vec.filled(nbuckets, 0u64)
+        let links: Vec<u64> = Vec.with_capacity(rows.len())
+        for i in 0u64..rows.len() {
+            links.push(heads[hashes[i] & (nbuckets - 1u64)])
+            heads[hashes[i] & (nbuckets - 1u64)] = i + 1u64
+        }
+
+        let turn = probes.clone()
+        let pat: u64 = 0u64
+        let pbuf = std.bytes.Bytes.new()
+        while part_next(path, mut turn, mut pat, mut pbuf, SPILL_RUN_BYTES)? is .Some(row) {
+            tick_cx(mut cx)?
+            let probe = move row
+            let hash = take_number(mut probe)?
+            let number = take_number(mut probe)?
+            let at = heads[hash & (nbuckets - 1u64)]
+            while at > 0u64 {
+                let i = at - 1u64
+                at = links[i]
+                if hashes[i] != hash { continue }
+                charge_steps(mut cx, 1u64)?
+                let joined = if build_left { concat_rows(rows[i], probe) } else { concat_rows(probe, rows[i]) }
+                if eval_pred(on, joined, st, env, mut cx)? {
+                    of.push(if build_left { (numbers[i], number) } else { (number, numbers[i]) })
+                    out.push(move joined)
+                    if out.len() > MAX_JOIN_ROWS { fail join_too_large() }
+                }
+            }
+        }
+    }
+}
+
+/// What hash_matches finds of these rows, or .None if a hash table of them has room in memory. Rows with a
+/// key are taken from `left` and `right`; those without a match are put back if `keep` says so for the side.
+pub fn spill_hash_matches(mut left: Vec<Vec<Val>>, lhashes: Vec<u64>, mut right: Vec<Vec<Val>>, rhashes: Vec<u64>, keep: (bool, bool), on: ExprProg, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut of: Vec<(u64, u64)>) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let .Some(room) = spill_room(st, cx) else { return .None }
+    let lw = rows_weight(left)
+    let rw = rows_weight(right)
+    let least = if lw < rw { lw } else { rw }
+    if least <= room { return .None }
+    let files: Vec<str> = []
+    let res = try spill_join_into(mut left, lhashes, mut right, rhashes, keep, on, st, env, mut cx, mut of, mut files, part_count(least, room), room)
+    spill_drop(files)
+    match move res {
+        .Ok(rows) => .Some(move rows),
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
+}
+
+@overflow(wrap)
+priv fn spill_join_into(mut left: Vec<Vec<Val>>, lhashes: Vec<u64>, mut right: Vec<Vec<Val>>, rhashes: Vec<u64>, keep: (bool, bool), on: ExprProg, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut of: Vec<(u64, u64)>, mut files: Vec<str>, parts: u64, room: u64) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let path = spill_file(st, mut cx, mut files)?
+    let len: u64 = 0u64
+    let lws = Vec.filled(parts, 0u64)
+    let rws = Vec.filled(parts, 0u64)
+    let probe_right = left.len() < right.len()
+    let ls = part_rows(path, mut len, mut left, lhashes, parts, mut lws, room, mut cx)?
+    let rs = part_rows(path, mut len, mut right, rhashes, parts, mut rws, room, mut cx)?
+    let found: Vec<Vec<Val>> = []
+    let pairs: Vec<(u64, u64)> = []
+    for p in 0u64..parts { part_join(path, mut len, part_spans(ls, p), part_spans(rs, p), lws[p], rws[p], 0u64, room, on, st, env, mut cx, mut pairs, mut found)? }
+    if !(cx.tracing && cx.nest != 1u64) {
+        cx.hash_batches = parts
+        cx.hash_spill_kb = (len + 1023u64) / 1024u64
+    }
+    if keep.0 { part_restore(path, move ls, mut left, pairs, true, mut cx)? }
+    if keep.1 { part_restore(path, move rs, mut right, pairs, false, mut cx)? }
+
+    // In memory it goes by the probing side, and then by the other.
+    let order = merge_order(pairs.len()) { a, b =>
+        let (al, ar) = pairs[a]
+        let (bl, br) = pairs[b]
+        if probe_right { ar < br || (ar == br && al < bl) } else { al < bl || (al == bl && ar < br) }
+    }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(found.len())
+    for i in order {
+        of.push(pairs[i])
+        out.push(std.mem.take(mut found[i]))
+    }
+    move out
+}
+
+/// Put the rows of a side that are in no pair back where they were.
+priv fn part_restore(path: str, move spans: Vec<SpillSpan>, mut rows: Vec<Vec<Val>>, pairs: Vec<(u64, u64)>, is_left: bool, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let used = Vec.filled(rows.len(), false)
+    for p in pairs { used[if is_left { p.0 } else { p.1 }] = true }
+    let at: u64 = 0u64
+    let buf = std.bytes.Bytes.new()
+    while part_next(path, mut spans, mut at, mut buf, SPILL_WRITE_BYTES)? is .Some(row) {
+        tick_cx(mut cx)?
+        let r = move row
+        let _ = take_number(mut r)?
+        let i = take_number(mut r)?
+        if i < rows.len() && !used[i] { rows[i] = move r }
+    }
+}

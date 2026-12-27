@@ -1252,12 +1252,15 @@ pub fn run_query_body(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: E
         trace_node(mut cx, TRACE_BODY, rows.len(), began, 0u8)
     }
 
+    let is_core = plan.body.op == SET_LEAF && plan.body.core.len() > 0u64
     if plan.order.len() > 0u64 && !already_sorted {
-        sort_rows(mut rows, plan.order)
-        trace_node(mut cx, TRACE_SORT, rows.len(), began, 0u8)
+        let total = rows.len()
+        let all = !bounds.has_limit || (is_core && plan.body.core[0u64].distinct != DISTINCT_NONE)
+        sort_all(st, mut cx, mut rows, plan.order, if all { std.u64.MAX } else { sat_add_u64(bounds.skip, bounds.limit) })?
+        trace_node(mut cx, TRACE_SORT, total, began, 0u8)
     }
-    if plan.body.op == SET_LEAF && plan.body.core.len() > 0u64 {
-        apply_distinct(mut rows, plan.body.core[0u64])?
+    if is_core {
+        apply_distinct(st, mut cx, mut rows, plan.body.core[0u64])?
         trace_node(mut cx, TRACE_DISTINCT, rows.len(), began, 0u8)
     }
     apply_limit_bounds(mut rows, bounds)
@@ -1324,7 +1327,7 @@ fn run_cte(c: CtePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { s
         set_cte_rows(mut cx, c.slot, move base)
         return
     }
-    if !c.union_all { dedupe_rows(mut base, c.base[0u64].cols.len()) }
+    if !c.union_all { dedupe_all(st, mut cx, mut base, all_columns_keys(c.base[0u64].cols.len()))? }
     let result = base.clone()
     let working = move base
     let iters: u64 = 0u64
@@ -1355,16 +1358,16 @@ fn run_set(node: SetNode, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_ro
     let left = run_set(node.kids[0u64], st, env, mut cx, 0u64)?
     let right = run_set(node.kids[1u64], st, env, mut cx, 0u64)?
     // A plain SELECT DISTINCT leaf dedupes before combining.
-    if node.kids[0u64].op == SET_LEAF && node.kids[0u64].core.len() > 0u64 { apply_distinct(mut left, node.kids[0u64].core[0u64])? }
-    if node.kids[1u64].op == SET_LEAF && node.kids[1u64].core.len() > 0u64 { apply_distinct(mut right, node.kids[1u64].core[0u64])? }
+    if node.kids[0u64].op == SET_LEAF && node.kids[0u64].core.len() > 0u64 { apply_distinct(st, mut cx, mut left, node.kids[0u64].core[0u64])? }
+    if node.kids[1u64].op == SET_LEAF && node.kids[1u64].core.len() > 0u64 { apply_distinct(st, mut cx, mut right, node.kids[1u64].core[0u64])? }
     let width = if left.len() > 0u64 { left[0u64].len() } else { 0u64 }
     if node.op == SET_UNION {
         for r in right { left.push(r.clone()) }
-        if !node.all { dedupe_rows(mut left, width) }
+        if !node.all { dedupe_all(st, mut cx, mut left, all_columns_keys(width))? }
         return move left
     }
-    subtract_rows(mut left, right, node.op == SET_INTERSECT, node.all, mut cx)?
-    if !node.all { dedupe_rows(mut left, width) }
+    if !spill_subtract_rows(st, mut cx, mut left, mut right, node.op == SET_INTERSECT, node.all)? { subtract_rows(mut left, right, node.op == SET_INTERSECT, node.all, mut cx)? }
+    if !node.all { dedupe_all(st, mut cx, mut left, all_columns_keys(width))? }
     move left
 }
 
@@ -1491,13 +1494,13 @@ pub fn dedupe_rows(mut rows: Vec<Vec<Val>>, width: u64) {
     dedupe_by_keys(mut rows, all_columns_keys(width))
 }
 
-fn apply_distinct(mut rows: Vec<Vec<Val>>, core: CorePlan) fails { PgError } {
+fn apply_distinct(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, core: CorePlan) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if core.distinct == DISTINCT_ALL_COLS {
-        dedupe_rows(mut rows, core.cols.len())
+        dedupe_all(st, mut cx, mut rows, all_columns_keys(core.cols.len()))?
     } else if core.distinct == DISTINCT_ON_KEYS {
         let keys: Vec<SortKey> = Vec.new()
         for k in core.distinct_on { keys.push(SortKey { col: k, desc: false, nulls_first: false }) }
-        dedupe_by_keys(mut rows, keys)
+        dedupe_all(st, mut cx, mut rows, keys)?
     }
 }
 
@@ -1747,7 +1750,9 @@ fn vector_topk_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: Exe
         if vec_col >= cols.len() {
             topk_consider(mut heap, TopKItem { is_null: true, dist: 0.0f64, row_idx: ri, ver }, cap, desc, nulls_first)
         } else {
-            match cols[vec_col] {
+            let held = if is_toast(cols[vec_col]) { detoast_val(st, cols[vec_col])? } else { Val.Null }
+            let stored: view Val = if is_toast(cols[vec_col]) { held } else { cols[vec_col] }
+            match stored {
                 Val.Null => topk_consider(mut heap, TopKItem { is_null: true, dist: 0.0f64, row_idx: ri, ver }, cap, desc, nulls_first),
                 Val.Vector(vs) => {
                     if !q_ready {
@@ -1796,7 +1801,7 @@ fn vector_topk_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: Exe
                 let tprog: view ExprProg = core.targets[c]
                 if tprog.code.len() == 1u64 && tprog.code[0u64].op == OP_LOAD_COL {
                     let ci = tprog.code[0u64].arg.to_u64()
-                    projected.push(if ci < cols.len() { cols[ci].clone() } else { Val.Null })
+                    projected.push(if ci < cols.len() { detoast_val(st, cols[ci])? } else { Val.Null })
                 } else {
                     projected.push(eval_prog(tprog, cols, st, env, mut cx)?)
                 }
@@ -1925,7 +1930,7 @@ fn run_core(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, max_
     }
     let rows = input_rows(core, st, env, mut cx, if core.post.len() > 0u64 { 0u64 } else { max_rows })?
     if core.has_agg {
-        rows = aggregate_rows(core, rows, st, env, mut cx)?
+        rows = aggregate_rows(core, move rows, st, env, mut cx)?
         trace_node(mut cx, TRACE_GROUP, rows.len(), 0u64, 0u8)
     }
     if core.post.len() > 0u64 {
@@ -1950,22 +1955,25 @@ pub fn project_row(targets: Vec<ExprProg>, row: Vec<Val>, st: EngineState, env: 
     move out
 }
 
-fn aggregate_rows(core: CorePlan, rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+fn group_key(core: CorePlan, r: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Val> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let key: Vec<Val> = Vec.with_capacity(core.group.len())
+    for g in core.group { key.push(eval_prog(if g.target >= 0i64 { core.targets[g.target.to_u64()] } else { g.prog }, r, st, env, mut cx)?) }
+    move key
+}
+
+/// The row of a group with its aggregates, if HAVING keeps it.
+fn group_row(core: CorePlan, rows: Vec<Vec<Val>>, members: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let row = if members.len() > 0u64 { rows[members[0u64]].clone() } else { null_row(core.input_width) }
+    for a in core.aggs { row.push(eval_aggregate(a, rows, members, st, env, mut cx)?) }
+    if eval_pred(core.having, row, st, env, mut cx)? { .Some(move row) } else { .None }
+}
+
+fn aggregate_rows(core: CorePlan, move rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if spill_group_rows(core, mut rows, st, env, mut cx)? is .Some(found) { return move found }
     let keys: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
     for r in rows {
         tick_cx(mut cx)?
-        let key: Vec<Val> = Vec.new()
-        let gi: u64 = 0u64
-        while gi < core.group.len() {
-            let target = core.group[gi].target
-            if target >= 0i64 {
-                key.push(eval_prog(core.targets[target.to_u64()], r, st, env, mut cx)?)
-            } else {
-                key.push(eval_prog(core.group[gi].prog, r, st, env, mut cx)?)
-            }
-            gi = gi + 1u64
-        }
-        keys.push(move key)
+        keys.push(group_key(core, r, st, env, mut cx)?)
     }
 
     // Group = run of equal keys in sorted order; emit groups by first member.
@@ -1998,13 +2006,7 @@ fn aggregate_rows(core: CorePlan, rows: Vec<Vec<Val>>, st: EngineState, env: Que
 
     let out: Vec<Vec<Val>> = Vec.new()
     for members in groups {
-        let row = if members.len() > 0u64 { rows[members[0u64]].clone() } else { null_row(core.input_width) }
-        let ai: u64 = 0u64
-        while ai < core.aggs.len() {
-            row.push(eval_aggregate(core.aggs[ai], rows, members, st, env, mut cx)?)
-            ai = ai + 1u64
-        }
-        if eval_pred(core.having, row, st, env, mut cx)? { out.push(move row) }
+        if group_row(core, rows, members, st, env, mut cx)? is .Some(row) { out.push(move row) }
     }
     move out
 }
@@ -2030,14 +2032,14 @@ fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: Eng
         }
         inputs.push(move tuple)
     }
-    if spec.distinct { dedupe_rows(mut inputs, nargs) }
+    if spec.distinct { dedupe_all(st, mut cx, mut inputs, all_columns_keys(nargs))? }
     if spec.order.len() > 0u64 {
         let keys: Vec<SortKey> = Vec.new()
         for j in 0u64..spec.order.len() {
             let desc = spec.order_desc[j]
             keys.push(SortKey { col: nargs + j, desc, nulls_first: desc })
         }
-        sort_rows(mut inputs, keys)
+        sort_all(st, mut cx, mut inputs, keys, std.u64.MAX)?
     }
 
     let n = inputs.len()
@@ -2294,7 +2296,7 @@ fn exec_locking_select(st: EngineState, plan: QueryPlan, env: QueryEnv, mut cx: 
         for k in at { row.push(m[k].clone()) }
         projected.push(move row)
     }
-    if plan.order.len() > 0u64 { sort_rows(mut projected, plan.order) }
+    if plan.order.len() > 0u64 { sort_all(st, mut cx, mut projected, plan.order, std.u64.MAX)? }
 
     let offset: i64 = 0i64
     if plan.offset.code.len() > 0u64 { offset = row_count_value(plan.offset, "OFFSET", st, env, mut cx)? }

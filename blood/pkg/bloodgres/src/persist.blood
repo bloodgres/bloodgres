@@ -114,6 +114,13 @@ fn put_strs(mut out: std.bytes.Bytes, list: Vec<str>) {
     for s in list { put_str(mut out, s) }
 }
 
+// Tags of toasted values (toast12.blood).
+pub const TAG_TEXT_LZ4: u8 = 18u8
+pub const TAG_BYTES_LZ4: u8 = 19u8
+pub const TAG_JSONB_LZ4: u8 = 20u8
+pub const TAG_VECTOR_LZ4: u8 = 21u8
+pub const TAG_TOAST_PTR: u8 = 22u8
+
 pub fn encode_val(mut out: std.bytes.Bytes, v: Val) {
     match v {
         Val.Null => out.push_byte(0u8),
@@ -142,6 +149,13 @@ pub fn encode_val(mut out: std.bytes.Bytes, v: Val) {
         Val.Interval(months, days, us) => { out.push_byte(15u8); put_iv(mut out, months.to_i64()); put_iv(mut out, days.to_i64()); put_iv(mut out, us) },
         Val.Range(oid, s) => { out.push_byte(16u8); out.push_u32_le(oid); put_str(mut out, s) },
         Val.Inet(is_cidr, s) => { out.push_byte(17u8); out.push_byte(if is_cidr { 1u8 } else { 0u8 }); put_str(mut out, s) },
+        Val.Toast(flags, data) => {
+            // A tag for each kind compressed in place, and one for all pointers.
+            if (flags & TOAST_EXTERNAL) != 0u8 { out.push_byte(TAG_TOAST_PTR); out.push_byte(flags) }
+            else { out.push_byte(match flags & 15u8 { 5u8 => TAG_TEXT_LZ4, 6u8 => TAG_BYTES_LZ4, 10u8 => TAG_JSONB_LZ4, _ => TAG_VECTOR_LZ4 }) }
+            put_uv(mut out, data.len())
+            out.push_bytes(data.view_of())
+        },
     }
 }
 
@@ -266,8 +280,24 @@ priv fn decode_val_in(mut r: std.bytes.Reader, depth: u64) -> Val fails { PgErro
             let n = parse_inet_text(s, is_cidr) catch { PgError { .. } => fail corrupted("invalid inet/cidr value") }
             Val.Inet(is_cidr, format_inet(n))
         },
+        18u8 => get_toast(mut r, TOAST_LZ4 | TOAST_KIND_TEXT, depth)?,
+        19u8 => get_toast(mut r, TOAST_LZ4 | TOAST_KIND_BYTES, depth)?,
+        20u8 => get_toast(mut r, TOAST_LZ4 | TOAST_KIND_JSONB, depth)?,
+        21u8 => get_toast(mut r, TOAST_LZ4 | TOAST_KIND_VECTOR, depth)?,
+        22u8 => {
+            let flags = get_u8(mut r)?
+            if (flags & TOAST_EXTERNAL) == 0u8 { fail corrupted("a toast pointer has the wrong flags") }
+            get_toast(mut r, flags, depth)?
+        },
         _ => fail corrupted("unknown kind of value"),
     }
+}
+
+/// Only whole values of a row are toasted, never the items of an array.
+priv fn get_toast(mut r: std.bytes.Reader, flags: u8, depth: u64) -> Val fails { PgError } {
+    let data = get_bytes(mut r)?
+    if depth > 0u64 || !toast_well_formed(flags, data) { fail corrupted("a toasted value is damaged") }
+    Val.Toast(flags, move data)
 }
 
 // --- What is committed ---
@@ -282,11 +312,11 @@ fn object_live(st: EngineState, created: u64, dropped: u64, self_xid: u64) -> bo
     settled(st, created, self_xid) && (dropped == 0u64 || !settled(st, dropped, self_xid))
 }
 
-priv const NO_VERSION: u64 = 18446744073709551615u64
+const NO_VERSION: u64 = 18446744073709551615u64
 
 /// Which version of a row is the committed one: 0 for the row itself, n + 1 for undo[n], or
 /// NO_VERSION.
-priv fn committed_version(st: EngineState, row: RowRecord, self_xid: u64) -> u64 {
+fn committed_version(st: EngineState, row: RowRecord, self_xid: u64) -> u64 {
     if settled(st, row.xmin, self_xid) {
         return if row.xmax == 0u64 || !settled(st, row.xmax, self_xid) { 0u64 } else { NO_VERSION }
     }
@@ -505,6 +535,7 @@ priv fn get_table(mut r: std.bytes.Reader) -> TableDef fails { PgError } {
         let typmod = get_iv(mut r)?.to_i32()
         let flags = get_u8(mut r)?
         let default_val = decode_val(mut r)?
+        if is_toast(default_val) { fail corrupted("a default is not a plain value") }
         cols.push(ColumnDef {
             name: move cname,
             oid: coid,
@@ -596,6 +627,7 @@ priv fn get_col_val(mut r: std.bytes.Reader, oid: u32) -> Val fails { PgError } 
 /// already has the right element type. Older files hold text in bytea columns, so any value will do.
 fn stored_as(v: Val, oid: u32) -> bool {
     if v is Val.Null { return true }
+    if v is Val.Toast(flags, _) { return stored_as(toast_sample(flags), oid) }
     if is_user_type(oid) { return v is Val.Enum(_, _) }
     let elem = array_elem_oid(oid)
     if elem != 0u32 { return v is Val.Array(have, _) && have == elem }
@@ -1062,6 +1094,13 @@ pub fn wal_update(mut tx: TxnState, table_oid: u32, row_id: i64, changed: Vec<u6
     push_wal_op(mut tx, OP_UPDATE, table_oid, move body)
 }
 
+/// An external value has been stored under `id`. Where it is, is only known at commit (put_toast_ops).
+pub fn wal_toast_put(mut tx: TxnState, id: u64) {
+    let body = std.bytes.Bytes.with_capacity(8u64)
+    body.push_u64_le(id)
+    push_wal_op(mut tx, OP_TOAST_PUT, 0u32, move body)
+}
+
 pub fn wal_delete(mut tx: TxnState, table_oid: u32, row_id: i64) {
     let body = std.bytes.Bytes.with_capacity(8u64)
     body.push_u64_le(row_id.to_u64())
@@ -1126,12 +1165,12 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
     out.resize(FRAME_HEADER_BYTES, 0u8)
     let restarts: Vec<u32> = []
     for op in pending { if op.op_tag == OP_SEQ_ADVANCE && op.body.len() > 0u64 && !restarts.contains(op.table_oid) { restarts.push(op.table_oid) } }
-    let ops: u32 = 0u32
+    let ops = put_toast_ops(st, pending, mut out)
     let ddl = has_catalog_change(pending)
     if ddl {
         out.push_byte(OP_CATALOG_SYNC)
         put_catalog(st, mut out, xid, false, restarts)
-        ops = 1u32
+        ops = ops + 1u32
         if routines_changed(st, xid) {
             out.push_byte(OP_ROUTINES)
             put_routines(st, mut out, xid, false)
@@ -1152,7 +1191,7 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
     let at: i64 = -1i64
     let at_oid: u32 = 0u32
     for op in pending {
-        if op.op_tag == OP_CATALOG_SYNC { continue }
+        if op.op_tag == OP_CATALOG_SYNC || op.op_tag == OP_TOAST_PUT { continue }
         if op.table_oid != at_oid {
             at_oid = op.table_oid
             at = live_table(st, at_oid, xid)
@@ -1181,7 +1220,7 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
 }
 
 /// Replay one frame's operations. Rows it deletes stay behind, marked, until recovery ends.
-priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) fails { PgError } {
+priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) needs { std.sys.Fs } fails { PgError } {
     let r = std.bytes.Reader.new(body)
     let ti: u64 = 0u64
     let ddl = false
@@ -1194,6 +1233,7 @@ priv fn apply_frame(mut st: EngineState, body: [u8], op_count: u32) fails { PgEr
         }
         if tag == OP_ROUTINES { apply_routines(mut st, mut r)?; continue }
         if tag == OP_SECURITY { apply_security(mut st, mut r)?; continue }
+        if tag == OP_TOAST_PUT || tag == OP_TOAST_DROP { apply_toast_op(mut st, tag, mut r)?; continue }
         if tag == OP_PARTITIONS {
             ddl = true
             apply_partitions_payload(mut st, mut r)?
@@ -1277,11 +1317,11 @@ pub fn io_error(kind: std.sys.IoKind, path: str) -> PgError {
     pg_err(SqlState.IoError, "${path}: ${std.sys.IoKind.message(kind)}")
 }
 
-priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, FILE_MODE)?
 }
 
-priv fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
 }
 
@@ -1314,7 +1354,7 @@ pub fn mix64(x: u64) -> u64 {
 
 /// The salt of the next log: another one each time, and unknown to anyone without the engine's
 /// `wal_seed` (see engine_open_handle). 0 is that of an engine in memory.
-priv fn next_salt(st: EngineState) -> u64 {
+fn next_salt(st: EngineState) -> u64 {
     mix64(mix64(mix64(mix64(st.wal_seed) ^ st.wal_salt) ^ st.next_xid) ^ st.wal_commits) | 1u64
 }
 
@@ -1482,6 +1522,7 @@ pub fn open_wal(path: str, end: WalEnd, db_last_xid: u64) -> std.os.Fd needs { s
 
 /// Make the commit of `xid` durable; the caller rolls the transaction back if this fails.
 pub fn log_commit(mut st: EngineState, pending: Vec<PendingWalOp>, xid: u64) needs { std.sys.Fs } fails { PgError } {
+    toast_flush(mut st, pending, xid)?
     let frame = encode_frame(st, pending, xid)?
     if frame.len() == 0u64 { return }
     let len = frame.len()
@@ -1532,7 +1573,7 @@ priv fn prepare_files(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.
 // --- Persisted HNSW graphs ---
 
 /// Does a persisted HNSW graph exactly reflect the committed live rows of `t` with zero tombstones?
-priv fn hnsw_clean_for_committed(st: EngineState, t: TableDef, col: u64, hnsw: HnswIndex) -> bool {
+priv fn hnsw_clean_for_committed(st: EngineState, t: TableDef, col: u64, hnsw: HnswIndex) -> bool needs { std.sys.Fs } {
     if hnsw.nodes.len() == 0u64 || hnsw_has_tombstones(hnsw) || hnsw.multi { return false }
     if hnsw.entry.to_u64() >= hnsw.nodes.len() || hnsw.rng == 0u64 { return false }
     let live_vecs: u64 = 0u64
@@ -1540,7 +1581,7 @@ priv fn hnsw_clean_for_committed(st: EngineState, t: TableDef, col: u64, hnsw: H
         let ver = committed_version(st, row, 0u64)
         if ver == NO_VERSION { continue }
         let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
-        if col < cols.len() && cols[col] is Val.Vector(_) { live_vecs += 1u64 }
+        if col < cols.len() && holds_vector(cols[col]) { live_vecs += 1u64 }
     }
     if live_vecs != hnsw.nodes.len() { return false }
     for n in hnsw.nodes {
@@ -1550,7 +1591,8 @@ priv fn hnsw_clean_for_committed(st: EngineState, t: TableDef, col: u64, hnsw: H
         if ver == NO_VERSION { return false }
         let cols: view Vec<Val> = if ver == 0u64 { t.rows[pos].cols } else { t.rows[pos].undo[ver - 1u64].cols }
         if col >= cols.len() { return false }
-        match cols[col] {
+        let v = detoast_val(st, cols[col]) catch { PgError { .. } => return false }
+        match v {
             Val.Vector(vs) => {
                 if vs.len() != n.vec.len() { return false }
                 let k: u64 = 0u64
@@ -1566,7 +1608,7 @@ priv fn hnsw_clean_for_committed(st: EngineState, t: TableDef, col: u64, hnsw: H
 }
 
 /// Build a clean tombstone-free HNSW graph over only the committed live rows of `t`.
-priv fn hnsw_build_committed(st: EngineState, t: TableDef, col: u64, metric_l2: bool) -> HnswIndex {
+priv fn hnsw_build_committed(st: EngineState, t: TableDef, col: u64, metric_l2: bool) -> HnswIndex needs { std.sys.Fs } {
     let dim = if t.cols[col].oid == OID_VECTOR && t.cols[col].typmod > 0i32 { t.cols[col].typmod.to_u64() } else { 0u64 }
     let out = hnsw_new(dim, metric_l2)
     for row in t.rows {
@@ -1574,7 +1616,8 @@ priv fn hnsw_build_committed(st: EngineState, t: TableDef, col: u64, metric_l2: 
         if ver == NO_VERSION { continue }
         let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
         if col < cols.len() {
-            if cols[col] is Val.Vector(vs) {
+            let v = detoast_val(st, cols[col]) catch { PgError { .. } => continue }
+            if v is Val.Vector(vs) {
                 if hnsw_dim_ok(out, vs) { hnsw_add_version(mut out, row.row_id, vs) }
             }
         }
@@ -1600,14 +1643,14 @@ priv fn collect_hnsw_to_persist(st: EngineState) -> Vec<(u64, u64, u64)> {
             let ver = committed_version(st, row, 0u64)
             if ver == NO_VERSION { continue }
             let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
-            if ci.to_u64() < cols.len() && cols[ci.to_u64()] is Val.Vector(_) { has_vec = true; break }
+            if ci.to_u64() < cols.len() && holds_vector(cols[ci.to_u64()]) { has_vec = true; break }
         }
         if has_vec { out.push((i, t_idx, ci.to_u64())) }
     }
     move out
 }
 
-priv fn put_hnsw_section(st: EngineState, list: Vec<(u64, u64, u64)>, mut out: std.bytes.Bytes) {
+priv fn put_hnsw_section(st: EngineState, list: Vec<(u64, u64, u64)>, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
     out.push_str(HNSW_MAGIC)
     out.push_byte(HNSW_SECTION_VER)
     put_uv(mut out, list.len())
@@ -1624,7 +1667,7 @@ priv fn put_hnsw_section(st: EngineState, list: Vec<(u64, u64, u64)>, mut out: s
 }
 
 /// The section, from behind its name.
-priv fn apply_hnsw_section(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+priv fn apply_hnsw_section(mut st: EngineState, mut r: std.bytes.Reader) needs { std.sys.Fs } fails { PgError } {
     let ver = get_u8(mut r)?
     if ver != HNSW_SECTION_VER { fail corrupted("unsupported HNSW section version") }
     let count = get_uv(mut r)?
@@ -1652,7 +1695,7 @@ priv fn apply_hnsw_section(mut st: EngineState, mut r: std.bytes.Reader) fails {
             fail corrupted("HNSW graph does not match a vector column")
         }
         let declared_dim = if st.tables[t_idx].cols[ci.to_u64()].typmod > 0i32 { st.tables[t_idx].cols[ci.to_u64()].typmod.to_u64() } else { 0u64 }
-        let hnsw = hnsw_decode_graph(mut r, st.tables[t_idx], st.indexes[ip], ci.to_u64(), declared_dim)?
+        let hnsw = hnsw_decode_graph(mut r, st, st.tables[t_idx], st.indexes[ip], ci.to_u64(), declared_dim)?
         st.index_builds += 1u64
         st.indexes[ip].build_id = st.index_builds
         st.indexes[ip].sec_index = SecondaryIndex {
@@ -1663,7 +1706,7 @@ priv fn apply_hnsw_section(mut st: EngineState, mut r: std.bytes.Reader) fails {
     }
 }
 
-priv fn wal_sync_hnsw_row(mut st: EngineState, ti: u64, row_pos: u64, row_id: i64) {
+priv fn wal_sync_hnsw_row(mut st: EngineState, ti: u64, row_pos: u64, row_id: i64) needs { std.sys.Fs } {
     let table_oid = st.tables[ti].oid
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != table_oid || !text_is(st.indexes[i].method, "hnsw") || !st.indexes[i].sec_index.built { continue }
@@ -1672,7 +1715,9 @@ priv fn wal_sync_hnsw_row(mut st: EngineState, ti: u64, row_pos: u64, row_id: i6
             st.indexes[i].sec_index = SecondaryIndex {}
             continue
         }
-        match st.tables[ti].rows[row_pos].cols[ci.to_u64()] {
+        // A value that cannot be read leaves the index unbuilt.
+        let v = detoast_val(st, st.tables[ti].rows[row_pos].cols[ci.to_u64()]) catch { PgError { .. } => Val.Bool(false) }
+        match v {
             Val.Vector(vs) => {
                 if hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) {
                     hnsw_insert(mut st.indexes[i].sec_index.hnsw, row_id, vs)
@@ -1686,13 +1731,15 @@ priv fn wal_sync_hnsw_row(mut st: EngineState, ti: u64, row_pos: u64, row_id: i6
     }
 }
 
-priv fn wal_sync_hnsw_update(mut st: EngineState, ti: u64, row_pos: u64, row_id: i64, changed: Vec<u64>) {
+priv fn wal_sync_hnsw_update(mut st: EngineState, ti: u64, row_pos: u64, row_id: i64, changed: Vec<u64>) needs { std.sys.Fs } {
     let table_oid = st.tables[ti].oid
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != table_oid || !text_is(st.indexes[i].method, "hnsw") || !st.indexes[i].sec_index.built { continue }
         let ci = resolve_col(st.tables[ti].cols, st.indexes[i].col_names[0u64])
         if ci < 0i64 || !changed.contains(ci.to_u64()) { continue }
-        match st.tables[ti].rows[row_pos].cols[ci.to_u64()] {
+        // A value that cannot be read leaves the index unbuilt.
+        let v = detoast_val(st, st.tables[ti].rows[row_pos].cols[ci.to_u64()]) catch { PgError { .. } => Val.Bool(false) }
+        match v {
             Val.Vector(vs) => {
                 if hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) {
                     hnsw_insert(mut st.indexes[i].sec_index.hnsw, row_id, vs)
@@ -1719,7 +1766,7 @@ priv fn wal_sync_hnsw_delete(mut st: EngineState, ti: u64, row_id: i64) {
 }
 
 /// The contents of db.bg for an engine whose catalog no open transaction is changing.
-priv fn encode_image(st: EngineState, last_wal_xid: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+priv fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.Bytes needs { std.sys.Fs } {
     let image = std.bytes.Bytes.new()
     image.push_str(DB_MAGIC)
     image.push_u32_le(DB_VERSION)
@@ -1732,9 +1779,11 @@ priv fn encode_image(st: EngineState, last_wal_xid: u64) -> std.bytes.Bytes need
     let has_parts = part_state_flag(st, 0u64, true)
     // Files from before there were any end here, and one without any is still like them.
     let secured = has_security(st)
-    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 || secured || has_parts {
+    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 || secured || has_parts || has_toast_section(st) {
         put_routines(st, mut image, 0u64, true)
     }
+    // Before the graphs, which are compared with the rows.
+    if has_toast_section(st) { put_toast_section(st, to_file, mut image) }
     if hnsw_list.len() > 0u64 {
         put_hnsw_section(st, hnsw_list, mut image)
     }
@@ -1754,8 +1803,8 @@ priv fn encode_image(st: EngineState, last_wal_xid: u64) -> std.bytes.Bytes need
 /// checkpoint it can be taken at any time: what open transactions have changed is left out, and if
 /// one of them has changed the catalog the image is made of a copy without those changes.
 pub fn engine_image(st: EngineState) -> std.bytes.Bytes needs { std.sys.Fs } {
-    if checkpoint_blocker(st) == 0u64 { return encode_image(st, st.wal_last_xid) }
-    encode_image(state_of_copy(st, committed_copy(st)), st.wal_last_xid)
+    if checkpoint_blocker(st) == 0u64 { return encode_image(st, st.wal_last_xid, false) }
+    encode_image(state_of_copy(st, committed_copy(st)), st.wal_last_xid, false)
 }
 
 /// An engine in memory that holds what `image` does. A damaged image is an error, as it is in db.bg.
@@ -1774,12 +1823,14 @@ pub fn engine_state_from_image_watched(image: [u8]) -> EngineState needs { std.s
 pub fn engine_checkpoint(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
     if !is_durable(st) { return }
     if checkpoint_blocker(st) != 0u64 { fail pg_err(SqlState.ObjectInUse, "cannot checkpoint while a transaction is changing the catalog") }
-    let image = encode_image(st, st.wal_last_xid)
+    toast_prune(mut st)
+    let image = encode_image(st, st.wal_last_xid, true)
     try {
         ensure_dir(st.path)?
         prepare_files(mut st)?
         write_db_file(mut st, image.view_of())?
         reset_wal(mut st)?
+        toast_pack(mut st)
     } catch {
         std.sys.IoError { kind, path } => fail io_error(kind, path),
         _ => ?,
@@ -1794,7 +1845,7 @@ priv fn write_db_file(mut st: EngineState, image: [u8]) needs { std.sys.Fs } fai
     sync_dir(st.path)?
 }
 
-priv fn write_synced(file: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn write_synced(file: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = open_file(file, std.sys.OpenHow.Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, data)?
@@ -1863,7 +1914,7 @@ priv fn starts_with_header(data: [u8], magic: str, supported: u32, file: str) fa
     if version != supported { fail pg_err(SqlState.FeatureNotSupported, "${file} has format version ${version}, which is not supported") }
 }
 
-priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
+priv fn load_db(mut st: EngineState, data: [u8]) needs { std.sys.Fs } fails { PgError } {
     if data.len() < DB_HEADER_BYTES + 4u64 { fail corrupted("db.bg is too short") }
     starts_with_header(data, DB_MAGIC, DB_VERSION, "db.bg")?
     let end = data.len() - 4u64
@@ -1886,6 +1937,7 @@ priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
         let name = std.text.from_utf8_lossy(letters)
         if seen.contains(name) { fail corrupted("db.bg has a section twice") }
         if name == HNSW_MAGIC { apply_hnsw_section(mut st, mut r)? }
+        else if name == TOAST_MAGIC { apply_toast_section(mut st, mut r)? }
         else if name == SECURITY_MAGIC { apply_security(mut st, mut r)? }
         else if name == PART_MAGIC {
             let version = get_u8(mut r)?
@@ -1900,7 +1952,7 @@ priv fn load_db(mut st: EngineState, data: [u8]) fails { PgError } {
 }
 
 /// Replay the log over what db.bg held. Returns how much of the log is good.
-priv fn load_wal(mut st: EngineState, data: [u8]) -> u64 fails { PgError } {
+priv fn load_wal(mut st: EngineState, data: [u8]) -> u64 needs { std.sys.Fs } fails { PgError } {
     // Commits only follow a synced header, so a log without one holds none.
     if data.len() < WAL_HEADER_BYTES || (data.len() == WAL_HEADER_BYTES && all_zero(data)) { return 0u64 }
     starts_with_header(data, WAL_MAGIC, WAL_VERSION, "wal.bg")?
@@ -1979,6 +2031,7 @@ pub fn engine_state_open(move path: str) -> EngineState needs { std.sys.Fs } fai
 
 priv fn open_files_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch } fails { std.sys.IoError, PgError } {
     ensure_dir(st.path)?
+    toast_open(mut st)?
     if read_if_exists(db_file(st.path))? is .Some(data) { load_db(mut st, data.view_of())? }
     let logged: u64 = 0u64
     let good: u64 = 0u64
@@ -1990,6 +2043,8 @@ priv fn open_files_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch }
 
     // Everything was readable, so the files may now be tidied.
     for file in [tmp_file(st.path), wal_tmp_file(st.path)] { if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? } }
+    toast_tidy(st)?
+    spill_sweep(st.path)
     if good < WAL_HEADER_BYTES {
         reset_wal(mut st)?
         return
