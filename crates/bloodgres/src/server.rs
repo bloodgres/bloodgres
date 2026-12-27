@@ -948,6 +948,39 @@ impl HangUp for UnixStream {
     }
 }
 
+/// Apply a bounded non-zero socket timeout (`SO_RCVTIMEO` / `SO_SNDTIMEO`), tolerating
+/// already-disconnected sockets on macOS/BSD (`EINVAL` / `ECONNRESET` / `ENOTCONN`).
+///
+/// On XNU/macOS, when a peer closes a `UnixStream` (or resets a `TcpStream`), `unp_disconnect` /
+/// `soisdisconnected` immediately sets both `SS_CANTRCVMORE | SS_CANTSENDMORE` on the local socket
+/// even while unread bytes (such as `tokio-postgres`'s 16-byte `CancelRequest`, which writes,
+/// calls `shutdown(SHUT_WR)`, and closes immediately without waiting for EOF) remain buffered in
+/// `so_rcv`. XNU's `sosetoptlock` then rejects `setsockopt(..., SO_RCVTIMEO / SO_SNDTIMEO, ...)`
+/// with `EINVAL` (`ErrorKind::InvalidInput`). Because `timeout` is clamped to
+/// `1ns..=MAX_AUTH_TIMEOUT`, `InvalidInput` here only arises on a fully shut-down socket whose
+/// subsequent `read`/`write` cannot block — it drains buffered data and immediately observes EOF
+/// or `EPIPE`/`ECONNRESET`.
+fn apply_socket_timeout(
+    timeout: Duration,
+    set: impl FnOnce(Option<Duration>) -> io::Result<()>,
+) -> io::Result<()> {
+    let clamped = timeout.clamp(Duration::from_nanos(1), MAX_AUTH_TIMEOUT);
+    match set(Some(clamped)) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::NotConnected
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Owned handle to a shared `Arc<TcpStream>` with optional absolute read/write deadlines (H1).
 ///
 /// Every inner `read`/`write` recomputes remaining time to the deadline and returns
@@ -982,7 +1015,7 @@ impl Read for SharedTcp {
                     "TCP read deadline exceeded",
                 ));
             };
-            self.stream.set_read_timeout(Some(left))?;
+            apply_socket_timeout(left, |t| self.stream.set_read_timeout(t))?;
         }
         (&*self.stream).read(buf)
     }
@@ -1000,7 +1033,7 @@ impl Write for SharedTcp {
                     "TCP write deadline exceeded",
                 ));
             };
-            self.stream.set_write_timeout(Some(left))?;
+            apply_socket_timeout(left, |t| self.stream.set_write_timeout(t))?;
         }
         (&*self.stream).write(buf)
     }
@@ -1042,7 +1075,7 @@ impl Read for SharedUnix {
                     "Unix socket read deadline exceeded",
                 ));
             };
-            self.stream.set_read_timeout(Some(left))?;
+            apply_socket_timeout(left, |t| self.stream.set_read_timeout(t))?;
         }
         (&*self.stream).read(buf)
     }
@@ -1061,7 +1094,7 @@ impl Write for SharedUnix {
                     "Unix socket write deadline exceeded",
                 ));
             };
-            self.stream.set_write_timeout(Some(left))?;
+            apply_socket_timeout(left, |t| self.stream.set_write_timeout(t))?;
         }
         (&*self.stream).write(buf)
     }
@@ -1112,23 +1145,27 @@ impl ClientTransport {
         }
     }
 
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    fn set_read_timeout(&self, timeout: Duration) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.stream.set_read_timeout(timeout),
+            Self::Tcp(s) => apply_socket_timeout(timeout, |t| s.stream.set_read_timeout(t)),
             #[cfg(feature = "tls")]
-            Self::Tls(tls) => tls.sock.stream.set_read_timeout(timeout),
+            Self::Tls(tls) => {
+                apply_socket_timeout(timeout, |t| tls.sock.stream.set_read_timeout(t))
+            }
             #[cfg(unix)]
-            Self::Unix(u) => u.stream.set_read_timeout(timeout),
+            Self::Unix(u) => apply_socket_timeout(timeout, |t| u.stream.set_read_timeout(t)),
         }
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    fn set_write_timeout(&self, timeout: Duration) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.stream.set_write_timeout(timeout),
+            Self::Tcp(s) => apply_socket_timeout(timeout, |t| s.stream.set_write_timeout(t)),
             #[cfg(feature = "tls")]
-            Self::Tls(tls) => tls.sock.stream.set_write_timeout(timeout),
+            Self::Tls(tls) => {
+                apply_socket_timeout(timeout, |t| tls.sock.stream.set_write_timeout(t))
+            }
             #[cfg(unix)]
-            Self::Unix(u) => u.stream.set_write_timeout(timeout),
+            Self::Unix(u) => apply_socket_timeout(timeout, |t| u.stream.set_write_timeout(t)),
         }
     }
 
@@ -1404,7 +1441,14 @@ fn accept_tcp_loop(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_micros(250));
             }
-            // e.g. an aborted handshake or running out of descriptors: keep serving.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
+            // e.g. running out of descriptors: back off briefly and keep serving.
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1445,6 +1489,13 @@ fn accept_unix_loop(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_micros(250));
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) => {}
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
     }
@@ -1527,8 +1578,8 @@ fn admit_unix(
             // Wake periodically while idle to flush async notifications and check COPY deadlines.
             transport.set_read_deadline(None);
             transport.set_write_deadline(None);
-            transport.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
-            transport.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
+            transport.set_read_timeout(IDLE_POLL_INTERVAL).ok()?;
+            transport.set_write_timeout(WRITE_STEP_TIMEOUT).ok()?;
             Some((transport, startup, slot))
         }
     }
@@ -1615,8 +1666,8 @@ fn admit_tcp(
     // notifications and check idle COPY deadlines without busy-spinning.
     transport.set_read_deadline(None);
     transport.set_write_deadline(None);
-    transport.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
-    transport.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
+    transport.set_read_timeout(IDLE_POLL_INTERVAL).ok()?;
+    transport.set_write_timeout(WRITE_STEP_TIMEOUT).ok()?;
     Some((transport, startup, slot))
 }
 
@@ -2633,6 +2684,134 @@ mod tests {
             drop(u1);
         }
 
+        drop(srv);
+    }
+
+    #[test]
+    fn apply_socket_timeout_tolerates_disconnected_sockopt_errors_and_clamps_bounds() {
+        let mut seen = Vec::new();
+        apply_socket_timeout(Duration::ZERO, |t| {
+            seen.push(t);
+            Ok(())
+        })
+        .expect("zero clamped to 1ns");
+        apply_socket_timeout(Duration::MAX, |t| {
+            seen.push(t);
+            Ok(())
+        })
+        .expect("max clamped to MAX_AUTH_TIMEOUT");
+        assert_eq!(
+            seen,
+            vec![Some(Duration::from_nanos(1)), Some(MAX_AUTH_TIMEOUT)]
+        );
+
+        // XNU `sosetoptlock` returns `EINVAL` (`InvalidInput`) once both `SS_CANTRCVMORE` and
+        // `SS_CANTSENDMORE` are set on a peer-closed UDS or reset TCP socket.
+        for kind in [
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NotConnected,
+        ] {
+            apply_socket_timeout(Duration::from_millis(50), |_| {
+                Err(io::Error::new(kind, "peer disconnected"))
+            })
+            .expect("disconnected socket timeout error must fall through to drain buffered bytes");
+        }
+
+        let err = apply_socket_timeout(Duration::from_millis(50), |_| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "eperm"))
+        })
+        .expect_err("unrelated setsockopt error must propagate");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fire_and_forget_uds_cancel_after_peer_close() {
+        let srv = Server::in_memory().expect("server");
+        let sock_path = srv.socket_dir().join(format!(".s.PGSQL.{}", srv.port()));
+
+        let mut u1 = UnixStream::connect(&sock_path).expect("connect uds");
+        u1.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        u1.write_all(&pg_startup_packet()).expect("startup");
+        let mut pid = 0i32;
+        let mut secret = 0i32;
+        loop {
+            let (tag, body) = read_pg_frame(&mut u1);
+            if tag == b'K' && body.len() == 8 {
+                pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
+                secret = i32::from_be_bytes(body[4..8].try_into().unwrap());
+            } else if tag == b'Z' {
+                break;
+            }
+        }
+        assert_ne!(pid, 0);
+        assert_ne!(secret, 0);
+
+        // Start a slow CPU query on UDS session `u1`.
+        u1.write_all(&pg_query_packet(
+            "SELECT count(*) FROM generate_series(1, 2000) a, generate_series(1, 2000) b \
+             WHERE md5(a.a::text || b.b::text) = ''",
+        ))
+        .expect("send slow query");
+        thread::sleep(Duration::from_millis(40));
+
+        // Replicate `tokio-postgres::CancelToken::cancel_query` over UDS: write 16-byte
+        // CancelRequest, flush, shutdown(Write), and close the client fd immediately without
+        // waiting for server EOF! On macOS/XNU this triggers `soisdisconnected` before `accept`
+        // or `SharedUnix::read` runs.
+        {
+            let mut ucancel = UnixStream::connect(&sock_path).expect("connect uds cancel");
+            ucancel
+                .write_all(&pg_cancel_packet(pid, secret))
+                .expect("write cancel");
+            ucancel.flush().expect("flush cancel");
+            let _ = ucancel.shutdown(Shutdown::Write);
+        }
+
+        let started = Instant::now();
+        let mut saw_57014 = false;
+        loop {
+            let (tag, body) = read_pg_frame(&mut u1);
+            if tag == b'E' && body.split(|&b| b == 0).any(|f| f == b"C57014") {
+                saw_57014 = true;
+            }
+            if tag == b'Z' {
+                break;
+            }
+        }
+        assert!(
+            saw_57014,
+            "single fire-and-forget UDS CancelRequest must cancel active query with 57014"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "fire-and-forget UDS cancel took {:?}",
+            started.elapsed()
+        );
+
+        // Direct deterministic test of `read_initial_frame_plain` on a peer-closed `UnixStream`:
+        // on macOS/XNU, dropping the peer immediately sets `SS_CANTRCVMORE | SS_CANTSENDMORE`
+        // so `setsockopt(SO_RCVTIMEO)` returns `EINVAL` even while the 16 bytes sit in `so_rcv`.
+        let (mut client_end, server_end) = UnixStream::pair().expect("unix stream pair");
+        client_end
+            .write_all(&pg_cancel_packet(777, 0x1234_5678))
+            .expect("write cancel to pair");
+        client_end.flush().expect("flush pair");
+        let _ = client_end.shutdown(Shutdown::Write);
+        drop(client_end);
+
+        let mut transport = ClientTransport::Unix(SharedUnix::new(Arc::new(server_end)));
+        match read_initial_frame_plain(&mut transport, deadline_after(Duration::from_secs(2))) {
+            Some(InitialFrame::Cancel { pid, secret }) => {
+                assert_eq!(pid, 777);
+                assert_eq!(secret, 0x1234_5678);
+            }
+            _ => panic!("read_initial_frame_plain must read CancelRequest after peer UDS close"),
+        }
+
+        drop(u1);
         drop(srv);
     }
 }
