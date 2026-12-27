@@ -135,6 +135,8 @@ pub fn encode_val(mut out: std.bytes.Bytes, v: Val) {
         },
         Val.Enum(at, label) => { out.push_byte(14u8); put_uv(mut out, at.to_u64()); put_str(mut out, label) },
         Val.Interval(months, days, us) => { out.push_byte(15u8); put_iv(mut out, months.to_i64()); put_iv(mut out, days.to_i64()); put_iv(mut out, us) },
+        Val.Range(oid, s) => { out.push_byte(16u8); out.push_u32_le(oid); put_str(mut out, s) },
+        Val.Inet(is_cidr, s) => { out.push_byte(17u8); out.push_byte(if is_cidr { 1u8 } else { 0u8 }); put_str(mut out, s) },
     }
 }
 
@@ -244,6 +246,21 @@ priv fn decode_val_in(mut r: std.bytes.Reader, depth: u64) -> Val fails { PgErro
             if months < -2147483648i64 || months > 2147483647i64 || days < -2147483648i64 || days > 2147483647i64 { fail corrupted("an interval field is out of range") }
             Val.Interval(months.to_i32(), days.to_i32(), get_iv(mut r)?)
         },
+        16u8 => {
+            let oid = get_u32(mut r)?
+            if !is_range_oid(oid) { fail corrupted("unknown range type OID") }
+            let s = get_str(mut r)?
+            let _ = parse_range_text(oid, s) catch { PgError { .. } => fail corrupted("invalid range value") }
+            Val.Range(oid, move s)
+        },
+        17u8 => {
+            let cf = get_u8(mut r)?
+            if cf > 1u8 { fail corrupted("invalid inet flag") }
+            let is_cidr = cf == 1u8
+            let s = get_str(mut r)?
+            let _ = parse_inet_text(s, is_cidr) catch { PgError { .. } => fail corrupted("invalid inet/cidr value") }
+            Val.Inet(is_cidr, move s)
+        },
         _ => fail corrupted("unknown kind of value"),
     }
 }
@@ -331,6 +348,59 @@ priv fn flag(on: bool, bit: u8) -> u8 { if on { bit } else { 0u8 } }
 const DEF_WITH_ROWS: u8 = 1u8       // all its rows
 const DEF_RESTARTS: u8 = 2u8        // its sequence may go back
 const DEF_CONSTRAINTS: u8 = 4u8     // foreign keys and CHECK names follow
+const DEF_UNPOPULATED: u8 = 8u8     // REL_MATVIEW: created/refreshed WITH NO DATA
+const DEF_EXCLUDES: u8 = 16u8       // EXCLUDE USING constraints follow
+
+priv fn has_excludes(t: TableDef) -> bool {
+    for ex in t.excludes { if exclude_live(ex) { return true } }
+    false
+}
+
+priv fn put_excludes(mut out: std.bytes.Bytes, t: TableDef) {
+    let live: u64 = 0u64
+    for ex in t.excludes { if exclude_live(ex) { live = live + 1u64 } }
+    put_uv(mut out, live)
+    for ex in t.excludes {
+        if !exclude_live(ex) { continue }
+        out.push_u32_le(ex.oid)
+        put_str(mut out, ex.name)
+        put_str(mut out, ex.method)
+        put_uv(mut out, ex.elems.len())
+        for e in ex.elems {
+            put_str(mut out, e.col_name)
+            put_tokens(mut out, e.expr_toks)
+            put_str(mut out, e.op)
+        }
+        put_tokens(mut out, ex.where_toks)
+        out.push_byte(flag(ex.deferrable, 1u8) | flag(ex.initially_deferred, 2u8))
+    }
+}
+
+priv fn get_excludes(mut r: std.bytes.Reader, mut t: TableDef) fails { PgError } {
+    for _ in 0u64..get_uv(mut r)? {
+        let oid = get_u32(mut r)?
+        let name = get_str(mut r)?
+        let method = get_str(mut r)?
+        let nelems = get_uv(mut r)?
+        if nelems == 0u64 || nelems > 64u64 { fail corrupted("invalid exclusion constraint element count") }
+        let elems: Vec<ExcludeElem> = []
+        for _ in 0u64..nelems {
+            let col_name = get_str(mut r)?
+            let expr_toks = get_optional_expression(mut r)?
+            let op = get_str(mut r)?
+            if !is_valid_exclude_op(op) { fail corrupted("unknown exclusion constraint operator") }
+            elems.push(ExcludeElem { col_name: move col_name, expr_toks: move expr_toks, op: move op })
+        }
+        let where_toks = get_optional_expression(mut r)?
+        let flags = get_u8(mut r)?
+        if (flags & 252u8) != 0u8 { fail corrupted("unknown exclusion constraint flags") }
+        t.excludes.push(ExcludeDef {
+            oid, name: move name, method: move method, elems: move elems, where_toks: move where_toks,
+            deferrable: (flags & 1u8) != 0u8, initially_deferred: (flags & 2u8) != 0u8,
+            created_xid: 1u64, dropped_xid: 0u64,
+        })
+    }
+}
 
 priv fn has_constraints(t: TableDef) -> bool {
     if t.check_names.len() > 0u64 { return true }
@@ -446,7 +516,7 @@ priv fn get_table(mut r: std.bytes.Reader) -> TableDef fails { PgError } {
         let oid = cols[pk_col.to_u64()].oid
         if oid != OID_INT8 && oid != OID_INT4 && oid != OID_INT2 && oid != OID_OID { fail corrupted("a clustering primary key is not an integer") }
     }
-    let view_toks = if relkind == REL_VIEW { get_expression(mut r)? } else { get_tokens(mut r)? }
+    let view_toks = if relkind == REL_VIEW || relkind == REL_MATVIEW { get_expression(mut r)? } else { get_tokens(mut r)? }
     let view_deps: Vec<u32> = []
     for _ in 0u64..get_uv(mut r)? { view_deps.push(get_u32(mut r)?) }
     let checks: Vec<Vec<Token>> = []
@@ -530,6 +600,8 @@ priv fn stored_as(v: Val, oid: u32) -> bool {
     if oid == OID_UUID { return v is Val.Uuid(_) }
     if oid == OID_JSONB { return v is Val.Jsonb(_) }
     if oid == OID_VECTOR { return v is Val.Vector(_) }
+    if is_range_oid(oid) { return v is Val.Range(o, _) && o == oid }
+    if is_net_oid(oid) { return v is Val.Inet(c, _) && c == (oid == OID_CIDR) }
     true
 }
 
@@ -588,8 +660,11 @@ priv fn put_catalog(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, fu
         put_table(mut out, st.tables[i])
         let with_rows = full || rewritten_by(st.tables[i], self_xid)
         let constrained = has_constraints(st.tables[i])
-        out.push_byte(flag(with_rows, DEF_WITH_ROWS) | flag(restarts.contains(st.tables[i].oid), DEF_RESTARTS) | flag(constrained, DEF_CONSTRAINTS))
+        let excluded = has_excludes(st.tables[i])
+        let unpop = st.tables[i].relkind == REL_MATVIEW && !st.tables[i].populated
+        out.push_byte(flag(with_rows, DEF_WITH_ROWS) | flag(restarts.contains(st.tables[i].oid), DEF_RESTARTS) | flag(constrained, DEF_CONSTRAINTS) | flag(unpop, DEF_UNPOPULATED) | flag(excluded, DEF_EXCLUDES))
         if constrained { put_constraints(mut out, st.tables[i]) }
+        if excluded { put_excludes(mut out, st.tables[i]) }
         if with_rows { put_rows(st, mut out, st.tables[i], self_xid) }
     }
 
@@ -694,7 +769,9 @@ priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgEr
         let t = get_table(mut r)?
         let at = live_table(st, t.oid, 0u64)
         let flags = get_u8(mut r)?
+        t.populated = (flags & DEF_UNPOPULATED) == 0u8
         if (flags & DEF_CONSTRAINTS) != 0u8 { get_constraints(mut r, mut t)? }
+        if (flags & DEF_EXCLUDES) != 0u8 { get_excludes(mut r, mut t)? }
         if (flags & DEF_WITH_ROWS) != 0u8 {
             t.rows = get_rows(mut r, t.cols)?
         } else {
@@ -779,14 +856,16 @@ priv fn put_routines(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, f
         put_strs(mut out, f.arg_names)
         for a in 0u64..f.arg_oids.len() {
             out.push_u32_le(f.arg_oids[a])
-            out.push_byte(flag(f.arg_rows[a], 1u8))
+            let mode = fn_arg_mode(f, a)
+            out.push_byte(flag(f.arg_rows[a], 1u8) | ((mode & 3u8) << 1u8))
             put_tokens(mut out, f.arg_defaults[a])
         }
         out.push_u32_le(f.ret_oid)
         out.push_byte(f.lang)
         out.push_byte(f.volatility)
-        out.push_byte(flag(f.strict, 1u8) | flag(f.ret_set, 2u8))
-        if f.ret_set {
+        let has_out_cols = !f.ret_set && f.ret_cols.len() > 0u64
+        out.push_byte(flag(f.strict, 1u8) | flag(f.ret_set, 2u8) | flag(has_out_cols, 4u8))
+        if f.ret_set || has_out_cols {
             put_uv(mut out, f.ret_cols.len())
             for c in f.ret_cols {
                 put_str(mut out, c.name)
@@ -828,13 +907,28 @@ priv fn apply_routines(mut st: EngineState, mut r: std.bytes.Reader) fails { PgE
         let arg_names = get_strs(mut r)?
         if arg_names.len() > 100u64 { fail corrupted("a function has too many arguments") }
         let f = FunctionDef { oid, name: move name, db_name: move db_name, arg_names: move arg_names, arg_oids: [], arg_rows: [], arg_defaults: [], ret_oid: 0u32, lang: 0u8, volatility: 0u8, strict: false, source: "", expr_toks: [], prog: PlProg {}, created_xid: 1u64 }
+        let saw_in_def = false
+        let saw_var = false
         for a in 0u64..f.arg_names.len() {
-            f.arg_oids.push(get_u32(mut r)?)
+            let aoid = get_u32(mut r)?
+            f.arg_oids.push(aoid)
             let rflag = get_u8(mut r)?
-            if rflag > 1u8 { fail corrupted("unknown function argument flags") }
-            f.arg_rows.push(rflag == 1u8)
+            if rflag > 7u8 { fail corrupted("unknown function argument flags") }
+            let is_row = (rflag & 1u8) != 0u8
+            let mode = (rflag >> 1u8) & 3u8
+            if saw_var && mode != ARG_OUT { fail corrupted("invalid VARIADIC parameter position") }
+            if mode == ARG_VARIADIC {
+                if is_row || array_elem_oid(aoid) == 0u32 { fail corrupted("VARIADIC parameter must be an array") }
+                saw_var = true
+            }
+            f.arg_rows.push(is_row)
+            f.arg_modes.push(mode)
             let def_toks = get_optional_expression(mut r)?
-            if a > 0u64 && f.arg_defaults[a - 1u64].len() > 0u64 && def_toks.len() == 0u64 { fail corrupted("invalid function parameter defaults") }
+            if mode == ARG_OUT && def_toks.len() > 0u64 { fail corrupted("OUT parameter cannot have default") }
+            if mode != ARG_OUT {
+                if def_toks.len() > 0u64 { saw_in_def = true }
+                else if saw_in_def { fail corrupted("invalid function parameter defaults") }
+            }
             f.arg_defaults.push(move def_toks)
         }
         f.ret_oid = get_u32(mut r)?
@@ -843,12 +937,13 @@ priv fn apply_routines(mut st: EngineState, mut r: std.bytes.Reader) fails { PgE
         f.volatility = get_u8(mut r)?
         if f.volatility != 105u8 && f.volatility != 115u8 && f.volatility != 118u8 { fail corrupted("unknown function volatility") }
         let fflags = get_u8(mut r)?
-        if (fflags & 252u8) != 0u8 { fail corrupted("unknown function flags") }
+        if (fflags & 248u8) != 0u8 { fail corrupted("unknown function flags") }
         f.strict = (fflags & 1u8) != 0u8
         f.ret_set = (fflags & 2u8) != 0u8
+        let has_out_cols = (fflags & 4u8) != 0u8
         if f.ret_set && f.lang != LANG_SQL { fail corrupted("invalid set-returning function language") }
         if f.ret_oid == OID_TRIGGER && (f.lang != LANG_PLPGSQL || f.arg_oids.len() > 0u64) { fail corrupted("invalid trigger function signature") }
-        if f.ret_set {
+        if f.ret_set || has_out_cols {
             let ncols = get_uv(mut r)?
             if ncols == 0u64 || ncols > 1600u64 { fail corrupted("invalid function return column count") }
             for _ in 0u64..ncols {

@@ -1,0 +1,419 @@
+namespace bloodgres
+
+// Phase 10B unit & integration tests:
+//   1. MERGE INTO (insert/update/delete/when-conditions/21000/constraints/triggers/RETURNING/WAL/rollback)
+//   2. MATERIALIZED VIEW (WITH [NO] DATA/55000/REFRESH [CONCURRENTLY]/42809/indexes/pg_matviews/WAL/rollback)
+//   3. Range types (int4range, int8range, numrange, daterange, tstzrange) + ops + functions + binary + persist
+//   4. EXCLUDE USING constraints (23P01 overlap prevention, WHERE, ALTER TABLE, MVCC concurrency, persist)
+//   5. inet & cidr (IPv4/IPv6, host-bits 22P02, subnet ops, host/network/masklen/family/abbrev, binary, persist)
+//   6. PL/pgSQL FOREACH, OUT/INOUT/VARIADIC (SQL & PL/pgSQL), and Cursors (bound/REFCURSOR/FETCH/MOVE/CLOSE/FOR)
+
+priv fn p10_tags(mut sess: Session, mut st: EngineState, sql: str) -> str needs { std.sys.Fs } {
+    std.text.join(w_exchange(mut sess, mut st, w_query(sql)).tags, ";")
+}
+
+// ============================================================================
+// 1. MERGE INTO
+// ============================================================================
+
+test "P10B MERGE INTO: insert, update, delete, WHEN order, DO NOTHING, RETURNING, tag" { provide { std.sys.MemFs } {
+    let st = p6_open("/p10_merge")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+    assert p6_err(mut s, mut st, "create table inv (id int primary key, qty int not null check (qty >= 0), note text default 'ok', doubled int generated always as (qty * 2) stored)") == ""
+    assert p6_err(mut s, mut st, "insert into inv (id, qty, note) values (1, 10, 'a'), (2, 5, 'b'), (3, 20, 'c')") == ""
+    assert p6_err(mut s, mut st, "create table delta (id int, diff int, lbl text)") == ""
+    assert p6_err(mut s, mut st, "insert into delta values (1, 4, 'up'), (2, -5, 'zero'), (3, 0, 'skip'), (4, 7, 'new'), (5, 0, 'ignore')") == ""
+
+    // Evaluate WHEN clauses in order; first match wins.
+    let merge_sql = "merge into inv t using delta d on t.id = d.id when matched and t.qty + d.diff <= 0 then delete when matched and d.diff = 0 then do nothing when matched then update set qty = t.qty + d.diff, note = d.lbl when not matched and d.diff > 0 then insert (id, qty, note) values (d.id, d.diff, d.lbl) when not matched then do nothing"
+    assert p10_tags(mut s, mut st, merge_sql) == "MERGE 3"
+    assert p6_q(mut s, mut st, "select id, qty, note, doubled from inv order by id") == "1|14|up|28;3|20|c|40;4|7|new|14"
+
+    // MERGE with VALUES source, WITH CTE, and RETURNING referencing both target & source.
+    let ret_sql = "with src(id, q) as (values (1, 100), (6, 9)) merge into inv t using src s on t.id = s.id when matched then update set qty = s.q when not matched then insert (id, qty) values (s.id, s.q) returning t.id, t.qty, t.doubled, s.q"
+    assert p6_q(mut s, mut st, ret_sql) == "1|100|200|100;6|9|18|9"
+
+    // MERGE persistence across WAL replay and checkpoint.
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p10_merge")?
+        let r = session_new(2u32)
+        w_connect(mut r, mut again, "app")
+        assert p6_q(mut r, mut again, "select id, qty, note, doubled from inv order by id") == "1|100|up|200;3|20|c|40;4|7|new|14;6|9|ok|18"
+    }
+} }
+
+test "P10B MERGE INTO: 21000 cardinality violation, constraints, triggers, ROLLBACK & SAVEPOINT" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+    assert p6_err(mut s, mut st, "create table t (id int primary key, v int check (v >= 0)); insert into t values (1, 10), (2, 20)") == ""
+    assert p6_err(mut s, mut st, "create table log (op text, rid int, val int)") == ""
+    assert p6_err(mut s, mut st, "create function tr_log() returns trigger language plpgsql as $$$$ begin if tg_op = 'DELETE' then insert into log values (tg_op, old.id, old.v); return old; else insert into log values (tg_op, new.id, new.v); return new; end if; end; $$$$") == ""
+    assert p6_err(mut s, mut st, "create trigger t_tr after insert or update or delete on t for each row execute function tr_log()") == ""
+
+    // Two source rows matching same target row and updating it -> 21000.
+    assert p6_err(mut s, mut st, "merge into t using (values (1, 1), (1, 2)) as s(id, dv) on t.id = s.id when matched then update set v = t.v + s.dv") == "21000"
+    assert p6_q(mut s, mut st, "select id, v from t order by id") == "1|10;2|20"
+
+    // First match DO NOTHING, second match UPDATE -> succeeds!
+    assert p10_tags(mut s, mut st, "merge into t using (values (1, 0), (1, 5)) as s(id, dv) on t.id = s.id when matched and s.dv = 0 then do nothing when matched then update set v = t.v + s.dv") == "MERGE 1"
+    assert p6_q(mut s, mut st, "select id, v from t order by id") == "1|15;2|20"
+
+    // CHECK constraint violation aborts entire MERGE cleanly.
+    assert p6_err(mut s, mut st, "merge into t using (values (1, 1), (2, -50)) as s(id, dv) on t.id = s.id when matched then update set v = t.v + s.dv") == "23514"
+    assert p6_q(mut s, mut st, "select id, v from t order by id") == "1|15;2|20"
+
+    // Triggers fire for INSERT, UPDATE, DELETE in a single MERGE.
+    assert p10_tags(mut s, mut st, "merge into t using (values (1, 100), (2, -1), (3, 30)) as s(id, nv) on t.id = s.id when matched and s.nv < 0 then delete when matched then update set v = s.nv when not matched then insert values (s.id, s.nv)") == "MERGE 3"
+    assert p6_q(mut s, mut st, "select op, rid, val from log order by op, rid") == "DELETE|2|20;INSERT|3|30;UPDATE|1|15;UPDATE|1|100"
+
+    // SAVEPOINT and ROLLBACK around MERGE.
+    assert p6_err(mut s, mut st, "begin; savepoint sp1") == ""
+    assert p10_tags(mut s, mut st, "merge into t using (values (1, 999), (9, 9)) as s(id, nv) on t.id = s.id when matched then update set v = s.nv when not matched then insert values (s.id, s.nv)") == "MERGE 2"
+    assert p6_q(mut s, mut st, "select id, v from t order by id") == "1|999;3|30;9|9"
+    assert p6_err(mut s, mut st, "rollback to savepoint sp1") == ""
+    assert p6_q(mut s, mut st, "select id, v from t order by id") == "1|100;3|30"
+    assert p6_err(mut s, mut st, "rollback") == ""
+} }
+
+// ============================================================================
+// 2. MATERIALIZED VIEW
+// ============================================================================
+
+test "P10B MATERIALIZED VIEW: WITH [NO] DATA, 55000, REFRESH, 42809, indexes, pg_matviews, persist, rollback" { provide { std.sys.MemFs } {
+    let st = p6_open("/p10_mview")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+    assert p6_err(mut s, mut st, "create table sales (id int primary key, dept text, amt int); insert into sales values (1, 'eng', 100), (2, 'eng', 50), (3, 'ops', 80)") == ""
+
+    // CREATE MATERIALIZED VIEW ... WITH DATA & IF NOT EXISTS.
+    assert p10_tags(mut s, mut st, "create materialized view mv_dept (dept_name, total_amt) as select dept, sum(amt) from sales group by dept") == "CREATE MATERIALIZED VIEW"
+    assert p6_err(mut s, mut st, "create materialized view mv_dept as select 1") == "42P07"
+    assert p6_err(mut s, mut st, "create materialized view if not exists mv_dept as select 1") == ""
+    assert p6_q(mut s, mut st, "select dept_name, total_amt from mv_dept order by dept_name") == "eng|150;ops|80"
+
+    // Catalog exposure: pg_class.relkind = 'm' and pg_catalog.pg_matviews.
+    assert p6_q(mut s, mut st, "select relname, relkind from pg_class where relname = 'mv_dept'") == "mv_dept|m"
+    assert p6_q(mut s, mut st, "select schemaname, matviewname, ispopulated from pg_catalog.pg_matviews where matviewname = 'mv_dept'") == "public|mv_dept|t"
+
+    // Read-only DML guards -> 42809.
+    assert p6_err(mut s, mut st, "insert into mv_dept values ('hr', 10)") == "42809"
+    assert p6_err(mut s, mut st, "update mv_dept set total_amt = 0") == "42809"
+    assert p6_err(mut s, mut st, "delete from mv_dept") == "42809"
+    assert p6_err(mut s, mut st, "merge into mv_dept using (values ('eng', 1)) s(d, a) on mv_dept.dept_name = s.d when matched then do nothing") == "42809"
+    assert p6_err(mut s, mut st, "truncate mv_dept") == "42809"
+    assert p6_err(mut s, mut st, "drop view mv_dept") == "42809"
+    assert p6_err(mut s, mut st, "drop table mv_dept") == "42809"
+
+    // Secondary unique index on matview; rebuilt on REFRESH.
+    assert p6_err(mut s, mut st, "create unique index mv_dept_idx on mv_dept (dept_name)") == ""
+    assert p6_q(mut s, mut st, "select total_amt from mv_dept where dept_name = 'eng'") == "150"
+    assert p6_err(mut s, mut st, "insert into sales values (4, 'eng', 25), (5, 'hr', 40)") == ""
+    // Snapshot stays stale until REFRESH.
+    assert p6_q(mut s, mut st, "select dept_name, total_amt from mv_dept order by dept_name") == "eng|150;ops|80"
+    assert p10_tags(mut s, mut st, "refresh materialized view concurrently mv_dept") == "REFRESH MATERIALIZED VIEW"
+    assert p6_q(mut s, mut st, "select dept_name, total_amt from mv_dept order by dept_name") == "eng|175;hr|40;ops|80"
+    assert p6_q(mut s, mut st, "select total_amt from mv_dept where dept_name = 'hr'") == "40"
+
+    // WITH NO DATA -> querying fails 55000, REFRESH WITH DATA populates it.
+    assert p6_err(mut s, mut st, "create materialized view mv_empty as select id, amt from sales with no data") == ""
+    assert p6_err(mut s, mut st, "select * from mv_empty") == "55000"
+    assert p6_q(mut s, mut st, "select matviewname, ispopulated from pg_matviews order by matviewname") == "mv_dept|t;mv_empty|f"
+    assert p6_err(mut s, mut st, "refresh materialized view concurrently mv_empty with no data") == "0A000"
+    assert p6_err(mut s, mut st, "refresh materialized view mv_dept with no data") == ""
+    assert p6_err(mut s, mut st, "select * from mv_dept") == "55000"
+    assert p6_err(mut s, mut st, "refresh materialized view mv_dept with data") == ""
+    assert p6_q(mut s, mut st, "select dept_name, total_amt from mv_dept order by dept_name") == "eng|175;hr|40;ops|80"
+
+    // WAL + db.bg persistence for both populated and unpopulated matviews + indexes.
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p10_mview")?
+        let r = session_new(2u32)
+        w_connect(mut r, mut again, "app")
+        assert p6_q(mut r, mut again, "select dept_name, total_amt from mv_dept order by dept_name") == "eng|175;hr|40;ops|80"
+        assert p6_q(mut r, mut again, "select total_amt from mv_dept where dept_name = 'ops'") == "80"
+        assert p6_err(mut r, mut again, "select * from mv_empty") == "55000"
+        assert p6_q(mut r, mut again, "select matviewname, ispopulated from pg_matviews order by matviewname") == "mv_dept|t;mv_empty|f"
+    }
+
+    // Transactional SAVEPOINT & ROLLBACK of REFRESH and CREATE.
+    assert p6_err(mut s, mut st, "begin; insert into sales values (6, 'ops', 20); savepoint sp1; refresh materialized view mv_dept") == ""
+    assert p6_q(mut s, mut st, "select total_amt from mv_dept where dept_name = 'ops'") == "100"
+    assert p6_err(mut s, mut st, "rollback to savepoint sp1") == ""
+    assert p6_q(mut s, mut st, "select total_amt from mv_dept where dept_name = 'ops'") == "80"
+    assert p6_err(mut s, mut st, "rollback") == ""
+
+    // Dependency checks on DROP.
+    assert p6_err(mut s, mut st, "drop table sales") == "2BP01"
+    assert p6_err(mut s, mut st, "drop materialized view mv_empty") == ""
+    assert p6_err(mut s, mut st, "drop materialized view if exists mv_empty") == ""
+    assert p6_err(mut s, mut st, "drop materialized view mv_empty") == "42P01"
+    assert p6_err(mut s, mut st, "drop table sales cascade") == ""
+    assert p6_err(mut s, mut st, "select * from mv_dept") == "42P01"
+} }
+
+// ============================================================================
+// 3. Range Types
+// ============================================================================
+
+test "P10B Range types: parsing, canonicalization, constructors, ops, functions, persist" { provide { std.sys.MemFs } {
+    let st = p6_open("/p10_range")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+
+    // Canonicalization for discrete & continuous ranges.
+    assert p6_q(mut s, mut st, "select '[1,5]'::int4range, '(1,5)'::int4range, '[5,5)'::int4range, 'empty'::int4range") == "[1,6)|[2,5)|empty|empty"
+    assert p6_q(mut s, mut st, "select '[,10)'::int4range, '[10,)'::int4range, '(,)'::int4range") == "(,10)|[10,)|(,)"
+    assert p6_q(mut s, mut st, "select '[1.5,3.5]'::numrange, '[2026-01-01,2026-01-05]'::daterange") == "[1.5,3.5]|[2026-01-01,2026-01-06)"
+    assert p6_err(mut s, mut st, "select '[10,5)'::int4range") == "22000"
+
+    // Constructors (0, 2, 3 args + NULL bounds).
+    assert p6_q(mut s, mut st, "select int4range(1, 5), int4range(1, 5, '[]'), int4range(), int4range(null, 10)") == "[1,5)|[1,6)|empty|(,10)"
+    assert p6_q(mut s, mut st, "select int8range(100, 200, '()'), numrange(1.25, 2.75, '(]'), daterange('2026-03-01'::date, '2026-03-10'::date)") == "[101,200)|(1.25,2.75]|[2026-03-01,2026-03-10)"
+    assert p6_q(mut s, mut st, "select lower(tstzrange('2026-01-01 00:00:00+00'::timestamptz, '2026-01-02 00:00:00+00'::timestamptz)) < upper(tstzrange('2026-01-01 00:00:00+00'::timestamptz, '2026-01-02 00:00:00+00'::timestamptz))") == "t"
+
+    // Operators: @>, <@, &&, -|-, +, *, -, <<, >>.
+    assert p6_q(mut s, mut st, "select '[1,10)'::int4range @> 5, '[1,10)'::int4range @> 10, 5 <@ '[1,10)'::int4range") == "t|f|t"
+    assert p6_q(mut s, mut st, "select '[1,10)'::int4range @> '[2,5)'::int4range, '[2,5)'::int4range <@ '[1,10)'::int4range") == "t|t"
+    assert p6_q(mut s, mut st, "select '[1,5)'::int4range && '[4,8)'::int4range, '[1,5)'::int4range && '[5,8)'::int4range") == "t|f"
+    assert p6_q(mut s, mut st, "select '[1,5)'::int4range -|- '[5,8)'::int4range, '[1,5)'::int4range -|- '[6,8)'::int4range") == "t|f"
+    assert p6_q(mut s, mut st, "select '[1,5)'::int4range << '[5,8)'::int4range, '[5,8)'::int4range >> '[1,5)'::int4range") == "t|t"
+    assert p6_q(mut s, mut st, "select '[1,5)'::int4range + '[5,8)'::int4range, '[1,6)'::int4range * '[4,9)'::int4range, '[1,10)'::int4range - '[5,12)'::int4range") == "[1,8)|[4,6)|[1,5)"
+    assert p6_err(mut s, mut st, "select '[1,3)'::int4range + '[5,8)'::int4range") == "22000"
+    assert p6_err(mut s, mut st, "select '[1,10)'::int4range - '[3,7)'::int4range") == "22000"
+
+    // Range accessor functions + text lower()/upper() still work side by side!
+    assert p6_q(mut s, mut st, "select lower('[2,9)'::int4range), upper('[2,9)'::int4range), isempty('[2,9)'::int4range), isempty('empty'::int4range)") == "2|9|f|t"
+    assert p6_q(mut s, mut st, "select lower_inc('[2,9)'::int4range), upper_inc('[2,9)'::int4range), lower_inf('(,9)'::int4range), upper_inf('[2,)'::int4range)") == "t|f|t|t"
+    assert p6_q(mut s, mut st, "select lower('HeLLo'), upper('HeLLo')") == "hello|HELLO"
+    assert p6_q(mut s, mut st, "select count(*) from pg_range") == "5"
+
+    // Table storage, ORDER BY, and WAL/checkpoint persistence.
+    assert p6_err(mut s, mut st, "create table spans (id int primary key, r int4range, d daterange, n numrange)") == ""
+    assert p6_err(mut s, mut st, "insert into spans values (1, '[10,20)', '[2026-02-01,2026-02-10)', '[1.5,2.5]'), (2, '[1,5)', '[2026-01-01,2026-01-05)', 'empty')") == ""
+    assert p6_q(mut s, mut st, "select id, r from spans order by r") == "2|[1,5);1|[10,20)"
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p10_range")?
+        let r = session_new(2u32)
+        w_connect(mut r, mut again, "app")
+        assert p6_q(mut r, mut again, "select id, r, d, n from spans order by id") == "1|[10,20)|[2026-02-01,2026-02-10)|[1.5,2.5];2|[1,5)|[2026-01-01,2026-01-05)|empty"
+    }
+
+    // Binary wire round-trip for int4range.
+    let bin = std.bytes.Bytes.new()
+    encode_pg_range_binary(OID_INT4RANGE, "[1,10)", mut bin)
+    let dec = decode_pg_range_binary(OID_INT4RANGE, bin.view_of())?
+    assert dec is Val.Range(o, txt) && o == OID_INT4RANGE && txt == "[1,10)"
+} }
+
+// ============================================================================
+// 4. EXCLUDE USING Constraints
+// ============================================================================
+
+test "P10B EXCLUDE USING: booking overlap 23P01, WHERE, UPDATE, MERGE, ALTER, MVCC, persist" { provide { std.sys.MemFs } {
+    let st = p6_open("/p10_excl")?
+    let s1 = session_new(1u32)
+    let s2 = session_new(2u32)
+    w_connect(mut s1, mut st, "app")
+    w_connect(mut s2, mut st, "app")
+
+    assert p6_err(mut s1, mut st, "create table bookings (id serial primary key, room_id int not null, during daterange not null, active bool default true, constraint no_double_book exclude using gist (room_id with =, during with &&) where (active))") == ""
+    assert p6_q(mut s1, mut st, "select conname, contype from pg_constraint where conname = 'no_double_book'") == "no_double_book|x"
+    assert p6_err(mut s1, mut st, "insert into bookings (room_id, during) values (101, '[2026-05-01,2026-05-05)'), (101, '[2026-05-05,2026-05-10)'), (102, '[2026-05-01,2026-05-05)')") == ""
+    // Overlap in same room -> 23P01.
+    assert p6_err(mut s1, mut st, "insert into bookings (room_id, during) values (101, '[2026-05-04,2026-05-06)')") == "23P01"
+    // Inactive row bypasses partial WHERE (active).
+    assert p6_err(mut s1, mut st, "insert into bookings (room_id, during, active) values (101, '[2026-05-04,2026-05-06)', false)") == ""
+    // UPDATE shifting own slot without colliding succeeds; overlapping another fails 23P01.
+    assert p6_err(mut s1, mut st, "update bookings set during = '[2026-05-01,2026-05-04)' where id = 1") == ""
+    assert p6_err(mut s1, mut st, "update bookings set during = '[2026-05-01,2026-05-06)' where id = 1") == "23P01"
+    // MERGE violating EXCLUDE -> 23P01.
+    assert p6_err(mut s1, mut st, "merge into bookings b using (values (99, 101, '[2026-05-02,2026-05-03)'::daterange)) s(id, rm, dr) on b.id = s.id when not matched then insert (id, room_id, during) values (s.id, s.rm, s.dr)") == "23P01"
+
+    // MVCC concurrency: s1 inserts uncommitted overlapping row; s2 blocks until s1 commits/aborts.
+    assert p6_err(mut s1, mut st, "begin; insert into bookings (room_id, during) values (101, '[2026-06-01,2026-06-10)')") == ""
+    assert session_step(mut s2, mut st, w_query("insert into bookings (room_id, during) values (101, '[2026-06-05,2026-06-15)')").view_of()) == FEED_WOULD_BLOCK
+    assert p6_err(mut s1, mut st, "commit") == ""
+    let b2 = w_exchange(mut s2, mut st, std.bytes.Bytes.new())
+    assert std.text.join(b2.errors, ",") == "23P01"
+
+    // Persistence across WAL replay & checkpoint.
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p10_excl")?
+        let r = session_new(3u32)
+        w_connect(mut r, mut again, "app")
+        assert p6_err(mut r, mut again, "begin; insert into bookings (room_id, during) values (101, '[2026-07-01,2026-07-05)')") == ""
+        assert p6_err(mut r, mut again, "rollback") == ""
+        assert p6_err(mut r, mut again, "insert into bookings (room_id, during) values (101, '[2026-06-02,2026-06-04)')") == "23P01"
+    }
+
+    // ALTER TABLE ADD / DROP CONSTRAINT EXCLUDE.
+    assert p6_err(mut s1, mut st, "create table slots (k int, r int4range); insert into slots values (1, '[1,5)'), (1, '[3,7)')") == ""
+    assert p6_err(mut s1, mut st, "alter table slots add constraint slots_ex exclude using gist (k with =, r with &&)") == "23P01"
+    assert p6_err(mut s1, mut st, "delete from slots where r = '[3,7)'::int4range; alter table slots add constraint slots_ex exclude using gist (k with =, r with &&)") == ""
+    assert p6_err(mut s1, mut st, "insert into slots values (1, '[4,9)')") == "23P01"
+    assert p6_err(mut s1, mut st, "alter table slots drop constraint slots_ex; insert into slots values (1, '[4,9)')") == ""
+} }
+
+// ============================================================================
+// 5. inet & cidr Network Types
+// ============================================================================
+
+test "P10B inet & cidr: IPv4/IPv6, host-bits 22P02, subnet ops, functions, binary, persist" { provide { std.sys.MemFs } {
+    let st = p6_open("/p10_net")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+
+    // IPv4 & IPv6 formatting and strict cidr host-bits validation.
+    assert p6_q(mut s, mut st, "select '192.168.1.5'::inet, '192.168.1.5/24'::inet, '192.168.1.0/24'::cidr") == "192.168.1.5|192.168.1.5/24|192.168.1.0/24"
+    assert p6_q(mut s, mut st, "select '2001:0db8:0000:0000::1/64'::inet, '2001:db8::/32'::cidr") == "2001:db8::1/64|2001:db8::/32"
+    assert p6_err(mut s, mut st, "select '192.168.1.5/24'::cidr") == "22P02"
+    assert p6_err(mut s, mut st, "select '2001:db8::1/64'::cidr") == "22P02"
+    assert p6_err(mut s, mut st, "select '999.0.0.1'::inet") == "22P02"
+    assert p6_err(mut s, mut st, "select '10.0.0.1/33'::inet") == "22P02"
+    assert p6_q(mut s, mut st, "select ('192.168.1.5/24'::inet)::cidr") == "192.168.1.0/24"
+
+    // Subnet operators: <<, <<=, >>, >>=, &&.
+    assert p6_q(mut s, mut st, "select '192.168.1.5'::inet << '192.168.1.0/24'::cidr, '192.168.1.0/24'::cidr << '192.168.1.0/24'::cidr, '192.168.1.0/24'::cidr <<= '192.168.1.0/24'::cidr") == "t|f|t"
+    assert p6_q(mut s, mut st, "select '10.0.0.0/8'::cidr >> '10.1.2.3'::inet, '10.0.0.0/8'::cidr >>= '10.0.0.0/8'::cidr") == "t|t"
+    assert p6_q(mut s, mut st, "select '10.0.0.0/16'::cidr && '10.0.5.0/24'::cidr, '10.0.0.0/16'::cidr && '10.1.0.0/16'::cidr") == "t|f"
+    assert p6_q(mut s, mut st, "select '2001:db8:1::42'::inet << '2001:db8::/32'::cidr, '10.0.0.1'::inet << '2001:db8::/32'::cidr") == "t|f"
+
+    // Functions: host, network, masklen, family, abbrev.
+    assert p6_q(mut s, mut st, "select host('192.168.1.5/24'::inet), network('192.168.1.5/24'::inet), masklen('192.168.1.5/24'::inet), family('192.168.1.5/24'::inet), abbrev('192.168.1.0/24'::cidr)") == "192.168.1.5|192.168.1.0/24|24|4|192.168.1/24"
+    assert p6_q(mut s, mut st, "select host('2001:db8::1/64'::inet), network('2001:db8::1/64'::inet), masklen('2001:db8::1/64'::inet), family('2001:db8::1/64'::inet)") == "2001:db8::1|2001:db8::/64|64|6"
+
+    // Table storage, ordering, and WAL/checkpoint persistence.
+    assert p6_err(mut s, mut st, "create table hosts (id int primary key, ip inet, net cidr)") == ""
+    assert p6_err(mut s, mut st, "insert into hosts values (1, '192.168.1.10/24', '192.168.1.0/24'), (2, '10.0.0.5/8', '10.0.0.0/8'), (3, '2001:db8::1/64', '2001:db8::/64')") == ""
+    assert p6_q(mut s, mut st, "select id, ip from hosts order by ip") == "2|10.0.0.5/8;1|192.168.1.10/24;3|2001:db8::1/64"
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p10_net")?
+        let r = session_new(2u32)
+        w_connect(mut r, mut again, "app")
+        assert p6_q(mut r, mut again, "select id, ip, net from hosts where ip << '192.168.0.0/16'::cidr") == "1|192.168.1.10/24|192.168.1.0/24"
+    }
+
+    // Binary wire round-trip for IPv4 & IPv6 inet/cidr.
+    let b4 = std.bytes.Bytes.new()
+    encode_pg_inet_binary(false, "192.168.1.5/24", mut b4)
+    assert decode_pg_inet_binary(OID_INET, b4.view_of())? is Val.Inet(c4, s4) && !c4 && s4 == "192.168.1.5/24"
+    let b6 = std.bytes.Bytes.new()
+    encode_pg_inet_binary(true, "2001:db8::/32", mut b6)
+    assert decode_pg_inet_binary(OID_CIDR, b6.view_of())? is Val.Inet(c6, s6) && c6 && s6 == "2001:db8::/32"
+} }
+
+// ============================================================================
+// 6. PL/pgSQL FOREACH, OUT/INOUT/VARIADIC Params, and Cursors
+// ============================================================================
+
+test "P10B PL/pgSQL FOREACH, OUT/INOUT/VARIADIC (SQL & PL/pgSQL) & persistence" { provide { std.sys.MemFs } {
+    let st = p6_open("/p10_pl")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+
+    // FOREACH with SLICE 0, empty/NULL arrays, EXIT/CONTINUE, FOUND preserved.
+    assert p6_err(mut s, mut st, "create function sum_arr(a int[]) returns int language plpgsql as $$$$ declare x int; total int := 0; begin foreach x slice 0 in array a loop if x < 0 then continue; end if; if x = 999 then exit; end if; total := total + x; end loop; return total; end; $$$$") == ""
+    assert p6_q(mut s, mut st, "select sum_arr(ARRAY[1, -5, 2, 3, 999, 100]), sum_arr('{}'::int[]), sum_arr(null)") == "6|0|0"
+
+    // Single OUT / INOUT -> scalar return.
+    assert p6_err(mut s, mut st, "create function dbl(inout x int) language plpgsql as $$$$ begin x := x * 2; end; $$$$") == ""
+    assert p6_q(mut s, mut st, "select dbl(21)") == "42"
+    assert p6_err(mut s, mut st, "create function inc_sql(in a int, out b int) language sql as $$$$ select a + 1 $$$$") == ""
+    assert p6_q(mut s, mut st, "select inc_sql(9)") == "10"
+
+    // Multi-OUT / INOUT -> composite record in PL/pgSQL and LANGUAGE sql.
+    assert p6_err(mut s, mut st, "create function swap_pair(inout a int, inout b int) language plpgsql as $$$$ declare t int; begin t := a; a := b; b := t; end; $$$$") == ""
+    assert p6_q(mut s, mut st, "select * from swap_pair(1, 2)") == "2|1"
+    assert p6_q(mut s, mut st, "select (swap_pair(10, 20)).*") == "20|10"
+    assert p6_q(mut s, mut st, "select swap_pair(3, 4)") == "(4,3)"
+
+    assert p6_err(mut s, mut st, "create function sum_diff(a int, b int, out total int, out diff int) language sql as $$$$ select a + b, a - b $$$$") == ""
+    assert p6_q(mut s, mut st, "select total, diff from sum_diff(10, 3)") == "13|7"
+    assert p6_q(mut s, mut st, "select (sum_diff(10, 3)).*") == "13|7"
+    assert p6_q(mut s, mut st, "select sum_diff(10, 3)") == "(13,7)"
+
+    // SETOF record with OUT params in LANGUAGE sql.
+    assert p6_err(mut s, mut st, "create function squares(n int, out k int, out sq int) returns setof record language sql as $$$$ select i, i * i from generate_series(1, n) as i $$$$") == ""
+    assert p6_q(mut s, mut st, "select k, sq from squares(3) order by k") == "1|1;2|4;3|9"
+
+    // VARIADIC in both PL/pgSQL (with FOREACH) and LANGUAGE sql + explicit VARIADIC keyword + DEFAULT.
+    assert p6_err(mut s, mut st, "create function add_all(variadic nums int[]) returns int language plpgsql as $$$$ declare s int := 0; x int; begin foreach x in array nums loop s := s + coalesce(x, 0); end loop; return s; end; $$$$") == ""
+    assert p6_q(mut s, mut st, "select add_all(1, 2, 3, 4), add_all(variadic ARRAY[10, 20, 30]), add_all(variadic '{}'::int[])") == "10|60|0"
+
+    assert p6_err(mut s, mut st, "create function join_sep(sep text, variadic parts text[] default ARRAY['none']) returns text language sql as $$$$ select array_to_string(parts, sep) $$$$") == ""
+    assert p6_q(mut s, mut st, "select join_sep('-', 'a', 'b', 'c'), join_sep(':', variadic ARRAY['x', 'y']), join_sep('-')") == "a-b-c|x:y|none"
+
+    // Validation errors -> 42P13.
+    assert p6_err(mut s, mut st, "create function bad_v1(variadic x int) returns int language sql as $$$$ select 1 $$$$") == "42P13"
+    assert p6_err(mut s, mut st, "create function bad_v2(variadic x int[], y int) returns int language sql as $$$$ select 1 $$$$") == "42P13"
+    assert p6_err(mut s, mut st, "create function bad_o1(out x int default 1) language sql as $$$$ select 1 $$$$") == "42P13"
+
+    // Persistence across WAL & checkpoint reload.
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p10_pl")?
+        let r = session_new(2u32)
+        w_connect(mut r, mut again, "app")
+        assert p6_q(mut r, mut again, "select * from swap_pair(7, 8)") == "8|7"
+        assert p6_q(mut r, mut again, "select total, diff from sum_diff(20, 5)") == "25|15"
+        assert p6_q(mut r, mut again, "select add_all(2, 4, 6), join_sep(',', 'p', 'q')") == "12|p,q"
+    }
+
+    // DROP FUNCTION matches on input argument signature only (omitting OUT params).
+    assert p6_err(mut s, mut st, "drop function sum_diff(int, int)") == ""
+    assert p6_err(mut s, mut st, "select * from sum_diff(1, 2)") == "42883"
+} }
+
+test "P10B PL/pgSQL Cursors: bound, parameterized, REFCURSOR, OPEN/FETCH/MOVE/CLOSE, FOR IN cur" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+    assert p6_err(mut s, mut st, "create table items (id int primary key, name text, price int)") == ""
+    assert p6_err(mut s, mut st, "insert into items values (1, 'a', 10), (2, 'b', 20), (3, 'c', 30), (4, 'd', 40)") == ""
+
+    // Bound cursor with positional + named args, FETCH NEXT/PRIOR/FIRST/LAST/ABSOLUTE/RELATIVE, MOVE, FOUND, ROW_COUNT, CLOSE.
+    let fn_cur = "create function cur_demo(min_p int) returns text language plpgsql as $$$$ declare c scroll cursor (lo int) for select id, name from items where price >= lo order by id; r record; rc int; out_txt text := ''; begin open c (lo := min_p); fetch next from c into r; out_txt := out_txt || r.name; fetch last from c into r; out_txt := out_txt || ',' || r.name; fetch prior from c into r; out_txt := out_txt || ',' || r.name; fetch first from c into r; out_txt := out_txt || ',' || r.name; move forward 2 from c; get diagnostics rc = row_count; out_txt := out_txt || ',mv=' || rc::text; fetch absolute 2 from c into r; out_txt := out_txt || ',' || r.name; fetch relative 1 from c into r; out_txt := out_txt || ',' || r.name; fetch forward 10 from c into r; out_txt := out_txt || ',eof=' || found::text; close c; return out_txt; end; $$$$"
+    assert p6_err(mut s, mut st, fn_cur) == ""
+    assert p6_q(mut s, mut st, "select cur_demo(20)") == "b,d,c,b,mv=2,c,d,eof=false"
+
+    // Unbound REFCURSOR: OPEN FOR query and OPEN FOR EXECUTE ... USING.
+    let fn_ref = "create function ref_demo(lim int) returns text language plpgsql as $$$$ declare rc refcursor; k int; nm text; res text := ''; begin open rc for execute 'select id, name from items order by id limit $$1' using lim; loop fetch rc into k, nm; exit when not found; if res <> '' then res := res || ','; end if; res := res || k::text || ':' || nm; end loop; close rc; return res; end; $$$$"
+    assert p6_err(mut s, mut st, fn_ref) == ""
+    assert p6_q(mut s, mut st, "select ref_demo(3)") == "1:a,2:b,3:c"
+
+    // FOR rec IN bound_cursor [(args)] LOOP + early EXIT auto-closes cursor + FOUND flag.
+    let fn_for = "create function for_cur_demo(lo int, stop_id int) returns text language plpgsql as $$$$ declare c cursor (p int) for select id, name from items where price >= p order by id; r record; acc text := ''; begin for r in c(lo) loop acc := acc || r.name; exit when r.id = stop_id; end loop; acc := acc || ':' || found::text; open c(lo); fetch c into r; acc := acc || ':' || coalesce(r.name, 'none'); close c; return acc; end; $$$$"
+    assert p6_err(mut s, mut st, fn_for) == ""
+    assert p6_q(mut s, mut st, "select for_cur_demo(10, 2), for_cur_demo(999, 0)") == "ab:true:a|:false:none"
+
+    // Cursor error codes: 34000 (not open), 42P03 (already open), 55000 (NO SCROLL backward), extreme offsets never trap.
+    assert p6_err(mut s, mut st, "do $$$$ declare c refcursor; x int; begin fetch c into x; end; $$$$") == "34000"
+    assert p6_err(mut s, mut st, "do $$$$ declare c refcursor; begin close c; end; $$$$") == "34000"
+    assert p6_err(mut s, mut st, "do $$$$ declare c cursor for select 1; begin open c; open c; end; $$$$") == "42P03"
+    assert p6_err(mut s, mut st, "do $$$$ declare c no scroll cursor for select id from items order by id; x int; begin open c; fetch next from c into x; fetch prior from c into x; end; $$$$") == "55000"
+    assert p6_err(mut s, mut st, "do $$$$ declare c scroll cursor for select id from items order by id; x int; begin open c; fetch relative 9223372036854775807 from c into x; fetch forward -9223372036854775808 from c into x; close c; end; $$$$") == ""
+} }
+
+test "P10B hostile/malformed range, inet, and db.bg inputs never trap" { provide { std.sys.MemFs } {
+    let bad_ranges: Vec<str> = ["", "[", "]", "[,", "[1,2", "1,2)", "[a,b)", "[[1,2)]", "[1,2,3)", "[\"unterminated,2)", "[10,5]"]
+    for s in bad_ranges {
+        assert (try parse_range_text(OID_INT4RANGE, s)) is .Err(_)
+    }
+    let bad_nets: Vec<str> = ["", "/", "1.2.3.4/", "1.2.3.4/33", "1.2.3.4/-1", "1.2.3.4/24/8", "256.0.0.1", "1.2.3.4.5", ":::", "1::2::3", "gggg::1", "::1/129", "192.168.1.1/24"]
+    for s in bad_nets {
+        assert (try parse_inet_text(s, true)) is .Err(_)
+    }
+    // Truncated binary payloads never trap.
+    let empty_b: Vec<u8> = []
+    assert (try decode_pg_range_binary(OID_INT4RANGE, empty_b.view_of())) is .Err(_)
+    assert (try decode_pg_range_binary(OID_INT4RANGE, [2u8, 0u8])) is .Err(_)
+    assert (try decode_pg_inet_binary(OID_INET, [2u8, 32u8])) is .Err(_)
+    assert (try decode_pg_inet_binary(OID_CIDR, [2u8, 24u8, 1u8, 4u8, 192u8, 168u8, 1u8, 5u8])) is .Err(_)
+} }
