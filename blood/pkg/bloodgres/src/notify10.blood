@@ -17,7 +17,8 @@ pub const TXN_UNLISTEN: u8 = 3u8    // name = channel, or "" for all
 
 const MAX_PAYLOAD_BYTES: u64 = 8000u64
 const MAX_CHANNEL_BYTES: u64 = 63u64
-/// A mailbox this full makes the COMMIT of whoever would add to it fail, as a full queue does in PostgreSQL.
+/// A mailbox takes no more than this. What comes for a session that does not read is lost to that session
+/// alone, which is told so when it does: no COMMIT fails because somebody else is slow.
 const MAX_MAILBOX_BYTES: u64 = 67108864u64
 /// How many of the latest notifications a new one is compared with before COMMIT compares them all.
 const DEDUP_WINDOW: u64 = 64u64
@@ -27,16 +28,20 @@ pub struct Listener {
     pub db_name: str
     pub channels: Vec<str>
     pub mailbox: std.bytes.Bytes        // NotificationResponse messages
+    pub lost: u64 = 0u64                // how many came after those and found no room
 }
 
 fn check_channel(name: str) fails { PgError } {
     if name.len() == 0u64 { fail pg_err(SqlState.InvalidArgument, "channel name cannot be empty") }
+    if name.contains("\0") { fail nul_error() }
     if name.len() > MAX_CHANNEL_BYTES { fail pg_err(SqlState.InvalidArgument, "channel name too long") }
 }
 
 /// Add a notification to `queued` unless it repeats a recent one of the same transaction.
+@overflow(wrap)
 pub fn queue_notify(mut queued: Vec<TxnGuc>, channel: str, payload: str, session_id: u32) fails { PgError } {
     check_channel(channel)?
+    if payload.contains("\0") { fail nul_error() }
     if payload.len() > MAX_PAYLOAD_BYTES { fail pg_err(SqlState.ProgramLimitExceeded, "payload string too long") }
     let i = queued.len()
     let floor = if i > DEDUP_WINDOW { i - DEDUP_WINDOW } else { 0u64 }
@@ -77,28 +82,23 @@ fn listener_at(st: EngineState, session_id: u32) -> Option<u64> {
     .None
 }
 
-/// Before a transaction in `db` commits: is there room for all it sends?
-pub fn check_mailboxes(st: EngineState, queued: Vec<TxnGuc>, db: str) fails { PgError } {
-    if st.listeners.len() == 0u64 { return }
-    let size: u64 = 0u64
-    for g in queued { if g.kind == TXN_NOTIFY && g.value is .Some(p) { size = size + g.name.len() + p.len() + 11u64 } }
-    if size == 0u64 { return }
-    for l in st.listeners {
-        if l.db_name == db && l.mailbox.len() > 0u64 && l.mailbox.len() + size > MAX_MAILBOX_BYTES { fail pg_err(SqlState.ProgramLimitExceeded, "too many notifications in the NOTIFY queue") }
-    }
+/// The session listens to nothing any more. What it has not read yet it is still owed.
+pub fn unlisten_all(mut st: EngineState, session_id: u32) {
+    let .Some(at) = listener_at(st, session_id) else { return }
+    st.listeners[at].channels.truncate(0u64)
+    if st.listeners[at].mailbox.len() == 0u64 { forget_listener(mut st, session_id) }
 }
 
 /// Do what a transaction in `db` that has now committed asked for.
+@overflow(wrap)
 pub fn publish_notifications(mut st: EngineState, queued: Vec<TxnGuc>, db: str) {
     let sends = false
     for g in queued {
         if g.kind == TXN_NOTIFY { sends = true }
         if g.kind == TXN_UNLISTEN {
-            if g.name.len() == 0u64 { forget_listener(mut st, g.session_id); continue }
             let .Some(at) = listener_at(st, g.session_id) else { continue }
-            st.listeners[at].channels.retain { c => c != g.name }
-            // What it has not read yet it is still owed.
-            if st.listeners[at].channels.len() == 0u64 && st.listeners[at].mailbox.len() == 0u64 { forget_listener(mut st, g.session_id) }
+            if g.name.len() > 0u64 { st.listeners[at].channels.retain { c => c != g.name } }
+            if g.name.len() == 0u64 || st.listeners[at].channels.len() == 0u64 { unlisten_all(mut st, g.session_id) }
         }
         if g.kind != TXN_LISTEN { continue }
         match listener_at(st, g.session_id) {
@@ -115,14 +115,20 @@ pub fn publish_notifications(mut st: EngineState, queued: Vec<TxnGuc>, db: str) 
         let wanted = false
         for l in st.listeners { if l.db_name == db && l.channels.contains(g.name) { wanted = true; break } }
         if !wanted { continue }
-        // Neither part can hold a NUL.
+        // Neither part can hold a NUL (see queue_notify).
         let key = "${g.name}\u{0}${payload}"
         if sent.contains(key) { continue }
         sent.insert(move key, true)
-        for l in mut st.listeners { if l.db_name == db && l.channels.contains(g.name) { write_notification(mut l.mailbox, g.session_id, g.name, payload) } }
+        for l in mut st.listeners {
+            if l.db_name != db || !l.channels.contains(g.name) { continue }
+            // Once one is lost so are those after it: what is delivered has no gaps.
+            if l.lost > 0u64 || l.mailbox.len() + g.name.len() + payload.len() + 11u64 > MAX_MAILBOX_BYTES { l.lost = l.lost + 1u64 }
+            else { write_notification(mut l.mailbox, g.session_id, g.name, payload) }
+        }
     }
 }
 
+@overflow(wrap)
 fn write_notification(mut out: std.bytes.Bytes, pid: u32, channel: str, payload: str) {
     out.push_byte(65u8) // 'A'
     out.push_u32_be((channel.len() + payload.len() + 10u64).to_u32())
@@ -133,7 +139,7 @@ fn write_notification(mut out: std.bytes.Bytes, pid: u32, channel: str, payload:
     out.push_byte(0u8)
 }
 
-/// The session has ended or listens to nothing any more.
+/// The session has ended, or listens to nothing any more and has read all.
 pub fn forget_listener(mut st: EngineState, session_id: u32) {
     if st.listeners.len() > 0u64 { st.listeners.retain { l => l.session_id != session_id } }
 }
@@ -142,8 +148,10 @@ pub fn forget_listener(mut st: EngineState, session_id: u32) {
 pub fn deliver_notifications(mut st: EngineState, session_id: u32, mut out: std.bytes.Bytes) {
     if st.listeners.len() == 0u64 { return }
     let .Some(at) = listener_at(st, session_id) else { return }
-    if st.listeners[at].mailbox.len() == 0u64 { return }
+    if st.listeners[at].mailbox.len() + st.listeners[at].lost == 0u64 { return }
     let mail = std.mem.replace(mut st.listeners[at].mailbox, std.bytes.Bytes.new())
     out.push_bytes(mail.view_of())
+    let lost = std.mem.replace(mut st.listeners[at].lost, 0u64)
+    if lost > 0u64 { write_report(mut out, 78u8, "WARNING", custom_state("01000"), "${lost} notifications were lost because this session did not read those before them") }
     if st.listeners[at].channels.len() == 0u64 { forget_listener(mut st, session_id) }
 }

@@ -116,6 +116,7 @@ pub fn lex_sql(sql: str) -> Vec<Token> fails { PgError } {
                     i = i + 1u64
                 }
             }
+            if buf.len() == 0u64 { fail pg_err(SqlState.SyntaxError, "zero-length delimited identifier") }
             let s = try { buf.to_str()? } catch { std.Malformed { .. } => fail pg_err(SqlState.SyntaxError, "invalid utf8 identifier") }
             push_tok(mut toks, TOK_IDENT, move s, 1i64)
             continue
@@ -520,6 +521,7 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
     }
 
     let head = main_head(toks)
+    let copied = copied_query(toks)?
     let advisory = advisory_call_name(toks)
     let rcols: Vec<ColDesc> = Vec.new()
     let has_rows = false
@@ -580,6 +582,18 @@ pub fn analyze_statement(st: EngineState, snap: Snapshot, sql: str, hints: Vec<u
         expect_statement_end(p)?
         rcols = dml_ret_cols(plan)
         has_rows = dml_returns(plan)
+    } else if copied.len() > 0u64 {
+        // Its rows go out as CopyData, so only the types of its parameters are wanted.
+        let inner = main_head(copied)
+        let q = Parser { toks: move copied, pos: 0u64 }
+        if is_dml_head(inner) {
+            let _ = parse_with_list(mut q, mut pl, st)?
+            let _ = plan_dml(mut q, mut pl, st)?
+            expect_statement_end(q)?
+        } else if is_query_head(inner) {
+            let _ = parse_query(mut q, mut pl, st)?
+            expect_statement_end(q)?
+        }
     }
 
     let param_oids: Vec<u32> = Vec.with_capacity(pl.env.param_oids.len())
@@ -697,7 +711,7 @@ fn parse_isolation_level(mut p: Parser) -> IsolationLevel fails { PgError } {
 /// Change the level of an open transaction, which is only possible before its first statement.
 fn set_isolation(mut tx: TxnState, iso: Option<IsolationLevel>) fails { PgError } {
     let .Some(level) = iso else { return }
-    if tx.queried && level != tx.iso { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+    if tx.queried { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
     tx.iso = level
 }
 
@@ -1043,7 +1057,7 @@ pub fn execute_tokens_watched(
     if text_is(first, "checkpoint") { return exec_checkpoint(mut st, txn, toks, session_id)? }
     if text_is(first, "discard") {
         st.session_gucs.truncate(0u64)
-        forget_listener(mut st, session_id)
+        unlisten_all(mut st, session_id)
         return exec_tag_only("DISCARD ALL")
     }
     if text_is(first, "deallocate") { return exec_tag_only("DEALLOCATE") }
@@ -1189,32 +1203,13 @@ fn parse_chain(mut p: Parser) -> bool fails { PgError } {
 /// End a transaction. One whose log record cannot be written is rolled back, and the error says so.
 /// In a group, one that has something to log is not at its end yet but in `st.staged`.
 fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    ssi_commit(mut st, tx.xid) catch {
-        PgError { state, message } => {
-            let reason = message.clone()
-            engine_rollback_txn_watched(mut st, move tx)
-            fail pg_err(state, move reason)
-        },
-    }
-    if st.group_commit {
-        let frame = std.bytes.Bytes.new()
-        let ops = encode_ops(st, tx.pending_wal, tx.xid, mut frame) catch {
-            PgError { state, message } => {
-                let reason = message.clone()
-                engine_rollback_txn_watched(mut st, move tx)
-                fail pg_err(state, move reason)
-            },
-        }
-        if ops > 0u32 {
-            st.committing.push(tx.xid)
-            st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops })
-            return
-        }
-    }
-    let gucs = std.mem.take(mut tx.local_gucs)
+    let frame = std.bytes.Bytes.new()
+    let ops: u32 = 0u32
+    // All that can fail comes before ssi_commit, which makes others fail on account of this commit.
     try {
-        check_mailboxes(st, gucs, tx.snapshot.db_name)?
-        engine_commit_txn_watched(mut st, tx.pending_wal, tx.xid)?
+        ssi_check(st, tx.xid)?
+        if st.group_commit { ops = encode_ops(st, tx.pending_wal, tx.xid, mut frame)? }
+        if ops == 0u32 { engine_commit_txn_watched(mut st, tx.pending_wal, tx.xid)? }
     } catch {
         PgError { state, message } => {
             let reason = message.clone()
@@ -1222,6 +1217,13 @@ fn commit_or_roll_back(mut st: EngineState, move tx: TxnState) needs { std.sys.F
             fail pg_err(state, move reason)
         },
     }
+    if ops > 0u32 {
+        ssi_commit(mut st, tx.xid)
+        st.committing.push(tx.xid)
+        st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops })
+        return
+    }
+    let gucs = std.mem.take(mut tx.local_gucs)
     apply_committed_gucs(mut st, gucs)
     if gucs.len() > 0u64 { publish_notifications(mut st, gucs, tx.snapshot.db_name) }
 }
@@ -1310,6 +1312,8 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
         st.next_xid = st.next_xid + 1u64
         tx.sub_xid = fresh
     }
+    // The writes of a statement that is still running are not among its transaction's yet.
+    if st.running_xid == 0u64 { ssi_rewind(mut st, tx) }
 }
 
 fn release_savepoint(mut tx: TxnState, name: str) fails { PgError } {
@@ -1652,6 +1656,10 @@ fn altered_table_holder(st: EngineState, snap: Snapshot, toks: Vec<Token>, param
     if text_is(statement_head(toks), "explain") {
         let inner = explained_tokens(toks) catch { PgError { .. } => return 0u64 }
         return altered_table_holder(st, snap, inner, params, param_oids)
+    }
+    if text_is(statement_head(toks), "copy") {
+        let inner = copied_query(toks) catch { PgError { .. } => return 0u64 }
+        return if inner.len() == 0u64 { 0u64 } else { altered_table_holder(st, snap, inner, params, param_oids) }
     }
     let head = main_head(toks)
     if !being_altered(st, snap) || !(is_query_head(head) || is_dml_head(head)) { return 0u64 }
@@ -2474,6 +2482,7 @@ fn apply_insert(
         if plan.conflict.len() > 0u64 {
             for s in sets {
                 if plan.conflict[0u64].has_target && !plan.conflict[0u64].arbiter.contains(st.indexes[s.ix].oid) { continue }
+                ssi_note_key(st, mut cx, ti, s.ix, row)
                 if index_find_conflict(st, s.ix, row, .None, tx.xid)? is .Some(found) {
                     arbiter_hit = .Some(found.row)
                     break

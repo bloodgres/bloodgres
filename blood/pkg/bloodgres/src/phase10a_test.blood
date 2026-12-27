@@ -271,15 +271,14 @@ test "COPY in binary format goes round with every type, and refuses what is not 
     }
     assert p6_err(mut s, mut st, "create table n (id int, t text)") == ""
     assert p10_text(p10_out(mut s, mut st, "copy n to stdout binary")).starts_with("PGCOPY\n")
-    let head = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     assert p10_out(mut s, mut st, "copy n to stdout binary").view_of() == b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
     assert p6_err(mut s, mut st, "insert into n values (258, null)") == ""
     let one = p10_out(mut s, mut st, "copy n to stdout (format 'binary')")
     assert one.view_of() == b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x04\x00\x00\x01\x02\xff\xff\xff\xff\xff\xff"
-    // Cut anywhere, it is an error or, between rows, the end. A changed byte never does worse.
+    // Cut anywhere, between rows too, it is an error. A changed byte never does worse.
     for n in 0u64..one.len() {
         let said = p10_in(mut s, mut st, "copy n from stdin binary", one.view_of()[0u64..n], 1000u64)
-        assert said == (if n == head.len() { "[COPY 0] ZI" } else if n == one.len() - 2u64 { "[COPY 1] ZI" } else { "!22P04 ZI" })
+        assert said == "!22P04 ZI"
         for flip in [1u8, 128u8, 255u8] {
             let bad: Vec<u8> = []
             for i in 0u64..one.len() { bad.push(if i == n { one.view_of()[i] ^ flip } else { one.view_of()[i] }) }
@@ -714,6 +713,12 @@ test "SERIALIZABLE counts reads wherever a statement makes them" { provide { std
         ("COPY TO", "", "copy (select n from one) to stdout"),
         ("COPY TO of a table", "", "copy one to stdout"),
         ("EXPLAIN ANALYZE", "", "explain analyze select n from one"),
+        ("a cursor", "", "do 'declare c cursor for select n from one; x int; begin open c; fetch c into x; close c; end'"),
+        ("MERGE from a table", "", "merge into two using one on two.k = one.k when matched then do nothing"),
+        ("MERGE into a table", "", "merge into one using two on one.k = two.k when matched then do nothing"),
+        ("REFRESH", "create materialized view m as select sum(n) as s from one", "refresh materialized view m"),
+        ("a DEFAULT of a new column", "create table d (id int); insert into d values (1)", "alter table d add column n bigint default total1()"),
+        ("a CHECK of rows there are", "create table d (id int); insert into d values (1)", "alter table d add constraint c check (total1() >= id)"),
         ("an EXECUTE", "", "do 'declare x int; begin execute ''select sum(n) from one'' into x; end'"),
     ]
     for (name, setup, read) in made {
@@ -746,5 +751,385 @@ test "SERIALIZABLE counts what deferred triggers do, by COMMIT and by SET CONSTR
         assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}", "a:insert into ask values (1)", "b:insert into ask values (2)", "a:${due}", "b:${due}", "a:commit", "b:commit", "b:rollback",
             "c:select count(*) from doctors where on_call"]).ends_with("40001, 1")
         assert p10_ssi_clean(st)
+    }
+} }
+
+// --- What the review of Phase 10A found ---
+
+test "ON CONFLICT DO NOTHING has read the key it asked for" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+    let setup = "drop table if exists one, two; create table one (k int primary key, n int unique); create table two (k int primary key, n int unique); insert into one values (1, 1), (2, 2); insert into two values (1, 1), (2, 2)"
+    for (target, first, second) in [("", "k", "k"), ("(k)", "k", "k"), ("(n)", "n", "k")] {
+        assert p6_err(mut s, mut st, setup) == ""
+        assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}", "a:insert into one values (1, 1) on conflict ${target} do nothing", "b:insert into two values (1, 1) on conflict ${target} do nothing",
+            "a:delete from two where ${first} = 1", "b:delete from one where ${second} = 1", "a:commit", "b:commit"]) == "40001"
+        // Other keys do not matter.
+        assert p6_err(mut s, mut st, setup) == ""
+        assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}", "a:insert into one values (1, 1) on conflict (k) do nothing", "b:insert into two values (1, 1) on conflict (k) do nothing",
+            "a:delete from two where k = 2", "b:delete from one where k = 2", "a:commit", "b:commit", "c:select (select count(*) from one), (select count(*) from two)"]) == "1|1"
+    }
+    // DO UPDATE whose WHERE does not hold has read it too.
+    assert p6_err(mut s, mut st, setup) == ""
+    assert p6_err(mut s, mut st, "${P10_SER}; insert into one values (1, 1) on conflict (k) do update set n = 9 where false") == ""
+    let one = p6_q(mut s, mut st, "select oid from pg_class where relname = 'one'")
+    let seen = false
+    for read in st.ssi[0u64].reads { if "${read.table_oid}" == one && read.terms.len() > 0u64 { seen = true } }
+    assert seen && p6_err(mut s, mut st, "rollback") == ""
+    assert p10_ssi_clean(st)
+} }
+
+test "a listener that does not read loses its own notifications and holds up nobody" { provide { std.sys.MemFs } {
+    let st = p6_open("/slow")?
+    let slow = p6_session(mut st, 1u32)
+    let fast = p6_session(mut st, 2u32)
+    let w = p6_session(mut st, 3u32)
+    let poll: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert p6_err(mut slow, mut st, "listen ch_slow") == "" && p6_err(mut slow, mut st, "begin") == "" && p6_err(mut fast, mut st, "listen ch_slow; listen other") == ""
+    assert p6_err(mut w, mut st, "create table t (id int)") == ""
+    st.listeners[0u64].mailbox.resize(MAX_MAILBOX_BYTES - 20u64, 0u8)
+    assert p10_talk(mut w, mut st, w_query("begin; insert into t values (1); notify other, 'x'; commit")) == "[BEGIN] [INSERT 0 1] [NOTIFY] [COMMIT] ZI"
+    assert st.listeners[0u64].lost == 0u64
+    assert p10_talk(mut w, mut st, w_query("begin; insert into t values (2); notify ch_slow, 'one'; notify ch_slow, 'two'; commit")) == "[BEGIN] [INSERT 0 1] [NOTIFY] [NOTIFY] [COMMIT] ZI"
+    // Not even one that would fit now: there are no gaps in what arrives.
+    assert p6_err(mut w, mut st, "notify ch_slow") == ""
+    assert st.listeners[0u64].lost == 3u64 && st.listeners[0u64].mailbox.len() == MAX_MAILBOX_BYTES - 20u64
+    assert p10_talk(mut fast, mut st, poll) == "A3:other:x A3:ch_slow:one A3:ch_slow:two A3:ch_slow:" && p6_q(mut w, mut st, "select count(*) from t") == "2"
+    // It hears of it, and goes on.
+    st.listeners[0u64].mailbox.truncate(0u64)
+    assert p10_talk(mut slow, mut st, w_query("commit")) == "[COMMIT] N ZI"
+    assert p6_err(mut w, mut st, "notify ch_slow, 'three'") == "" && p10_talk(mut slow, mut st, poll) == "A3:ch_slow:three"
+} }
+
+test "notifications come ahead of ReadyForQuery, by whichever way a transaction ends" { provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+    let engine = engine_open_handle(std.bytes.of_str(PT_PATH).view_of())
+    let (a, _, _) = p7_open_started(engine)
+    let (b, pid, _) = p7_open_started(engine)
+    let _ = p7_exec_ok(a, "create table t (id int primary key)")
+    let _ = p7_exec_ok(a, "listen c")
+    let ext = p10_msgs([(80u8, "\0insert into t values (3)\0\0\0"), (66u8, "\0\0\0\0\0\0\0\0"), (69u8, "\0\0\0\0\0"), (83u8, "")])
+    let end = p10_msgs([(80u8, "\0commit\0\0\0"), (66u8, "\0\0\0\0\0\0\0\0"), (69u8, "\0\0\0\0\0"), (83u8, "")])
+    let chain = p10_msgs([(80u8, "\0commit and chain\0\0\0"), (66u8, "\0\0\0\0\0\0\0\0"), (69u8, "\0\0\0\0\0"), (83u8, "")])
+    // A commit that goes through the queue, by a simple query and by Execute with Sync behind it.
+    let _ = p7_exec_ok(b, "notify c, '1'")
+    assert p10_read(p7_exec_ok(a, "insert into t values (1)").view_of()) == "[INSERT 0 1] A${pid}:c:1 ZI"
+    let _ = p7_exec_ok(a, "begin; insert into t values (2)")
+    let _ = p7_exec_ok(b, "notify c, '2'")
+    assert p10_read(p7_exec_ok(a, "commit; select 5").view_of()) == "[COMMIT] T <5> [SELECT 1] A${pid}:c:2 ZI"
+    let _ = p7_exec_ok(b, "notify c, '3'")
+    assert p10_read(p7_feed_raw(a, ext).1.view_of()) == "1 2 [INSERT 0 1] A${pid}:c:3 ZI"
+    let _ = p7_exec_ok(a, "begin; insert into t values (4)")
+    let _ = p7_exec_ok(b, "notify c, '4'")
+    assert p10_read(p7_feed_raw(a, end).1.view_of()) == "1 2 [COMMIT] A${pid}:c:4 ZI"
+    // Between the transactions of a chain too, but not within one.
+    let _ = p7_exec_ok(a, "begin; insert into t values (5)")
+    let _ = p7_exec_ok(b, "notify c, '5'")
+    assert p10_read(p7_exec_ok(a, "select 1").view_of()) == "T <1> [SELECT 1] ZT"
+    assert p10_read(p7_exec_ok(a, "commit and chain").view_of()) == "[COMMIT] A${pid}:c:5 ZT"
+    let _ = p7_exec_ok(b, "notify c, '6'")
+    assert p10_read(p7_feed_raw(a, chain).1.view_of()) == "1 2 [COMMIT] A${pid}:c:6 ZT"
+    let _ = p7_exec_ok(b, "notify c, '7'")
+    assert p10_read(p7_exec_ok(a, "rollback").view_of()) == "[ROLLBACK] A${pid}:c:7 ZI"
+    // A commit that cannot be logged loses nothing that came for its session.
+    let _ = p7_exec_ok(b, "notify c, '8'")
+    std.sys.Fs.remove(PT_WAL)?
+    assert p10_read(p7_feed_raw(a, w_query("insert into t values (9)")).1.view_of()) == "!58030 A${pid}:c:8 ZI"
+    assert session_close_handle(a) && session_close_handle(b) && engine_close_handle(engine)
+} }
+
+test "UNLISTEN * and DISCARD ALL leave what has arrived already" { provide { std.sys.MemFs } {
+    let st = p6_open("/unlisten")?
+    let a = p6_session(mut st, 1u32)
+    let b = p6_session(mut st, 2u32)
+    for (stop, tag) in [("unlisten *", "UNLISTEN"), ("discard all", "DISCARD ALL"), ("unlisten c", "UNLISTEN")] {
+        assert p6_err(mut a, mut st, "listen c") == "" && p6_err(mut a, mut st, "begin") == "" && p6_err(mut b, mut st, "notify c, 'before'") == ""
+        assert p10_talk(mut a, mut st, w_query("${stop}; commit")) == "[${tag}] [COMMIT] A2:c:before ZI"
+        assert p6_err(mut b, mut st, "notify c, 'after'") == "" && p10_talk(mut a, mut st, std.bytes.Bytes.new()) == "" && st.listeners.len() == 0u64
+    }
+} }
+
+test "channels and payloads hold no NUL, and channels have a name" { provide { std.sys.MemFs } {
+    let st = p6_open("/nul")?
+    let a = p6_session(mut st, 1u32)
+    // pg_notify($1, $2) with 'a\0b' and 'c', then with 'a' and 'b\0c'.
+    for (one, two) in [("\u{3}a\0b", "\u{1}c"), ("\u{1}a", "\u{3}b\0c")] {
+        let run = p10_msgs([(80u8, "\0select pg_notify($1, $2)\0\0\0"), (66u8, "\0\0\0\0\0\u{2}\0\0\0${one}\0\0\0${two}\0\0"), (69u8, "\0\0\0\0\0"), (83u8, "")])
+        assert p10_talk(mut a, mut st, run) == "1 2 !22021 ZI"
+    }
+    for sql in ["listen \"\"", "notify \"\"", "unlisten \"\"", "notify \"\", 'x'", "select 1 as \"\""] { assert p6_err(mut a, mut st, sql) == "42601" }
+    assert st.listeners.len() == 0u64
+} }
+
+test "a commit that fails takes no SERIALIZABLE transaction with it" { provide { std.sys.MemFs } {
+    let st = pt_open()?
+    let a = p6_session(mut st, 1u32)
+    let b = p6_session(mut st, 2u32)
+    assert p6_err(mut a, mut st, "create table one (n int); create table two (n int); insert into one values (1); insert into two values (1)") == ""
+    assert p6_err(mut a, mut st, "${P10_SER}; select sum(n) from one") == "" && p6_err(mut b, mut st, "${P10_SER}; select sum(n) from two") == ""
+    assert p6_err(mut a, mut st, "insert into two values (2)") == "" && p6_err(mut b, mut st, "insert into one values (2)") == ""
+    std.sys.Fs.remove(PT_WAL)?
+    assert p6_err(mut a, mut st, "commit") == "58030"
+    assert st.ssi.len() == 1u64 && !st.ssi[0u64].doomed && st.ssi[0u64].ins.len() == 0u64
+    assert p6_err(mut b, mut st, "select 1") == "" && p6_err(mut b, mut st, "rollback") == "" && p10_ssi_clean(st)
+} }
+
+test "TRUNCATE and REFRESH refuse to undo what their snapshot does not show" { provide { std.sys.MemFs } {
+    let st = p10_doctors()?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create materialized view m as select count(*) as n from doctors; create unique index on m (n)") == ""
+    for level in ["begin isolation level repeatable read", P10_SER] {
+        for (change, undo) in [("insert into black (n) values (5)", "delete from black where n = 5"), ("update black set n = 2", "update black set n = 1")] {
+            assert p10_play(mut st, ["a:${level}", "a:select 1", "b:${change}", "a:truncate black", "a:rollback", "b:${undo}"]) == "1, 40001"
+        }
+        assert p10_play(mut st, ["a:${level}", "a:select 1", "b:insert into doctors values (77, 'x', true)", "b:refresh materialized view m", "a:refresh materialized view concurrently m", "a:rollback", "b:delete from doctors where id = 77", "b:refresh materialized view m"]) == "1, 40001"
+        // Its own changes and those it can see are no obstacle.
+        assert p10_play(mut st, ["b:insert into white (n) values (3)", "a:${level}", "a:insert into white (n) values (4)", "a:delete from white where n = 3", "a:truncate white", "a:select count(*) from white", "a:rollback", "a:select n from white order by n"]) == "0, 1;3"
+        assert p6_err(mut s, mut st, "delete from white where n = 3") == ""
+    }
+    assert p10_play(mut st, ["a:begin", "a:select 1", "b:insert into black (n) values (5)", "a:truncate black", "a:commit", "b:select count(*) from black"]) == "1, 0"
+    // One that has read the table is in conflict with it.
+    assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}", "a:select count(*) from white", "b:select count(*) from doctors", "a:update doctors set name = 'z' where id = 1", "b:truncate white", "a:commit", "b:commit"]) == "1, 3, 40001"
+    assert p10_ssi_clean(st)
+} }
+
+test "the parameters of COPY (query) have their types when it is parsed" { provide { std.sys.MemFs } {
+    let st = p6_open("/copyparam")?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create table t (id int primary key, at timestamptz, u uuid); insert into t values (1), (258)") == ""
+    let snap = engine_take_snapshot_in(st, 0u64, s.database)
+    for (sql, want) in [("copy (select * from t where id = $1 and at < $2) to stdout", [OID_INT4, OID_TIMESTAMPTZ]), ("copy (update t set u = $2 where id = $1 returning id) to stdout", [OID_INT4, OID_UUID]), ("copy (with x as (select $2::int8 as n) select * from t, x where id = $1) to stdout csv", [OID_INT4, OID_INT8])] {
+        let meta = analyze_statement(st, snap, sql, [])?
+        assert meta.param_oids == want && !meta.has_rows && meta.result_cols.len() == 0u64
+    }
+    let run = p10_msgs([(80u8, "\0copy (select id from t where id = $1) to stdout\0\0\0"), (68u8, "S\0"), (66u8, "\0\0\0\u{1}\0\u{1}\0\u{1}\0\0\0\u{4}\0\0\u{1}\u{2}\0\0"), (69u8, "\0\0\0\0\0"), (83u8, "")])
+    assert p10_talk(mut s, mut st, run) == "1 t n 2 H0/1 d258\n c [COPY 1] ZI"
+    for (sql, code) in [("copy (select nope from t) to stdout", "42703"), ("copy (select 1 to stdout", "42601")] {
+        assert p10_talk(mut s, mut st, p10_msgs([(80u8, "\0${sql}\0\0\0"), (83u8, "")])) == "!${code} ZI"
+    }
+} }
+
+test "COPY refuses options without a value, the wrong end, and characters that end lines" { provide { std.sys.MemFs } {
+    let st = p6_open("/options")?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create table t (id int, a text)") == ""
+    let bad: Vec<(str, str)> = [
+        ("copy t from stdout", "42601"), ("copy t to stdin", "42601"), ("copy (select 1) to stdin", "42601"), ("copy (select 1) from stdin", "42601"),
+        ("copy t to stdout (format csv, header match)", "0A000"), ("copy t from stdin (format)", "42601"), ("copy t from stdin (delimiter)", "42601"), ("copy t from stdin (format csv, null)", "42601"), ("copy t from stdin (format csv, quote, escape '\\')", "42601"), ("copy t from stdin (encoding)", "42601"),
+        ("copy t from stdin (format csv, quote E'\\n')", "22023"), ("copy t from stdin (format csv, escape E'\\r')", "22023"), ("copy t to stdout csv quote E'\\r'", "22023"),
+    ]
+    for (sql, code) in bad {
+        let said = p6_err(mut s, mut st, sql)
+        if said != code { let _ = dbg("${sql}: ${said}") }
+        assert said == code
+    }
+    assert p10_in(mut s, mut st, "copy t from stdin (format csv, header)", b"id,a\n1,x\n", 9u64) == "[COPY 1] ZI"
+    assert p6_err(mut s, mut st, "${P10_SER}; select 1; set transaction isolation level serializable") == "25001"
+    assert p6_err(mut s, mut st, "rollback; begin; set transaction isolation level read committed; select 1; set transaction isolation level read committed") == "25001"
+} }
+
+test "COPY refuses values that are none of their type" { provide { std.sys.MemFs } {
+    let st = p6_open("/values")?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create table t (f4 float4, f8 float8, j json, js json[], ta text[], va varchar[])") == ""
+    let bad: Vec<(str, str, str)> = [("f4", "abc", "22P02"), ("f8", "abc", "22P02"), ("f8", "", "22P02"), ("f8", "1.5x", "22P02"), ("f8", "1e400", "22003"), ("j", "{bad", "22P02"), ("j", "", "22P02"), ("j", "1 2", "22P02"), ("j", "[1,]", "22P02"), ("j", "{\"a\" 1}", "22P02"), ("j", "{\"a\":1", "22P02"), ("j", "\"a", "22P02"), ("j", "\"\\\\x\"", "22P02"), ("j", "nul", "22P02"), ("j", "01", "22P02"), ("j", "[1}", "22P02"), ("j", "{1:2}", "22P02"), ("js", "{oops}", "22P02")]
+    for (col, text, code) in bad {
+        for options in ["", " csv quote '~'"] {
+            // In csv the backslashes stay two.
+            if options != "" && text.contains("\\") { continue }
+            let said = p10_in(mut s, mut st, "copy t (${col}) from stdin${options}", std.bytes.of_str(if options == "" { "${text}\n" } else { "~${text}~\n" }).view_of(), 100u64)
+            if said != "!${code} ZI" { let _ = dbg("${col} ${text}${options}: ${said}") }
+            assert said == "!${code} ZI"
+        }
+    }
+    for sql in ["select 'abc'::float8", "select 'x'::real", "select '{bad'::json", "insert into t (j) values ('{bad')", "select '{\"{bad\"}'::json[]"] { assert p6_err(mut s, mut st, sql) == "22P02" }
+    // What is one, however odd.
+    assert p10_in(mut s, mut st, "copy t (f4, f8) from stdin", b"NaN\tInfinity\n-inf\t1e-400\n 1.5 \t-.5e1\n", 100u64) == "[COPY 3] ZI"
+    assert p6_q(mut s, mut st, "select f4, f8 from t order by f4") == "-inf|0.0;1.5|-5.0;NaN|inf"
+    let deep = "${"[".repeat(500u64)}${"]".repeat(500u64)}"
+    for doc in ["\"\\u0000\"", " { \"b\" : [ 1 , { } , [ ] ] , \"a\" : null } ", "-1.5e+300000", "\"\\ud800\"", "{\"a\":1,\"a\":2}", deep] {
+        assert p6_q(mut s, mut st, "select '${doc}'::json::text = '${doc}'") == "t"
+    }
+    // Binary arrays of text with a NUL in them.
+    let head = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+    for (col, oid) in [("ta", 25u32), ("va", 1043u32)] {
+        for c in [120u8, 0u8] {
+            let data = std.bytes.Bytes.new()
+            data.push_bytes(head)
+            data.push_u32_be(27u32)
+            data.push_u32_be(1u32)
+            data.push_u32_be(0u32)
+            data.push_u32_be(oid)
+            data.push_u32_be(1u32)
+            data.push_u32_be(1u32)
+            data.push_u32_be(3u32)
+            data.push_byte(97u8)
+            data.push_byte(c)
+            data.push_byte(98u8)
+            data.push_u16_be(65535u16)
+            let said = p10_in(mut s, mut st, "copy t (${col}) from stdin binary", data.view_of(), 1000u64)
+            assert said == (if c == 0u8 { "!22021 ZI" } else { "[COPY 1] ZI" })
+        }
+    }
+} }
+
+test "COPY in text format takes no backslash at the end and no end marker with something behind it" { provide { std.sys.MemFs } {
+    let st = p6_open("/marker")?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create table t (a text)") == ""
+    for data in ["x\\", "\\", "x\ny\\", "\\.garbage\n", "x\n\\.y", "a\\.b\n"] { assert p10_in(mut s, mut st, "copy t from stdin", std.bytes.of_str(data).view_of(), 100u64) == "!22P04 ZI" }
+    assert p10_in(mut s, mut st, "copy t from stdin", b"x\\\ny\n\\\\.\n\\.", 100u64) == "[COPY 2] ZI"
+    assert p10_in(mut s, mut st, "copy t from stdin csv", b"\\.csv\nz\\\n\\.\nmore\n", 100u64) == "[COPY 2] ZI"
+    assert p6_q(mut s, mut st, "select replace(a, E'\n', '<N>') from t") == "x<N>y;\\.;\\.csv;z\\"
+} }
+
+test "COPY of a table without columns, and of one that only has generated ones" { provide { std.sys.MemFs } {
+    let st = p6_open("/nocols")?
+    let s = p6_session(mut st, 1u32)
+    assert p6_err(mut s, mut st, "create table g (x int generated always as (7) stored); create table z ()") == ""
+    for t in ["g", "z"] {
+        for options in ["", " csv", " binary"] {
+            if options != " binary" {
+                assert p10_in(mut s, mut st, "copy ${t} from stdin${options}", b"\n\n", 1u64) == "[COPY 2] ZI"
+                assert p10_in(mut s, mut st, "copy ${t} from stdin${options}", b"\nx\n", 1u64) == "!22P04 ZI"
+                assert p10_text(p10_out(mut s, mut st, "copy ${t} to stdout${options}")) == "\n\n"
+            } else {
+                let data = p10_out(mut s, mut st, "copy ${t} to stdout binary")
+                assert data.view_of()[19u64..] == b"\x00\x00\x00\x00\xff\xff"
+                assert p10_in(mut s, mut st, "copy ${t} from stdin binary", data.view_of(), 100u64) == "[COPY 2] ZI"
+                assert p6_q(mut s, mut st, "select count(*) from ${t}") == "4"
+            }
+            if options == "" { assert p6_err(mut s, mut st, "delete from ${t}") == "" }
+        }
+    }
+    assert p6_q(mut s, mut st, "select sum(x) from g") == "28"
+} }
+
+test "a table altered while COPY waits for data fails it" { provide { std.sys.MemFs } {
+    let st = p6_open("/altered")?
+    let s = p6_session(mut st, 1u32)
+    let other = p6_session(mut st, 2u32)
+    let changes: Vec<(str, str)> = [("alter table t add column c text", "55000"), ("alter table t drop column b; alter table t add column b text", "55000"), ("alter table t alter column b type varchar(5)", "55000"),
+        ("drop table t; create table t (a int, b text)", "55000"), ("drop table t", "42P01"), ("begin; alter table t add column c text; rollback", ""), ("insert into t values (5, 'x')", ""), ("truncate t", "")]
+    for (change, code) in changes {
+        for (sql, extended) in [("copy t from stdin", false), ("copy t (b, a) from stdin", true)] {
+            assert p6_err(mut other, mut st, "drop table if exists t; create table t (a int, b text)") == ""
+            if extended { assert p10_talk(mut s, mut st, p10_msgs([(80u8, "\0${sql}\0\0\0"), (66u8, "\0\0\0\0\0\0\0\0"), (69u8, "\0\0\0\0\0")])) == "1 2 G0/2" }
+            else { assert p10_talk(mut s, mut st, w_query(sql)) == "G0/2" }
+            assert p10_talk(mut s, mut st, p10_msgs([(100u8, "1\t2\n")])) == ""
+            assert p6_err(mut other, mut st, change) == ""
+            let said = p10_talk(mut s, mut st, p10_msgs(if extended { [(99u8, ""), (83u8, "")] } else { [(99u8, "")] }))
+            if said != (if code == "" { "[COPY 1] ZI" } else { "!${code} ZI" }) { let _ = dbg("${change}: ${said}") }
+            assert said == (if code == "" { "[COPY 1] ZI" } else { "!${code} ZI" })
+            assert s.copy_state == COPY_IDLE && s.copy_target is .None && st.copy_in is .None
+        }
+    }
+    // The data goes as soon as it is stored, not when the statements behind it have run.
+    assert p6_err(mut other, mut st, "drop table if exists t; create table t (a int primary key, b text); insert into t values (1)") == "" && p6_err(mut other, mut st, "begin; update t set b = 'x' where a = 1") == ""
+    assert p10_in(mut s, mut st, "copy t from stdin; update t set b = 'y' where a = 1", b"2\tz\n", 100u64) == "[COPY 1]" && s.waiting
+    assert s.copy_state == COPY_DONE && s.copy_data.len() == 0u64
+    assert p6_err(mut other, mut st, "commit") == "" && p10_talk(mut s, mut st, std.bytes.Bytes.new()) == "[UPDATE 1] ZI"
+} }
+
+test "a SERIALIZABLE transaction forgets what it took back, and others forget it" { provide { std.sys.MemFs } {
+    let st = p10_doctors()?
+    let a = p6_session(mut st, 5u32)
+    let b = p6_session(mut st, 6u32)
+    assert p6_err(mut a, mut st, "${P10_SER}; insert into white (n) values (3); savepoint s; insert into white (n) select x from generate_series(1, 3000) x; insert into black (n) values (1)") == ""
+    assert st.ssi[0u64].writes.len() == 2u64 && st.ssi[0u64].writes[0u64].all
+    assert p6_err(mut a, mut st, "rollback to s") == ""
+    assert st.ssi[0u64].writes.len() == 1u64 && !st.ssi[0u64].writes[0u64].all && st.ssi[0u64].writes[0u64].ids.len() == 1u64
+    // So one that reads another row there does not conflict with it.
+    assert p6_err(mut b, mut st, "${P10_SER}; select n from white where id = 1; select sum(n) from black; insert into doctors values (50, 'x', true)") == ""
+    assert p6_err(mut a, mut st, "select count(*) from doctors") == "" && st.ssi[1u64].ins.len() == 1u64
+    assert p6_err(mut a, mut st, "rollback") == "" && st.ssi.len() == 1u64 && st.ssi[0u64].ins.len() == 0u64
+    assert p6_err(mut b, mut st, "commit") == "" && p10_ssi_clean(st)
+} }
+
+test "a SERIALIZABLE transaction that fails by a message holds up no other" { provide { std.sys.MemFs } {
+    let st = p10_doctors()?
+    let a = p6_session(mut st, 5u32)
+    let _ = p6_err(mut a, mut st, "create table t (id int)")
+    let parse = p10_msgs([(80u8, "\0select nope from t\0\0\0"), (83u8, "")])
+    let bind = p10_msgs([(66u8, "\0none\0\0\0\0\0\0\0"), (83u8, "")])
+    for way in 0u64..4u64 {
+        assert p6_err(mut a, mut st, "${P10_SER}; select 1 from black") == "" && !st.ssi[0u64].doomed
+        let said = if way == 0u64 { p10_talk(mut a, mut st, parse) } else if way == 1u64 { p10_talk(mut a, mut st, bind) }
+            else { let _ = p10_talk(mut a, mut st, w_query("copy t from stdin")); p10_talk(mut a, mut st, if way == 2u64 { p10_msgs([(102u8, "x\0")]) } else { w_query("select 1") }) }
+        assert said.starts_with("!") && said.ends_with(" ZE") && st.ssi[0u64].doomed
+        assert p6_err(mut a, mut st, "rollback") == "" && p10_ssi_clean(st)
+    }
+    // With a savepoint it may go on, but has learned something of every table.
+    assert p6_err(mut a, mut st, "${P10_SER}; select 1; savepoint s") == "" && p10_talk(mut a, mut st, bind).ends_with(" ZE")
+    assert !st.ssi[0u64].doomed && st.ssi[0u64].reads.len() == 1u64 && st.ssi[0u64].reads[0u64].table_oid == 0u32
+    assert p6_err(mut a, mut st, "rollback to s; commit") == "" && p10_ssi_clean(st)
+} }
+
+test "MERGE under SERIALIZABLE" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+    let setup = "drop table if exists one, two; create table one (k int primary key, n int); create table two (k int primary key, n int); insert into one values (1, 1), (2, 2); insert into two values (1, 1), (2, 2)"
+    // Each adds to one table what it finds in the other.
+    let a = "merge into two t using (select 10 as k, sum(n) as n from one) s on t.k = s.k when not matched then insert values (s.k, s.n)"
+    let b = "merge into one t using (select 10 as k, sum(n) as n from two) s on t.k = s.k when not matched then insert values (s.k, s.n)"
+    for (first, second) in [("a", "b"), ("b", "a")] {
+        assert p6_err(mut s, mut st, setup) == ""
+        assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}", "a:${a}", "b:${b}", "${first}:commit", "${second}:commit"]) == "40001"
+    }
+    // The row it changes is written, the one it looks for in vain is read.
+    assert p6_err(mut s, mut st, setup) == ""
+    assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}",
+        "a:merge into one t using (values (7, 1)) s(k, n) on t.k = s.k when matched then delete", "b:merge into two t using (values (1, 1)) s(k, n) on t.k = s.k when matched then do nothing",
+        "a:merge into two t using (values (1, 9)) s(k, n) on t.k = s.k when matched then update set n = s.n", "b:insert into one values (7, 7)", "a:commit", "b:commit"]) == "40001"
+    // Different rows by key do not conflict.
+    assert p6_err(mut s, mut st, setup) == ""
+    let own = "merge into one t using (values (KEY, 5)) s(k, n) on t.k = s.k when matched then update set n = s.n when not matched then insert values (s.k, s.n)"
+    assert p10_play(mut st, ["a:${P10_SER}", "b:${P10_SER}", "a:${own.replace("KEY", "1")}", "b:${own.replace("KEY", "2")}", "a:${own.replace("KEY", "3")}", "b:${own.replace("KEY", "4")}", "a:commit", "b:commit", "c:select k, n from one order by k"]) == "1|5;2|5;3|5;4|5"
+    assert p10_play(mut st, ["a:${P10_SER}", "a:select 1", "b:update one set n = 0 where k = 1", "a:${own.replace("KEY", "1")}"]) == "1, 40001"
+    assert p10_ssi_clean(st)
+} }
+
+test "COPY of ranges and network addresses, under EXCLUDE, and of materialized views" { provide { std.sys.MemFs } {
+    let st = p6_open("/types10")?
+    let s = p6_session(mut st, 1u32)
+    let cols = "id int primary key, r int4range, r8 int8range, nr numrange, d daterange, ts tstzrange, i inet, c cidr"
+    assert p6_err(mut s, mut st, "create table a (${cols}); create table b (${cols})") == ""
+    assert p6_err(mut s, mut st, "insert into a values (1, '[1,5)', '(,9]', '[1.5,2.5]', '[2024-01-01,2024-02-01)', '[\"2024-01-01 00:00:00+00\",)', '192.168.1.5/24', '10.0.0.0/8'), (2, 'empty', '(,)', '(,1)', 'empty', '(,)', '::1', '2001:db8::/32'), (3)") == ""
+    let want = p6_q(mut s, mut st, "select * from a order by id")
+    assert want.contains("empty") && want.contains("192.168.1.5/24")
+    for options in ["(format binary)", "(format text)", "(format csv, header)"] {
+        let data = p10_out(mut s, mut st, "copy a to stdout ${options}")
+        assert p10_in(mut s, mut st, "copy b from stdin ${options}", data.view_of(), 11u64) == "[COPY 3] ZI"
+        assert p6_q(mut s, mut st, "select * from b order by id") == want && p6_err(mut s, mut st, "delete from b") == ""
+    }
+    for (col, text) in [("r", "[5,1)"), ("r", "x"), ("i", "300.1.1.1"), ("c", "10.0.0.1/8")] { assert p10_in(mut s, mut st, "copy b (id, ${col}) from stdin", std.bytes.of_str("1\t${text}\n").view_of(), 50u64).starts_with("!22") }
+    assert p6_err(mut s, mut st, "create table e (room int4range, exclude using gist (room with &&))") == ""
+    assert p10_in(mut s, mut st, "copy e from stdin", b"[1,5)\n[5,9)\n", 50u64) == "[COPY 2] ZI"
+    assert p10_in(mut s, mut st, "copy e from stdin", b"[20,30)\n[8,10)\n", 50u64) == "!23P01 ZI" && p6_q(mut s, mut st, "select count(*) from e") == "2"
+    assert p6_err(mut s, mut st, "create materialized view m as select id from a") == ""
+    assert p6_err(mut s, mut st, "copy m from stdin") == "42809" && p6_err(mut s, mut st, "copy m (id) from stdin binary") == "42809" && s.copy_state == COPY_IDLE
+    assert p10_text(p10_out(mut s, mut st, "copy (select * from m order by id) to stdout")) == "1\n2\n3\n"
+} }
+
+test "only the data of COPY counts against its limit" {
+    assert copy_fits(0u64, MAX_COPY_BYTES + 5u64) && !copy_fits(0u64, MAX_COPY_BYTES + 6u64)
+    assert copy_fits(MAX_COPY_BYTES, 5u64) && !copy_fits(MAX_COPY_BYTES, 6u64)
+    assert copy_fits(MAX_COPY_BYTES - 1u64, 6u64) && !copy_fits(MAX_COPY_BYTES - 1u64, 7u64)
+}
+
+test "COPY times out in the middle of a long line" { provide { std.sys.Clock.Test } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 1000i64 })
+    provide { QueryWatch.ClockOnly } {
+        for (options, open) in [(CopyOptions { format: COPY_TEXT }, "x"), (CopyOptions { format: COPY_CSV }, "x"), (CopyOptions { format: COPY_CSV }, "\"x")] {
+            for (chars, late) in [(100u64, false), (300u64, true)] {
+                let line = "${open}${"x".repeat(chars)}${if open.len() == 2u64 { "\"" } else { "" }}\n"
+                let at: u64 = 0u64
+                let eol: u8 = 0u8
+                let ticks: u64 = 0u64
+                let row: Vec<Val> = []
+                let read = try read_text_row(std.bytes.of_str(line).view_of(), mut at, mut eol, options, mut row, mut ticks, 500u64)
+                if late { assert read is .Err(e) && e.state == SqlState.QueryCanceled }
+                else { assert read is .Ok(true) && row.len() == 1u64 }
+            }
+        }
     }
 } }
