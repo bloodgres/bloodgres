@@ -236,7 +236,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.1.0)`. **The engine text was not raised with release 0.5.0.** For the release, use `bloodgres --version` |
+| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.5.0)` |
 | `current_database()`, `current_catalog` | `text` | |
 | `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | Always `public`; `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |

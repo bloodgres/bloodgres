@@ -15,7 +15,6 @@ sources: blood/pkg/bloodgres/src/plpgsql.blood, blood/pkg/bloodgres/src/sql.bloo
 
 | Pitfall | Do this |
 | --- | --- |
-| **A `LANGUAGE sql` function that returns `void` crashes the engine when called.** Every session is lost and the server stops | Use `LANGUAGE plpgsql` for `void` functions, or return a value |
 | `RAISE NOTICE`, `WARNING`, `INFO`, `LOG`, `DEBUG` send nothing to the client | Write to a table, or `RAISE EXCEPTION` while debugging |
 | PL/pgSQL cannot return sets: `RETURN NEXT`, `RETURN QUERY`, `RETURNS TABLE` are `0A000` | Use `LANGUAGE sql` for functions that return rows |
 | A function that writes must be a whole column of its own `SELECT` | `SELECT f(x)` works; `SELECT f(x) + 1`, `INSERT ... SELECT f(x)` and `SELECT * FROM f(x)` are `0A000`. Inside PL/pgSQL use `PERFORM f(x)` |

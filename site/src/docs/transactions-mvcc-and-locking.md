@@ -32,7 +32,7 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 | `SET CONSTRAINTS { ALL \| name, ... } { DEFERRED \| IMMEDIATE }` | Unknown constraint: `42704`; not deferrable: `42809` |
 | `LOCK [TABLE] name IN mode MODE` | Supported; see [table locks](#lock-table) |
 | `PREPARE TRANSACTION` | `42601` |
-| `COMMIT PREPARED 'x'`, `ROLLBACK PREPARED 'x'` | **Read as plain `COMMIT` and `ROLLBACK`**, without an error. DO NOT send them |
+| `COMMIT PREPARED 'x'`, `ROLLBACK PREPARED 'x'` | Rejected with `0A000` (two-phase commit is planned for Phase 18) |
 | `SET TRANSACTION SNAPSHOT` | `42601` |
 
 Modes: `ISOLATION LEVEL ...`, `READ WRITE`, `READ ONLY` (ignored), `[NOT] DEFERRABLE` (ignored).

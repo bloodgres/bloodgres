@@ -4,8 +4,8 @@ Bloodgres gives JS/TS backends two complementary ways to run PostgreSQL-compatib
 
 | Mode | Package / Runtime | Best For | Latency & Footprint |
 |---|---|---|---|
-| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~602 KiB gz, 0 host imports, 11–14 µs PK lookup |
-| **PG v3.0 Wire Server** | `bloodgres serve` + [`pg_wire_client.mjs`](./pg_wire_client.mjs) | Prisma, Drizzle (`node-postgres`), TypeORM, NestJS, Express, Hono on Node, durable `--dir` storage, multi-process access | ~2 ms cold start, native `pgvector` HNSW, WAL group commit |
+| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~1,015 KiB gz, 0 host imports, 11–14 µs PK lookup |
+| **PG v3.0 Wire Server** | `bloodgres serve` + [`pg_wire_client.mjs`](./pg_wire_client.mjs) | Prisma Client, Drizzle (`node-postgres`), NestJS (`pg`), Express, Hono on Node, durable `--dir` storage, multi-process access | ~2 ms cold start, native `pgvector` HNSW, WAL group commit |
 
 ---
 
@@ -66,10 +66,14 @@ bloodgres serve --dir .bloodgres/dev --db app --ready-file .bloodgres/ready.env 
 for _ in $(seq 1 100); do [ -s .bloodgres/ready.env ] && break; sleep 0.05; done
 export DATABASE_URL="$(sed -n 's/^TCP_URL=//p' .bloodgres/ready.env)"
 rm -f .bloodgres/ready.env
-npx prisma migrate deploy
+npx prisma generate
+# `prisma migrate deploy` and `prisma db push` are not supported yet in v0.5.0;
+# generate the SQL with `prisma migrate diff` and apply it with `psql`:
+npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script > .bloodgres/schema.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .bloodgres/schema.sql
 ```
 
-> **v0.5.0 ORM & Introspection Note:** Bloodgres v0.5.0 operates in the `public` schema (multi-schema `CREATE SCHEMA` lands in Phase 14; non-`public` schemas return `0A000`), supports optional TLS 1.3 + `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS` (`--auth`, `--tls-cert`, `--tls-key`, `--require-tls`) alongside loopback TCP cleartext (`sslmode=disable`), and implements 60+ `pg_catalog` & `information_schema` views with live PostgreSQL 16 `pg_dump`/`pg_restore` parity. Explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or `CREATE TABLE IF NOT EXISTS`) remain the fastest deterministic workflow.
+> **v0.5.0 ORM & Introspection Note:** Bloodgres v0.5.0 operates in the `public` schema (multi-schema `CREATE SCHEMA` lands in Phase 14; non-`public` schemas return `0A000`), supports optional TLS 1.3 + `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS` (`--auth`, `--tls-cert`, `--tls-key`, `--require-tls`) alongside loopback TCP cleartext (`sslmode=disable`), and implements 80+ `pg_catalog` & `information_schema` relations with live PostgreSQL 16 `pg_dump`/`pg_restore` parity. Use **Prisma Client** with SQL applied via `psql` or `pg` (Prisma Migrate and TypeORM introspection are not yet supported in v0.5.0).
 
 ### Zero-Docker Vitest / Jest Integration Test
 
@@ -84,8 +88,7 @@ let prisma: PrismaClient;
 
 beforeAll(async () => {
   bg = await BloodgresServer.inMemory("prisma_test");
-  execFileSync("npx", ["prisma", "migrate", "deploy"], {
-    env: { ...process.env, DATABASE_URL: bg.prismaUrl },
+  execFileSync("psql", [bg.prismaUrl, "-v", "ON_ERROR_STOP=1", "-f", ".bloodgres/schema.sql"], {
     stdio: "inherit",
   });
   prisma = new PrismaClient({ datasourceUrl: bg.prismaUrl });
@@ -173,41 +176,34 @@ db.close();
 
 ---
 
-## 3. NestJS + TypeORM
+## 3. NestJS (`pg` / Drizzle)
 
-Replace heavy PostgreSQL Testcontainers in NestJS e2e specs with an instant in-memory `BloodgresServer`:
+Replace heavy PostgreSQL Testcontainers in NestJS e2e specs with an instant in-memory `BloodgresServer` and a `pg` `Pool` (or Drizzle):
 
 ```ts
-import { Module } from "@nestjs/common";
-import { TypeOrmModule } from "@nestjs/typeorm";
 import { Test } from "@nestjs/testing";
+import { Pool } from "pg";
 import { BloodgresServer } from "./connectors/js-frameworks/pg_wire_client.mjs";
-import { UserEntity } from "./user.entity";
-import { UsersService } from "./users.service";
+import { UsersService } from "./users.service"; // constructor(private readonly pool: Pool)
 
 describe("UsersService (e2e)", () => {
   let bg: BloodgresServer;
+  let pool: Pool;
 
   beforeAll(async () => {
     bg = await BloodgresServer.inMemory("nestjs_test");
+    pool = new Pool({ connectionString: bg.tcpUrl });
+    await pool.query("CREATE TABLE users (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE)");
   });
 
   afterAll(async () => {
+    await pool.end();
     await bg.close();
   });
 
-  it("persists entities through TypeORM without Docker", async () => {
+  it("persists users without Docker", async () => {
     const moduleRef = await Test.createTestingModule({
-      imports: [
-        TypeOrmModule.forRoot({
-          type: "postgres",
-          url: bg.tcpUrl,
-          entities: [UserEntity],
-          synchronize: true,
-        }),
-        TypeOrmModule.forFeature([UserEntity]),
-      ],
-      providers: [UsersService],
+      providers: [UsersService, { provide: Pool, useValue: pool }],
     }).compile();
 
     const service = moduleRef.get(UsersService);

@@ -31,7 +31,7 @@ Reading rule for this page: **Supported** means the statement does what PostgreS
 | `PREPARE`, `EXECUTE`, `DEALLOCATE` | Supported; `EXECUTE` takes constants only | [Prepared statements in SQL](#sql-prepare) |
 | `DISCARD` | Supported | [Session cleanup](#session-cleanup) |
 | `LOCK [TABLE]` | Supported | [Table locks](transactions-mvcc-and-locking.md#lock-table) |
-| `PREPARE TRANSACTION` | Rejected `42601` | No two-phase commit. **`COMMIT PREPARED 'x'` and `ROLLBACK PREPARED 'x'` are read as plain `COMMIT` and `ROLLBACK`** |
+| `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` | Rejected (`42601` / `0A000`) | No two-phase commit (planned for Phase 18) |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (SQL level) | Rejected `0A000` | Cursors exist only inside PL/pgSQL |
 | `CALL`, `CLUSTER`, `REINDEX`, `LOAD`, `SECURITY LABEL`, `IMPORT FOREIGN SCHEMA`, `REASSIGN OWNED`, `TABLE name` | Rejected `0A000` | Message: `unsupported SQL statement '<word>'` |
 

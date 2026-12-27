@@ -421,7 +421,7 @@ Build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `
 | Any error | Exit code 1, one line on standard error: `bloodgres: MESSAGE` |
 | No subcommand, or an unknown one | Prints the help, exit code 1 |
 | `--help`, `-h` | Prints the help |
-| `--version`, `-V` | Prints `bloodgres 0.5.0`. `SELECT version()` still says `Bloodgres 0.1.0` |
+| `--version`, `-V` | Prints `bloodgres 0.5.0` |
 | Largest image or SQL file | 256 MiB |
 | Symbolic links | Not followed for databases, images and archives |
 

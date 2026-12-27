@@ -20,11 +20,10 @@ The files of this reference were written from the source, and their SQL examples
 1. DO NOT assume that a PostgreSQL feature exists. Look in the file of the topic, then in [the boundary table](wire-protocol-and-troubleshooting.md#boundaries).
 2. DO NOT trust success alone. Some statements are accepted and do nothing: read [silent differences](wire-protocol-and-troubleshooting.md#silent).
 3. DO NOT open one directory from two programs, unless with [`bloodgres::shared()`](rust-api-and-cli.md#shared) or `bloodgres serve`.
-4. DO NOT create a function `LANGUAGE sql … RETURNS void`: calling it crashes the engine.
-5. DO NOT use `ddl-auto`, schema push, a migration tool or reflection of an ORM before you read [driver compatibility](c-abi-and-connectors.md#drivers).
-6. DO cast parameters whose type is not clear: `$1::int`.
-7. DO qualify nothing, or only with `public`. There is no other schema for your tables.
-8. DO repeat the whole transaction after `40001` or `40P01`.
+4. DO NOT use `ddl-auto`, schema push, a migration tool or reflection of an ORM before you read [driver compatibility](c-abi-and-connectors.md#drivers).
+5. DO cast parameters whose type is not clear: `$1::int`.
+6. DO qualify nothing, or only with `public`. There is no other schema for your tables.
+7. DO repeat the whole transaction after `40001` or `40P01`.
 
 ## Which file to read {#routing}
 
@@ -134,7 +133,7 @@ Bloodgres is not a cluster manager, and has no automatic failover. A standby is 
 | Registries (crates.io, npm, JSR, PyPI, Maven Central) | Nothing published yet; [install from the repository](c-abi-and-connectors.md#packaging) |
 | Content | Phases 0 to 13, all shipped |
 | Planned | Phases 14 to 18, up to `v1.0`; [list with today's errors](wire-protocol-and-troubleshooting.md#boundaries) |
-| Reported server version | `16.0`. `SELECT version()` gives `PostgreSQL 16.0 (Bloodgres 0.1.0)`: that text was not raised with the release. Use `bloodgres --version` |
+| Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.5.0)` |
 | Formats of files, ABI and wire | C ABI version 1. Not frozen before `v1.0` |
 
 ## Conventions {#conventions}

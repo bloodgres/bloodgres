@@ -229,7 +229,7 @@ Version 0.5.0 contains Phases 0 to 13. Phases 14 to 18 are planned and lead to `
 | Foreign data wrappers | `0A000` | `COPY` |
 | Large objects `lo_*` | `42883` | `bytea` |
 | `PREPARE TRANSACTION` | `42601` | Outbox table |
-| `COMMIT PREPARED`, `ROLLBACK PREPARED` | **Read as `COMMIT`, `ROLLBACK`** | DO NOT send them |
+| `COMMIT PREPARED`, `ROLLBACK PREPARED` | `0A000` | Outbox table |
 | Frozen formats of files, ABI and wire | Not promised before `v1.0` | Keep SQL dumps for upgrades |
 
 ### No phase given {#no-phase}
@@ -273,8 +273,6 @@ No error tells you about these. Check for them when you move an application from
 | `SELECT * FROM pg_settings`, `pg_operator`, `pg_cast`, … | [Always no rows](system-catalogs-and-gucs.md#empty-relations) |
 | `'f(int)'::regprocedure`, `'f'::regproc` | The text comes back without a check. Use `to_regprocedure` |
 | Open transaction that has only read a table | Does not stop `LOCK TABLE … ACCESS EXCLUSIVE` of another session |
-
-> A function `LANGUAGE sql … RETURNS void` crashes the engine when it is called. DO NOT create one. Use `RETURNS int` with `SELECT 1` at the end, or PL/pgSQL.
 
 ## Error recovery playbook {#playbook}
 

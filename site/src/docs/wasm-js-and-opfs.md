@@ -185,7 +185,7 @@ All branches share one WASM instance. If the engine crashes in one, all are lost
 | One-dimensional arrays | `Array` |
 | Arrays with more dimensions | `Array` of strings such as `{1,2}` |
 | `NULL` | `null` |
-| `interval` | **Wrong: a string of raw bytes.** Write `col::text` in the query |
+| `interval` | `string` (PostgreSQL text format, e.g. `1 year 2 mons 3 days 04:05:06.5`) |
 
 ### Parameters {#params}
 
@@ -238,7 +238,7 @@ db.close();
 | Topic | In WASM |
 | --- | --- |
 | Storage | Memory only; `CHECKPOINT` and `VACUUM` run and write no file |
-| `COPY … FROM STDIN` through `exec` | Error, and the session is broken afterwards. Use `INSERT`, or `execProtocolRaw` |
+| `COPY … FROM STDIN` through `exec` / `query` | Rejected cleanly with `BloodgresError("0A000")`; session stays usable. Use `INSERT`, or `execProtocolRaw` |
 | `COPY … TO STDOUT` through `exec` | Runs, but the rows are thrown away. Use `SELECT`, or `execProtocolRaw` |
 | `statement_timeout` | Does not stop a running statement; the clock stands still during a call |
 | Lock wait | `55P03` at once |
