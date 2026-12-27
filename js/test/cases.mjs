@@ -697,6 +697,52 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
       }
     }),
 
+    "Phase 12: inline LZ4 TOAST, pg_column_size, Phase 12 GUCs, VACUUM, pg_statio_user_tables and image round-trip": withDb(async (db) => {
+      db.exec(`
+        SET work_mem = '2MB';
+        SET toast_tuple_target = 1024;
+        SET shared_buffers = '256kB';
+        SET autovacuum = off;
+        CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, body TEXT NOT NULL, meta JSONB NOT NULL);
+      `);
+      assert.deepEqual(rows(db, "SHOW work_mem"), [["2MB"]]);
+      assert.deepEqual(rows(db, "SHOW toast_tuple_target"), [["1024"]]);
+      assert.deepEqual(rows(db, "SHOW shared_buffers"), [["256kB"]]);
+      assert.deepEqual(rows(db, "SHOW autovacuum"), [["off"]]);
+
+      const bigText = "bloodgres-wasm-toast-lz4-".repeat(400); // 10,000 B -> compresses inline with LZ4
+      const bigJson = { tags: Array.from({ length: 300 }, () => "bloodgres"), payload: "repeat-".repeat(400) };
+      db.query("INSERT INTO docs (body, meta) VALUES ($1, $2)", [bigText, bigJson]);
+      db.query("INSERT INTO docs (body, meta) VALUES ($1, $2)", ["tiny", { ok: true }]);
+
+      const [colSz, rawLen, metaSz] = rows(db, "SELECT pg_column_size(body) AS body_sz, length(body) AS raw_len, pg_column_size(meta) AS meta_sz FROM docs WHERE id = 1")[0];
+      assert.ok(colSz < 256, `expected LZ4 compressed size < 256, got ${colSz}`);
+      assert.equal(rawLen, bigText.length);
+      assert.ok(metaSz < 512, `expected LZ4 compressed jsonb < 512, got ${metaSz}`);
+      assert.deepEqual(db.query("SELECT body, meta FROM docs WHERE id = 1").rows, [{ body: bigText, meta: bigJson }]);
+
+      // VACUUM & VACUUM ANALYZE work outside tx; VACUUM inside tx returns 25001
+      db.exec("DELETE FROM docs WHERE id = 2");
+      db.exec("VACUUM ANALYZE docs");
+      throwsCode("25001", () => db.exec("BEGIN; VACUUM docs; COMMIT"));
+      db.exec("ROLLBACK");
+
+      // pg_statio_user_tables exposes expected columns for user tables
+      const statio = db.query("SELECT schemaname, relname, heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit FROM pg_statio_user_tables WHERE relname = 'docs'").rows;
+      assert.deepEqual(statio, [{ schemaname: "public", relname: "docs", heap_blks_read: 0, heap_blks_hit: 0, idx_blks_read: 0, idx_blks_hit: 0 }]);
+
+      // dumpImage / fromImage round-trip preserves inline LZ4 toasted rows cleanly
+      const restored = await Bloodgres.fromImage(db.dumpImage());
+      try {
+        assert.deepEqual(rows(restored, "SELECT count(*) FROM docs"), [[1]]);
+        assert.deepEqual(restored.query("SELECT body, meta FROM docs WHERE id = 1").rows, [{ body: bigText, meta: bigJson }]);
+        const [colSz2] = rows(restored, "SELECT pg_column_size(body) FROM docs WHERE id = 1")[0];
+        assert.ok(colSz2 < 256);
+      } finally {
+        restored.close();
+      }
+    }),
+
     "onNotification and pollNotifications on Bloodgres and BloodgresSession": withDb((db) => {
       assert.deepEqual(db.pollNotifications(), []);
       const received = [];

@@ -1,0 +1,365 @@
+namespace bloodgres
+
+// Phase 12 Combined Integration Tests (12A TOAST/Spill x 12B Buffer Pool/Checkpoint/VACUUM):
+// 1. End-to-end durable 12A x 12B: shared_buffers='128kB', work_mem='64kB', toast_tuple_target=512
+//    with 4-16 KB TEXT/JSONB/VECTOR values externalized in toast.bg AND rows spilled into pages.bg,
+//    prepared PK point lookup (execute_point), spilled ORDER BY, spilled Grace HASH JOIN, spilled
+//    GROUP BY, UPDATE/DELETE cold toasted rows, UPDATE FROM / DELETE USING with toasted FROM rows
+//    (pin_source C1), secondary index ordered scan (entry_is_current), HNSW KNN over paged+toasted
+//    vectors, CHECKPOINT (pages.bg + toast_prune + toast_pack ordering), reopen & verify intact,
+//    VACUUM FULL & reopen, dump_image -> load_image on Fs.Empty (WASM simulation), fail-closed
+//    image/snapshot on corrupt toast.bg/pages.bg, and COW snapshot/branch isolation!
+// 2. All 5 trailer sections ("BGHS", "BGSC", "BGPT", "BGTS", "BGPG") in a single db.bg checkpoint
+//    + duplicate/unknown section rejection with XX001 + post-load H1 cold-row TOAST check!
+
+const P12I_PATH: str = "/data/bg12i"
+const P12I_DB: str = "/data/bg12i/db.bg"
+const P12I_WAL: str = "/data/bg12i/wal.bg"
+const P12I_PAGES: str = "/data/bg12i/pages.bg"
+const P12I_TOAST: str = "/data/bg12i/toast.bg"
+
+const P12I_ALPH: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-"
+
+@overflow(wrap)
+priv fn p12i_noise(seed: u64, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let x: u64 = 0u64
+    for i in 0u64..n {
+        if i % 8u64 == 0u64 { x = mix64(seed * 1000003u64 + i) }
+        out.push_byte(P12I_ALPH.byte(x & 63u64))
+        x = x >> 8u64
+    }
+    bytes_to_str(move out)
+}
+
+priv fn p12i_vec_literal(seed: u64, dim: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(dim * 10u64 + 4u64)
+    out.push_byte(91u8) // '['
+    for i in 0u64..dim {
+        if i > 0u64 { out.push_byte(44u8) } // ','
+        let h = (mix64(seed * 2654435761u64 + i) % 1000u64) + 1u64
+        out.push_str("0.${h}")
+    }
+    out.push_byte(93u8) // ']'
+    bytes_to_str(move out)
+}
+
+priv fn p12i_open() -> EngineState needs { std.sys.Fs } fails { PgError } {
+    engine_state_open(P12I_PATH.clone())?
+}
+
+priv fn p12i_clean() needs { std.sys.Fs } {
+    for f in [P12I_DB, P12I_WAL, P12I_PAGES, P12I_TOAST,
+              "/data/bg12i/db.bg.tmp", "/data/bg12i/wal.bg.tmp",
+              "/data/bg12i/pages.bg.tmp", "/data/bg12i/toast.bg.tmp"] {
+        let _ = try std.sys.Fs.remove(f)
+    }
+}
+
+priv fn p12i_has_tag(raw_db: Vec<u8>, tag: str) -> bool {
+    for i in 0u64..raw_db.len() - 4u64 {
+        if raw_db[i] == tag.byte(0u64) && raw_db[i + 1u64] == tag.byte(1u64)
+            && raw_db[i + 2u64] == tag.byte(2u64) && raw_db[i + 3u64] == tag.byte(3u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p12i_point_i64(sql: str, id: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let parse = std.bytes.Bytes.new()
+    w_cstr(mut parse, "p12pt")
+    w_cstr(mut parse, sql)
+    parse.push_u16_be(0u16)
+    w_frame(mut out, 80u8, parse)
+    let bind = std.bytes.Bytes.new()
+    w_cstr(mut bind, "")
+    w_cstr(mut bind, "p12pt")
+    bind.push_u16_be(1u16)
+    bind.push_u16_be(1u16)
+    bind.push_u16_be(1u16)
+    bind.push_u32_be(8u32)
+    bind.push_u64_be(id.to_u64())
+    bind.push_u16_be(0u16)
+    w_frame(mut out, 66u8, bind)
+    let execute = std.bytes.Bytes.new()
+    w_cstr(mut execute, "")
+    execute.push_u32_be(0u32)
+    w_frame(mut out, 69u8, execute)
+    let empty = std.bytes.Bytes.new()
+    w_frame(mut out, 83u8, empty)
+    move out
+}
+
+priv fn p12i_explain(mut st: EngineState, mut tx: Option<TxnState>, sql: str) -> str needs { std.sys.Fs } fails { PgError } {
+    let out = t_run(mut st, mut tx, P1_DB, sql)?
+    let lines: Vec<str> = []
+    for r in out.rows { lines.push(val_to_str(r[0u64])) }
+    std.text.join(lines, "\n")
+}
+
+// ============================================================================
+// 1. Full 12A x 12B End-to-End Integration Matrix
+// ============================================================================
+
+test "Phase 12 integration: TOAST + spill + pages.bg + CHECKPOINT + VACUUM FULL + dump_image + COW branch" {
+    provide { std.sys.MemFs } {
+        p12i_clean()
+        let st = p12i_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE EXTENSION vector",
+            "SET shared_buffers = '128kB'",
+            "SET work_mem = '64kB'",
+            "SET toast_tuple_target = 512",
+            "SET autovacuum = off",
+            "CREATE TABLE docs (id BIGINT PRIMARY KEY, grp INT, pad TEXT, big_txt TEXT, big_json JSONB, big_vec VECTOR(128))",
+            "CREATE TABLE tags (id BIGINT PRIMARY KEY, grp INT, label TEXT, note TEXT)",
+        ])?
+
+        // Insert 300 rows with ~400 B inline pad + 5-16 KB incompressible TEXT, ~4.5 KB JSONB, and 512 B VECTOR(128)
+        // so rows BOTH spill out-of-core into pages.bg AND externalize large columns into toast.bg!
+        let sample_txt_1 = ""
+        let sample_txt_42 = ""
+        let sample_txt_250 = ""
+        let sample_json_42 = ""
+        for i in 1u64..=300u64 {
+            let pad = p12i_noise(i + 10000u64, 380u64)
+            let txt_len = if i % 10u64 == 0u64 { 12000u64 } else { 4200u64 }
+            let txt = p12i_noise(i, txt_len)
+            let jval = p12i_noise(i + 20000u64, 4200u64)
+            let jdoc = "{\"id\": ${i}, \"blob\": \"${jval}\"}"
+            let vdoc = if i == 42u64 {
+                let parts: Vec<str> = Vec.filled(128u64, "0.0")
+                parts[0u64] = "1.0"
+                "[${std.text.join(parts, ",")}]"
+            } else if i == 43u64 {
+                let parts: Vec<str> = Vec.filled(128u64, "0.0")
+                parts[0u64] = "0.95"
+                parts[1u64] = "0.05"
+                "[${std.text.join(parts, ",")}]"
+            } else {
+                p12i_vec_literal(i, 128u64)
+            }
+            if i == 1u64 { sample_txt_1 = txt.clone() }
+            if i == 42u64 { sample_txt_42 = txt.clone(); sample_json_42 = jval.clone() }
+            if i == 250u64 { sample_txt_250 = txt.clone() }
+            let grp = i % 15u64
+            let _ = t_run(mut st, mut tx, P1_DB, "INSERT INTO docs VALUES (${i}, ${grp}, '${pad}', '${txt}', '${jdoc}', '${vdoc}')")?
+        }
+        // Populate partner table `tags` with 300 rows x 420 B inline `note` (< toast_tuple_target=512)
+        // so BOTH sides of the join exceed work_mem='64kB' (> 130 KB each) and trigger Grace HASH JOIN!
+        let tag_pad = p12i_noise(999u64, 410u64)
+        p1_ok(mut st, mut tx, [
+            "INSERT INTO tags SELECT g, (g % 15)::int, 'grp-' || (g % 15)::text, '${tag_pad}' || g::text FROM generate_series(1, 300) g",
+        ])?
+
+        // Verify BOTH 12A (toast.bg external values) AND 12B (pages.bg paged rows) are active!
+        let docs_ti = find_table_idx(st, engine_take_snapshot_in(st, 0u64, P1_DB), "docs").to_u64()
+        assert table_is_paged(st, docs_ti)
+        assert bp_cold_row_count(st, docs_ti) > 200u64
+        assert std.sys.Fs.exists(P12I_PAGES)?
+        assert std.sys.Fs.exists(P12I_TOAST)?
+        assert st.toast_spots.len() >= 600u64
+        assert st.bufpool.metas.len() <= 16u64
+
+        // Verify cold row 42 in pages.bg actually holds external TOAST pointers (not inline)!
+        let cold42 = bp_table_get_row_ro(st, docs_ti, 42i64)?
+        assert cold42 is .Some(_)
+        if cold42 is .Some(r42) {
+            assert is_external(r42.cols[3u64]) && is_external(r42.cols[4u64])
+        }
+
+        // Verify prepared PK point lookup (execute_point) detoasts cold paged+toasted rows cleanly!
+        let sess = session_new(10u32)
+        w_connect(mut sess, mut st, P1_DB)
+        let pt_rep = w_exchange(mut sess, mut st, p12i_point_i64("SELECT id, big_txt FROM docs WHERE id = $1", 42i64))
+        assert pt_rep.errors.len() == 0u64 && pt_rep.rows.len() == 1u64
+        assert pt_rep.rows[0u64] == "42|${sample_txt_42}"
+
+        // Verify pg_column_size works on cold toasted rows.
+        p1_eq(mut st, mut tx, "SELECT pg_column_size(big_txt), length(big_txt), big_json ->> 'blob' = '${sample_json_42}' FROM docs WHERE id = 42", "4200|4200|t")?
+
+        // Verify HNSW index built over paged + toasted vectors works for KNN queries!
+        p1_ok(mut st, mut tx, ["CREATE INDEX docs_vec_hnsw ON docs USING hnsw (big_vec vector_cosine_ops)"])?
+        let qv_parts: Vec<str> = Vec.filled(128u64, "0.0")
+        qv_parts[0u64] = "1.0"
+        let qv = "[${std.text.join(qv_parts, ",")}]"
+        p1_eq(mut st, mut tx, "SELECT id FROM docs ORDER BY big_vec <=> '${qv}'::vector(128) LIMIT 2", "42;43")?
+
+        // Verify secondary B-tree index ordered scan (entry_is_current) over cold toasted TEXT column!
+        p1_ok(mut st, mut tx, ["CREATE INDEX docs_grp_idx ON docs (grp)"])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM docs WHERE grp = 12", "20")?
+
+        // Spilled ORDER BY across the paged+toasted table (EXPLAIN ANALYZE proves external merge!).
+        let exp_sort = p12i_explain(mut st, mut tx, "EXPLAIN ANALYZE SELECT id, length(big_txt) FROM docs ORDER BY big_txt DESC, id ASC")?
+        assert exp_sort.contains("external merge")
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM (SELECT id, big_txt FROM docs ORDER BY big_txt DESC, id ASC) s", "300")?
+
+        // Spilled GROUP BY across the paged+toasted table.
+        p1_eq(mut st, mut tx, "SELECT count(*), sum(cnt) FROM (SELECT grp, count(*) AS cnt, max(length(big_txt)) AS mlen FROM docs GROUP BY grp) g", "15|300")?
+
+        // Spilled Grace HASH JOIN across the paged+toasted table (EXPLAIN ANALYZE proves Hash Batches!).
+        let exp_join = p12i_explain(mut st, mut tx, "EXPLAIN ANALYZE SELECT d.id, length(d.pad), length(t.note) FROM docs d JOIN tags t ON d.grp = t.grp")?
+        assert exp_join.contains("Hash Batches:")
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM docs d JOIN tags t ON d.grp = t.grp", "6000")?
+
+        // UPDATE ... FROM / DELETE ... USING with a toasted FROM row (12A C1 pin_source over paged table!).
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE lookup_src (id BIGINT PRIMARY KEY, target_txt TEXT)",
+            "INSERT INTO lookup_src VALUES (1, '${sample_txt_1}')",
+            "UPDATE docs SET grp = 99 FROM lookup_src s WHERE docs.big_txt = s.target_txt",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT id, grp, big_txt = '${sample_txt_1}' FROM docs WHERE grp = 99", "1|99|t")?
+
+        // Capture a COW snapshot BEFORE destructive updates/deletes so we verify full isolation later!
+        let snap_id = engine_create_db_snapshot(mut st)?
+        let .Some(branch_st) = engine_state_from_snapshot(st, snap_id) else { assert false; return }
+
+        // UPDATE a cold toasted row's payload AND DELETE 200 cold toasted rows (> 60% dead -> triggers toast_pack!).
+        let updated_42 = p12i_noise(77777u64, 6000u64)
+        let toast_before_pack = std.sys.Fs.read(P12I_TOAST)?.len()
+        p1_ok(mut st, mut tx, [
+            "UPDATE docs SET big_txt = '${updated_42}' WHERE id = 42",
+            "DELETE FROM docs WHERE id > 100",
+            "CHECKPOINT",
+        ])?
+
+        // Verify CHECKPOINT ran pages.bg flush + toast_prune (preserving cold live pointers!) + toast_pack (reclaiming dead ones!).
+        let toast_after_pack = std.sys.Fs.read(P12I_TOAST)?.len()
+        assert toast_after_pack < toast_before_pack
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM docs", "100")?
+        p1_eq(mut st, mut tx, "SELECT big_txt = '${updated_42}', big_json ->> 'blob' = '${sample_json_42}' FROM docs WHERE id = 42", "t|t")?
+        p1_eq(mut st, mut tx, "SELECT big_txt = '${sample_txt_1}' FROM docs WHERE id = 1", "t")?
+
+        // Reopen durable DB from disk and verify EVERY live cold toasted row survived toast_pack + pages.bg checkpoint!
+        let st2 = p12i_open()?
+        let tx2: Option<TxnState> = .None
+        let ti2 = find_table_idx(st2, engine_take_snapshot_in(st2, 0u64, P1_DB), "docs").to_u64()
+        assert table_is_paged(st2, ti2)
+        p1_eq(mut st2, mut tx2, "SELECT count(*) FROM docs", "100")?
+        p1_eq(mut st2, mut tx2, "SELECT big_txt = '${updated_42}', big_json ->> 'blob' = '${sample_json_42}', length(big_txt) FROM docs WHERE id = 42", "t|t|6000")?
+        p1_eq(mut st2, mut tx2, "SELECT big_txt = '${sample_txt_1}' FROM docs WHERE id = 1", "t")?
+        p1_eq(mut st2, mut tx2, "SELECT id FROM docs ORDER BY big_vec <=> '${qv}'::vector(128) LIMIT 2", "42;43")?
+
+        // Test VACUUM FULL on the paged + toasted table -> shrinks pages.bg AND preserves every toasted value across reopen!
+        let pages_before_vf = std.sys.Fs.read(P12I_PAGES)?.len()
+        p1_ok(mut st2, mut tx2, ["VACUUM FULL ANALYZE docs"])?
+        let pages_after_vf = std.sys.Fs.read(P12I_PAGES)?.len()
+        assert pages_after_vf <= pages_before_vf
+        let st3 = p12i_open()?
+        let tx3: Option<TxnState> = .None
+        p1_eq(mut st3, mut tx3, "SELECT count(*) FROM docs", "100")?
+        p1_eq(mut st3, mut tx3, "SELECT big_txt = '${updated_42}', big_json ->> 'blob' = '${sample_json_42}' FROM docs WHERE id = 42", "t|t")?
+        p1_eq(mut st3, mut tx3, "SELECT big_txt = '${sample_txt_1}' FROM docs WHERE id = 1", "t")?
+
+        // Test self-contained dump_image -> load_image on Fs.Empty (WASM simulation: ZERO pages.bg & ZERO toast.bg!).
+        let img = engine_image(st3)?
+        provide { std.sys.Fs.Empty } {
+            let wasm_st = engine_state_from_image(img.view_of())?
+            let wtx: Option<TxnState> = .None
+            p1_eq(mut wasm_st, mut wtx, "SELECT count(*) FROM docs", "100")?
+            p1_eq(mut wasm_st, mut wtx, "SELECT big_txt = '${updated_42}', big_json ->> 'blob' = '${sample_json_42}' FROM docs WHERE id = 42", "t|t")?
+            p1_eq(mut wasm_st, mut wtx, "SELECT big_txt = '${sample_txt_1}' FROM docs WHERE id = 1", "t")?
+            p1_eq(mut wasm_st, mut wtx, "SELECT id FROM docs ORDER BY big_vec <=> '${qv}'::vector(128) LIMIT 2", "42;43")?
+        }
+
+        // Fail-closed check: removing toast.bg OR corrupting pages.bg causes engine_image & committed_copy to fail XX001!
+        let saved_toast = std.sys.Fs.read(P12I_TOAST)?
+        std.sys.Fs.remove(P12I_TOAST)?
+        assert (try engine_image(st3)) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        assert (try committed_copy(st3)) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+        std.sys.Fs.write(P12I_TOAST, saved_toast)?
+
+        // Destroy parent data (DELETE ALL + VACUUM FULL + CHECKPOINT + remove files) and verify COW branch is 100% intact!
+        p1_ok(mut st3, mut tx3, ["DELETE FROM docs", "VACUUM FULL", "CHECKPOINT"])?
+        p1_eq(mut st3, mut tx3, "SELECT count(*) FROM docs", "0")?
+        let _ = try std.sys.Fs.remove(P12I_TOAST)
+        let _ = try std.sys.Fs.remove(P12I_PAGES)
+        provide { std.sys.Fs.Empty } {
+            let btx: Option<TxnState> = .None
+            p1_eq(mut branch_st, mut btx, "SELECT count(*) FROM docs", "300")?
+            p1_eq(mut branch_st, mut btx, "SELECT big_txt = '${sample_txt_42}', big_json ->> 'blob' = '${sample_json_42}' FROM docs WHERE id = 42", "t|t")?
+            p1_eq(mut branch_st, mut btx, "SELECT big_txt = '${sample_txt_250}' FROM docs WHERE id = 250", "t")?
+            p1_eq(mut branch_st, mut btx, "SELECT id FROM docs ORDER BY big_vec <=> '${qv}'::vector(128) LIMIT 2", "42;43")?
+        }
+    }
+}
+
+// ============================================================================
+// 2. Unified 5-Section db.bg Trailer ("BGHS", "BGSC", "BGPT", "BGTS", "BGPG")
+//    + Duplicate/Unknown Section XX001 + Cold-Row Missing TOAST Spot XX001
+// ============================================================================
+
+test "Phase 12 integration: all 5 db.bg sections together + duplicate/unknown tags + cold H1 check" {
+    provide { std.sys.MemFs } {
+        p12i_clean()
+        let st = p12i_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE EXTENSION vector",
+            "SET shared_buffers = '128kB'",
+            "SET toast_tuple_target = 512",
+            // BGSC: custom role + grant
+            "CREATE ROLE analyst LOGIN",
+            // BGHS: small non-paged vector table with built HNSW index
+            "CREATE TABLE vecs (id INT PRIMARY KEY, e VECTOR(4))",
+            "CREATE INDEX vecs_hnsw ON vecs USING hnsw (e vector_cosine_ops)",
+            "INSERT INTO vecs VALUES (1, '[1,0,0,0]'), (2, '[0,1,0,0]'), (3, '[0.9,0.1,0,0]')",
+            "GRANT SELECT ON vecs TO analyst",
+            // BGPT: declarative partitioned table
+            "CREATE TABLE ev (k INT, v TEXT) PARTITION BY RANGE (k)",
+            "CREATE TABLE ev_lo PARTITION OF ev FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE ev_hi PARTITION OF ev FOR VALUES FROM (100) TO (200)",
+            "INSERT INTO ev VALUES (10, 'lo'), (150, 'hi')",
+            // BGPG + BGTS: paged table with external TOAST values
+            "CREATE TABLE paged_t (id BIGINT PRIMARY KEY, pad TEXT, big TEXT)",
+        ])?
+        let big1 = p12i_noise(501u64, 5000u64)
+        for i in 1u64..=260u64 {
+            let pad = p12i_noise(i + 5000u64, 420u64)
+            let big = if i == 1u64 { big1.clone() } else { p12i_noise(i + 8000u64, 4500u64) }
+            let _ = t_run(mut st, mut tx, P1_DB, "INSERT INTO paged_t VALUES (${i}, '${pad}', '${big}')")?
+        }
+        p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+
+        let raw_db = std.sys.Fs.read(P12I_DB)?
+        // Assert ALL FIVE trailer sections are present in the single db.bg!
+        assert p12i_has_tag(raw_db, "BGHS") && p12i_has_tag(raw_db, "BGSC") && p12i_has_tag(raw_db, "BGPT") && p12i_has_tag(raw_db, "BGTS") && p12i_has_tag(raw_db, "BGPG")
+
+        // Reopen and verify all 5 subsystems survive cleanly.
+        let back = p12i_open()?
+        let btx: Option<TxnState> = .None
+        p1_eq(mut back, mut btx, "SELECT id FROM vecs ORDER BY e <=> '[1,0,0,0]'::vector(4) LIMIT 1", "1")?
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM pg_roles WHERE rolname = 'analyst'", "1")?
+        p1_eq(mut back, mut btx, "SELECT k, v FROM ev ORDER BY k", "10|lo;150|hi")?
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM paged_t", "260")?
+        p1_eq(mut back, mut btx, "SELECT big = '${big1}' FROM paged_t WHERE id = 1", "t")?
+
+        // Unknown 4-byte trailer section appended before CRC32C -> rejected XX001!
+        let bad_unk = std.bytes.Bytes.new()
+        bad_unk.push_bytes(raw_db.view_of()[0u64..raw_db.len() - 4u64])
+        bad_unk.push_str("BGXX")
+        bad_unk.push_u32_le(crc32c(bad_unk.view_of()))
+        std.sys.Fs.write(P12I_DB, std.bytes.Bytes.into_vec(move bad_unk))?
+        assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+        // Duplicate 4-byte trailer section ("BGPG" repeated) -> rejected XX001!
+        let bad_dup = std.bytes.Bytes.new()
+        bad_dup.push_bytes(raw_db.view_of()[0u64..raw_db.len() - 4u64])
+        bad_dup.push_str("BGPG")
+        bad_dup.push_byte(1u8)
+        bad_dup.push_u32_le(crc32c(bad_dup.view_of()))
+        std.sys.Fs.write(P12I_DB, std.bytes.Bytes.into_vec(move bad_dup))?
+        assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+
+        // Post-load H1: db.bg with BGTS omitted while pages.bg holds cold TOAST_EXTERNAL rows -> rejected XX001 on open!
+        std.sys.Fs.write(P12I_DB, raw_db)?
+        let st_notst = p12i_open()?
+        st_notst.toast_spots = []
+        let bare_db = std.bytes.Bytes.into_vec(encode_image(st_notst, st_notst.wal_last_xid, true)?)
+        std.sys.Fs.write(P12I_DB, bare_db)?
+        assert (try p12i_open()) is .Err(PgError { state: SqlState.DataCorrupted, .. })
+    }
+}

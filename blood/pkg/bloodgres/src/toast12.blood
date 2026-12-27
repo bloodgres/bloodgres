@@ -859,11 +859,13 @@ pub fn apply_toast_op(mut st: EngineState, tag: u8, mut r: std.bytes.Reader) fai
 const TOAST_PLACES: u8 = 1u8        // the section says where in toast.bg the values are
 const TOAST_VALUES: u8 = 2u8        // it has them itself, as no toast.bg goes with the image
 
-/// Ids of the external values in the rows, ascending. With `committed`, only those in the versions that an
-/// image holds.
-priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> {
+/// Ids of the external values in the rows (RAM overlay + cold pages.bg), ascending. With `committed`,
+/// only those in the live committed versions that an image holds.
+priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> needs { std.sys.Fs } fails { PgError } {
     let ids: Vec<u64> = []
-    for t in st.tables {
+    for ti in 0u64..st.tables.len() {
+        let t: view TableDef = st.tables[ti]
+        if committed && !object_live(st, t.created_xid, t.dropped_xid, 0u64) { continue }
         for row in t.rows {
             if committed {
                 let version = committed_version(st, row, 0u64)
@@ -877,6 +879,19 @@ priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> {
             for row in t.prior_rows {
                 toast_note_ids(row.cols, mut ids)
                 for u in row.undo { toast_note_ids(u.cols, mut ids) }
+            }
+        }
+        if table_is_paged(st, ti) {
+            let cold_rows = bp_table_merged_rows_ro(st, ti)?
+            for row in cold_rows {
+                let pos = lower_bound_row_id(t.rows, row.row_id)
+                if pos < t.rows.len() && t.rows[pos].row_id == row.row_id { continue }
+                if committed {
+                    let version = committed_version(st, row, 0u64)
+                    if version != NO_VERSION { toast_note_ids(if version == 0u64 { row.cols } else { row.undo[version - 1u64].cols }, mut ids) }
+                } else {
+                    toast_note_ids(row.cols, mut ids)
+                }
             }
         }
     }
@@ -907,7 +922,7 @@ pub fn put_toast_section(st: EngineState, places: bool, mut out: std.bytes.Bytes
     let count_at = out.len()
     out.push_u64_le(0u64)
     let n: u64 = 0u64
-    for id in toast_ids_in_use(st, true) {
+    for id in toast_ids_in_use(st, true)? {
         let .Some(s) = toast_find(st.toast_spots, id) else { fail toast_missing() }
         if places {
             if s.at == 0u64 { fail toast_missing() }
@@ -978,19 +993,37 @@ pub fn apply_toast_section(mut st: EngineState, mut r: std.bytes.Reader) needs {
 
 priv fn toast_missing() -> PgError { corrupted("a toasted value is missing") }
 
-/// Once db.bg, an image or the log is read: can every external value of a row be found? An engine in memory
+/// Once db.bg, an image or the log is read: can every external value of a row (RAM overlay +
+/// unshadowed cold rows in pages.bg when TOAST state is present) be found? An engine in memory
 /// has no place for any. Rows that the log deleted are about to go.
-pub fn toast_check_rows(st: EngineState) fails { PgError } {
-    for t in st.tables {
+/// (Cold pages without any toast.bg/BGTS stay O(1)-lazy on open and still validate via
+/// `toast_check_vals` in `bp_decode_tuple` on every page decode.)
+pub fn toast_check_rows(st: EngineState) needs { std.sys.Fs } fails { PgError } {
+    let check_cold = st.toast_end > 0u64 || st.toast_spots.len() > 0u64
+    for ti in 0u64..st.tables.len() {
+        let t: view TableDef = st.tables[ti]
         for row in t.rows {
             if row.xmax != 0u64 { continue }
-            for v in row.cols {
-                if v is Val.Toast(flags, data) && (flags & TOAST_EXTERNAL) != 0u8 {
-                    if !is_durable(st) || !toast_well_formed(flags, data) { fail toast_missing() }
-                    let .Some(s) = toast_find(st.toast_spots, toast_id_of(data)) else { fail toast_missing() }
-                    if s.stored.to_u64() != toast_word(data, 12u64) { fail corrupted("a toast pointer does not fit its value") }
-                }
+            toast_check_vals(st, row.cols)?
+        }
+        if check_cold && table_is_paged(st, ti) {
+            let cold_rows = bp_table_merged_rows_ro(st, ti)?
+            for row in cold_rows {
+                let pos = lower_bound_row_id(t.rows, row.row_id)
+                if pos < t.rows.len() && t.rows[pos].row_id == row.row_id { continue }
+                if row.xmax != 0u64 { continue }
+                toast_check_vals(st, row.cols)?
             }
+        }
+    }
+}
+
+pub fn toast_check_vals(st: EngineState, vals: Vec<Val>) fails { PgError } {
+    for v in vals {
+        if v is Val.Toast(flags, data) && (flags & TOAST_EXTERNAL) != 0u8 {
+            if !is_durable(st) || !toast_well_formed(flags, data) { fail toast_missing() }
+            let .Some(s) = toast_find(st.toast_spots, toast_id_of(data)) else { fail toast_missing() }
+            if s.stored.to_u64() != toast_word(data, 12u64) { fail corrupted("a toast pointer does not fit its value") }
         }
     }
 }
@@ -1033,8 +1066,8 @@ priv fn toast_scan(st: EngineState) -> Vec<ToastSpot> needs { std.sys.Fs } fails
     move out
 }
 
-/// Before a checkpoint: forget the committed values that no version of any row refers to any more.
-pub fn toast_prune(mut st: EngineState) {
+/// Before a checkpoint: forget the committed values that no version of any row (RAM or pages.bg) refers to any more.
+pub fn toast_prune(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
     if st.toast_spots.len() == 0u64 { return }
     if st.active_xids.len() == 0u64 {
         // Nobody can see deleted rows and superseded versions, now or later, so these need no values.
@@ -1045,7 +1078,7 @@ pub fn toast_prune(mut st: EngineState) {
             }
         }
     }
-    let used = toast_ids_in_use(st, false)
+    let used = toast_ids_in_use(st, false)?
     let kept: Vec<ToastSpot> = []
     let i: u64 = 0u64
     for s in st.toast_spots {

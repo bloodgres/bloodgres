@@ -351,6 +351,18 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         }
         r += 1u64
     }
+    if table_is_paged(st, t) {
+        let cold_rows = bp_table_merged_rows_ro(st, t)?
+        for cr in cold_rows {
+            if !suppress { tick_interrupt(mut ticks, deadline)? }
+            let pos = lower_bound_row_id(st.tables[t].rows, cr.row_id)
+            if pos < st.tables[t].rows.len() && st.tables[t].rows[pos].row_id == cr.row_id { continue }
+            if cr.xmax == 0u64 {
+                let key = sidx_key(st, plan, cr.cols)?
+                sidx_add(mut st.indexes[index_idx], move key, cr.row_id, deadline, suppress)?
+            }
+        }
+    }
     r = 0u64
     // Even with `live_only`, a row that an open transaction has written keeps its last committed version:
     // everybody else still sees that, and it is all there is if the transaction rolls back.
@@ -496,6 +508,26 @@ pub fn index_build(mut st: EngineState, index_idx: u64, self_xid: u64) -> u64 ne
             fail pg_err_of(SqlState.UniqueViolation, "could not create unique index \"%\"", st.indexes[index_idx].name)
         }
         r += 1u64
+    }
+    if unique && table_is_paged(st, t) {
+        if sidx_plan(st, st.indexes[index_idx], st.tables[t]) is .Some(plan) {
+            let nd = st.indexes[index_idx].nulls_not_distinct
+            for cr in bp_table_merged_rows_ro(st, t)? {
+                if !suppress { tick_interrupt(mut ticks, deadline)? }
+                let pos = lower_bound_row_id(st.tables[t].rows, cr.row_id)
+                if pos < st.tables[t].rows.len() && st.tables[t].rows[pos].row_id == cr.row_id { continue }
+                if cr.xmax != 0u64 || !sidx_passes(st, plan, cr.cols)? { continue }
+                let key = sidx_key(st, plan, cr.cols)?
+                let has_null = false
+                if !nd { for v in key { if val_is_null(v) { has_null = true; break } } }
+                if has_null { continue }
+                let (live, _) = index_key_holders(st, index_idx, key, self_xid)?
+                if live > 1u64 {
+                    st.indexes[index_idx].sec_index = SecondaryIndex {}
+                    fail pg_err_of(SqlState.UniqueViolation, "could not create unique index \"%\"", st.indexes[index_idx].name)
+                }
+            }
+        }
     }
     0u64
 }
@@ -841,25 +873,74 @@ priv fn sidx_judge(st: EngineState, plan: KeyPlan, row: RowRecord, key: Vec<Val>
 /// The rows of table `ti` that hold `key` in the columns `cols` now, as positions, and a
 /// transaction whose outcome could change that answer (or 0): what a foreign key asks of the
 /// referenced and of the referencing table. `key` must have the columns' types and no NULL.
-pub fn table_rows_holding(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64) -> (Vec<u64>, u64) needs { std.sys.Fs, QueryWatch } {
+pub fn table_rows_holding(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64) -> (Vec<u64>, u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let (live, _, wait) = table_holding_inner(st, ti, cols, key, self_xid, false)?
+    (move live, wait)
+}
+
+/// Like `table_rows_holding`, returning `row_id`s of both overlay and cold matching rows (for FK actions).
+pub fn table_row_ids_holding(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64) -> (Vec<i64>, u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let (_, ids, wait) = table_holding_inner(st, ti, cols, key, self_xid, true)?
+    (move ids, wait)
+}
+
+priv fn table_holding_inner(st: EngineState, ti: u64, cols: Vec<u64>, key: Vec<Val>, self_xid: u64, want_ids: bool) -> (Vec<u64>, Vec<i64>, u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let t: view TableDef = st.tables[ti]
     let at: Vec<i64> = []
     let oids: Vec<u32> = []
-    for c in cols {
-        at.push(c.to_i64())
-        oids.push(t.cols[c].oid)
-    }
+    for c in cols { at.push(c.to_i64()); oids.push(t.cols[c].oid) }
     let plan = KeyPlan { cols: move at, progs: Vec.new(), filter: Vec.new(), oids: move oids, env: Vec.new() }
-    let spots = sidx_spots_for(st, t, cols, key)
     let live: Vec<u64> = []
+    let ids: Vec<i64> = []
     let wait: u64 = 0u64
-    for r in spots {
+    for r in sidx_spots_for(st, t, cols, key) {
         let row: view RowRecord = t.rows[r]
         if sidx_judge(st, plan, row, key, self_xid) is .Some(holder) {
-            if holder == 0u64 { live.push(r) } else { wait = holder }
+            if holder == 0u64 {
+                if want_ids { ids.push(row.row_id) } else { live.push(r) }
+            } else { wait = holder }
         }
     }
-    (move live, wait)
+    if table_is_paged(st, ti) {
+        let pk_only = cols.len() == 1u64 && t.pk_col == cols[0u64].to_i32()
+        let (cids, _, cwait) = sidx_cold_judge(st, ti, -1i64, pk_only, plan, key, self_xid)?
+        if cwait != 0u64 { wait = cwait }
+        for cid in cids { if want_ids { ids.push(cid) } else { live.push(COLD_ROW_SENTINEL) } }
+    }
+    (move live, move ids, wait)
+}
+
+priv fn sidx_cold_judge(st: EngineState, ti: u64, ix_idx: i64, pk_only: bool, plan: KeyPlan, key: Vec<Val>, self_xid: u64) -> (Vec<i64>, i64, u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let t: view TableDef = st.tables[ti]
+    let live: Vec<i64> = []
+    let wait_rid: i64 = 0i64
+    let wait_xid: u64 = 0u64
+    let cand_ids: Option<Vec<i64>> = .None
+    if ix_idx >= 0i64 && st.indexes[ix_idx.to_u64()].sec_index.built && sidx_is_tree(st.indexes[ix_idx.to_u64()].method) {
+        cand_ids = .Some(sidx_lookup(st.indexes[ix_idx.to_u64()].sec_index, key))
+    } else if pk_only || (ix_idx >= 0i64 && sidx_is_clustered(st.indexes[ix_idx.to_u64()], t, plan.cols)) {
+        cand_ids = .Some([val_as_i64(key[0u64])])
+    }
+    if move cand_ids is .Some(ids) {
+        for id in ids {
+            let pos = sidx_row_start(t.rows, id)
+            if pos < t.rows.len() && t.rows[pos].row_id == id { continue }
+            if bp_table_get_row_ro(st, ti, id)? is .Some(cold) {
+                if sidx_judge(st, plan, cold, key, self_xid) is .Some(holder) {
+                    if holder == 0u64 { live.push(cold.row_id) } else { wait_rid = cold.row_id; wait_xid = holder }
+                }
+            }
+        }
+    } else {
+        for cold in bp_table_merged_rows_ro(st, ti)? {
+            let pos = sidx_row_start(t.rows, cold.row_id)
+            if pos < t.rows.len() && t.rows[pos].row_id == cold.row_id { continue }
+            if sidx_judge(st, plan, cold, key, self_xid) is .Some(holder) {
+                if holder == 0u64 { live.push(cold.row_id) } else { wait_rid = cold.row_id; wait_xid = holder }
+            }
+        }
+    }
+    (move live, wait_rid, wait_xid)
 }
 
 /// Positions that may hold `key`: from an index that leads with these columns, else all of them.
@@ -925,12 +1006,17 @@ pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self
             waiting = .Some(IndexConflict { row: r, row_id: row.row_id, wait_xid: holder })
         }
     }
+    if table_is_paged(st, ti.to_u64()) {
+        let (cids, wrid, wxid) = sidx_cold_judge(st, ti.to_u64(), index_idx.to_i64(), false, plan, key, self_xid)?
+        if cids.len() > 0u64 { return .Some(IndexConflict { row: COLD_ROW_SENTINEL, row_id: cids[0u64], wait_xid: 0u64 }) }
+        if wxid != 0u64 { waiting = .Some(IndexConflict { row: COLD_ROW_SENTINEL, row_id: wrid, wait_xid: wxid }) }
+    }
     waiting
 }
 
 /// How many rows hold `key` in a unique index now, and a transaction whose outcome could add one
 /// (or 0): what a deferred constraint asks.
-pub fn index_key_holders(st: EngineState, index_idx: u64, key: Vec<Val>, self_xid: u64) -> (u64, u64) needs { std.sys.Fs, QueryWatch } {
+pub fn index_key_holders(st: EngineState, index_idx: u64, key: Vec<Val>, self_xid: u64) -> (u64, u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let ix: view IndexDef = st.indexes[index_idx]
     let ti = sidx_table_of(st, ix.table_oid)
     if ti < 0i64 { return (0u64, 0u64) }
@@ -943,6 +1029,11 @@ pub fn index_key_holders(st: EngineState, index_idx: u64, key: Vec<Val>, self_xi
         if sidx_judge(st, plan, row, key, self_xid) is .Some(holder) {
             if holder == 0u64 { live += 1u64 } else { wait = holder }
         }
+    }
+    if table_is_paged(st, ti.to_u64()) {
+        let (cids, _, wxid) = sidx_cold_judge(st, ti.to_u64(), index_idx.to_i64(), false, plan, key, self_xid)?
+        live += cids.len()
+        if wxid != 0u64 { wait = wxid }
     }
     (live, wait)
 }
@@ -995,7 +1086,7 @@ pub fn index_vacuum_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch 
         // Cheap bound first: small indexes are never worth rebuilding.
         if st.indexes[i].sec_index.built && (held > 64u64 || (sidx_is_gin(st.indexes[i].method) && held > 0u64 && st.indexes[i].sec_index.stale >= held)) {
             let ti = sidx_table_of(st, st.indexes[i].table_oid)
-            let rows: u64 = if ti < 0i64 { 0u64 } else { st.tables[ti.to_u64()].rows.len() }
+            let rows: u64 = if ti < 0i64 { 0u64 } else { table_row_count_est(st, ti.to_u64()) }
             if held > rows * 2u64 + 64u64 || st.indexes[i].sec_index.stale > held / 2u64 || (sidx_is_gin(st.indexes[i].method) && st.indexes[i].sec_index.stale >= held) {
                 // A row that no longer coerces leaves the index unbuilt, which only costs scans.
                 sidx_fill(mut st, i, true) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {} } }
