@@ -5,13 +5,14 @@
 
 pub mod auth;
 pub mod ffi;
+pub(crate) mod repl;
 pub mod server;
 pub mod shared;
 #[cfg(feature = "tls")]
 pub mod tls;
 
 pub use auth::{AuthMode, RoleLookup, ScramVerifier};
-pub use ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot};
+pub use ffi::{Engine, Error, FeedStatus, PitrTarget, Result, Session, Snapshot};
 pub use server::{Server, ServerBuilder, ServerConfig};
 pub use shared::{SharedHandle, shared, shared_with_config};
 #[cfg(feature = "tls")]
