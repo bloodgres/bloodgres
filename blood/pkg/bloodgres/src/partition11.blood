@@ -1,0 +1,1683 @@
+namespace bloodgres
+
+// Phase 11B: Declarative Table Partitioning (RANGE / LIST / HASH) with Tuple Routing,
+// Cross-Partition UPDATE, Static Partition Pruning, EXPLAIN Append, Virtual Catalogs
+// (pg_inherits, pg_partitioned_table, pg_class), and Durable Persistence (OP_PARTITIONS = 8,
+// db.bg "BGPT" trailer section v1).
+
+pub const PART_RANGE: u8 = 114u8        // 'r'
+pub const PART_LIST: u8 = 108u8         // 'l'
+pub const PART_HASH: u8 = 104u8         // 'h'
+
+pub const BOUND_RANGE: u8 = 1u8
+pub const BOUND_LIST: u8 = 2u8
+pub const BOUND_HASH: u8 = 3u8
+pub const BOUND_DEFAULT: u8 = 4u8
+
+pub const RB_MINVALUE: u8 = 0u8
+pub const RB_VALUE: u8 = 1u8
+pub const RB_MAXVALUE: u8 = 2u8
+
+pub const OP_PARTITIONS: u8 = 8u8       // WAL opcode (7u8 reserved for Phase 11A OP_SECURITY)
+pub const PART_MAGIC: str = "BGPT"      // db.bg optional trailer section magic
+pub const PART_SECTION_VER: u8 = 1u8
+
+const MAX_PART_DEPTH: u64 = 16u64
+const MAX_PART_KEYS: u64 = 32u64
+const PART_HASH_SEED: u64 = 10949312174999451361u64
+
+const KC_EQ: u8 = 1u8
+const KC_LO: u8 = 2u8
+const KC_LO_INC: u8 = 4u8
+const KC_HI: u8 = 8u8
+const KC_HI_INC: u8 = 16u8
+const KC_NULL: u8 = 32u8
+const KC_NOT_NULL: u8 = 64u8
+
+/// Unified side-table record stored in `EngineState.partitions`:
+/// - `child_oid == 0u32`: partition specification of `parent_oid` (`kind` = `PART_*`, `key_*` populated)
+/// - `child_oid != 0u32`: attachment of `child_oid` to `parent_oid` (`kind` = `BOUND_*`, bound fields populated)
+pub struct PartitionRec {
+    pub parent_oid: u32 = 0u32
+    pub child_oid: u32 = 0u32
+    pub db_name: str = ""
+    pub kind: u8 = 0u8
+    pub key_cols: Vec<i64> = []
+    pub key_exprs: Vec<Vec<Token>> = []
+    pub key_oids: Vec<u32> = []
+    pub from_kinds: Vec<u8> = []
+    pub from_vals: Vec<Val> = []
+    pub to_kinds: Vec<u8> = []
+    pub to_vals: Vec<Val> = []
+    pub list_vals: Vec<Val> = []
+    pub modulus: i64 = 0i64
+    pub remainder: i64 = 0i64
+    pub created_xid: u64 = 0u64
+    pub created_seq: u64 = 0u64
+    pub dropped_xid: u64 = 0u64
+    pub dropped_seq: u64 = 0u64
+    pub dropped_horizon: u64 = 0u64
+}
+
+// ============================================================================
+// 1. Visibility, Lookup & MVCC Lifecycle
+// ============================================================================
+
+@overflow(wrap)
+pub fn find_part_rec(st: EngineState, snap: Snapshot, oid: u32, as_child: bool) -> Option<u64> {
+    for i in 0u64..st.partitions.len() {
+        let r: view PartitionRec = st.partitions[i]
+        let hit = if as_child { r.child_oid == oid } else { r.child_oid == 0u32 && r.parent_oid == oid }
+        if hit && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn visible_links(st: EngineState, snap: Snapshot, parent_oid: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..st.partitions.len() {
+        let r: view PartitionRec = st.partitions[i]
+        if r.child_oid != 0u32 && r.parent_oid == parent_oid && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
+            out.push(i)
+        }
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn vis_ti_oid(st: EngineState, snap: Snapshot, oid: u32) -> Option<u64> {
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].oid == oid && st.tables[i].db_name == snap.db_name && relation_visible(st, snap, st.tables[i]) { return .Some(i) }
+    }
+    .None
+}
+
+/// Iterative BFS over visible partition hierarchy starting at `root_ti`.
+/// If `leaves_only`, appends leaf `REL_TABLE` indices to `out_tis`; otherwise appends descendant OIDs to `out_oids`.
+@overflow(wrap)
+pub fn collect_part_tree(st: EngineState, snap: Snapshot, root_ti: u64, leaves_only: bool, mut out_tis: Vec<u64>, mut out_oids: Vec<u32>) {
+    let queue: Vec<u64> = [root_ti]
+    let qi: u64 = 0u64
+    while qi < queue.len() && qi < 4096u64 {
+        let ti = queue[qi]; qi += 1u64
+        if st.tables[ti].relkind == REL_TABLE {
+            if leaves_only && !out_tis.contains(ti) { out_tis.push(ti) }
+            continue
+        }
+        if st.tables[ti].relkind != REL_PARTITIONED_TABLE { continue }
+        for li in visible_links(st, snap, st.tables[ti].oid) {
+            let coid = st.partitions[li].child_oid
+            if !leaves_only && !out_oids.contains(coid) { out_oids.push(coid) }
+            if vis_ti_oid(st, snap, coid) is .Some(cti) { queue.push(cti) }
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn part_held_by_other(st: EngineState, oid: u32, xid: u64) -> u64 {
+    for r in st.partitions {
+        if r.parent_oid != oid && r.child_oid != oid { continue }
+        if r.created_xid != xid && st.active_xids.contains(r.created_xid) { return r.created_xid }
+        if r.dropped_xid != xid && st.active_xids.contains(r.dropped_xid) { return r.dropped_xid }
+    }
+    0u64
+}
+
+/// Unified maintenance on `st.partitions`:
+/// - `op == 0`: undo changes by `xid` after `mark` (rollback / savepoint)
+/// - `op == 1`: commit prune (`xid`, `dead_tables`, `horizon`)
+/// - `op == 2`: dead-horizon GC (`oldest = mark`)
+/// - `op == 3`: mark records of `dead_tables` dropped by `xid` (DROP TABLE)
+/// - `op == 4`: WAL catalog GC (drop records referencing `dead_tables` or dropped databases)
+@overflow(wrap)
+pub fn maintain_partitions(mut st: EngineState, op: u8, xid: u64, mark: u64, dead_tables: Vec<u32>, horizon: u64) {
+    if st.partitions.len() == 0u64 { return }
+    if op == 1u8 {
+        for i in 0u64..st.partitions.len() {
+            let r: view PartitionRec = st.partitions[i]
+            if r.dropped_horizon == 0u64 && (r.dropped_xid == xid || dead_tables.contains(r.parent_oid) || (r.child_oid != 0u32 && dead_tables.contains(r.child_oid))) {
+                if st.partitions[i].dropped_xid == 0u64 { st.partitions[i].dropped_xid = xid }
+                st.partitions[i].dropped_horizon = horizon
+            }
+        }
+        return
+    }
+    if op == 3u8 {
+        for i in 0u64..st.partitions.len() {
+            let r: view PartitionRec = st.partitions[i]
+            let hit = dead_tables.contains(r.parent_oid) || (r.child_oid != 0u32 && dead_tables.contains(r.child_oid))
+            if hit && r.dropped_xid == 0u64 && (r.created_xid == xid || is_xid_committed(st, r.created_xid)) {
+                st.partitions[i].dropped_xid = xid
+                st.partitions[i].dropped_seq = next_seq_mark(mut st)
+            }
+        }
+        return
+    }
+    let changed = false
+    let w: u64 = 0u64
+    for i in 0u64..st.partitions.len() {
+        let keep = true
+        if op == 0u8 {
+            if st.partitions[i].created_xid == xid && st.partitions[i].created_seq > mark { keep = false; changed = true }
+            else if st.partitions[i].dropped_xid == xid && st.partitions[i].dropped_seq > mark { st.partitions[i].dropped_xid = 0u64; changed = true }
+        } else if op == 2u8 {
+            keep = st.partitions[i].dropped_horizon == 0u64 || st.partitions[i].dropped_horizon > mark
+        } else {
+            let r: view PartitionRec = st.partitions[i]
+            keep = st.databases.contains(r.db_name) && !dead_tables.contains(r.parent_oid) && (r.child_oid == 0u32 || !dead_tables.contains(r.child_oid))
+        }
+        if keep {
+            if w != i { st.partitions[w] = st.partitions[i].clone() }
+            w += 1u64
+        }
+    }
+    st.partitions.truncate(w)
+    if changed { st.catalog_epoch = st.catalog_epoch + 1u64 }
+}
+
+@overflow(wrap)
+pub fn committed_partitions(st: EngineState) -> Vec<PartitionRec> {
+    let snap = engine_take_snapshot(st, 0u64)
+    let out: Vec<PartitionRec> = Vec.new()
+    for r in st.partitions {
+        if !xid_visible(st, snap, r.created_xid) || (r.dropped_xid != 0u64 && xid_visible(st, snap, r.dropped_xid)) { continue }
+        let c = r.clone()
+        c.created_xid = 1u64; c.created_seq = 0u64; c.dropped_xid = 0u64; c.dropped_seq = 0u64; c.dropped_horizon = 0u64
+        out.push(move c)
+    }
+    move out
+}
+
+pub fn part_state_flag(st: EngineState, xid: u64, live_only: bool) -> bool {
+    for r in st.partitions {
+        if live_only { if object_live(st, r.created_xid, r.dropped_xid, xid) { return true } }
+        else if r.created_xid == xid || r.dropped_xid == xid { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+pub fn is_partition_key_col(st: EngineState, snap: Snapshot, ti: u64, ci: u64) -> bool {
+    let .Some(si) = find_part_rec(st, snap, st.tables[ti].oid, false) else { return false }
+    let s: view PartitionRec = st.partitions[si]
+    let cname = ascii_lower(st.tables[ti].cols[ci].name)
+    for k in 0u64..s.key_cols.len() {
+        if s.key_cols[k] == ci.to_i64() { return true }
+        if s.key_cols[k] < 0i64 {
+            let etoks: view Vec<Token> = s.key_exprs[k]
+            for j in 0u64..etoks.len() {
+                if etoks[j].kind == TOK_IDENT && ascii_lower(etoks[j].text) == cname && !(j + 1u64 < etoks.len() && is_sym_token(etoks[j + 1u64], "(")) && !(j > 0u64 && is_sym_token(etoks[j - 1u64], "::")) { return true }
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// 2. Partition Hashing, Range Bound Comparison & Routing
+// ============================================================================
+
+@overflow(wrap)
+priv fn part_hash_tuple(vals: Vec<Val>) -> u64 {
+    let acc = PART_HASH_SEED
+    for v in vals {
+        let hv: u64 = match v {
+            Val.Null => 14695981039346656037u64,
+            Val.Int(n) => {
+                let z = n.to_u64() ^ 11400714819323198485u64
+                z = (z ^ (z >> 30u64)) * 13787848793156543929u64
+                z = (z ^ (z >> 27u64)) * 10723151780598845931u64
+                z ^ (z >> 31u64)
+            },
+            Val.Bool(b) => if b { 2277735313u64 } else { 1099511628211u64 },
+            Val.Float(f) => hash_text_extended(std.text.show(if f == 0.0f64 { 0.0f64 } else { f }), PART_HASH_SEED.to_i64()).to_u64(),
+            Val.Text(s) => hash_text_extended(s, PART_HASH_SEED.to_i64()).to_u64(),
+            Val.Numeric(s) => {
+                let norm = s.clone()
+                if norm.contains(".") {
+                    let end = norm.len()
+                    while end > 0u64 && norm.byte(end - 1u64) == 48u8 { end -= 1u64 }
+                    if end > 0u64 && norm.byte(end - 1u64) == 46u8 { end -= 1u64 }
+                    norm = norm[0u64..end].clone()
+                }
+                if text_is(norm, "-0") || norm.len() == 0u64 { norm = "0" }
+                hash_text_extended(norm, (PART_HASH_SEED ^ 17u64).to_i64()).to_u64()
+            },
+            _ => hash_text_extended(val_to_str(v), (PART_HASH_SEED ^ 23u64).to_i64()).to_u64(),
+        }
+        acc = ((acc << 1u64) | (acc >> 63u64)) ^ hv
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn cmp_rb(ak: Vec<u8>, av: Vec<Val>, bk: Vec<u8>, bv: Vec<Val>) -> i32 {
+    let n = if ak.len() < bk.len() { ak.len() } else { bk.len() }
+    for i in 0u64..n {
+        if ak[i] != bk[i] { return if ak[i] < bk[i] { -1i32 } else { 1i32 } }
+        if ak[i] == RB_VALUE { let c = val_cmp(av[i], bv[i]); if c != 0i32 { return c } }
+    }
+    if ak.len() < bk.len() { -1i32 } else if ak.len() > bk.len() { 1i32 } else { 0i32 }
+}
+
+@overflow(wrap)
+priv fn bounds_overlap(a: PartitionRec, b: PartitionRec) -> bool {
+    if a.kind == BOUND_DEFAULT && b.kind == BOUND_DEFAULT { return true }
+    if a.kind == BOUND_DEFAULT || b.kind == BOUND_DEFAULT { return false }
+    if a.kind != b.kind { return true }
+    if a.kind == BOUND_RANGE {
+        return cmp_rb(a.from_kinds, a.from_vals, b.to_kinds, b.to_vals) < 0i32 && cmp_rb(b.from_kinds, b.from_vals, a.to_kinds, a.to_vals) < 0i32
+    }
+    if a.kind == BOUND_LIST {
+        for va in a.list_vals {
+            for vb in b.list_vals {
+                if (val_is_null(va) && val_is_null(vb)) || (!val_is_null(va) && !val_is_null(vb) && val_cmp(va, vb) == 0i32) { return true }
+            }
+        }
+        return false
+    }
+    let ga = if a.modulus < 0i64 { 0i64 - a.modulus } else { a.modulus }
+    let gb = if b.modulus < 0i64 { 0i64 - b.modulus } else { b.modulus }
+    while gb != 0i64 { let t = ga % gb; ga = gb; gb = t }
+    if ga <= 0i64 { return true }
+    let diff = a.remainder - b.remainder
+    (if diff < 0i64 { 0i64 - diff } else { diff }) % ga == 0i64
+}
+
+@overflow(wrap)
+priv fn eval_part_keys(st: EngineState, env: QueryEnv, mut cx: ExecCx, spec: PartitionRec, tbl_name: str, cols: Vec<ColumnDef>, row: Vec<Val>) -> Vec<Val> needs { QueryWatch } fails { PgError } {
+    let out: Vec<Val> = Vec.with_capacity(spec.key_cols.len())
+    for k in 0u64..spec.key_cols.len() {
+        if spec.key_cols[k] >= 0i64 {
+            let ci = spec.key_cols[k].to_u64()
+            out.push(if ci < row.len() { row[ci].clone() } else { Val.Null })
+        } else {
+            let pl = planner_new(st, env.snap, Vec.new(), false)
+            pl.env.clock_pg_us = env.clock_pg_us
+            pl.scopes.push(scope_of_columns(tbl_name, cols))
+            let p = Parser { toks: spec.key_exprs[k].clone(), pos: 0u64 }
+            let prog = compile_expr(mut p, mut pl, st)?
+            out.push(eval_prog(prog, row, st, env, mut cx)?)
+        }
+    }
+    move out
+}
+
+@overflow(wrap)
+priv fn key_matches_bound(key_vals: Vec<Val>, b: PartitionRec) -> bool {
+    if b.kind == BOUND_RANGE {
+        for v in key_vals { if val_is_null(v) { return false } }
+        let kk = Vec.filled(key_vals.len(), RB_VALUE)
+        return cmp_rb(kk, key_vals, b.from_kinds, b.from_vals) >= 0i32 && cmp_rb(kk, key_vals, b.to_kinds, b.to_vals) < 0i32
+    }
+    if b.kind == BOUND_LIST {
+        if key_vals.len() != 1u64 { return false }
+        let kv: view Val = key_vals[0u64]
+        for v in b.list_vals {
+            if (val_is_null(kv) && val_is_null(v)) || (!val_is_null(kv) && !val_is_null(v) && val_cmp(kv, v) == 0i32) { return true }
+        }
+        return false
+    }
+    b.kind == BOUND_HASH && b.modulus > 0i64 && (part_hash_tuple(key_vals) % b.modulus.to_u64()).to_i64() == b.remainder
+}
+
+@overflow(wrap)
+priv fn route_partition_leaf(st: EngineState, snap: Snapshot, env: QueryEnv, mut cx: ExecCx, root_ti: u64, row: Vec<Val>) -> u64 needs { QueryWatch } fails { PgError } {
+    let cur_ti = root_ti; let depth: u64 = 0u64
+    while st.tables[cur_ti].relkind == REL_PARTITIONED_TABLE {
+        if depth >= MAX_PART_DEPTH { fail pg_err(SqlState.ProgramLimitExceeded, "partition hierarchy exceeds maximum depth") }
+        let p_oid = st.tables[cur_ti].oid
+        let .Some(si) = find_part_rec(st, snap, p_oid, false) else { fail pg_err_of(SqlState.CheckViolation, "no partition of relation \"%\" found for row", st.tables[cur_ti].name) }
+        let kvs = eval_part_keys(st, env, mut cx, st.partitions[si], st.tables[cur_ti].name, st.tables[cur_ti].cols, row)?
+        let matched: u32 = 0u32; let def_oid: u32 = 0u32
+        for li in visible_links(st, snap, p_oid) {
+            if st.partitions[li].kind == BOUND_DEFAULT { def_oid = st.partitions[li].child_oid }
+            else if key_matches_bound(kvs, st.partitions[li]) { matched = st.partitions[li].child_oid; break }
+        }
+        if matched == 0u32 { matched = def_oid }
+        let next_ti: i64 = if matched != 0u32 { match vis_ti_oid(st, snap, matched) { .Some(idx) => idx.to_i64(), .None => -1i64 } } else { -1i64 }
+        if next_ti < 0i64 { fail pg_err_of(SqlState.CheckViolation, "no partition of relation \"%\" found for row", st.tables[cur_ti].name) }
+        cur_ti = next_ti.to_u64(); depth += 1u64
+    }
+    cur_ti
+}
+
+@overflow(wrap)
+pub fn enforce_partition_constraints(st: EngineState, snap: Snapshot, ti: u64, row: Vec<Val>, env: QueryEnv, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
+    if st.partitions.len() == 0u64 { return }
+    let child_name = st.tables[ti].name.clone()
+    let cur_oid = st.tables[ti].oid; let depth: u64 = 0u64
+    while depth <= MAX_PART_DEPTH {
+        let .Some(li) = find_part_rec(st, snap, cur_oid, true) else { return }
+        let p_oid = st.partitions[li].parent_oid
+        let .Some(pti) = vis_ti_oid(st, snap, p_oid) else { return }
+        let .Some(si) = find_part_rec(st, snap, p_oid, false) else { return }
+        let kvs = eval_part_keys(st, env, mut cx, st.partitions[si], st.tables[pti].name, st.tables[pti].cols, row)?
+        let ok = if st.partitions[li].kind == BOUND_DEFAULT {
+            let hit = false
+            for sli in visible_links(st, snap, p_oid) { if st.partitions[sli].kind != BOUND_DEFAULT && key_matches_bound(kvs, st.partitions[sli]) { hit = true; break } }
+            !hit
+        } else { key_matches_bound(kvs, st.partitions[li]) }
+        if !ok { fail pg_err_of(SqlState.CheckViolation, "new row for relation \"%\" violates partition constraint", child_name) }
+        cur_oid = p_oid; depth += 1u64
+    }
+}
+
+// ============================================================================
+// 3. DDL: PARTITION BY, CREATE TABLE ... PARTITION OF, ATTACH / DETACH, INDEXES
+// ============================================================================
+
+@overflow(wrap)
+pub fn parse_partition_by(mut p: Parser, st: EngineState, snap: Snapshot, tbl_name: str, cols: Vec<ColumnDef>) -> PartitionRec fails { PgError } {
+    p_require_kw(mut p, "by")?
+    let sw = ascii_lower(p_expect_ident(mut p)?)
+    let kind = if text_is(sw, "range") { PART_RANGE } else if text_is(sw, "list") { PART_LIST } else if text_is(sw, "hash") { PART_HASH }
+        else { fail pg_err_of(SqlState.InvalidObjectDefinition, "unrecognized partitioning strategy \"%\"", sw) }
+    p_require_sym(mut p, "(")?
+    let rec = PartitionRec { db_name: snap.db_name.clone(), kind }
+    while !p_is_sym(p, ")") && !p_at_end(p) {
+        if rec.key_cols.len() >= MAX_PART_KEYS { fail pg_err(SqlState.ProgramLimitExceeded, "cannot partition by more than 32 keys") }
+        let is_col = p.toks[p.pos].kind == TOK_IDENT && !p_sym_at(p, p.pos + 1u64, "(") && (p_sym_at(p, p.pos + 1u64, ",") || p_sym_at(p, p.pos + 1u64, ")") || p_kw_at(p, p.pos + 1u64, "collate"))
+        if is_col {
+            let cname = p_expect_ident(mut p)?
+            let ci = find_col_idx(cols, cname)
+            if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column \"%\" named in partition key does not exist", cname) }
+            if p_eat_kw(mut p, "collate") { let _ = p_parse_qualified_name(mut p)? }
+            rec.key_cols.push(ci); rec.key_exprs.push(Vec.new()); rec.key_oids.push(cols[ci.to_u64()].oid)
+        } else {
+            let start = p.pos
+            let pl = planner_new(st, snap, Vec.new(), true)
+            pl.scopes.push(scope_of_columns(tbl_name, cols))
+            let prog = compile_expr(mut p, mut pl, st)?
+            if !is_immutable(prog) || prog.subs.len() > 0u64 || pl.env.param_oids.len() > 0u64 {
+                fail pg_err(SqlState.InvalidObjectDefinition, "invalid partition key expression")
+            }
+            let toks = tokens_between(p, start)
+            if p_eat_kw(mut p, "collate") { let _ = p_parse_qualified_name(mut p)? }
+            if prog.code.len() == 1u64 && prog.code[0u64].op == OP_LOAD_COL && prog.code[0u64].arg.to_u64() < cols.len() {
+                let ci = prog.code[0u64].arg.to_u64()
+                rec.key_cols.push(ci.to_i64()); rec.key_exprs.push(Vec.new()); rec.key_oids.push(cols[ci].oid)
+            } else {
+                rec.key_cols.push(-1i64); rec.key_exprs.push(move toks)
+                rec.key_oids.push(if prog.result_oid == OID_UNSPECIFIED { OID_TEXT } else { prog.result_oid })
+            }
+        }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    p_require_sym(mut p, ")")?
+    if rec.key_cols.len() == 0u64 || (kind == PART_LIST && rec.key_cols.len() != 1u64) {
+        fail pg_err(SqlState.InvalidObjectDefinition, "invalid partition key column count")
+    }
+    move rec
+}
+
+priv fn eval_bound_val(mut p: Parser, st: EngineState, snap: Snapshot, toid: u32, allow_null: bool) -> Val needs { QueryWatch } fails { PgError } {
+    let pl = planner_new(st, snap, Vec.new(), false); pl.scopes.push(scope_new())
+    let prog = compile_expr(mut p, mut pl, st)?
+    if prog.subs.len() > 0u64 || pl.env.param_oids.len() > 0u64 { fail pg_err(SqlState.InvalidObjectDefinition, "partition bound expression must be constant") }
+    let cx = exec_cx_for(st)
+    let raw = eval_prog(prog, [], st, pl.env, mut cx)?
+    if val_is_null(raw) {
+        if !allow_null { fail pg_err(SqlState.InvalidObjectDefinition, "cannot specify NULL in range partition bound") }
+        return Val.Null
+    }
+    if is_user_type(toid) { enum_coerce(st, raw, toid)? } else { val_coerce(raw, toid)? }
+}
+
+@overflow(wrap)
+priv fn parse_partition_bound(mut p: Parser, st: EngineState, snap: Snapshot, spec: PartitionRec) -> PartitionRec needs { QueryWatch } fails { PgError } {
+    if p_eat_kw(mut p, "default") {
+        if spec.kind == PART_HASH { fail pg_err(SqlState.InvalidObjectDefinition, "a hash-partitioned table may not have a default partition") }
+        return PartitionRec { kind: BOUND_DEFAULT }
+    }
+    p_require_kw(mut p, "for")?; p_require_kw(mut p, "values")?
+    if p_eat_kw(mut p, "from") {
+        if spec.kind != PART_RANGE { fail pg_err(SqlState.InvalidObjectDefinition, "invalid bound specification for partition") }
+        let b = PartitionRec { kind: BOUND_RANGE }
+        let nkeys = spec.key_oids.len()
+        for side in 0u64..2u64 {
+            if side == 1u64 { p_require_kw(mut p, "to")? }
+            p_require_sym(mut p, "(")?
+            let idx: u64 = 0u64
+            while !p_is_sym(p, ")") && !p_at_end(p) {
+                if idx >= nkeys { fail pg_err(SqlState.InvalidObjectDefinition, "invalid bound specification for partition") }
+                let rk = RB_VALUE; let rv = Val.Null
+                if p_eat_kw(mut p, "minvalue") { rk = RB_MINVALUE }
+                else if p_eat_kw(mut p, "maxvalue") { rk = RB_MAXVALUE }
+                else { rv = eval_bound_val(mut p, st, snap, spec.key_oids[idx], false)? }
+                if side == 0u64 { b.from_kinds.push(rk); b.from_vals.push(move rv) } else { b.to_kinds.push(rk); b.to_vals.push(move rv) }
+                idx += 1u64
+                if !p_eat_sym(mut p, ",") { break }
+            }
+            p_require_sym(mut p, ")")?
+            if idx != nkeys { fail pg_err(SqlState.InvalidObjectDefinition, "invalid bound specification for partition") }
+        }
+        if cmp_rb(b.from_kinds, b.from_vals, b.to_kinds, b.to_vals) >= 0i32 { fail pg_err(SqlState.InvalidObjectDefinition, "empty range bound specified for partition") }
+        return move b
+    }
+    if p_eat_kw(mut p, "in") {
+        if spec.kind != PART_LIST { fail pg_err(SqlState.InvalidObjectDefinition, "invalid bound specification for partition") }
+        p_require_sym(mut p, "(")?
+        let b = PartitionRec { kind: BOUND_LIST }
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            let v = eval_bound_val(mut p, st, snap, spec.key_oids[0u64], true)?
+            let dup = false
+            for ex in b.list_vals { if (val_is_null(ex) && val_is_null(v)) || (!val_is_null(ex) && !val_is_null(v) && val_cmp(ex, v) == 0i32) { dup = true; break } }
+            if !dup { b.list_vals.push(move v) }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+        if b.list_vals.len() == 0u64 { fail pg_err(SqlState.InvalidObjectDefinition, "invalid bound specification for partition") }
+        return move b
+    }
+    if p_eat_kw(mut p, "with") {
+        if spec.kind != PART_HASH { fail pg_err(SqlState.InvalidObjectDefinition, "invalid bound specification for partition") }
+        p_require_sym(mut p, "(")?
+        let hm = false; let hr = false; let b = PartitionRec { kind: BOUND_HASH }
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            let kw = ascii_lower(p_expect_ident(mut p)?)
+            if text_is(kw, "modulus") && !hm { b.modulus = parse_signed_int(mut p)?; hm = true }
+            else if text_is(kw, "remainder") && !hr { b.remainder = parse_signed_int(mut p)?; hr = true }
+            else { fail pg_err(SqlState.InvalidObjectDefinition, "invalid hash partition bound") }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+        if !hm || !hr || b.modulus <= 0i64 || b.remainder < 0i64 || b.remainder >= b.modulus { fail pg_err(SqlState.InvalidObjectDefinition, "invalid hash partition bound") }
+        return move b
+    }
+    fail pg_err(SqlState.SyntaxError, "expected FROM, IN, or WITH after FOR VALUES")
+}
+
+@overflow(wrap)
+priv fn check_siblings_and_default(st: EngineState, tx: TxnState, parent_ti: u64, bound: PartitionRec, child_name: str) -> u64 needs { QueryWatch } fails { PgError } {
+    let p_oid = st.tables[parent_ti].oid; let def_oid: u32 = 0u32
+    for li in visible_links(st, tx.snapshot, p_oid) {
+        if bounds_overlap(st.partitions[li], bound) { fail pg_err_of(SqlState.InvalidObjectDefinition, "partition \"%\" would overlap another partition", child_name) }
+        if st.partitions[li].kind == BOUND_DEFAULT { def_oid = st.partitions[li].child_oid }
+    }
+    if def_oid == 0u32 || bound.kind == BOUND_DEFAULT { return 0u64 }
+    let .Some(def_ti) = vis_ti_oid(st, tx.snapshot, def_oid) else { return 0u64 }
+    let leaves: Vec<u64> = Vec.new(); let _o: Vec<u32> = Vec.new()
+    collect_part_tree(st, tx.snapshot, def_ti, true, mut leaves, mut _o)
+    for lti in leaves { let h = foreign_writer(st, lti, tx.xid); if h != 0u64 { return h } }
+    let .Some(si) = find_part_rec(st, tx.snapshot, p_oid, false) else { return 0u64 }
+    let env = QueryEnv { snap: tx.snapshot.clone(), now_pg_us: st.now_pg_us, params: [], param_oids: [], vrels: [] }
+    let cx = exec_cx_for(st)
+    for lti in leaves {
+        for row in st.tables[lti].rows {
+            tick_cx(mut cx)?
+            if row_visible_cols(st, tx.snapshot, row) is .Some(vals) {
+                let kvs = eval_part_keys(st, env, mut cx, st.partitions[si], st.tables[parent_ti].name, st.tables[parent_ti].cols, vals)?
+                if key_matches_bound(kvs, bound) { fail pg_err_of(SqlState.CheckViolation, "updated partition constraint for default partition \"%\" would be violated by some row", st.tables[def_ti].name) }
+            }
+        }
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn propagate_index_def(mut st: EngineState, mut tx: TxnState, child_ti: u64, pix: IndexDef) needs { QueryWatch } fails { PgError } {
+    let child_oid = st.tables[child_ti].oid; let exists = false
+    for ix in st.indexes {
+        if ix.table_oid != child_oid || !index_visible(st, tx.snapshot, ix) { continue }
+        if ix.unique == pix.unique && ix.method == pix.method && ix.metric_l2 == pix.metric_l2 && ix.opclass == pix.opclass && ix.nulls_not_distinct == pix.nulls_not_distinct && ix.col_names == pix.col_names && ix.expr_toks.len() == pix.expr_toks.len() && same_expression(ix.where_toks, pix.where_toks) {
+            let ok = true
+            for i in 0u64..ix.expr_toks.len() { if !same_expression(ix.expr_toks[i], pix.expr_toks[i]) { ok = false; break } }
+            if ok { exists = true; break }
+        }
+    }
+    if !exists {
+        let base = if is_primary_index(pix) { pg_make_object_name(st.tables[child_ti].name, "", "pkey") }
+            else { pg_make_object_name(st.tables[child_ti].name, join_col_names(pix.col_names, "expr"), if pix.is_constraint { "key" } else { "idx" }) }
+        let copy = index_def_only(pix)
+        copy.oid = allocate_oid(mut st)?; copy.name = free_relation_name(st, tx.snapshot, [], move base)
+        copy.table_oid = child_oid; copy.created_xid = tx.xid; copy.dropped_xid = 0u64; copy.dropped_horizon = 0u64; copy.build_id = 0u64
+        add_index(mut st, tx.xid, move copy)?
+    }
+    if st.tables[child_ti].relkind == REL_PARTITIONED_TABLE {
+        for li in visible_links(st, tx.snapshot, child_oid) {
+            if vis_ti_oid(st, tx.snapshot, st.partitions[li].child_oid) is .Some(gti) { propagate_index_def(mut st, mut tx, gti, pix)? }
+        }
+    }
+}
+
+/// If `ix_at < 0`, checks descendant locks/writers before CREATE INDEX (returning blocker XID or 0).
+/// If `ix_at >= 0`, propagates `st.indexes[ix_at]` to all visible attached children.
+@overflow(wrap)
+pub fn part_handle_index(mut st: EngineState, mut tx: TxnState, parent_ti: u64, ix_at: i64) -> u64 needs { QueryWatch } fails { PgError } {
+    if ix_at < 0i64 {
+        let _t: Vec<u64> = Vec.new(); let desc: Vec<u32> = Vec.new()
+        collect_part_tree(st, tx.snapshot, parent_ti, false, mut _t, mut desc)
+        for oid in desc {
+            if vis_ti_oid(st, tx.snapshot, oid) is .Some(dti) {
+                let h = foreign_writer(st, dti, tx.xid)
+                if h != 0u64 { return h }
+                refuse_committed_dropped_table(st, dti)?; refuse_table_in_use(st, tx, oid, "CREATE INDEX")?
+            }
+        }
+        return 0u64
+    }
+    let pix = index_def_only(st.indexes[ix_at.to_u64()])
+    for li in visible_links(st, tx.snapshot, st.tables[parent_ti].oid) {
+        if vis_ti_oid(st, tx.snapshot, st.partitions[li].child_oid) is .Some(cti) { propagate_index_def(mut st, mut tx, cti, pix)? }
+    }
+    0u64
+}
+
+/// Shared finalization for CREATE TABLE ... PARTITION OF and ALTER TABLE ... ATTACH PARTITION.
+@overflow(wrap)
+priv fn attach_partition_finalize(mut st: EngineState, mut tx: TxnState, pti: u64, cti: u64, move link: PartitionRec, copy_checks_dedup: bool) needs { QueryWatch } fails { PgError } {
+    let p_oid = st.tables[pti].oid
+    for ci in 0u64..st.tables[pti].checks.len() {
+        let pchk = st.tables[pti].checks[ci].clone()
+        let skip = false
+        if copy_checks_dedup { for cchk in st.tables[cti].checks { if same_expression(pchk, cchk) { skip = true; break } } }
+        if !skip {
+            if copy_checks_dedup { begin_alter(mut st, mut tx, cti) }
+            let pname = if ci < st.tables[pti].check_names.len() { st.tables[pti].check_names[ci].clone() } else { "" }
+            push_check(mut st, cti, pchk, if pname.len() > 0u64 && !constraint_name_used(st, cti, pname) { move pname } else { "" }, "")?
+        }
+    }
+    link.parent_oid = p_oid; link.child_oid = st.tables[cti].oid; link.db_name = tx.snapshot.db_name.clone()
+    link.created_xid = tx.xid; link.created_seq = next_seq_mark(mut st)
+    st.partitions.push(move link)
+    let pixs: Vec<IndexDef> = Vec.new()
+    for ix in st.indexes { if ix.table_oid == p_oid && index_visible(st, tx.snapshot, ix) { pixs.push(index_def_only(ix)) } }
+    for pix in move pixs { propagate_index_def(mut st, mut tx, cti, pix)? }
+    catalog_changed(mut st, mut tx)
+}
+
+@overflow(wrap)
+pub fn create_partition_of(mut st: EngineState, mut tx: TxnState, mut p: Parser, move child_name: str, if_not_exists: bool) -> ExecOutput needs { QueryWatch } fails { PgError } {
+    p_require_kw(mut p, "of")?
+    let parent_name = parse_object_name(mut p)?
+    let pidx = find_table_idx(st, tx.snapshot, parent_name)
+    if pidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", parent_name) }
+    let pti = pidx.to_u64()
+    if st.tables[pti].relkind != REL_PARTITIONED_TABLE { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not partitioned", parent_name) }
+    let p_oid = st.tables[pti].oid
+    let .Some(si) = find_part_rec(st, tx.snapshot, p_oid, false) else { fail pg_err(SqlState.InternalError, "missing partition specification") }
+
+    let cols = st.tables[pti].cols.clone()
+    let etoks: Vec<Vec<Token>> = Vec.new(); let enames: Vec<str> = Vec.new()
+    if p_eat_sym(mut p, "(") {
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            if at_table_constraint(p) {
+                let con = parse_table_constraint(mut p, child_name)?
+                if con.kind != CON_CHECK { fail pg_err(SqlState.FeatureNotSupported, "only CHECK constraints are supported inside PARTITION OF (...)") }
+                validate_check(st, tx.snapshot, child_name, cols, con.check)?
+                etoks.push(move con.check); enames.push(move con.name)
+            } else {
+                let cn = p_expect_ident(mut p)?
+                let ci = find_col_idx(cols, cn)
+                if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cn) }
+                let _ = p_eat_kw(mut p, "with") && p_eat_kw(mut p, "options")
+                while !at_element_end(p) {
+                    if p_kw_at(p, p.pos, "not") && p_kw_at(p, p.pos + 1u64, "null") { p.pos += 2u64; cols[ci.to_u64()].not_null = true }
+                    else if p_eat_kw(mut p, "default") { let d = parse_default(mut p, st, tx.snapshot, child_name, cn, cols[ci.to_u64()].oid)?; set_default(mut cols[ci.to_u64()], move d) }
+                    else if p_eat_kw(mut p, "check") { let chk = paren_tokens(mut p)?; validate_check(st, tx.snapshot, child_name, cols, chk)?; etoks.push(move chk); enames.push("") }
+                    else { fail pg_err_of(SqlState.SyntaxError, "unsupported partition column option near '%'", p_peek(p).text) }
+                }
+            }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+    }
+    let bound = parse_partition_bound(mut p, st, tx.snapshot, st.partitions[si])?
+    let has_sub = p_eat_kw(mut p, "partition")
+    let sub_spec = if has_sub { parse_partition_by(mut p, st, tx.snapshot, child_name, cols)? } else { PartitionRec {} }
+    expect_statement_end(p)?
+
+    if relation_name_taken(st, tx.snapshot, child_name) {
+        return skip_or_fail(if_not_exists, "CREATE TABLE", pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", child_name))?
+    }
+    let h = foreign_writer(st, pti, tx.xid)
+    if h == 0u64 { h = part_held_by_other(st, p_oid, tx.xid) }
+    if h != 0u64 { return exec_would_block(h) }
+    refuse_committed_dropped_table(st, pti)?
+    let dh = check_siblings_and_default(st, tx, pti, bound, child_name)?
+    if dh != 0u64 { return exec_would_block(dh) }
+
+    ensure_ddl_backup(mut st, mut tx)
+    let rel = new_relation(mut st, tx, child_name.clone(), if has_sub { REL_PARTITIONED_TABLE } else { REL_TABLE }, move cols, st.tables[pti].pk_col)?
+    rel.next_seq = st.tables[pti].seq_start; rel.seq_start = st.tables[pti].seq_start
+    let child_oid = rel.oid
+    st.tables.push(move rel)
+    let cti = st.tables.len() - 1u64
+    for i in 0u64..etoks.len() { push_check(mut st, cti, etoks[i], enames[i], "")? }
+    for fk in st.tables[pti].fks.clone() {
+        if fk_live(fk) { let cfk = fk.clone(); cfk.oid = allocate_oid(mut st)?; cfk.created_xid = tx.xid; cfk.dropped_xid = 0u64; st.tables[cti].fks.push(move cfk) }
+    }
+    if has_sub { sub_spec.parent_oid = child_oid; sub_spec.created_xid = tx.xid; sub_spec.created_seq = next_seq_mark(mut st); st.partitions.push(move sub_spec) }
+    attach_partition_finalize(mut st, mut tx, pti, cti, move bound, false)?
+    exec_tag_only("CREATE TABLE")
+}
+
+@overflow(wrap)
+pub fn exec_alter_partition(mut st: EngineState, mut tx: TxnState, mut p: Parser, pti: u64) -> ExecOutput needs { QueryWatch } fails { PgError } {
+    let is_attach = p_eat_kw(mut p, "attach")
+    if !is_attach { p_require_kw(mut p, "detach")? }
+    p_require_kw(mut p, "partition")?
+    if st.tables[pti].relkind != REL_PARTITIONED_TABLE { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not partitioned", st.tables[pti].name) }
+    let p_oid = st.tables[pti].oid
+    let child_name = parse_object_name(mut p)?
+    let cidx = find_table_idx(st, tx.snapshot, child_name)
+    if cidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", child_name) }
+    let cti = cidx.to_u64(); let c_oid = st.tables[cti].oid
+
+    let h = foreign_writer(st, pti, tx.xid)
+    if h == 0u64 { h = foreign_writer(st, cti, tx.xid) }
+    if h == 0u64 { h = part_held_by_other(st, p_oid, tx.xid) }
+    if h == 0u64 { h = part_held_by_other(st, c_oid, tx.xid) }
+
+    if !is_attach {
+        let _ = p_eat_kw(mut p, "concurrently") || p_eat_kw(mut p, "finalize")
+        expect_statement_end(p)?
+        if h != 0u64 { return exec_would_block(h) }
+        refuse_committed_dropped_table(st, pti)?; refuse_committed_dropped_table(st, cti)?
+        let link_idx: i64 = -1i64
+        for li in visible_links(st, tx.snapshot, p_oid) { if st.partitions[li].child_oid == c_oid { link_idx = li.to_i64(); break } }
+        if link_idx < 0i64 { fail pg_err_of(SqlState.InvalidObjectDefinition, "\"%\" is not a partition of parent relation", child_name) }
+        ensure_ddl_backup(mut st, mut tx)
+        st.partitions[link_idx.to_u64()].dropped_xid = tx.xid; st.partitions[link_idx.to_u64()].dropped_seq = next_seq_mark(mut st)
+        catalog_changed(mut st, mut tx)
+        return exec_tag_only("ALTER TABLE")
+    }
+
+    if !is_table_rel(st.tables[cti].relkind) { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table", child_name) }
+    if c_oid == p_oid || find_part_rec(st, tx.snapshot, c_oid, true) is .Some(_) { fail pg_err_of(SqlState.InvalidObjectDefinition, "cannot attach \"%\" as a partition", child_name) }
+    let anc = p_oid; let adepth: u64 = 0u64
+    while adepth <= MAX_PART_DEPTH {
+        if anc == c_oid { fail pg_err_of(SqlState.InvalidObjectDefinition, "cannot attach \"%\" as a partition", child_name) }
+        let .Some(ali) = find_part_rec(st, tx.snapshot, anc, true) else { break }
+        anc = st.partitions[ali].parent_oid; adepth += 1u64
+    }
+    let .Some(si) = find_part_rec(st, tx.snapshot, p_oid, false) else { fail pg_err(SqlState.InternalError, "missing partition specification") }
+    let spec = st.partitions[si].clone()
+    let bound = parse_partition_bound(mut p, st, tx.snapshot, spec)?
+    expect_statement_end(p)?
+
+    let child_leaves: Vec<u64> = Vec.new(); let _o: Vec<u32> = Vec.new()
+    collect_part_tree(st, tx.snapshot, cti, true, mut child_leaves, mut _o)
+    for lti in child_leaves { if h == 0u64 { h = foreign_writer(st, lti, tx.xid) } }
+    if h != 0u64 { return exec_would_block(h) }
+    refuse_committed_dropped_table(st, pti)?; refuse_committed_dropped_table(st, cti)?
+
+    let pcols: view Vec<ColumnDef> = st.tables[pti].cols; let ccols: view Vec<ColumnDef> = st.tables[cti].cols
+    if ccols.len() != pcols.len() { fail pg_err_of(custom_state("42P16"), "child table \"%\" has mismatched columns", child_name) }
+    for i in 0u64..pcols.len() {
+        if ascii_lower(ccols[i].name) != ascii_lower(pcols[i].name) || (pcols[i].not_null && !ccols[i].not_null) { fail pg_err_of(custom_state("42P16"), "child table \"%\" column definition incompatible with parent", child_name) }
+        if ccols[i].oid != pcols[i].oid || ccols[i].typmod != pcols[i].typmod { fail pg_err_of(SqlState.DatatypeMismatch, "child table \"%\" has different column type", child_name) }
+    }
+    let dh = check_siblings_and_default(st, tx, pti, bound, child_name)?
+    if dh != 0u64 { return exec_would_block(dh) }
+
+    // Validate parent CHECKs, new bound, and ancestor bounds on every visible row of child.
+    let pl_chk = planner_new(st, tx.snapshot, Vec.new(), false)
+    pl_chk.scopes.push(scope_of_columns(st.tables[pti].name, st.tables[pti].cols))
+    let p_checks = compile_checks(mut pl_chk, st, pti)?
+    let cx = exec_cx_for(st); let sib_links = visible_links(st, tx.snapshot, p_oid)
+    for lti in child_leaves {
+        for row in st.tables[lti].rows {
+            tick_cx(mut cx)?
+            if row_visible_cols(st, tx.snapshot, row) is .Some(vals) {
+                enforce_checks(pti, p_checks, vals, st, pl_chk.env, mut cx)?
+                let kvs = eval_part_keys(st, pl_chk.env, mut cx, spec, st.tables[pti].name, st.tables[pti].cols, vals)?
+                let ok = if bound.kind == BOUND_DEFAULT {
+                    let hit = false
+                    for sli in sib_links { if st.partitions[sli].kind != BOUND_DEFAULT && key_matches_bound(kvs, st.partitions[sli]) { hit = true; break } }
+                    !hit
+                } else { key_matches_bound(kvs, bound) }
+                if !ok { fail pg_err_of(SqlState.CheckViolation, "partition constraint for table \"%\" is violated by some row", child_name) }
+                enforce_partition_constraints(st, tx.snapshot, pti, vals, pl_chk.env, mut cx)?
+            }
+        }
+    }
+    ensure_ddl_backup(mut st, mut tx)
+    attach_partition_finalize(mut st, mut tx, pti, cti, move bound, true)?
+    exec_tag_only("ALTER TABLE")
+}
+
+// ============================================================================
+// 4. Static Partition Pruning Engine
+// ============================================================================
+
+@overflow(wrap)
+priv fn match_part_key(prog: ExprProg, a: u64, b: u64, spec: PartitionRec, key_progs: Vec<ExprProg>) -> i64 {
+    if b <= a { return -1i64 }
+    if b - a == 1u64 && prog.code[a].op == OP_LOAD_COL {
+        let col = prog.code[a].arg.to_i64()
+        for k in 0u64..spec.key_cols.len() { if spec.key_cols[k] == col { return k.to_i64() } }
+        return -1i64
+    }
+    for k in 0u64..spec.key_cols.len() {
+        if spec.key_cols[k] < 0i64 && k < key_progs.len() && key_progs[k].code.len() == b - a && subexpr_matches(prog, a, key_progs[k]) { return k.to_i64() }
+    }
+    -1i64
+}
+
+priv fn coerce_prune_val(st: EngineState, v: Val, key_oid: u32, for_hash: bool) -> Option<Val> {
+    if val_is_null(v) { return .Some(Val.Null) }
+    if is_int_oid(key_oid) { return if v is Val.Int(_) || (!for_hash && (v is Val.Float(_) || v is Val.Numeric(_))) { .Some(v.clone()) } else { .None } }
+    if key_oid == OID_FLOAT4 || key_oid == OID_FLOAT8 {
+        if v is Val.Int(n) { return .Some(Val.Float(n.to_f64())) }
+        return if v is Val.Float(_) || (!for_hash && v is Val.Numeric(_)) { .Some(v.clone()) } else { .None }
+    }
+    if key_oid == OID_NUMERIC {
+        if v is Val.Int(n) { return .Some(Val.Numeric(std.text.show(n))) }
+        return if v is Val.Numeric(_) || (!for_hash && v is Val.Float(_)) { .Some(v.clone()) } else { .None }
+    }
+    if is_text_oid(key_oid) { return if v is Val.Text(_) { .Some(v.clone()) } else { .None } }
+    if key_oid == OID_BOOL { return if v is Val.Bool(_) { .Some(v.clone()) } else { .None } }
+    if key_oid == OID_DATE || key_oid == OID_TIMESTAMP || key_oid == OID_TIMESTAMPTZ || key_oid == OID_UUID || is_user_type(key_oid) {
+        let res = if is_user_type(key_oid) { try enum_coerce(st, v, key_oid) } else { try val_coerce(v, key_oid) }
+        return match move res { .Ok(cv) => .Some(move cv), .Err(_) => .None }
+    }
+    if index_comparable(key_oid, v) { .Some(v.clone()) } else { .None }
+}
+
+priv fn val_within(v: Val, f: u8, lo: Val, hi: Val) -> bool {
+    if (f & KC_LO) != 0u8 { let c = val_cmp(v, lo); if c < 0i32 || (c == 0i32 && (f & KC_LO_INC) == 0u8) { return false } }
+    if (f & KC_HI) != 0u8 { let c = val_cmp(v, hi); if c > 0i32 || (c == 0i32 && (f & KC_HI_INC) == 0u8) { return false } }
+    true
+}
+
+@overflow(wrap)
+priv fn eval_range_prune(st: EngineState, parent_ti: u64, spec: PartitionRec, links: Vec<u64>, kf: Vec<u8>, eqs: Vec<Val>, los: Vec<Val>, his: Vec<Val>, ins: Vec<Vec<Val>>, has_in: Vec<bool>, mut mask: Vec<bool>) {
+    let n = kf.len()
+    for k in 0u64..n {
+        if (kf[k] & KC_EQ) != 0u8 { continue }
+        if has_in[k] && ins[k].len() <= 32u64 {
+            for v in ins[k] {
+                let skf = kf.clone(); let seqs = eqs.clone(); let shas = has_in.clone()
+                skf[k] = skf[k] | KC_EQ; seqs[k] = v.clone(); shas[k] = false
+                eval_range_prune(st, parent_ti, spec, links, skf, seqs, los, his, ins, shas, mut mask)
+            }
+            return
+        }
+        break
+    }
+    let lo_k: Vec<u8> = Vec.with_capacity(n); let lo_v: Vec<Val> = Vec.with_capacity(n)
+    let hi_k: Vec<u8> = Vec.with_capacity(n); let hi_v: Vec<Val> = Vec.with_capacity(n)
+    let lo_inc = true; let hi_inc = true; let lo_done = false; let hi_done = false
+    for k in 0u64..n {
+        if !lo_done {
+            if (kf[k] & KC_EQ) != 0u8 { lo_k.push(RB_VALUE); lo_v.push(eqs[k].clone()) }
+            else if (kf[k] & KC_LO) != 0u8 { lo_k.push(RB_VALUE); lo_v.push(los[k].clone()); lo_inc = (kf[k] & KC_LO_INC) != 0u8; lo_done = true }
+            else { lo_k.push(RB_MINVALUE); lo_v.push(Val.Null); lo_inc = false; lo_done = true }
+        } else { lo_k.push(if lo_inc { RB_MINVALUE } else { RB_MAXVALUE }); lo_v.push(Val.Null) }
+        if !hi_done {
+            if (kf[k] & KC_EQ) != 0u8 { hi_k.push(RB_VALUE); hi_v.push(eqs[k].clone()) }
+            else if (kf[k] & KC_HI) != 0u8 { hi_k.push(RB_VALUE); hi_v.push(his[k].clone()); hi_inc = (kf[k] & KC_HI_INC) != 0u8; hi_done = true }
+            else { hi_k.push(RB_MAXVALUE); hi_v.push(Val.Null); hi_inc = false; hi_done = true }
+        } else { hi_k.push(if hi_inc { RB_MAXVALUE } else { RB_MINVALUE }); hi_v.push(Val.Null) }
+    }
+    let def_idx: i64 = -1i64
+    for i in 0u64..links.len() {
+        let b: view PartitionRec = st.partitions[links[i]]
+        if b.kind == BOUND_DEFAULT { def_idx = i.to_i64() }
+        else if b.kind == BOUND_RANGE && cmp_rb(lo_k, lo_v, b.to_kinds, b.to_vals) < 0i32 {
+            let ch = cmp_rb(hi_k, hi_v, b.from_kinds, b.from_vals)
+            if ch > 0i32 || (ch == 0i32 && hi_inc) { mask[i] = true }
+        }
+    }
+    if def_idx >= 0i64 {
+        let all_nn = true
+        for k in 0u64..n {
+            if !(spec.key_cols[k] >= 0i64 && st.tables[parent_ti].cols[spec.key_cols[k].to_u64()].not_null) && (kf[k] & KC_NOT_NULL) == 0u8 { all_nn = false; break }
+        }
+        let covered = false
+        if all_nn {
+            let ranges: Vec<u64> = Vec.new()
+            for li in links { if st.partitions[li].kind == BOUND_RANGE { ranges.push(li) } }
+            if ranges.len() > 0u64 {
+                let ord = merge_order(ranges.len()) { a, b =>
+                    cmp_rb(st.partitions[ranges[a]].from_kinds, st.partitions[ranges[a]].from_vals, st.partitions[ranges[b]].from_kinds, st.partitions[ranges[b]].from_vals) < 0i32
+                }
+                let ck = lo_k.clone(); let cv = lo_v.clone()
+                for oi in ord {
+                    let b: view PartitionRec = st.partitions[ranges[oi]]
+                    if cmp_rb(b.to_kinds, b.to_vals, ck, cv) <= 0i32 { continue }
+                    if cmp_rb(b.from_kinds, b.from_vals, ck, cv) > 0i32 { break }
+                    ck = b.to_kinds.clone(); cv = b.to_vals.clone()
+                    let c = cmp_rb(ck, cv, hi_k, hi_v)
+                    if (hi_inc && c > 0i32) || (!hi_inc && c >= 0i32) { covered = true; break }
+                }
+            }
+        }
+        if !covered { mask[def_idx.to_u64()] = true }
+    }
+}
+
+@overflow(wrap)
+priv fn eval_prune_box(st: EngineState, parent_ti: u64, spec: PartitionRec, links: Vec<u64>, mut kf: Vec<u8>, mut eqs: Vec<Val>, los: Vec<Val>, his: Vec<Val>, mut ins: Vec<Vec<Val>>, has_in: Vec<bool>) -> Vec<bool> {
+    let nlinks = links.len(); let nkeys = kf.len()
+    for k in 0u64..nkeys {
+        let f = kf[k]
+        if (f & KC_NULL) != 0u8 && (f & KC_NOT_NULL) != 0u8 { return Vec.filled(nlinks, false) }
+        if (f & KC_LO) != 0u8 && (f & KC_HI) != 0u8 {
+            let c = val_cmp(los[k], his[k])
+            if c > 0i32 || (c == 0i32 && ((f & KC_LO_INC) == 0u8 || (f & KC_HI_INC) == 0u8)) { return Vec.filled(nlinks, false) }
+        }
+        if (f & KC_EQ) != 0u8 {
+            if !val_within(eqs[k], f, los[k], his[k]) { return Vec.filled(nlinks, false) }
+            if has_in[k] {
+                let hit = false; for v in ins[k] { if val_cmp(v, eqs[k]) == 0i32 { hit = true; break } }
+                if !hit { return Vec.filled(nlinks, false) }
+            }
+        }
+        if has_in[k] {
+            let kept: Vec<Val> = Vec.new()
+            for v in ins[k] { if val_within(v, f, los[k], his[k]) { kept.push(v.clone()) } }
+            if kept.len() == 0u64 { return Vec.filled(nlinks, false) }
+            if kept.len() == 1u64 && (f & KC_EQ) == 0u8 { kf[k] = f | KC_EQ; eqs[k] = kept[0u64].clone() }
+            ins[k] = move kept
+        }
+    }
+    let mask = Vec.filled(nlinks, false)
+    if spec.kind == PART_RANGE {
+        for k in 0u64..nkeys {
+            if (kf[k] & KC_NULL) != 0u8 {
+                for i in 0u64..nlinks { if st.partitions[links[i]].kind == BOUND_DEFAULT { mask[i] = true } }
+                return move mask
+            }
+        }
+        eval_range_prune(st, parent_ti, spec, links, kf, eqs, los, his, ins, has_in, mut mask)
+        return move mask
+    }
+    if spec.kind == PART_LIST {
+        let f = kf[0u64]; let def_idx: i64 = -1i64
+        for i in 0u64..nlinks { if st.partitions[links[i]].kind == BOUND_DEFAULT { def_idx = i.to_i64() } }
+        if (f & KC_NULL) != 0u8 || (f & KC_EQ) != 0u8 || has_in[0u64] {
+            let probes: Vec<Val> = if (f & KC_NULL) != 0u8 { [Val.Null] } else if (f & KC_EQ) != 0u8 { [eqs[0u64].clone()] } else { ins[0u64].clone() }
+            let miss = false
+            for pv in probes {
+                let hit = false
+                for i in 0u64..nlinks { if st.partitions[links[i]].kind == BOUND_LIST && key_matches_bound([pv.clone()], st.partitions[links[i]]) { mask[i] = true; hit = true } }
+                if !hit { miss = true }
+            }
+            if miss && def_idx >= 0i64 { mask[def_idx.to_u64()] = true }
+        } else if (f & (KC_LO | KC_HI | KC_NOT_NULL)) != 0u8 {
+            for i in 0u64..nlinks {
+                let b: view PartitionRec = st.partitions[links[i]]
+                if b.kind == BOUND_DEFAULT { mask[i] = true }
+                else if b.kind == BOUND_LIST { for lv in b.list_vals { if !val_is_null(lv) && val_within(lv, f, los[0u64], his[0u64]) { mask[i] = true; break } } }
+            }
+        } else { for i in 0u64..nlinks { mask[i] = true } }
+        return move mask
+    }
+    let lists: Vec<Vec<Val>> = Vec.with_capacity(nkeys); let product: u64 = 1u64
+    for k in 0u64..nkeys {
+        if (kf[k] & KC_NULL) != 0u8 { lists.push([Val.Null]) }
+        else if (kf[k] & KC_EQ) != 0u8 { lists.push([eqs[k].clone()]) }
+        else if has_in[k] && ins[k].len() > 0u64 && product * ins[k].len() <= 64u64 { product = product * ins[k].len(); lists.push(ins[k].clone()) }
+        else { return Vec.filled(nlinks, true) }
+    }
+    for combo in 0u64..product {
+        let tup: Vec<Val> = Vec.with_capacity(nkeys); let rem = combo
+        for k in 0u64..nkeys { let sz = lists[k].len(); tup.push(lists[k][rem % sz].clone()); rem = rem / sz }
+        let h = part_hash_tuple(tup)
+        for i in 0u64..nlinks {
+            let b: view PartitionRec = st.partitions[links[i]]
+            if b.kind == BOUND_HASH && b.modulus > 0i64 && (h % b.modulus.to_u64()).to_i64() == b.remainder { mask[i] = true }
+        }
+    }
+    move mask
+}
+
+@overflow(wrap)
+priv fn prune_span_mask(st: EngineState, env: QueryEnv, mut cx: ExecCx, parent_ti: u64, spec: PartitionRec, key_progs: Vec<ExprProg>, links: Vec<u64>, filter: ExprProg, start: u64, end: u64, depth: u64) -> Vec<bool> needs { QueryWatch } fails { PgError } {
+    let nlinks = links.len()
+    if nlinks == 0u64 { return Vec.new() }
+    if end <= start || depth > 32u64 { return Vec.filled(nlinks, true) }
+    if filter.code[end - 1u64].op == OP_OR {
+        if operand_start(filter, end - 1u64) is .Some(mid) {
+            let ml = prune_span_mask(st, env, mut cx, parent_ti, spec, key_progs, links, filter, start, mid, depth + 1u64)?
+            let mr = prune_span_mask(st, env, mut cx, parent_ti, spec, key_progs, links, filter, mid, end - 1u64, depth + 1u64)?
+            for i in 0u64..nlinks { ml[i] = ml[i] || mr[i] }
+            return move ml
+        }
+        return Vec.filled(nlinks, true)
+    }
+    let spans: Vec<(u64, u64)> = Vec.new(); let todo: Vec<(u64, u64)> = [(start, end)]
+    while todo.len() > 0u64 {
+        let (s, e) = todo.pop() catch { NotFound => break }
+        if e <= s { continue }
+        if filter.code[e - 1u64].op == OP_AND { if operand_start(filter, e - 1u64) is .Some(mid) { todo.push((mid, e - 1u64)); todo.push((s, mid)); continue } }
+        spans.push((s, e))
+    }
+    let nkeys = spec.key_cols.len(); let is_hash = spec.kind == PART_HASH
+    let kf = Vec.filled(nkeys, 0u8); let eqs = null_row(nkeys); let los = null_row(nkeys); let his = null_row(nkeys)
+    let ins: Vec<Vec<Val>> = Vec.with_capacity(nkeys); for _ in 0u64..nkeys { ins.push(Vec.new()) }
+    let has_in = Vec.filled(nkeys, false); let mask = Vec.filled(nlinks, true)
+    for sp in spans {
+        tick_cx(mut cx)?
+        let (s, e) = sp; let ins_end = filter.code[e - 1u64]; let op = ins_end.op
+        if op == OP_OR {
+            let sub = prune_span_mask(st, env, mut cx, parent_ti, spec, key_progs, links, filter, s, e, depth + 1u64)?
+            for i in 0u64..nlinks { mask[i] = mask[i] && sub[i] }
+        } else if e - s == 1u64 && op == OP_PUSH_CONST {
+            let cv: view Val = filter.consts[ins_end.arg.to_u64()]
+            if val_is_null(cv) || (cv is Val.Bool(b) && !b) { return Vec.filled(nlinks, false) }
+        } else if op == OP_IS_NULL || op == OP_IS_NOT_NULL {
+            let ki = match_part_key(filter, s, e - 1u64, spec, key_progs)
+            if ki >= 0i64 { kf[ki.to_u64()] = kf[ki.to_u64()] | (if op == OP_IS_NULL { KC_NULL } else { KC_NOT_NULL }) }
+        } else if op == OP_EQ || (op >= OP_LT && op <= OP_GE) {
+            let .Some(mid) = operand_start(filter, e - 1u64) else { continue }
+            if mid <= s { continue }
+            let ki = match_part_key(filter, s, mid, spec, key_progs)
+            let rhs: Option<ExprProg> = if ki >= 0i64 { gin_row_independent(filter, mid, e - 1u64) } else { .None }
+            let flipped = false
+            if rhs is .None { ki = match_part_key(filter, mid, e - 1u64, spec, key_progs); if ki >= 0i64 { rhs = gin_row_independent(filter, s, mid); flipped = true } }
+            let .Some(rp) = move rhs else { continue }
+            let .Some(raw_v) = gin_eval_rhs(rp, st, env, mut cx)? else { continue }
+            if val_is_null(raw_v) { return Vec.filled(nlinks, false) }
+            let ku = ki.to_u64()
+            let .Some(cv) = coerce_prune_val(st, raw_v, spec.key_oids[ku], is_hash) else { continue }
+            let eff = if flipped && op != OP_EQ { if op == OP_LT { OP_GT } else if op == OP_LE { OP_GE } else if op == OP_GT { OP_LT } else { OP_LE } } else { op }
+            kf[ku] = kf[ku] | KC_NOT_NULL
+            if eff == OP_EQ {
+                if (kf[ku] & KC_EQ) != 0u8 { if val_cmp(eqs[ku], cv) != 0i32 { return Vec.filled(nlinks, false) } }
+                else { kf[ku] = kf[ku] | KC_EQ; eqs[ku] = move cv }
+            } else if eff == OP_GT || eff == OP_GE {
+                let inc = eff == OP_GE
+                if (kf[ku] & KC_LO) == 0u8 || { let c = val_cmp(cv, los[ku]); c > 0i32 || (c == 0i32 && !inc) } { kf[ku] = (kf[ku] & ~KC_LO_INC) | KC_LO | (if inc { KC_LO_INC } else { 0u8 }); los[ku] = move cv }
+            } else {
+                let inc = eff == OP_LE
+                if (kf[ku] & KC_HI) == 0u8 || { let c = val_cmp(cv, his[ku]); c < 0i32 || (c == 0i32 && !inc) } { kf[ku] = (kf[ku] & ~KC_HI_INC) | KC_HI | (if inc { KC_HI_INC } else { 0u8 }); his[ku] = move cv }
+            }
+        } else if op == OP_IN_LIST || (op == OP_ANY_ARRAY && ins_end.aux == OP_EQ) {
+            let from = e - 1u64; let raws: Vec<Val> = Vec.new(); let ok = true
+            for _ in 0u64..(if op == OP_IN_LIST { ins_end.arg.to_u64() } else { 1u64 }) {
+                let .Some(mid) = operand_start(filter, from) else { ok = false; break }
+                let .Some(vp) = gin_row_independent(filter, mid, from) else { ok = false; break }
+                let .Some(v) = gin_eval_rhs(vp, st, env, mut cx)? else { ok = false; break }
+                raws.push(move v); from = mid
+            }
+            if !ok { continue }
+            let ki = match_part_key(filter, s, from, spec, key_progs)
+            if ki < 0i64 { continue }
+            if op == OP_ANY_ARRAY {
+                if val_is_null(raws[0u64]) { return Vec.filled(nlinks, false) }
+                let ar: Result<Vec<Val>, PgError> = try { Result.Ok(array_items(raws[0u64])?) } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
+                raws = match move ar { .Ok(xs) => move xs, .Err(PgError { state, message }) => { if state == SqlState.QueryCanceled { fail PgError { state, message: move message } }; continue } }
+            }
+            let ku = ki.to_u64(); let coerced: Vec<Val> = Vec.new(); let cok = true
+            for rv in raws {
+                if val_is_null(rv) { continue }
+                let .Some(cv) = coerce_prune_val(st, rv, spec.key_oids[ku], is_hash) else { cok = false; break }
+                coerced.push(move cv)
+            }
+            if !cok { continue }
+            if coerced.len() == 0u64 { return Vec.filled(nlinks, false) }
+            kf[ku] = kf[ku] | KC_NOT_NULL
+            if has_in[ku] {
+                let inter: Vec<Val> = Vec.new()
+                for a in ins[ku] { for b in coerced { if val_cmp(a, b) == 0i32 { inter.push(a.clone()); break } } }
+                ins[ku] = move inter
+            } else { ins[ku] = move coerced; has_in[ku] = true }
+        }
+    }
+    let bmask = eval_prune_box(st, parent_ti, spec, links, mut kf, mut eqs, los, his, mut ins, has_in)
+    for i in 0u64..nlinks { mask[i] = mask[i] && bmask[i] }
+    move mask
+}
+
+@overflow(wrap)
+priv fn prune_partitions(st: EngineState, snap: Snapshot, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, depth: u64, mut out: Vec<u64>) needs { QueryWatch } fails { PgError } {
+    if depth > MAX_PART_DEPTH { return }
+    if st.tables[ti].relkind == REL_TABLE { if !out.contains(ti) { out.push(ti) }; return }
+    if st.tables[ti].relkind != REL_PARTITIONED_TABLE { return }
+    let p_oid = st.tables[ti].oid
+    let .Some(si) = find_part_rec(st, snap, p_oid, false) else { return }
+    let links = visible_links(st, snap, p_oid)
+    if links.len() == 0u64 { return }
+    let spec: view PartitionRec = st.partitions[si]
+    let mask = if filter.code.len() == 0u64 { Vec.filled(links.len(), true) } else {
+        let key_progs: Vec<ExprProg> = Vec.with_capacity(spec.key_cols.len())
+        for k in 0u64..spec.key_cols.len() {
+            if spec.key_cols[k] >= 0i64 { key_progs.push(empty_prog()) }
+            else {
+                let pl = planner_new(st, snap, Vec.new(), true)
+                pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+                let p = Parser { toks: spec.key_exprs[k].clone(), pos: 0u64 }
+                key_progs.push(compile_expr(mut p, mut pl, st) catch { PgError { .. } => empty_prog() })
+            }
+        }
+        prune_span_mask(st, env, mut cx, ti, spec, key_progs, links, filter, 0u64, filter.code.len(), 0u64)?
+    }
+    for i in 0u64..links.len() {
+        if mask[i] { if vis_ti_oid(st, snap, st.partitions[links[i]].child_oid) is .Some(cti) { prune_partitions(st, snap, env, mut cx, cti, filter, depth + 1u64, mut out)? } }
+    }
+}
+
+// ============================================================================
+// 5. Query Scanning, Row-Lock Decoding, EXPLAIN & ANALYZE
+// ============================================================================
+
+@overflow(wrap)
+pub fn read_table_partitioned(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, max_rows: u64, with_lock: bool, mut row_ids: Vec<i64>, with_xmin: bool) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
+    let leaves: Vec<u64> = Vec.new()
+    prune_partitions(st, env.snap, env, mut cx, ti, filter, 0u64, mut leaves)?
+    let out: Vec<Vec<Val>> = Vec.new()
+    for leaf_ti in leaves {
+        let rem = if max_rows > 0u64 { if out.len() >= max_rows { break }; max_rows - out.len() } else { 0u64 }
+        let leaf_path = choose_access(st, env, mut cx, leaf_ti, filter)?
+        let began = trace_now(cx); let leaf_ids: Vec<i64> = Vec.new()
+        let rows = read_table(st, env, mut cx, leaf_ti, leaf_path, [], filter, rem, mut leaf_ids, with_xmin)?
+        trace_node(mut cx, TRACE_PART + st.tables[leaf_ti].oid.to_u64(), rows.len(), began, 0u8)
+        let loid = st.tables[leaf_ti].oid.to_i64()
+        for k in 0u64..rows.len() {
+            row_ids.push(leaf_ids[k])
+            let r = std.mem.take(mut rows[k])
+            if with_lock { r.push(Val.Array(OID_INT8, [Val.Int(loid), Val.Int(leaf_ids[k])])) }
+            out.push(move r)
+        }
+    }
+    move out
+}
+
+pub fn decode_lock_target(st: EngineState, default_ti: u64, v: Val) -> (u32, u64, i64) {
+    if v is Val.Array(_, items) && items.len() == 2u64 {
+        let oid = val_as_i64(items[0u64]).to_u32()
+        return (oid, table_with_oid(st, oid), val_as_i64(items[1u64]))
+    }
+    (st.tables[default_ti].oid, default_ti, val_as_i64(v))
+}
+
+@overflow(wrap)
+pub fn partition_explain_node(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, traced: bool) -> PlanNode needs { QueryWatch } fails { PgError } {
+    let leaves: Vec<u64> = Vec.new()
+    prune_partitions(st, env.snap, env, mut cx, ti, filter, 0u64, mut leaves)?
+    let node = plan_node("Append")
+    for leaf_ti in leaves {
+        let child = table_scan(st, env, mut cx, leaf_ti, filter)?
+        if traced { add_actual(mut child, cx, TRACE_PART + st.tables[leaf_ti].oid.to_u64(), false) }
+        node.rows = node.rows + child.rows; node.total = node.total + child.total
+        if child.width > node.width { node.width = child.width }
+        node.kids.push(move child)
+    }
+    if node.kids.len() > 0u64 { node.startup = node.kids[0u64].startup; node.total = node.total + node.rows * COST_ROW * 0.5f64 }
+    else { for c in 0u64..st.tables[ti].cols.len() { node.width = node.width + estimate_width(st, env.snap.self_xid, ti, c) } }
+    move node
+}
+
+@overflow(wrap)
+pub fn analyze_partitioned_table(mut st: EngineState, tx: TxnState, pti: u64, only: Vec<u64>, skip_locked: bool) -> u64 needs { QueryWatch } fails { PgError } {
+    let leaves: Vec<u64> = Vec.new(); let _o: Vec<u32> = Vec.new()
+    collect_part_tree(st, tx.snapshot, pti, true, mut leaves, mut _o)
+    let ready: Vec<u64> = Vec.new()
+    for lti in leaves {
+        let h = analyze_blocker(st, lti, tx.xid)
+        if h != 0u64 { if skip_locked { continue }; return h }
+        ready.push(lti)
+    }
+    let total_rows: u64 = 0u64; let total_vers: u64 = 0u64
+    for lti in ready {
+        let ls = analyze_table(st, tx, lti, only)?
+        total_rows += ls.row_count; total_vers += ls.versions
+        stats_push(mut st, tx, move ls)
+    }
+    let p_stats = TableStats { table_oid: st.tables[pti].oid, analyzed: true, row_count: total_rows, versions: total_vers }
+    for _ in 0u64..st.tables[pti].cols.len() { p_stats.cols.push(ColumnStats {}) }
+    stats_push(mut st, tx, move p_stats)
+    0u64
+}
+
+@overflow(wrap)
+pub fn partitioned_row_count(st: EngineState, snap: Snapshot, xid: u64, ti: u64, estimate: bool) -> f64 {
+    let leaves: Vec<u64> = Vec.new(); let _o: Vec<u32> = Vec.new()
+    collect_part_tree(st, snap, ti, true, mut leaves, mut _o)
+    let sum: f64 = 0.0f64
+    for lti in leaves {
+        if estimate { sum = sum + estimate_table_rows(st, xid, lti) }
+        else { for r in st.tables[lti].rows { if xid_visible(st, snap, r.xmin) && (r.xmax == 0u64 || !xid_visible(st, snap, r.xmax)) { sum = sum + 1.0f64 } } }
+    }
+    sum
+}
+
+// ============================================================================
+// 6. Partitioned DML: Compact Delegation to Existing Leaf Primitives
+// ============================================================================
+
+priv fn leaf_checks_of(st: EngineState, env: QueryEnv, leaf_ti: u64) -> Vec<ExprProg> fails { PgError } {
+    if st.tables[leaf_ti].checks.len() == 0u64 { return Vec.new() }
+    let pl = planner_new(st, env.snap, Vec.new(), false)
+    pl.env.clock_pg_us = env.clock_pg_us
+    pl.scopes.push(scope_of_columns(st.tables[leaf_ti].name, st.tables[leaf_ti].cols))
+    compile_checks(mut pl, st, leaf_ti)?
+}
+
+@overflow(wrap)
+priv fn part_leaf_store(mut st: EngineState, mut tx: TxnState, leaf_ti: u64, mut row: Vec<Val>, fire_br: bool, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun, mut out_id: i64) -> u64 needs { QueryWatch } fails { PgError } {
+    if fire_br {
+        let lbr = trigger_set(st, tx.snapshot, leaf_ti, ON_INSERT, []).before_row
+        if lbr.len() > 0u64 {
+            if !run.fired { run.fired = true; guard_statement(mut st, mut tx)? }
+            flush_gucs(mut st, mut cx)
+            let .Some(left) = fire_before_row(mut st, mut tx, lbr, leaf_ti, ON_INSERT, .None, .Some(row.clone()), 0i64)? else { return std.u64.MAX }
+            row = move left; apply_generated(st, leaf_ti, mut row, env, mut cx)?
+            enforce_partition_constraints(st, tx.snapshot, leaf_ti, row, env, mut cx)?
+        }
+    }
+    enforce_not_null(st, leaf_ti, row)?
+    let lchks = leaf_checks_of(st, env, leaf_ti)?
+    enforce_checks(leaf_ti, lchks, row, st, env, mut cx)?
+    let rival = index_check_unique(st, leaf_ti, row, .None, tx.xid)?
+    if rival != 0u64 { return rival }
+    let ex_w = check_exclude_constraints(st, leaf_ti, row, .None, tx.xid, [])?
+    if ex_w != 0u64 { return ex_w }
+    if run.record || st.tables[leaf_ti].fks.len() > 0u64 || trigger_set(st, tx.snapshot, leaf_ti, ON_INSERT, []).after_row.len() > 0u64 {
+        run.changes.push(RowChange { ti: leaf_ti, old: .None, new: .Some(row.clone()) })
+    }
+    let id = store_row(mut st, mut tx, leaf_ti, row.clone())?
+    run.done.push(RowUndo { ti: leaf_ti, at: own_row_at(st.tables[leaf_ti].rows, id, tx.xid), prior: .None })
+    run.affected += 1u64; out_id = id
+    0u64
+}
+
+/// Shared update-or-move helper for ON CONFLICT DO UPDATE and MERGE WHEN MATCHED UPDATE.
+/// Evaluates `assigns` on `joined`, validates constraints, routes to destination leaf, and either
+/// rewrites in place or moves across partitions. Writes final row into `mut next` and updates `t_tis`/`t_rids`.
+@overflow(wrap)
+priv fn part_apply_assigns_write(
+    mut st: EngineState,
+    mut tx: TxnState,
+    pti: u64,
+    lti: u64,
+    ri: u64,
+    rid: i64,
+    assigns: Vec<SetAssign>,
+    pchecks: Vec<ExprProg>,
+    joined: Vec<Val>,
+    old: Vec<Val>,
+    old_xmin: i64,
+    mut next: Vec<Val>,
+    mut t_tis: Vec<u64>,
+    mut t_rids: Vec<i64>,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut run: DmlRun,
+) -> u64 needs { QueryWatch } fails { PgError } {
+    let changed: Vec<u64> = Vec.with_capacity(assigns.len())
+    for a in assigns {
+        next[a.col_idx] = if a.prog.code.len() == 0u64 { column_default(mut st, pti, a.col_idx, env, mut cx)? }
+            else { coerce_to_column(st, eval_prog(a.prog, joined, st, env, mut cx)?, st.tables[pti].cols[a.col_idx])? }
+        changed.push(a.col_idx)
+    }
+    add_generated(st, pti, mut changed); apply_generated(st, pti, mut next, env, mut cx)?
+    enforce_not_null(st, pti, next)?; enforce_checks(pti, pchecks, next, st, env, mut cx)?
+    let dest_ti = route_partition_leaf(st, tx.snapshot, env, mut cx, pti, next)?
+    if dest_ti == lti {
+        enforce_not_null(st, lti, next)?
+        let lchks = leaf_checks_of(st, env, lti)?
+        enforce_checks(lti, lchks, next, st, env, mut cx)?
+        let rival = index_check_unique(st, lti, next, .Some(ri), tx.xid)?
+        if rival != 0u64 { return rival }
+        let ex_w = check_exclude_constraints(st, lti, next, .Some(ri), tx.xid, [])?
+        if ex_w != 0u64 { return ex_w }
+        if run.record || st.tables[lti].fks.len() > 0u64 { run.changes.push(RowChange { ti: lti, old: .Some(old.clone()), new: .Some(next.clone()), cols: changed.clone(), old_xmin }) }
+        journaled_rewrite(mut st, mut tx, lti, ri, next.clone(), changed, mut run.done)?
+        let pk = st.tables[lti].pk_col
+        t_tis.push(lti); t_rids.push(if pk >= 0i32 { val_as_i64(next[pk.to_u64()]) } else { rid })
+        run.affected += 1u64
+    } else {
+        journaled_delete(mut st, mut tx, lti, ri, mut run.done)
+        if run.record || st.tables[lti].fks.len() > 0u64 { run.changes.push(RowChange { ti: lti, old: .Some(old.clone()), new: .None, old_xmin }) }
+        let new_id: i64 = 0i64
+        let w = part_leaf_store(mut st, mut tx, dest_ti, mut next, false, env, mut cx, mut run, mut new_id)?
+        if w != 0u64 { return w }
+        t_tis.push(lti); t_rids.push(rid); t_tis.push(dest_ti); t_rids.push(new_id)
+    }
+    0u64
+}
+
+@overflow(wrap)
+priv fn part_insert_conflict(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, leaf_ti: u64, mut row: Vec<Val>, merged: Vec<u64>, mut t_tis: Vec<u64>, mut t_rids: Vec<i64>, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+    let pti = plan.ti
+    let lbr = trigger_set(st, tx.snapshot, leaf_ti, ON_INSERT, []).before_row
+    if lbr.len() > 0u64 {
+        if !run.fired { run.fired = true; guard_statement(mut st, mut tx)? }
+        flush_gucs(mut st, mut cx)
+        let .Some(left) = fire_before_row(mut st, mut tx, lbr, leaf_ti, ON_INSERT, .None, .Some(row.clone()), 0i64)? else { return 0u64 }
+        row = move left; apply_generated(st, leaf_ti, mut row, env, mut cx)?
+        enforce_partition_constraints(st, tx.snapshot, leaf_ti, row, env, mut cx)?
+    }
+    let l_arb: Vec<u32> = Vec.new()
+    if plan.conflict[0u64].has_target {
+        let p_oid = st.tables[pti].oid; let l_oid = st.tables[leaf_ti].oid
+        for aoid in plan.conflict[0u64].arbiter {
+            for pix in st.indexes {
+                if pix.oid != aoid || pix.table_oid != p_oid { continue }
+                for lix in st.indexes {
+                    if lix.table_oid == l_oid && lix.unique && index_visible(st, tx.snapshot, lix) && lix.col_names == pix.col_names && lix.expr_toks.len() == pix.expr_toks.len() && same_expression(lix.where_toks, pix.where_toks) {
+                        let ok = true
+                        for k in 0u64..lix.expr_toks.len() { if !same_expression(lix.expr_toks[k], pix.expr_toks[k]) { ok = false; break } }
+                        if ok && !l_arb.contains(lix.oid) { l_arb.push(lix.oid) }
+                    }
+                }
+            }
+        }
+    }
+    let hit: i64 = -1i64
+    for s in unique_sets(st, leaf_ti, tx.xid) {
+        if plan.conflict[0u64].has_target && !l_arb.contains(st.indexes[s.ix].oid) { continue }
+        ssi_note_key(st, mut cx, leaf_ti, s.ix, row)
+        if index_find_conflict(st, s.ix, row, .None, tx.xid)? is .Some(found) {
+            if found.wait_xid != 0u64 { return found.wait_xid }
+            hit = found.row.to_i64(); break
+        }
+    }
+    if hit < 0i64 {
+        let id: i64 = 0i64
+        let w = part_leaf_store(mut st, mut tx, leaf_ti, mut row, false, env, mut cx, mut run, mut id)?
+        if w != 0u64 { return w }
+        if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, returned_row(row, tx_display_xmin(tx).to_i64()), st, env, mut cx)?) }
+        t_tis.push(leaf_ti); t_rids.push(id)
+        return 0u64
+    }
+    let ri = hit.to_u64(); let rid = st.tables[leaf_ti].rows[ri].row_id
+    if plan.conflict[0u64].do_update {
+        for i in 0u64..t_tis.len() { if t_tis[i] == leaf_ti && t_rids[i] == rid { fail pg_err(SqlState.CardinalityViolation, "ON CONFLICT DO UPDATE command cannot affect row a second time") } }
+    }
+    if tx.iso != IsolationLevel.ReadCommitted && concurrently_changed(st, tx.snapshot, st.tables[leaf_ti].rows[ri], tx.xid) { fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update") }
+    if !plan.conflict[0u64].do_update { return 0u64 }
+    let locker = acquire_row_lock_as(mut st, st.tables[leaf_ti].oid, rid, tx.xid, update_lock_mode(st, leaf_ti, merged))
+    if locker != 0u64 { return locker }
+    let old = st.tables[leaf_ti].rows[ri].cols.clone()
+    let old_xmin = seen_xmin(st, tx.snapshot, st.tables[leaf_ti].rows[ri])
+    let joined = old.clone()
+    for v in row { joined.push(v.clone()) }
+    if !eval_pred(plan.conflict[0u64].where_prog, joined, st, env, mut cx)? { return 0u64 }
+    let next = old.clone()
+    let w = part_apply_assigns_write(mut st, mut tx, pti, leaf_ti, ri, rid, plan.conflict[0u64].assigns, plan.checks, joined, old, old_xmin, mut next, mut t_tis, mut t_rids, env, mut cx, mut run)?
+    if w != 0u64 { return w }
+    if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, returned_row(next, tx_display_xmin(tx).to_i64()), st, env, mut cx)?) }
+    0u64
+}
+
+@overflow(wrap)
+pub fn run_partitioned_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+    let pti = plan.ti; let new_rows: Vec<Vec<Val>> = Vec.new()
+    if plan.query.len() > 0u64 {
+        let source: Vec<Vec<Val>> = Vec.new()
+        if plan.query[0u64].for_update { let w = lock_query(mut st, tx, plan.query[0u64], env, mut cx, true, mut source)?; if w != 0u64 { return w } }
+        else { source = run_query(plan.query[0u64], st, env, mut cx, 0u64)? }
+        flush_sequences(mut st, mut cx)
+        for r in source { tick_cx(mut cx)?; new_rows.push(build_insert_row(mut st, plan, env, mut cx, [], r, true)?) }
+    } else {
+        for exprs in plan.values { tick_cx(mut cx)?; new_rows.push(build_insert_row(mut st, plan, env, mut cx, exprs, [], false)?) }
+        for r in plan.rows { tick_cx(mut cx)?; new_rows.push(build_insert_row(mut st, plan, env, mut cx, [], r, true)?) }
+    }
+    let merged: Vec<u64> = Vec.new()
+    for c in plan.conflict { for a in c.assigns { merged.push(a.col_idx) } }
+    start_dml_part(mut st, mut tx, mut run, pti, ON_INSERT, merged, plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update)?
+    run.journal = true
+    let t_tis: Vec<u64> = Vec.new(); let t_rids: Vec<i64> = Vec.new()
+    for row in mut new_rows {
+        tick_cx(mut cx)?
+        advance_sequence(mut st, pti, row)?; apply_generated(st, pti, mut row, env, mut cx)?
+        enforce_not_null(st, pti, row)?; enforce_checks(pti, plan.checks, row, st, env, mut cx)?
+        let leaf_ti = route_partition_leaf(st, tx.snapshot, env, mut cx, pti, row)?
+        if plan.conflict.len() > 0u64 {
+            let w = part_insert_conflict(mut st, mut tx, plan, leaf_ti, mut row, merged, mut t_tis, mut t_rids, env, mut cx, mut run)?
+            if w != 0u64 { return w }
+        } else {
+            let id: i64 = 0i64
+            let w = part_leaf_store(mut st, mut tx, leaf_ti, mut row, true, env, mut cx, mut run, mut id)?
+            if w != 0u64 { if w == std.u64.MAX { continue }; return w }
+            if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, returned_row(row, tx_display_xmin(tx).to_i64()), st, env, mut cx)?) }
+        }
+    }
+    0u64
+}
+
+@overflow(wrap)
+pub fn run_partitioned_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+    let pti = plan.ti; let assigned: Vec<u64> = Vec.new()
+    for a in plan.assigns { assigned.push(a.col_idx) }
+    start_dml_part(mut st, mut tx, mut run, pti, ON_UPDATE, assigned, false)?
+    run.journal = true
+    let leaves: Vec<u64> = Vec.new()
+    prune_partitions(st, tx.snapshot, env, mut cx, pti, plan.where_prog, 0u64, mut leaves)?
+    if leaves.len() == 0u64 { return 0u64 }
+
+    let m_tis: Vec<u64> = Vec.new(); let m_ris: Vec<u64> = Vec.new(); let m_ext: Vec<Vec<Val>> = Vec.new()
+    for lti in leaves {
+        let matched: Vec<u64> = Vec.new(); let extras: Vec<Vec<Val>> = Vec.new()
+        let h = match_rows(mut st, mut tx, lti, plan.where_prog, plan.from, plan.with_xmin, update_lock_mode(st, lti, assigned), env, mut cx, mut matched, mut extras)?
+        if h != 0u64 { return h }
+        for k in 0u64..matched.len() { m_tis.push(lti); m_ris.push(matched[k]); m_ext.push(std.mem.take(mut extras[k])) }
+    }
+    if m_tis.len() == 0u64 { return 0u64 }
+
+    let stay_leaves: Vec<u64> = Vec.new(); let is_stay = Vec.filled(m_tis.len(), false)
+    let mv_dest: Vec<u64> = Vec.new(); let mv_rows: Vec<Vec<Val>> = Vec.new(); let mv_ext: Vec<Vec<Val>> = Vec.new()
+    for m in 0u64..m_tis.len() {
+        tick_cx(mut cx)?
+        let src_ti = m_tis[m]; let ri = m_ris[m]
+        let .Some(cur) = row_visible_cols(st, tx.snapshot, st.tables[src_ti].rows[ri]) else { continue }
+        let ocols = cur.clone(); let oxmin = seen_xmin(st, tx.snapshot, st.tables[src_ti].rows[ri])
+        let next = cur.clone()
+        if plan.with_xmin { cur.push(Val.Int(oxmin)) }
+        for v in m_ext[m] { cur.push(v.clone()) }
+        for a in plan.assigns {
+            next[a.col_idx] = if a.prog.code.len() == 0u64 { column_default(mut st, pti, a.col_idx, env, mut cx)? }
+                else { coerce_to_column(st, eval_prog(a.prog, cur, st, env, mut cx)?, st.tables[pti].cols[a.col_idx])? }
+        }
+        apply_generated(st, pti, mut next, env, mut cx)?
+        enforce_not_null(st, pti, next)?; enforce_checks(pti, plan.checks, next, st, env, mut cx)?
+        let dest = route_partition_leaf(st, tx.snapshot, env, mut cx, pti, next)?
+        if dest == src_ti {
+            is_stay[m] = true
+            if !stay_leaves.contains(dest) { stay_leaves.push(dest) }
+        } else {
+            let dbr = trigger_set(st, tx.snapshot, src_ti, ON_DELETE, []).before_row
+            if dbr.len() > 0u64 {
+                if !run.fired { run.fired = true; guard_statement(mut st, mut tx)? }
+                flush_gucs(mut st, mut cx)
+                if fire_before_row(mut st, mut tx, dbr, src_ti, ON_DELETE, .Some(ocols.clone()), .None, oxmin)? is .None { continue }
+            }
+            journaled_delete(mut st, mut tx, src_ti, ri, mut run.done)
+            if run.record || st.tables[src_ti].fks.len() > 0u64 { run.changes.push(RowChange { ti: src_ti, old: .Some(move ocols), new: .None, old_xmin: oxmin }) }
+            mv_dest.push(dest); mv_rows.push(move next); mv_ext.push(std.mem.take(mut m_ext[m]))
+        }
+    }
+    for lti in stay_leaves {
+        let s_ris: Vec<u64> = Vec.new(); let s_ext: Vec<Vec<Val>> = Vec.new()
+        for m in 0u64..m_tis.len() { if is_stay[m] && m_tis[m] == lti { s_ris.push(m_ris[m]); s_ext.push(std.mem.take(mut m_ext[m])) } }
+        let lp = UpdatePlan { ti: lti, with_xmin: plan.with_xmin, assigns: plan.assigns.clone(), where_prog: empty_prog(), returning: plan.returning.clone(), ret_cols: plan.ret_cols.clone(), checks: leaf_checks_of(st, env, lti)?, from: [] }
+        run.set = trigger_set(st, tx.snapshot, lti, ON_UPDATE, assigned)
+        if run.set.after_row.len() > 0u64 || fk_involved(st, lti, tx.xid) { run.record = true }
+        let w = update_rows(mut st, mut tx, lp, s_ris, s_ext, env, mut cx, mut run)?
+        if w != 0u64 { return w }
+    }
+    for k in 0u64..mv_dest.len() {
+        tick_cx(mut cx)?
+        let row = std.mem.take(mut mv_rows[k]); let new_id: i64 = 0i64
+        let w = part_leaf_store(mut st, mut tx, mv_dest[k], mut row, true, env, mut cx, mut run, mut new_id)?
+        if w != 0u64 { if w == std.u64.MAX { continue }; return w }
+        if plan.returning.len() > 0u64 {
+            let shown = move row
+            if plan.with_xmin { shown.push(Val.Int(tx_display_xmin(tx).to_i64())) }
+            for v in mv_ext[k] { shown.push(v.clone()) }
+            run.ret_rows.push(project_row(plan.returning, shown, st, env, mut cx)?)
+        }
+    }
+    0u64
+}
+
+@overflow(wrap)
+pub fn run_partitioned_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+    let pti = plan.ti
+    start_dml_part(mut st, mut tx, mut run, pti, ON_DELETE, [], false)?
+    run.journal = true
+    let leaves: Vec<u64> = Vec.new()
+    prune_partitions(st, tx.snapshot, env, mut cx, pti, plan.where_prog, 0u64, mut leaves)?
+    let acc_ret: Vec<Vec<Val>> = Vec.new(); let acc_aff: u64 = 0u64
+    for lti in leaves {
+        let lp = DeletePlan { ti: lti, with_xmin: plan.with_xmin, where_prog: plan.where_prog.clone(), returning: plan.returning.clone(), ret_cols: plan.ret_cols.clone(), from: plan.from.clone() }
+        let h = run_delete(mut st, mut tx, lp, env, mut cx, mut run)?
+        if h != 0u64 { return h }
+        acc_aff += run.affected
+        for r in move std.mem.take(mut run.ret_rows) { acc_ret.push(move r) }
+    }
+    run.affected = acc_aff; run.ret_rows = move acc_ret
+    0u64
+}
+
+@overflow(wrap)
+pub fn run_partitioned_merge(mut st: EngineState, mut tx: TxnState, plan: MergePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { QueryWatch } fails { PgError } {
+    let pti = plan.ti
+    let rt = merge_prep_triggers(mut st, mut tx, plan, mut run)?
+    run.journal = true
+    let seed: Vec<Vec<Val>> = [null_row(rt.target_width)]
+    let sources = join_from(plan.source, move seed, rt.target_width, st, env, mut cx)?
+    flush_sequences(mut st, mut cx)
+    let work: Vec<MergeWork> = Vec.new(); let work_leaves: Vec<u64> = Vec.new()
+    for k in 0u64..sources.len() {
+        tick_cx(mut cx)?
+        let probe = pin_source(plan.on_prog, sources[k], rt.target_width)
+        let leaves: Vec<u64> = Vec.new(); let any_hit = false
+        prune_partitions(st, tx.snapshot, env, mut cx, pti, probe, 0u64, mut leaves)?
+        for lti in leaves {
+            let picked = candidate_rows(st, env, mut cx, lti, probe)?
+            let count = if picked is .Some(ps) { ps.len() } else { st.tables[lti].rows.len() }
+            for n in 0u64..count {
+                let ri = if picked is .Some(ps) { ps[n] } else { n }
+                charge_steps(mut cx, 1u64)?
+                let row: view RowRecord = st.tables[lti].rows[ri]
+                if row_visible_cols(st, tx.snapshot, row) is .Some(cur) {
+                    let xmin = seen_xmin(st, tx.snapshot, row)
+                    let first_xmin = if row.undo.len() > 0u64 { row.undo[0u64].xmin } else { row.xmin }
+                    if eval_pred(plan.on_prog, build_merge_joined(cur, plan.with_xmin, xmin, sources[k], rt.target_width), st, env, mut cx)? {
+                        any_hit = true
+                        work.push(MergeWork { src_idx: k, matched: true, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin })
+                        work_leaves.push(lti)
+                    }
+                }
+            }
+        }
+        if !any_hit { work.push(MergeWork { src_idx: k, matched: false, orig_row_id: 0i64, orig_first_xmin: 0u64, pre_cols: Vec.new(), pre_xmin: 0i64 }); work_leaves.push(0u64) }
+    }
+    let t_tis: Vec<u64> = Vec.new(); let t_rids: Vec<i64> = Vec.new()
+    for i in 0u64..work.len() {
+        tick_cx(mut cx)?
+        let item: view MergeWork = work[i]; let lti = work_leaves[i]; let src_row: view Vec<Val> = sources[item.src_idx]
+        if !item.matched {
+            for w in plan.whens {
+                if w.matched || !eval_pred(w.cond, src_row, st, env, mut cx)? { continue }
+                if w.action == MERGE_ACT_INSERT {
+                    let row = build_merge_insert_row(mut st, pti, w, src_row, env, mut cx)?
+                    advance_sequence(mut st, pti, row)?; apply_generated(st, pti, mut row, env, mut cx)?
+                    enforce_not_null(st, pti, row)?; enforce_checks(pti, plan.checks, row, st, env, mut cx)?
+                    let dest_ti = route_partition_leaf(st, tx.snapshot, env, mut cx, pti, row)?
+                    let id: i64 = 0i64
+                    let wait = part_leaf_store(mut st, mut tx, dest_ti, mut row, false, env, mut cx, mut run, mut id)?
+                    if wait != 0u64 { return wait }
+                    if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, build_merge_joined(row, plan.with_xmin, tx_display_xmin(tx).to_i64(), src_row, rt.target_width), st, env, mut cx)?) }
+                }
+                break
+            }
+            continue
+        }
+        let joined = build_merge_joined(item.pre_cols, plan.with_xmin, item.pre_xmin, src_row, rt.target_width)
+        let picked: i64 = -1i64
+        for wi in 0u64..plan.whens.len() { if plan.whens[wi].matched && eval_pred(plan.whens[wi].cond, joined, st, env, mut cx)? { picked = wi.to_i64(); break } }
+        if picked < 0i64 { continue }
+        let w: view MergeWhen = plan.whens[picked.to_u64()]
+        if w.action == MERGE_ACT_NOTHING { continue }
+        for ti_i in 0u64..t_tis.len() { if t_tis[ti_i] == lti && t_rids[ti_i] == item.orig_row_id { fail pg_err(SqlState.CardinalityViolation, "MERGE command cannot affect row a second time") } }
+        let ri = find_merge_row(st, lti, item.orig_row_id, item.orig_first_xmin, tx.snapshot)
+        if ri >= st.tables[lti].rows.len() { continue }
+        let locker = acquire_row_lock_as(mut st, st.tables[lti].oid, item.orig_row_id, tx.xid, merge_lock_mode(st, lti, w))
+        if locker != 0u64 { return locker }
+        if concurrently_changed(st, tx.snapshot, st.tables[lti].rows[ri], tx.xid) {
+            if tx.iso != IsolationLevel.ReadCommitted { fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update") }
+            continue
+        }
+        if w.action == MERGE_ACT_DELETE {
+            if st.tables[lti].rows[ri].xmax == tx.xid { continue }
+            if run.record { run.changes.push(RowChange { ti: lti, old: .Some(item.pre_cols.clone()), new: .None, old_xmin: item.pre_xmin }) }
+            if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, joined, st, env, mut cx)?) }
+            journaled_delete(mut st, mut tx, lti, ri, mut run.done)
+            t_tis.push(lti); t_rids.push(item.orig_row_id); run.affected += 1u64
+            continue
+        }
+        let next = item.pre_cols.clone()
+        let wait = part_apply_assigns_write(mut st, mut tx, pti, lti, ri, item.orig_row_id, w.assigns, plan.checks, joined, item.pre_cols, item.pre_xmin, mut next, mut t_tis, mut t_rids, env, mut cx, mut run)?
+        if wait != 0u64 { return wait }
+        if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, build_merge_joined(next, plan.with_xmin, tx_display_xmin(tx).to_i64(), src_row, rt.target_width), st, env, mut cx)?) }
+    }
+    0u64
+}
+
+// ============================================================================
+// 7. Virtual Catalogs: pg_inherits & pg_partitioned_table
+// ============================================================================
+
+@overflow(wrap)
+pub fn part_catalog_rows(st: EngineState, snap: Snapshot, db_name: str, is_inherits: bool) -> Vec<Vec<Val>> {
+    let rows: Vec<Vec<Val>> = Vec.new()
+    for r in st.partitions {
+        if r.db_name != db_name || !xid_visible(st, snap, r.created_xid) || (r.dropped_xid != 0u64 && xid_visible(st, snap, r.dropped_xid)) { continue }
+        if vis_ti_oid(st, snap, r.parent_oid) is .None { continue }
+        if is_inherits {
+            if r.child_oid == 0u32 || vis_ti_oid(st, snap, r.child_oid) is .None { continue }
+            rows.push([Val.Int(r.child_oid.to_i64()), Val.Int(r.parent_oid.to_i64()), Val.Int(1i64), Val.Bool(false)])
+        } else if r.child_oid == 0u32 {
+            let strat = if r.kind == PART_RANGE { "r" } else if r.kind == PART_LIST { "l" } else { "h" }
+            let def_oid: i64 = 0i64
+            for li in visible_links(st, snap, r.parent_oid) { if st.partitions[li].kind == BOUND_DEFAULT { def_oid = st.partitions[li].child_oid.to_i64(); break } }
+            let attrs: Vec<Val> = Vec.with_capacity(r.key_cols.len())
+            for kc in r.key_cols { attrs.push(Val.Int(if kc >= 0i64 { kc + 1i64 } else { 0i64 })) }
+            rows.push([Val.Int(r.parent_oid.to_i64()), Val.Text(move strat), Val.Int(r.key_cols.len().to_i64()), Val.Int(def_oid), Val.Array(OID_INT2, move attrs)])
+        }
+    }
+    move rows
+}
+
+// ============================================================================
+// 8. Persistence: OP_PARTITIONS (8u8) & db.bg "BGPT" Trailer Section (v1)
+// ============================================================================
+
+@overflow(wrap)
+pub fn put_partitions_payload(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, full: bool) {
+    let gs: Vec<u32> = Vec.new(); let gp: Vec<u32> = Vec.new(); let gc: Vec<u32> = Vec.new()
+    let ls: Vec<u64> = Vec.new(); let ll: Vec<u64> = Vec.new()
+    for i in 0u64..st.partitions.len() {
+        let r: view PartitionRec = st.partitions[i]
+        if !full && r.dropped_xid == self_xid {
+            if r.child_oid == 0u32 { gs.push(r.parent_oid) } else { gp.push(r.parent_oid); gc.push(r.child_oid) }
+        }
+        if (full || r.created_xid == self_xid) && object_live(st, r.created_xid, r.dropped_xid, self_xid) && live_table(st, r.parent_oid, self_xid) >= 0i64 {
+            if r.child_oid == 0u32 { ls.push(i) } else if live_table(st, r.child_oid, self_xid) >= 0i64 { ll.push(i) }
+        }
+    }
+    put_uv(mut out, gs.len()); for oid in gs { out.push_u32_le(oid) }
+    put_uv(mut out, gp.len()); for i in 0u64..gp.len() { out.push_u32_le(gp[i]); out.push_u32_le(gc[i]) }
+    put_uv(mut out, ls.len())
+    for i in ls {
+        let s: view PartitionRec = st.partitions[i]
+        out.push_u32_le(s.parent_oid); put_str(mut out, s.db_name); out.push_byte(s.kind); put_uv(mut out, s.key_cols.len())
+        for k in 0u64..s.key_cols.len() { put_iv(mut out, s.key_cols[k]); out.push_u32_le(s.key_oids[k]); if s.key_cols[k] < 0i64 { put_tokens(mut out, s.key_exprs[k]) } }
+    }
+    put_uv(mut out, ll.len())
+    for i in ll {
+        let l: view PartitionRec = st.partitions[i]
+        out.push_u32_le(l.parent_oid); out.push_u32_le(l.child_oid); put_str(mut out, l.db_name); out.push_byte(l.kind)
+        if l.kind == BOUND_RANGE {
+            put_uv(mut out, l.from_kinds.len())
+            for k in 0u64..l.from_kinds.len() { out.push_byte(l.from_kinds[k]); if l.from_kinds[k] == RB_VALUE { encode_val(mut out, l.from_vals[k]) } }
+            for k in 0u64..l.to_kinds.len() { out.push_byte(l.to_kinds[k]); if l.to_kinds[k] == RB_VALUE { encode_val(mut out, l.to_vals[k]) } }
+        } else if l.kind == BOUND_LIST {
+            put_uv(mut out, l.list_vals.len()); for v in l.list_vals { encode_val(mut out, v) }
+        } else if l.kind == BOUND_HASH { put_iv(mut out, l.modulus); put_iv(mut out, l.remainder) }
+    }
+}
+
+@overflow(wrap)
+pub fn apply_partitions_payload(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let ng_s = get_uv(mut r)?
+    if ng_s > 65536u64 { fail corrupted("corrupt partition metadata") }
+    let gs: Vec<u32> = Vec.with_capacity(ng_s)
+    for _ in 0u64..ng_s { gs.push(get_u32(mut r)?) }
+    let ng_l = get_uv(mut r)?
+    if ng_l > 65536u64 { fail corrupted("corrupt partition metadata") }
+    let gp: Vec<u32> = Vec.with_capacity(ng_l); let gc: Vec<u32> = Vec.with_capacity(ng_l)
+    for _ in 0u64..ng_l { gp.push(get_u32(mut r)?); gc.push(get_u32(mut r)?) }
+    if gs.len() + gp.len() > 0u64 {
+        let w: u64 = 0u64
+        for i in 0u64..st.partitions.len() {
+            let rm = if st.partitions[i].child_oid == 0u32 { gs.contains(st.partitions[i].parent_oid) } else {
+                let hit = false
+                for j in 0u64..gp.len() { if st.partitions[i].parent_oid == gp[j] && st.partitions[i].child_oid == gc[j] { hit = true; break } }
+                hit
+            }
+            if !rm { if w != i { st.partitions[w] = st.partitions[i].clone() }; w += 1u64 }
+        }
+        st.partitions.truncate(w)
+    }
+
+    let ns = get_uv(mut r)?
+    if ns > 65536u64 { fail corrupted("corrupt partition metadata") }
+    for _ in 0u64..ns {
+        let poid = get_u32(mut r)?; let db = get_str(mut r)?; let kind = get_u8(mut r)?
+        let pti = live_table(st, poid, 0u64)
+        if (kind != PART_RANGE && kind != PART_LIST && kind != PART_HASH) || pti < 0i64 || st.tables[pti.to_u64()].relkind != REL_PARTITIONED_TABLE || st.tables[pti.to_u64()].db_name != db { fail corrupted("corrupt partition metadata") }
+        for ex in st.partitions { if ex.child_oid == 0u32 && ex.parent_oid == poid && ex.dropped_xid == 0u64 { fail corrupted("corrupt partition metadata") } }
+        let nk = get_uv(mut r)?
+        if nk == 0u64 || nk > MAX_PART_KEYS || (kind == PART_LIST && nk != 1u64) { fail corrupted("corrupt partition metadata") }
+        let rec = PartitionRec { parent_oid: poid, db_name: move db, kind, created_xid: 1u64 }
+        let ncols = st.tables[pti.to_u64()].cols.len().to_i64()
+        for _ in 0u64..nk {
+            let ci = get_iv(mut r)?; let ko = get_u32(mut r)?
+            if ci < -1i64 || ci >= ncols { fail corrupted("corrupt partition metadata") }
+            rec.key_cols.push(ci); rec.key_oids.push(ko); rec.key_exprs.push(if ci < 0i64 { get_expression(mut r)? } else { Vec.new() })
+        }
+        st.partitions.push(move rec)
+    }
+
+    let nl = get_uv(mut r)?
+    if nl > 65536u64 { fail corrupted("corrupt partition metadata") }
+    for _ in 0u64..nl {
+        let poid = get_u32(mut r)?; let coid = get_u32(mut r)?; let db = get_str(mut r)?; let bkind = get_u8(mut r)?
+        let pti = live_table(st, poid, 0u64); let cti = live_table(st, coid, 0u64)
+        if poid == coid || coid == 0u32 || pti < 0i64 || cti < 0i64 || st.tables[pti.to_u64()].relkind != REL_PARTITIONED_TABLE || !is_table_rel(st.tables[cti.to_u64()].relkind) || st.tables[pti.to_u64()].db_name != db || st.tables[cti.to_u64()].db_name != db { fail corrupted("corrupt partition metadata") }
+        let si: i64 = -1i64
+        for i in 0u64..st.partitions.len() { if st.partitions[i].child_oid == 0u32 && st.partitions[i].parent_oid == poid && st.partitions[i].dropped_xid == 0u64 { si = i.to_i64(); break } }
+        if si < 0i64 { fail corrupted("corrupt partition metadata") }
+        let spec: view PartitionRec = st.partitions[si.to_u64()]
+        let rec = PartitionRec { parent_oid: poid, child_oid: coid, db_name: move db, kind: bkind, created_xid: 1u64 }
+        if bkind == BOUND_RANGE {
+            let n = get_uv(mut r)?
+            if spec.kind != PART_RANGE || n != spec.key_oids.len() { fail corrupted("corrupt partition metadata") }
+            for side in 0u64..2u64 {
+                for j in 0u64..n {
+                    let k = get_u8(mut r)?
+                    if k > RB_MAXVALUE { fail corrupted("corrupt partition metadata") }
+                    let v = if k == RB_VALUE { decode_val(mut r)? } else { Val.Null }
+                    if k == RB_VALUE && (val_is_null(v) || !stored_as(v, spec.key_oids[j])) { fail corrupted("corrupt partition metadata") }
+                    if side == 0u64 { rec.from_kinds.push(k); rec.from_vals.push(move v) } else { rec.to_kinds.push(k); rec.to_vals.push(move v) }
+                }
+            }
+            if cmp_rb(rec.from_kinds, rec.from_vals, rec.to_kinds, rec.to_vals) >= 0i32 { fail corrupted("corrupt partition metadata") }
+        } else if bkind == BOUND_LIST {
+            let n = get_uv(mut r)?
+            if spec.kind != PART_LIST || n == 0u64 || n > 65536u64 { fail corrupted("corrupt partition metadata") }
+            for _ in 0u64..n { let v = decode_val(mut r)?; if !stored_as(v, spec.key_oids[0u64]) { fail corrupted("corrupt partition metadata") }; rec.list_vals.push(move v) }
+        } else if bkind == BOUND_HASH {
+            rec.modulus = get_iv(mut r)?; rec.remainder = get_iv(mut r)?
+            if spec.kind != PART_HASH || rec.modulus <= 0i64 || rec.remainder < 0i64 || rec.remainder >= rec.modulus { fail corrupted("corrupt partition metadata") }
+        } else if bkind != BOUND_DEFAULT || spec.kind == PART_HASH { fail corrupted("corrupt partition metadata") }
+        for ex in st.partitions {
+            if ex.child_oid != 0u32 && ex.dropped_xid == 0u64 && (ex.child_oid == coid || (ex.parent_oid == poid && bounds_overlap(ex, rec))) { fail corrupted("corrupt partition metadata") }
+        }
+        st.partitions.push(move rec)
+    }
+}
+
+@overflow(wrap)
+pub fn validate_recovered_partitions(st: EngineState) fails { PgError } {
+    for t in st.tables {
+        if t.dropped_xid != 0u64 || t.relkind != REL_PARTITIONED_TABLE { continue }
+        let ok = false
+        for r in st.partitions { if r.child_oid == 0u32 && r.parent_oid == t.oid && r.dropped_xid == 0u64 { ok = true; break } }
+        if !ok { fail corrupted("corrupt partition metadata") }
+    }
+    for l in st.partitions {
+        if l.child_oid == 0u32 || l.dropped_xid != 0u64 { continue }
+        let cur = l.parent_oid; let steps: u64 = 0u64
+        while steps <= MAX_PART_DEPTH {
+            if cur == l.child_oid { fail corrupted("corrupt partition metadata") }
+            let next: u32 = 0u32
+            for up in st.partitions { if up.child_oid != 0u32 && up.dropped_xid == 0u64 && up.child_oid == cur { next = up.parent_oid; break } }
+            if next == 0u32 { break }
+            cur = next; steps += 1u64
+        }
+        if steps > MAX_PART_DEPTH { fail corrupted("corrupt partition metadata") }
+    }
+}

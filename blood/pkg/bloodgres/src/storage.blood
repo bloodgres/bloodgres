@@ -171,10 +171,15 @@ pub fn table_seen_cols(st: EngineState, snap: Snapshot, t: TableDef) -> Vec<Colu
 }
 
 pub const REL_TABLE: u8 = 114u8    // 'r'
+pub const REL_PARTITIONED_TABLE: u8 = 112u8 // 'p'
 pub const REL_VIEW: u8 = 118u8     // 'v'
 pub const REL_MATVIEW: u8 = 109u8  // 'm'
 pub const REL_SEQUENCE: u8 = 83u8  // 'S'
 pub const REL_INDEX: u8 = 105u8    // 'i'
+
+pub fn is_table_rel(relkind: u8) -> bool {
+    relkind == REL_TABLE || relkind == REL_PARTITIONED_TABLE
+}
 
 /// Session- or transaction-level `pg_advisory_lock` holder (`xid == 0` means session-level).
 pub struct AdvisoryLock {
@@ -387,6 +392,7 @@ pub struct DatabaseUndo {
     pub extensions: Vec<(u64, ExtensionEntry)> = []
     pub functions: Vec<FunctionDef> = []
     pub triggers: Vec<TriggerDef> = []
+    pub partitions: Vec<PartitionRec> = []
 }
 
 pub struct SavepointState {
@@ -418,6 +424,7 @@ pub struct DbSnapshot {
     pub databases: Vec<str>
     pub unfinished: Vec<u64>        // ascending: transactions with traces here that had not committed
     pub stats: Vec<TableStats> = []
+    pub partitions: Vec<PartitionRec> = []
 }
 
 /// A transaction that rolled back, for as long as somebody may come across its XID.
@@ -497,6 +504,7 @@ pub struct EngineState {
     pub ssi: Vec<SsiTxn> = []                   // SERIALIZABLE transactions, oldest first (ssi10.blood)
     pub ssi_seq: u64 = 0u64
     pub running_reads: Vec<SiRead> = []         // what the running statement has read
+    pub partitions: Vec<PartitionRec> = []       // declarative partition specs & links (partition11.blood)
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -934,6 +942,7 @@ fn prune_dead_tables(mut st: EngineState) {
     if !any { for e in st.extensions { if e.dropped_horizon != 0u64 { any = true; break } } }
     if !any { for f in st.functions { if f.dropped_horizon != 0u64 { any = true; break } } }
     if !any { for tr in st.triggers { if tr.dropped_horizon != 0u64 { any = true; break } } }
+    if !any { for pr in st.partitions { if pr.dropped_horizon != 0u64 { any = true; break } } }
     if !any { return }
     let oldest = std.u64.MAX
     for x in st.active_xids { if x < oldest { oldest = x } }
@@ -959,6 +968,7 @@ fn prune_dead_tables(mut st: EngineState) {
     }
     st.extensions = move kept_ex
     prune_dead_routines(mut st, oldest)
+    maintain_partitions(mut st, 2u8, 0u64, oldest, [], 0u64)
 }
 
 /// Stamp relations, indexes, types, extensions, functions and triggers dropped by committing
@@ -970,7 +980,7 @@ fn prune_dropped(mut st: EngineState, xid: u64) {
         if st.tables[i].altered_xid == xid { st.tables[i].prior_rows = Vec.new(); st.tables[i].prior_indexes = Vec.new() }
         if st.tables[i].dropped_horizon == 0u64 && st.tables[i].dropped_xid == xid {
             st.tables[i].dropped_horizon = horizon
-            if st.tables[i].relkind == REL_TABLE || st.tables[i].relkind == REL_MATVIEW { dead_tables.push(st.tables[i].oid) }
+            if is_table_rel(st.tables[i].relkind) || st.tables[i].relkind == REL_MATVIEW { dead_tables.push(st.tables[i].oid) }
         }
     }
     for i in 0u64..st.indexes.len() {
@@ -990,6 +1000,7 @@ fn prune_dropped(mut st: EngineState, xid: u64) {
         }
     }
     prune_routines(mut st, xid, dead_tables, horizon)
+    maintain_partitions(mut st, 1u8, xid, 0u64, dead_tables, horizon)
 }
 
 /// Commit a transaction: make its redo frame durable, mark the XID committed, release its locks.
@@ -1061,7 +1072,10 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
     for t in mut st.tables { if touched_tables.contains(t.oid) { undo_rows_of(mut t.rows, xid) } }
-    if had_ddl { undo_routines(mut st, xid, 0u64) }
+    if had_ddl {
+        undo_routines(mut st, xid, 0u64)
+        maintain_partitions(mut st, 0u8, xid, 0u64, [], 0u64)
+    }
     undo_stats(mut st, xid, 0u64)
     ssi_end(mut st, xid, false)
     remove_active_xid_watched(mut st, xid)
@@ -1115,6 +1129,9 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
     st.functions = move functions
     for t in move std.mem.take(mut st.triggers) { if dead.contains(t.table_oid) { undo.triggers.push(move t) } else { triggers.push(move t) } }
     st.triggers = move triggers
+    let parts: Vec<PartitionRec> = []
+    for pr in move std.mem.take(mut st.partitions) { if pr.db_name == name { undo.partitions.push(move pr) } else { parts.push(move pr) } }
+    st.partitions = move parts
     st.databases.retain { d => d != name }
     st.catalog_epoch = st.catalog_epoch + 1u64
     txn.database_undo = .Some(move undo)
@@ -1123,7 +1140,7 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
 /// Put everything back in its old place, first to last, so that each place is right when its turn
 /// comes. The indexes were kept with their contents.
 fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
-    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers } = move undo
+    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers, partitions } = move undo
     st.databases = move databases
     for e in move tables { let (at, t) = move e; st.tables.insert(at, move t) catch { NotFound => {} } }
     for e in move types { let (at, ty) = move e; st.types.insert(at, move ty) catch { NotFound => {} } }
@@ -1131,6 +1148,7 @@ fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
     for e in move extensions { let (at, x) = move e; st.extensions.insert(at, move x) catch { NotFound => {} } }
     for f in move functions { st.functions.push(move f) }
     for t in move triggers { st.triggers.push(move t) }
+    for pr in move partitions { st.partitions.push(move pr) }
     st.catalog_epoch = st.catalog_epoch + 1u64
 }
 
@@ -1535,6 +1553,7 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot {
         databases: st.databases.clone(),
         unfinished: move ascending,
         stats: committed_stats(st),
+        partitions: committed_partitions(st),
     }
 }
 
@@ -1603,7 +1622,7 @@ pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Opti
 pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     let aborted: Vec<AbortedXid> = []
     for xid in copy.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, .. } = move copy
+    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, partitions, .. } = move copy
     EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
@@ -1627,6 +1646,7 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
         functions: move functions,
         triggers: move triggers,
         stats: move stats,
+        partitions: move partitions,
     }
 }
 

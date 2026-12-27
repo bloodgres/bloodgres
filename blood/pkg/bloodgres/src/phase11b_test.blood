@@ -1,0 +1,548 @@
+namespace bloodgres
+
+// Phase 11B comprehensive unit, integration, pruning, EXPLAIN, catalog, persistence & adversarial
+// tests for Declarative Table Partitioning (RANGE / LIST / HASH).
+
+priv fn p11_explain(mut s: Session, mut st: EngineState, sql: str) -> str needs { std.sys.Fs } {
+    let r = w_exchange(mut s, mut st, w_query(sql))
+    assert r.errors.len() == 0u64
+    std.text.join(r.rows, "\n")
+}
+
+priv fn p11_crafted_bgpt_image(base: EngineState, extra: std.bytes.Bytes) -> Vec<u8> {
+    let raw = engine_image(base)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(raw.view_of()[0u64..raw.len() - 4u64])
+    // Base image without routines/hnsw/partitions ends before routines; write empty routines (gone=0, fns=0, trigs=0) then extra trailer.
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_bytes(extra.view_of())
+    out.push_u32_le(crc32c(out.view_of()))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// 1. RANGE Partitioning (single, multi-column, MINVALUE/MAXVALUE, DEFAULT, errors)
+// ============================================================================
+
+test "P11B RANGE partitioning: single & multi-column routing, boundaries, DEFAULT & DDL errors" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+
+    assert p6_err(mut s, mut st, "create table sales (id serial, dt date, amt int not null check (amt >= 0), doubled int generated always as (amt * 2) stored) partition by range (dt)") == ""
+    assert p6_err(mut s, mut st, "create table sales_old partition of sales for values from (minvalue) to ('2024-01-01')") == ""
+    assert p6_err(mut s, mut st, "create table sales_2024 partition of sales for values from ('2024-01-01') to ('2025-01-01')") == ""
+    assert p6_err(mut s, mut st, "create table sales_2025 partition of sales for values from ('2025-01-01') to (maxvalue)") == ""
+    assert p6_err(mut s, mut st, "create table if not exists sales_2024 partition of sales for values from ('2024-01-01') to ('2025-01-01')") == ""
+
+    // Overlapping / empty / NULL range bounds rejected with 42P17.
+    assert p6_err(mut s, mut st, "create table sales_dup partition of sales for values from ('2024-06-01') to ('2024-12-31')") == "42P17"
+    assert p6_err(mut s, mut st, "create table sales_empty partition of sales for values from ('2025-01-01') to ('2025-01-01')") == "42P17"
+    assert p6_err(mut s, mut st, "create table sales_inv partition of sales for values from ('2026-01-01') to ('2025-01-01')") == "42P17"
+    assert p6_err(mut s, mut st, "create table sales_null partition of sales for values from (null) to ('2024-01-01')") == "42P17"
+    assert p6_err(mut s, mut st, "create table sales_bad_strat partition of sales for values in ('2024-01-01')") == "42P17"
+
+    // Half-open [from, to) routing + generated column + serial sequence.
+    assert p6_err(mut s, mut st, "insert into sales (dt, amt) values ('2023-12-31', 10), ('2024-01-01', 20), ('2024-12-31', 30), ('2025-01-01', 40)") == ""
+    assert p6_q(mut s, mut st, "select id, dt, amt, doubled from sales_old order by id") == "1|2023-12-31|10|20"
+    assert p6_q(mut s, mut st, "select id, dt, amt, doubled from sales_2024 order by id") == "2|2024-01-01|20|40;3|2024-12-31|30|60"
+    assert p6_q(mut s, mut st, "select id, dt, amt, doubled from sales_2025 order by id") == "4|2025-01-01|40|80"
+    assert p6_q(mut s, mut st, "select count(*) from sales") == "4"
+
+    // NULL date has no partition until DEFAULT is added -> 23514.
+    assert p6_err(mut s, mut st, "insert into sales (dt, amt) values (null, 5)") == "23514"
+    assert p6_err(mut s, mut st, "create table sales_def partition of sales default") == ""
+    // Duplicate DEFAULT -> 42P17.
+    assert p6_err(mut s, mut st, "create table sales_def2 partition of sales default") == "42P17"
+    assert p6_err(mut s, mut st, "insert into sales (dt, amt) values (null, 5)") == ""
+    assert p6_q(mut s, mut st, "select dt, amt from sales_def") == "NULL|5"
+
+    // Multi-column RANGE (a, b) lexicographic routing & boundary precision.
+    assert p6_err(mut s, mut st, "create table mc (a int, b int, v text) partition by range (a, b)") == ""
+    assert p6_err(mut s, mut st, "create table mc_p1 partition of mc for values from (1, 10) to (1, 20)") == ""
+    assert p6_err(mut s, mut st, "create table mc_p2 partition of mc for values from (1, 20) to (2, 10)") == ""
+    assert p6_err(mut s, mut st, "create table mc_def partition of mc default") == ""
+    assert p6_err(mut s, mut st, "insert into mc values (1, 10, 'p1a'), (1, 19, 'p1b'), (1, 20, 'p2a'), (2, 0, 'p2b'), (2, 10, 'def1'), (1, null, 'def2')") == ""
+    assert p6_q(mut s, mut st, "select v from mc_p1 order by b") == "p1a;p1b"
+    assert p6_q(mut s, mut st, "select v from mc_p2 order by a, b") == "p2a;p2b"
+    assert p6_q(mut s, mut st, "select v from mc_def order by v") == "def1;def2"
+} }
+
+// ============================================================================
+// 2. LIST & HASH Partitioning + Expression Keys
+// ============================================================================
+
+test "P11B LIST & HASH partitioning: NULLs, expression keys, CRT overlap & deterministic routing" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+
+    // Multi-column LIST rejected (42P17).
+    assert p6_err(mut s, mut st, "create table bad_list (a int, b int) partition by list (a, b)") == "42P17"
+
+    // LIST with NULL + expression partition key lower(region) + DEFAULT.
+    assert p6_err(mut s, mut st, "create table orders (id int, region text, total int) partition by list (lower(region))") == ""
+    assert p6_err(mut s, mut st, "create table orders_us partition of orders for values in ('us', 'ca')") == ""
+    assert p6_err(mut s, mut st, "create table orders_eu_null partition of orders for values in ('eu', null)") == ""
+    assert p6_err(mut s, mut st, "create table orders_other partition of orders default") == ""
+    assert p6_err(mut s, mut st, "create table orders_dup partition of orders for values in ('us')") == "42P17"
+    assert p6_err(mut s, mut st, "create table orders_dup_null partition of orders for values in (null)") == "42P17"
+
+    assert p6_err(mut s, mut st, "insert into orders values (1, 'US', 100), (2, 'Ca', 200), (3, 'EU', 300), (4, null, 400), (5, 'APAC', 500)") == ""
+    assert p6_q(mut s, mut st, "select id from orders_us order by id") == "1;2"
+    assert p6_q(mut s, mut st, "select id from orders_eu_null order by id") == "3;4"
+    assert p6_q(mut s, mut st, "select id from orders_other order by id") == "5"
+
+    // HASH partitioning: 4 buckets, bad modulus/remainder/DEFAULT/CRT overlap rejected.
+    assert p6_err(mut s, mut st, "create table kv (k int, v text) partition by hash (k)") == ""
+    assert p6_err(mut s, mut st, "create table kv_bad1 partition of kv for values with (modulus 0, remainder 0)") == "42P17"
+    assert p6_err(mut s, mut st, "create table kv_bad2 partition of kv for values with (modulus 4, remainder 4)") == "42P17"
+    assert p6_err(mut s, mut st, "create table kv_bad3 partition of kv for values with (modulus 4, remainder -1)") == "42P17"
+    assert p6_err(mut s, mut st, "create table kv_def partition of kv default") == "42P17"
+
+    assert p6_err(mut s, mut st, "create table kv_0 partition of kv for values with (modulus 4, remainder 0)") == ""
+    assert p6_err(mut s, mut st, "create table kv_1 partition of kv for values with (modulus 4, remainder 1)") == ""
+    assert p6_err(mut s, mut st, "create table kv_2 partition of kv for values with (modulus 4, remainder 2)") == ""
+    assert p6_err(mut s, mut st, "create table kv_3 partition of kv for values with (modulus 4, remainder 3)") == ""
+    // CRT heterogeneous modulus overlap: (mod 2, rem 0) overlaps (mod 4, rem 0) & (mod 4, rem 2)!
+    assert p6_err(mut s, mut st, "create table kv_crt_bad partition of kv for values with (modulus 2, remainder 0)") == "42P17"
+
+    // Insert 40 rows + NULL; every row lands in exactly one bucket and total == 41.
+    assert p6_err(mut s, mut st, "insert into kv select g, 'v' || g::text from generate_series(1, 40) g") == ""
+    assert p6_err(mut s, mut st, "insert into kv values (null, 'nil')") == ""
+    assert p6_q(mut s, mut st, "select count(*) from kv") == "41"
+    let c0 = p6_q(mut s, mut st, "select count(*) from kv_0")
+    let c1 = p6_q(mut s, mut st, "select count(*) from kv_1")
+    let c2 = p6_q(mut s, mut st, "select count(*) from kv_2")
+    let c3 = p6_q(mut s, mut st, "select count(*) from kv_3")
+    assert p6_q(mut s, mut st, "select (${c0} + ${c1} + ${c2} + ${c3})") == "41"
+    // NULL routes deterministically to the same bucket on repeated inserts.
+    assert p6_err(mut s, mut st, "insert into kv values (null, 'nil2')") == ""
+    assert p6_q(mut s, mut st, "select count(*) from kv where k is null") == "2"
+
+    // Multi-column HASH (a, b).
+    assert p6_err(mut s, mut st, "create table h2 (a int, b text) partition by hash (a, b)") == ""
+    assert p6_err(mut s, mut st, "create table h2_0 partition of h2 for values with (modulus 2, remainder 0)") == ""
+    assert p6_err(mut s, mut st, "create table h2_1 partition of h2 for values with (modulus 2, remainder 1)") == ""
+    assert p6_err(mut s, mut st, "insert into h2 values (1, 'a'), (1, 'b'), (2, 'a'), (null, 'z')") == ""
+    assert p6_q(mut s, mut st, "select count(*) from h2") == "4"
+} }
+
+// ============================================================================
+// 3. Multi-Level Sub-Partitioning, Index Propagation, DROP, TRUNCATE & Direct Bound Checks
+// ============================================================================
+
+test "P11B Sub-partitioning, CREATE INDEX propagation, DROP, TRUNCATE & direct child checks" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+
+    // 3-level hierarchy: RANGE(yr) -> LIST(reg) -> HASH(id).
+    assert p6_err(mut s, mut st, "create table logs (yr int not null, reg text not null, id int not null, msg text default 'ok', check (id > 0)) partition by range (yr)") == ""
+    assert p6_err(mut s, mut st, "create table logs_2025 partition of logs for values from (2025) to (2026) partition by list (reg)") == ""
+    assert p6_err(mut s, mut st, "create table logs_2025_us partition of logs_2025 for values in ('us') partition by hash (id)") == ""
+    assert p6_err(mut s, mut st, "create table logs_2025_us_0 partition of logs_2025_us for values with (modulus 2, remainder 0)") == ""
+    assert p6_err(mut s, mut st, "create table logs_2025_us_1 partition of logs_2025_us for values with (modulus 2, remainder 1)") == ""
+    assert p6_err(mut s, mut st, "create table logs_2025_eu partition of logs_2025 for values in ('eu')") == ""
+
+    // CREATE UNIQUE INDEX on root propagates to ALL existing descendants AND future children!
+    assert p6_err(mut s, mut st, "create unique index logs_uidx on logs (yr, reg, id)") == ""
+    assert p6_err(mut s, mut st, "create table logs_2026 partition of logs for values from (2026) to (2027)") == ""
+
+    assert p6_err(mut s, mut st, "insert into logs (yr, reg, id) values (2025, 'us', 1), (2025, 'us', 2), (2025, 'eu', 1), (2026, 'ap', 1)") == ""
+    // Duplicate key rejected by propagated unique index on both existing & future leaf!
+    assert p6_err(mut s, mut st, "insert into logs (yr, reg, id) values (2025, 'us', 1)") == "23505"
+    assert p6_err(mut s, mut st, "insert into logs (yr, reg, id) values (2026, 'ap', 1)") == "23505"
+    // Inherited CHECK constraint enforced!
+    assert p6_err(mut s, mut st, "insert into logs (yr, reg, id) values (2026, 'ap', -5)") == "23514"
+
+    // Direct INSERT/UPDATE into leaf validates ALL ancestor bounds -> 23514!
+    assert p6_err(mut s, mut st, "insert into logs_2025_eu (yr, reg, id) values (2025, 'us', 99)") == "23514"
+    assert p6_err(mut s, mut st, "insert into logs_2025_eu (yr, reg, id) values (2026, 'eu', 99)") == "23514"
+    assert p6_err(mut s, mut st, "insert into logs_2025_eu (yr, reg, id) values (2025, 'eu', 99)") == ""
+    assert p6_err(mut s, mut st, "update logs_2025_eu set yr = 2026 where id = 99") == "23514"
+
+    // Cannot drop partition key column or inherited column -> 42P16.
+    assert p6_err(mut s, mut st, "alter table logs drop column yr") == "42P17"
+    assert p6_err(mut s, mut st, "alter table logs_2025_eu drop column msg") == "42P17"
+
+    // TRUNCATE parent empties all leaf partitions.
+    assert p6_err(mut s, mut st, "truncate logs") == ""
+    assert p6_q(mut s, mut st, "select count(*) from logs") == "0"
+    assert p6_q(mut s, mut st, "select count(*) from logs_2025_eu") == "0"
+
+    // DROP TABLE child detaches & drops only that child; DROP TABLE parent drops entire tree recursively!
+    assert p6_err(mut s, mut st, "drop table logs_2026") == ""
+    assert p6_err(mut s, mut st, "select * from logs_2026") == "42P01"
+    assert p6_err(mut s, mut st, "insert into logs (yr, reg, id) values (2026, 'ap', 1)") == "23514"
+    assert p6_err(mut s, mut st, "drop table logs") == ""
+    assert p6_err(mut s, mut st, "select * from logs_2025") == "42P01"
+    assert p6_err(mut s, mut st, "select * from logs_2025_us_0") == "42P01"
+    assert p6_q(mut s, mut st, "select count(*) from pg_inherits") == "0"
+    assert p6_q(mut s, mut st, "select count(*) from pg_partitioned_table") == "0"
+} }
+
+// ============================================================================
+// 4. ATTACH / DETACH PARTITION + DEFAULT Anti-Bound Validation
+// ============================================================================
+
+test "P11B ATTACH & DETACH PARTITION: validation, DEFAULT conflict, index propagation & re-attach" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+
+    assert p6_err(mut s, mut st, "create table p (k int not null, v text check (v <> 'bad')) partition by range (k)") == ""
+    assert p6_err(mut s, mut st, "create unique index p_k_idx on p (k)") == ""
+    assert p6_err(mut s, mut st, "create table p_def partition of p default") == ""
+    assert p6_err(mut s, mut st, "insert into p values (150, 'in_def')") == ""
+
+    // Direct insert into DEFAULT matching a future sibling works now, then blocks attaching sibling overlapping 150!
+    assert p6_err(mut s, mut st, "create table c_bad_cols (k int not null)") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_bad_cols for values from (0) to (100)") == "42P16"
+    assert p6_err(mut s, mut st, "create table c_bad_type (k text not null, v text)") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_bad_type for values from (0) to (100)") == "42804"
+    assert p6_err(mut s, mut st, "create table c_nullable (k int, v text)") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_nullable for values from (0) to (100)") == "42P16"
+
+    // Row in DEFAULT (k=150) prevents attaching [100, 200) -> 23514!
+    assert p6_err(mut s, mut st, "create table c_100 (k int not null, v text)") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_100 for values from (100) to (200)") == "23514"
+
+    // Child with out-of-range row -> 23514!
+    assert p6_err(mut s, mut st, "create table c_0 (k int not null, v text); insert into c_0 values (10, 'ok'), (999, 'oob')") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_0 for values from (0) to (100)") == "23514"
+    // Child with parent CHECK violation -> 23514!
+    assert p6_err(mut s, mut st, "update c_0 set k = 20, v = 'bad' where k = 999") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_0 for values from (0) to (100)") == "23514"
+    // Child with duplicate key violating parent unique index -> 23505!
+    assert p6_err(mut s, mut st, "update c_0 set k = 10, v = 'ok2' where k = 20") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_0 for values from (0) to (100)") == "23505"
+
+    // Fix child rows and attach cleanly!
+    assert p6_err(mut s, mut st, "update c_0 set k = 20 where v = 'ok2'") == ""
+    assert p6_err(mut s, mut st, "alter table p attach partition c_0 for values from (0) to (100)") == ""
+    assert p6_q(mut s, mut st, "select k, v from p order by k") == "10|ok;20|ok2;150|in_def"
+    // Direct insert into DEFAULT with k in [0, 100) now violates DEFAULT anti-bound -> 23514!
+    assert p6_err(mut s, mut st, "insert into p_def values (50, 'nope')") == "23514"
+    // Self-attach and double-attach rejected (42P17).
+    assert p6_err(mut s, mut st, "alter table p attach partition p for values from (200) to (300)") == "42P17"
+    assert p6_err(mut s, mut st, "alter table p attach partition c_0 for values from (200) to (300)") == "42P17"
+
+    // DETACH PARTITION CONCURRENTLY: c_0 becomes standalone, keeps rows & unique index!
+    assert p6_err(mut s, mut st, "alter table p detach partition c_0 concurrently") == ""
+    assert p6_q(mut s, mut st, "select k, v from p order by k") == "150|in_def"
+    assert p6_q(mut s, mut st, "select k, v from c_0 order by k") == "10|ok;20|ok2"
+    assert p6_q(mut s, mut st, "select relispartition from pg_class where relname = 'c_0'") == "f"
+    // Standalone c_0 can now accept rows outside [0, 100) AND still has propagated unique index!
+    assert p6_err(mut s, mut st, "insert into c_0 values (10, 'dup')") == "23505"
+    assert p6_err(mut s, mut st, "insert into c_0 values (500, 'free')") == ""
+    assert p6_err(mut s, mut st, "delete from c_0 where k = 500") == ""
+    // Re-attach works cleanly!
+    assert p6_err(mut s, mut st, "alter table p attach partition c_0 for values from (0) to (100)") == ""
+    assert p6_q(mut s, mut st, "select count(*) from p") == "3"
+} }
+
+// ============================================================================
+// 5. Cross-Partition UPDATE, ON CONFLICT, COPY & MERGE
+// ============================================================================
+
+test "P11B Cross-partition UPDATE, ON CONFLICT DO UPDATE move, COPY & MERGE" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+
+    assert p6_err(mut s, mut st, "create table items (k int not null, id int not null, v text) partition by range (k)") == ""
+    assert p6_err(mut s, mut st, "create unique index items_pk on items (k, id)") == ""
+    assert p6_err(mut s, mut st, "create table items_lo partition of items for values from (0) to (100)") == ""
+    assert p6_err(mut s, mut st, "create table items_hi partition of items for values from (100) to (200)") == ""
+
+    assert p6_err(mut s, mut st, "insert into items values (10, 1, 'a'), (20, 2, 'b'), (110, 1, 'c')") == ""
+
+    // In-place UPDATE + cross-partition UPDATE + cross-partition key swap in one statement with RETURNING!
+    assert p6_q(mut s, mut st, "update items set k = case when k < 100 then k + 100 else k - 100 end, v = v || '!' where id = 1 returning k, id, v") == "110|1|a!;10|1|c!"
+    assert p6_q(mut s, mut st, "select k, id, v from items_lo order by k") == "10|1|c!;20|2|b"
+    assert p6_q(mut s, mut st, "select k, id, v from items_hi order by k") == "110|1|a!"
+
+    // Cross-partition UPDATE to non-existent partition fails atomically -> 23514 (no partial delete!).
+    assert p6_err(mut s, mut st, "update items set k = 500 where id = 2") == "23514"
+    assert p6_q(mut s, mut st, "select k, v from items where id = 2") == "20|b"
+
+    // Cross-partition UPDATE colliding with unique index in destination rolls back cleanly -> 23505!
+    assert p6_err(mut s, mut st, "update items set k = 110 where k = 10 and id = 1") == "23505"
+    assert p6_q(mut s, mut st, "select k, v from items_lo order by k") == "10|c!;20|b"
+
+    // INSERT ... ON CONFLICT DO NOTHING & ON CONFLICT DO UPDATE (in-place AND cross-partition move!).
+    assert p6_err(mut s, mut st, "insert into items values (10, 1, 'ign') on conflict (k, id) do nothing") == ""
+    assert p6_q(mut s, mut st, "select v from items where k = 10 and id = 1") == "c!"
+    assert p6_q(mut s, mut st, "insert into items values (10, 1, 'upd') on conflict (k, id) do update set v = excluded.v returning k, v") == "10|upd"
+    // Conflict update changing partition key moves row from items_lo -> items_hi!
+    assert p6_q(mut s, mut st, "insert into items values (20, 2, 'moved') on conflict (k, id) do update set k = 120, v = excluded.v returning k, id, v") == "120|2|moved"
+    assert p6_q(mut s, mut st, "select k, id, v from items_lo order by k") == "10|1|upd"
+    assert p6_q(mut s, mut st, "select k, id, v from items_hi order by k") == "110|1|a!;120|2|moved"
+
+    // COPY parent FROM STDIN routes rows to leaves, and COPY parent TO STDOUT reads across all leaves!
+    assert p10_in(mut s, mut st, "copy items from stdin", b"30\t3\tfrom_copy\n130\t4\tfrom_copy_hi\n", 100u64) == "[COPY 2] ZI"
+    assert p6_q(mut s, mut st, "select k, v from items_lo where id = 3") == "30|from_copy"
+    assert p6_q(mut s, mut st, "select k, v from items_hi where id = 4") == "130|from_copy_hi"
+    let dump = p10_text(p10_out(mut s, mut st, "copy items to stdout"))
+    assert dump.contains("30\t3\tfrom_copy") && dump.contains("130\t4\tfrom_copy_hi")
+
+    // MERGE INTO parent: insert routing, in-place update, cross-partition move, delete, RETURNING!
+    let msql = "merge into items t using (values (10, 1, 10, 'm_upd'), (30, 3, 130, 'm_move'), (110, 1, -1, 'm_del'), (40, 5, 40, 'm_ins')) as s(ok, id, nk, nv) on t.k = s.ok and t.id = s.id when matched and s.nk < 0 then delete when matched then update set k = s.nk, v = s.nv when not matched then insert values (s.nk, s.id, s.nv) returning t.k, t.id, t.v"
+    assert p6_q(mut s, mut st, msql) == "10|1|m_upd;130|3|m_move;110|1|a!;40|5|m_ins"
+    assert p6_q(mut s, mut st, "select k, id, v from items_lo order by k, id") == "10|1|m_upd;40|5|m_ins"
+    assert p6_q(mut s, mut st, "select k, id, v from items_hi order by k, id") == "120|2|moved;130|3|m_move;130|4|from_copy_hi"
+
+    // DELETE FROM parent with partition pruning & RETURNING.
+    assert p6_q(mut s, mut st, "delete from items where k >= 100 and id = 3 returning k, id") == "130|3"
+    assert p6_q(mut s, mut st, "select count(*) from items_hi") == "2"
+} }
+
+// ============================================================================
+// 6. Partition Pruning, EXPLAIN (Text / ANALYZE / JSON), Joins, CTEs, Views, FOR UPDATE, Extended Protocol
+// ============================================================================
+
+test "P11B Partition pruning, EXPLAIN Append (text/ANALYZE/JSON), soundness & query features" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let s = p6_session(mut st, 1u32)
+
+    // RANGE table with 3 partitions + DEFAULT.
+    assert p6_err(mut s, mut st, "create table t (k int not null, v text) partition by range (k)") == ""
+    assert p6_err(mut s, mut st, "create table t_p1 partition of t for values from (0) to (100)") == ""
+    assert p6_err(mut s, mut st, "create table t_p2 partition of t for values from (100) to (200)") == ""
+    assert p6_err(mut s, mut st, "create table t_p3 partition of t for values from (200) to (300)") == ""
+    assert p6_err(mut s, mut st, "create table t_def partition of t default") == ""
+    assert p6_err(mut s, mut st, "insert into t values (10, 'a'), (150, 'b'), (250, 'c'), (999, 'd')") == ""
+
+    // Equality prunes to ONLY t_p2 (and prunes t_def since k is NOT NULL and [150,150] is covered!).
+    let e_eq = p11_explain(mut s, mut st, "explain select * from t where k = 150")
+    assert e_eq.contains("Append") && e_eq.contains("t_p2") && !e_eq.contains("t_p1") && !e_eq.contains("t_p3") && !e_eq.contains("t_def")
+
+    // Range BETWEEN prunes to t_p1 + t_p2 only!
+    let e_btw = p11_explain(mut s, mut st, "explain select * from t where k between 50 and 150")
+    assert e_btw.contains("Append") && e_btw.contains("t_p1") && e_btw.contains("t_p2") && !e_btw.contains("t_p3") && !e_btw.contains("t_def")
+
+    // IN list prunes to t_p1 + t_p3 only!
+    let e_in = p11_explain(mut s, mut st, "explain select * from t where k in (10, 250)")
+    assert e_in.contains("Append") && e_in.contains("t_p1") && e_in.contains("t_p3") && !e_in.contains("t_p2") && !e_in.contains("t_def")
+
+    // OR combines surviving masks: t_p1 + t_p3!
+    let e_or = p11_explain(mut s, mut st, "explain select * from t where k = 10 or k = 250")
+    assert e_or.contains("t_p1") && e_or.contains("t_p3") && !e_or.contains("t_p2") && !e_or.contains("t_def")
+
+    // Uncovered value routes to t_def ONLY!
+    let e_def = p11_explain(mut s, mut st, "explain select * from t where k = 999")
+    assert e_def.contains("t_def") && !e_def.contains("t_p1") && !e_def.contains("t_p2") && !e_def.contains("t_p3")
+
+    // Contradictory predicate -> 0 surviving children fast path!
+    let e_empty = p11_explain(mut s, mut st, "explain select * from t where k > 200 and k < 100")
+    assert e_empty.contains("Append") && !e_empty.contains("t_p1") && !e_empty.contains("t_p2") && !e_empty.contains("t_p3") && !e_empty.contains("t_def")
+    assert p6_q(mut s, mut st, "select count(*) from t where k > 200 and k < 100") == "0"
+
+    // EXPLAIN ANALYZE & EXPLAIN (FORMAT JSON) show Append + ONLY surviving child!
+    let e_ana = p11_explain(mut s, mut st, "explain analyze select * from t where k = 150")
+    assert e_ana.contains("Append") && e_ana.contains("actual rows=1 loops=1") && e_ana.contains("t_p2") && !e_ana.contains("t_p1")
+    let e_json = p11_explain(mut s, mut st, "explain (format json) select * from t where k = 150")
+    assert e_json.contains("\"Node Type\": \"Append\"") && e_json.contains("\"Relation Name\": \"t_p2\"") && !e_json.contains("t_p1")
+
+    // Soundness on multi-column RANGE (a, b) with nullable b + DEFAULT:
+    // Row (5, NULL) lives in DEFAULT, so `WHERE a = 5` MUST NOT prune DEFAULT!
+    assert p6_err(mut s, mut st, "create table m (a int, b int) partition by range (a, b)") == ""
+    assert p6_err(mut s, mut st, "create table m_lo partition of m for values from (0, minvalue) to (10, maxvalue)") == ""
+    assert p6_err(mut s, mut st, "create table m_def partition of m default") == ""
+    assert p6_err(mut s, mut st, "insert into m values (5, 1), (5, null)") == ""
+    assert p6_q(mut s, mut st, "select count(*) from m where a = 5") == "2"
+    // When b IS NOT NULL is also specified, DEFAULT CAN be pruned safely!
+    let e_m_nn = p11_explain(mut s, mut st, "explain select * from m where a = 5 and b is not null")
+    assert e_m_nn.contains("m_lo") && !e_m_nn.contains("m_def")
+    assert p6_q(mut s, mut st, "select count(*) from m where a = 5 and b is not null") == "1"
+
+    // LIST & HASH pruning in EXPLAIN.
+    assert p6_err(mut s, mut st, "create table l (c text) partition by list (c); create table l_a partition of l for values in ('a'); create table l_b partition of l for values in ('b'); insert into l values ('a'), ('b')") == ""
+    let e_l = p11_explain(mut s, mut st, "explain select * from l where c = 'a'")
+    assert e_l.contains("l_a") && !e_l.contains("l_b")
+
+    assert p6_err(mut s, mut st, "create table h (id int primary key, v text) partition by hash (id); create table h_0 partition of h for values with (modulus 4, remainder 0); create table h_1 partition of h for values with (modulus 4, remainder 1); create table h_2 partition of h for values with (modulus 4, remainder 2); create table h_3 partition of h for values with (modulus 4, remainder 3); insert into h values (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four')") == ""
+    let e_h = p11_explain(mut s, mut st, "explain select * from h where id = 2")
+    let h_hits: u64 = (if e_h.contains("h_0") { 1u64 } else { 0u64 }) + (if e_h.contains("h_1") { 1u64 } else { 0u64 }) + (if e_h.contains("h_2") { 1u64 } else { 0u64 }) + (if e_h.contains("h_3") { 1u64 } else { 0u64 })
+    assert h_hits == 1u64
+
+    // Extended protocol parameterized lookup on PK of partitioned table MUST bypass execute_point and find the row!
+    let ext_r = w_exchange(mut s, mut st, w_extended("select v from h where id = $1", .Some(2u32)))
+    assert ext_r.errors.len() == 0u64 && ext_r.rows == ["two"]
+
+    // Joins, aggregates, ORDER BY, LIMIT, CTEs, views, ANALYZE, FOR UPDATE SKIP LOCKED!
+    assert p6_err(mut s, mut st, "create view v_t as select k, v from t where k < 200") == ""
+    assert p6_q(mut s, mut st, "select v from v_t order by k desc limit 1") == "b"
+    assert p6_q(mut s, mut st, "with hi as (select k from t where k >= 100) select count(*), sum(k) from hi") == "3|1399"
+    assert p6_q(mut s, mut st, "select t.v, h.v from t join h on t.k = h.id * 10 order by t.k") == "a|one"
+    assert p6_err(mut s, mut st, "analyze t") == ""
+    assert p6_q(mut s, mut st, "select reltuples::int from pg_class where relname = 't'") == "4"
+
+    // FOR UPDATE / SKIP LOCKED across two sessions on a partitioned table locks the leaf row cleanly!
+    let s2 = p6_session(mut st, 2u32)
+    assert p6_err(mut s, mut st, "begin") == ""
+    assert p6_q(mut s, mut st, "select k from t where k = 150 for update") == "150"
+    assert p6_err(mut s2, mut st, "begin") == ""
+    assert p6_err(mut s2, mut st, "select k from t where k = 150 for update nowait") == "55P03"
+    assert p6_err(mut s2, mut st, "rollback; begin") == ""
+    assert p6_q(mut s2, mut st, "select k from t order by k for update skip locked") == "10;250;999"
+    assert p6_err(mut s, mut st, "rollback") == ""
+    assert p6_err(mut s2, mut st, "rollback") == ""
+} }
+
+// ============================================================================
+// 7. Virtual Catalogs, Transactional Rollback / Savepoints, COW Branch & Persistence
+// ============================================================================
+
+test "P11B Virtual catalogs, ROLLBACK/SAVEPOINT, COW branch, image & durable WAL+BGPT+BGHS persistence" { provide { std.sys.MemFs } {
+    let st = p6_open("/p11b_persist")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+
+    // Also create a vector HNSW table to prove "BGHS" and "BGPT" trailers coexist seamlessly!
+    assert p6_err(mut s, mut st, "create extension vector") == ""
+    assert p6_err(mut s, mut st, "create table vecs (id int primary key, e vector(3)); create index vecs_e on vecs using hnsw (e vector_cosine_ops); insert into vecs values (1, '[1,0,0]'), (2, '[0,1,0]')") == ""
+
+    assert p6_err(mut s, mut st, "create table ev (id int not null, ts int not null, body text) partition by range (ts)") == ""
+    assert p6_err(mut s, mut st, "create table ev_1 partition of ev for values from (0) to (10)") == ""
+    assert p6_err(mut s, mut st, "create table ev_def partition of ev default") == ""
+    assert p6_err(mut s, mut st, "insert into ev values (1, 5, 'five'), (2, 50, 'fifty')") == ""
+
+    // Virtual catalogs: pg_class, pg_inherits, pg_partitioned_table, pg_tables, information_schema.tables.
+    assert p6_q(mut s, mut st, "select relname, relkind, relispartition from pg_class where relname in ('ev', 'ev_1', 'ev_def') order by relname") == "ev|p|f;ev_1|r|t;ev_def|r|t"
+    assert p6_q(mut s, mut st, "select count(*) from pg_inherits i join pg_class p on i.inhparent = p.oid where p.relname = 'ev'") == "2"
+    assert p6_q(mut s, mut st, "select pt.partstrat, pt.partnatts, pt.partdefid > 0, pt.partattrs from pg_partitioned_table pt join pg_class c on pt.partrelid = c.oid where c.relname = 'ev'") == "r|1|t|{2}"
+    assert p6_q(mut s, mut st, "select count(*) from pg_tables where tablename = 'ev'") == "1"
+
+    // Transactional DDL rollback & SAVEPOINT rollback (CREATE / ATTACH / DETACH / cross-partition UPDATE).
+    assert p6_err(mut s, mut st, "begin; savepoint sp1") == ""
+    assert p6_err(mut s, mut st, "create table ev_2 partition of ev for values from (10) to (20)") == ""
+    assert p6_err(mut s, mut st, "alter table ev detach partition ev_1") == ""
+    assert p6_err(mut s, mut st, "update ev set ts = 15 where id = 2") == ""
+    assert p6_q(mut s, mut st, "select count(*) from ev_2") == "1"
+    assert p6_err(mut s, mut st, "rollback to savepoint sp1") == ""
+    assert p6_q(mut s, mut st, "select ts from ev where id = 2") == "50"
+    assert p6_q(mut s, mut st, "select relispartition from pg_class where relname = 'ev_1'") == "t"
+    assert p6_err(mut s, mut st, "select * from ev_2") == "42P01"
+    assert p6_err(mut s, mut st, "rollback") == ""
+
+    // COW snapshot & branch preserve full partition metadata and isolate writes.
+    let snap = committed_copy(st)
+    let br = state_of_copy(st, move snap)
+    let sb = session_new(9u32)
+    w_connect(mut sb, mut br, "app")
+    assert p6_err(mut sb, mut br, "insert into ev values (3, 7, 'branch_only')") == ""
+    assert p6_q(mut sb, mut br, "select count(*) from ev_1") == "2"
+    assert p6_q(mut s, mut st, "select count(*) from ev_1") == "1"
+
+    // Image dump/load roundtrip (WASM path) preserves both BGPT + BGHS!
+    let img = engine_image(st)
+    let loaded = engine_state_from_image(img.view_of())?
+    let sl = session_new(3u32)
+    w_connect(mut sl, mut loaded, "app")
+    assert p6_q(mut sl, mut loaded, "select id, ts, body from ev order by id") == "1|5|five;2|50|fifty"
+    assert p6_q(mut sl, mut loaded, "select id from vecs order by e <=> '[0,1,0]' limit 1") == "2"
+    assert p11_explain(mut sl, mut loaded, "explain select * from ev where ts = 5").contains("ev_1")
+
+    // Durable WAL replay (OP_PARTITIONS = 8) AND checkpoint ("BGPT" + "BGHS") reopen!
+    for ckpt in [false, true] {
+        if ckpt { engine_checkpoint(mut st)? }
+        let again = p6_open("/p11b_persist")?
+        let sr = session_new(4u32)
+        w_connect(mut sr, mut again, "app")
+        assert p6_q(mut sr, mut again, "select id, ts, body from ev order by id") == "1|5|five;2|50|fifty"
+        assert p6_q(mut sr, mut again, "select count(*) from pg_inherits") == "2"
+        assert p6_q(mut sr, mut again, "select partstrat from pg_partitioned_table") == "r"
+        assert p6_q(mut sr, mut again, "select id from vecs order by e <=> '[1,0,0]' limit 1") == "1"
+        if ckpt {
+            assert p6_err(mut sr, mut again, "insert into ev values (9, 8, 'after_reopen')") == ""
+            assert p6_q(mut sr, mut again, "select count(*) from ev_1") == "2"
+            let third = p6_open("/p11b_persist")?
+            let s3 = session_new(5u32)
+            w_connect(mut s3, mut third, "app")
+            assert p6_q(mut s3, mut third, "select id, body from ev_1 order by id") == "1|five;9|after_reopen"
+        }
+    }
+} }
+
+// ============================================================================
+// 8. Adversarial Tests: Crafted Corrupt "BGPT" & Prefix-Fuzzing Partition DDL
+// ============================================================================
+
+test "P11B Adversarial: corrupt BGPT trailers fail cleanly (0A000/XX001) & DDL prefix fuzzing never traps" { provide { std.sys.MemFs } {
+    let base = engine_state_new(":memory:")
+    let s = p6_session(mut base, 1u32)
+    assert p6_err(mut s, mut base, "create table t (id int)") == ""
+
+    // 1. Unknown BGPT section version -> 0A000 (FeatureNotSupported).
+    let b_ver = std.bytes.Bytes.new()
+    b_ver.push_str(PART_MAGIC); b_ver.push_byte(99u8)
+    let r_ver = try engine_state_from_image(p11_crafted_bgpt_image(base, b_ver).view_of())
+    assert r_ver is .Err(e) && e.state == SqlState.FeatureNotSupported
+
+    // 2. Truncated BGPT body -> XX001 (DataCorrupted).
+    let b_trunc = std.bytes.Bytes.new()
+    b_trunc.push_str(PART_MAGIC); b_trunc.push_byte(1u8); b_trunc.push_byte(0u8)
+    let r_trunc = try engine_state_from_image(p11_crafted_bgpt_image(base, b_trunc).view_of())
+    assert r_trunc is .Err(e) && e.state == SqlState.DataCorrupted
+
+    // 3. Duplicate BGPT trailer -> XX001.
+    let b_dup = std.bytes.Bytes.new()
+    for _ in 0u64..2u64 { b_dup.push_str(PART_MAGIC); b_dup.push_byte(1u8); b_dup.push_byte(0u8); b_dup.push_byte(0u8); b_dup.push_byte(0u8); b_dup.push_byte(0u8) }
+    let r_dup = try engine_state_from_image(p11_crafted_bgpt_image(base, b_dup).view_of())
+    assert r_dup is .Err(e) && e.state == SqlState.DataCorrupted
+
+    // 4. Unknown 4-byte trailer magic -> XX001.
+    let b_unk = std.bytes.Bytes.new()
+    b_unk.push_str("BGZZ"); b_unk.push_byte(1u8)
+    let r_unk = try engine_state_from_image(p11_crafted_bgpt_image(base, b_unk).view_of())
+    assert r_unk is .Err(e) && e.state == SqlState.DataCorrupted
+
+    // 5. Spec referencing non-partitioned table -> XX001.
+    let b_bad = std.bytes.Bytes.new()
+    b_bad.push_str(PART_MAGIC); b_bad.push_byte(1u8)
+    b_bad.push_byte(0u8); b_bad.push_byte(0u8); b_bad.push_byte(1u8)
+    b_bad.push_u32_le(base.tables[0u64].oid)
+    p6_put_str(mut b_bad, "postgres")
+    b_bad.push_byte(PART_RANGE); b_bad.push_byte(1u8); b_bad.push_byte(0u8); b_bad.push_u32_le(OID_INT4)
+    b_bad.push_byte(0u8)
+    let r_bad = try engine_state_from_image(p11_crafted_bgpt_image(base, b_bad).view_of())
+    assert r_bad is .Err(e) && e.state == SqlState.DataCorrupted
+
+    // 5b. Pre-Phase-11 image (no BGPT trailer) loads cleanly with 0 partitions.
+    let pre11 = engine_state_from_image(engine_image(base).view_of())?
+    assert pre11.partitions.len() == 0u64
+
+    // 5c. Partitioned table image with BGPT trailer stripped (missing spec for REL_PARTITIONED_TABLE) -> XX001!
+    let pbase = engine_state_new(":memory:")
+    let ps = p6_session(mut pbase, 1u32)
+    assert p6_err(mut ps, mut pbase, "create table pp (k int) partition by range (k); create table pp1 partition of pp for values from (0) to (10)") == ""
+    let p_raw = engine_image(pbase)
+    // Locate "BGPT" magic in p_raw and strip it, re-checksumming -> validate_recovered_partitions MUST fail XX001!
+    let bgpt_at: u64 = 0u64
+    for i in 0u64..p_raw.len() - 4u64 {
+        if p_raw.byte(i) == 66u8 && p_raw.byte(i + 1u64) == 71u8 && p_raw.byte(i + 2u64) == 80u8 && p_raw.byte(i + 3u64) == 84u8 { bgpt_at = i; break }
+    }
+    assert bgpt_at > 0u64
+    let stripped = std.bytes.Bytes.new()
+    stripped.push_bytes(p_raw.view_of()[0u64..bgpt_at])
+    stripped.push_u32_le(crc32c(stripped.view_of()))
+    let r_miss = try engine_state_from_image(stripped.view_of())
+    assert r_miss is .Err(e) && e.state == SqlState.DataCorrupted
+
+    // 6. Truncated byte prefixes of every partition DDL statement never trap.
+    let ddls: Vec<str> = [
+        "create table f (a int, b text) partition by range (a, b)",
+        "create table f1 partition of f for values from (minvalue, 'a') to (10, maxvalue)",
+        "create table f2 partition of f default",
+        "create table fl (c text) partition by list (lower(c))",
+        "create table fl1 partition of fl for values in ('a', null)",
+        "create table fh (k int) partition by hash (k)",
+        "create table fh0 partition of fh for values with (modulus 2, remainder 0)",
+        "alter table f attach partition f1 for values from (0, 'a') to (10, 'z')",
+        "alter table f detach partition f1 concurrently",
+    ]
+    for stmt in ddls {
+        for cut in 1u64..stmt.len() {
+            let _ = w_exchange(mut s, mut base, w_query(stmt[0u64..cut]))
+        }
+    }
+} }

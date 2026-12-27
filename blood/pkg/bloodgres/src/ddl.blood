@@ -906,7 +906,7 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
     let tidx = find_table_idx(st, tx.snapshot, tbl_name)
     if tidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", tbl_name) }
     let ti = tidx.to_u64()
-    if st.tables[ti].relkind != REL_TABLE && st.tables[ti].relkind != REL_MATVIEW {
+    if !is_table_rel(st.tables[ti].relkind) && st.tables[ti].relkind != REL_MATVIEW {
         fail pg_err_of(SqlState.WrongObjectType, "cannot create index on relation '%'", tbl_name)
     }
     let method = "btree"
@@ -982,6 +982,10 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
     if holder != 0u64 { return exec_would_block(holder) }
     refuse_committed_dropped_table(st, ti)?
     refuse_table_in_use(st, tx, st.tables[ti].oid, "CREATE INDEX")?
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        let dholder = part_handle_index(mut st, mut tx, ti, -1i64)?
+        if dholder != 0u64 { return exec_would_block(dholder) }
+    }
     ensure_ddl_backup(mut st, mut tx)
     let oid = allocate_oid(mut st)?
     let table_oid = st.tables[ti].oid
@@ -1000,6 +1004,9 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
         where_toks: move where_toks,
         nulls_not_distinct: opts.nulls_not_distinct,
     })?
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        let _ = part_handle_index(mut st, mut tx, ti, (st.indexes.len() - 1u64).to_i64())?
+    }
     wal_catalog_change(mut tx)
     exec_tag_only("CREATE INDEX")
 }
@@ -1029,6 +1036,9 @@ fn index_expression_oid(mut p: Parser, st: EngineState, snap: Snapshot, ti: u64,
 fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput needs { QueryWatch } fails { PgError } {
     let if_not_exists = parse_if_not_exists(mut p)
     let tbl_name = parse_object_name(mut p)?
+    if p_eat_kw(mut p, "partition") {
+        return create_partition_of(mut st, mut tx, mut p, move tbl_name, if_not_exists)?
+    }
     if relation_name_taken(st, tx.snapshot, tbl_name) {
         return skip_or_fail(if_not_exists, "CREATE TABLE", pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", tbl_name))?
     }
@@ -1135,13 +1145,23 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     for check in checks { validate_check(st, tx.snapshot, tbl_name, cols, check)? }
     for ex in excludes { validate_exclude_def(st, tx.snapshot, tbl_name, cols, ex)? }
     validate_generated(st, tx.snapshot, tbl_name, cols)?
+    let has_part = p_eat_kw(mut p, "partition")
+    let part_spec = if has_part { parse_partition_by(mut p, st, tx.snapshot, tbl_name, cols)? } else { PartitionRec {} }
+    if has_part { expect_statement_end(p)? }
 
     ensure_ddl_backup(mut st, mut tx)
-    let rel = new_relation(mut st, tx, move tbl_name, REL_TABLE, move cols, pk_col)?
+    let rkind = if has_part { REL_PARTITIONED_TABLE } else { REL_TABLE }
+    let rel = new_relation(mut st, tx, move tbl_name, rkind, move cols, pk_col)?
     for s in specs { if s.start != 1i64 { rel.next_seq = s.start; rel.seq_start = s.start } }
     let toid = rel.oid
     st.tables.push(move rel)
     let ti = st.tables.len() - 1u64
+    if has_part {
+        part_spec.parent_oid = toid
+        part_spec.created_xid = tx.xid
+        part_spec.created_seq = next_seq_mark(mut st)
+        st.partitions.push(move part_spec)
+    }
     for i in 0u64..checks.len() { push_check(mut st, ti, checks[i], check_names[i], check_columns[i])? }
     for i in 0u64..excludes.len() {
         let ex = excludes[i].clone()
@@ -1306,7 +1326,7 @@ fn drop_types(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
     for ti in 0u64..st.tables.len() {
         if st.tables[ti].db_name != tx.snapshot.db_name || !relation_visible(st, tx.snapshot, st.tables[ti]) { continue }
         for c in st.tables[ti].cols {
-            if doomed.contains(c.oid) && cascade && st.tables[ti].relkind == REL_TABLE {
+            if doomed.contains(c.oid) && cascade && is_table_rel(st.tables[ti].relkind) {
                 refuse_table_in_use(st, tx, st.tables[ti].oid, "DROP TYPE")?
             }
         }
@@ -1323,7 +1343,7 @@ fn drop_types(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
                 ci = ci + 1u64
                 continue
             }
-            if !cascade || st.tables[ti].relkind != REL_TABLE {
+            if !cascade || !is_table_rel(st.tables[ti].relkind) {
                 let table = st.tables[ti].name.clone()
                 fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop type because a column of '%' depends on it", table)
             }
@@ -1352,11 +1372,14 @@ fn drop_relations(mut st: EngineState, mut tx: TxnState, mut p: Parser, kind: u8
         if idx < 0i64 {
             if !if_exists { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
         } else {
-            if st.tables[idx.to_u64()].relkind != kind {
+            let rk = st.tables[idx.to_u64()].relkind
+            let ok_kind = rk == kind || (kind == REL_TABLE && rk == REL_PARTITIONED_TABLE)
+            if !ok_kind {
                 fail pg_err_of(SqlState.WrongObjectType, "'%' is not the kind of object this DROP removes", name)
             }
             let oid = st.tables[idx.to_u64()].oid
             if !doomed.contains(oid) { doomed.push(oid) }
+            if rk == REL_PARTITIONED_TABLE { let _t: Vec<u64> = []; collect_part_tree(st, tx.snapshot, idx.to_u64(), false, mut _t, mut doomed) }
         }
         if !p_eat_sym(mut p, ",") { break }
     }
@@ -1403,6 +1426,7 @@ fn drop_relations(mut st: EngineState, mut tx: TxnState, mut p: Parser, kind: u8
             }
             let holder = foreign_writer(st, ti, tx.xid)
             if holder == 0u64 { holder = triggers_held_by_other(st, st.tables[ti].oid, tx.xid) }
+            if holder == 0u64 { holder = part_held_by_other(st, st.tables[ti].oid, tx.xid) }
             if holder != 0u64 { return exec_would_block(holder) }
             refuse_committed_dropped_table(st, ti)?
             let oid = st.tables[ti].oid
@@ -1419,6 +1443,7 @@ fn drop_relations(mut st: EngineState, mut tx: TxnState, mut p: Parser, kind: u8
     ensure_ddl_backup(mut st, mut tx)
     for key in orphans { remove_foreign_key(mut st, mut tx, key)? }
     drop_table_routines(mut st, mut tx, doomed, doomed_fns, doomed_indexes)
+    maintain_partitions(mut st, 3u8, tx.xid, 0u64, doomed, 0u64)
     let ti: u64 = 0u64
     while ti < st.tables.len() {
         if st.tables[ti].db_name == db && doomed.contains(st.tables[ti].oid) && relation_visible(st, tx.snapshot, st.tables[ti]) {
@@ -1545,8 +1570,13 @@ fn exec_truncate(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -
         let name = parse_object_name(mut p)?
         let idx = find_table_idx(st, tx.snapshot, name)
         if idx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
-        if st.tables[idx.to_u64()].relkind != REL_TABLE { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", name) }
-        targets.push(idx.to_u64())
+        let ti = idx.to_u64()
+        if !is_table_rel(st.tables[ti].relkind) { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", name) }
+        if !targets.contains(ti) { targets.push(ti) }
+        if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+            let _o: Vec<u32> = []
+            collect_part_tree(st, tx.snapshot, ti, true, mut targets, mut _o)
+        }
         let _ = p_eat_sym(mut p, "*")
         if !p_eat_sym(mut p, ",") { break }
     }
@@ -1667,7 +1697,10 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
         return skip_or_fail(if_exists, "ALTER TABLE", pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name))?
     }
     let ti = tidx.to_u64()
-    if st.tables[ti].relkind != REL_TABLE { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", name) }
+    if !is_table_rel(st.tables[ti].relkind) { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", name) }
+    if p_is_kw(p, "attach") || p_is_kw(p, "detach") {
+        return exec_alter_partition(mut st, mut tx, mut p, ti)?
+    }
     let holder = foreign_writer(st, ti, tx.xid)
     if holder == 0u64 { holder = triggers_held_by_other(st, st.tables[ti].oid, tx.xid) }
     if holder == 0u64 { holder = referenced_writer(st, tx.snapshot, p.toks, tx.xid) }
@@ -1691,7 +1724,7 @@ fn find_sequence(st: EngineState, snap: Snapshot, name: str) -> i64 {
     let at = find_table_idx(st, snap, name)
     if at >= 0i64 && st.tables[at.to_u64()].relkind == REL_SEQUENCE { return at }
     for i in 0u64..st.tables.len() {
-        if st.tables[i].db_name != snap.db_name || st.tables[i].relkind != REL_TABLE || !relation_visible(st, snap, st.tables[i]) { continue }
+        if st.tables[i].db_name != snap.db_name || !is_table_rel(st.tables[i].relkind) || !relation_visible(st, snap, st.tables[i]) { continue }
         for c in st.tables[i].cols { if c.auto_inc && "${st.tables[i].name}_${c.name}_seq" == name { return i.to_i64() } }
     }
     -1i64
@@ -2077,6 +2110,12 @@ fn view_uses_column(toks: Vec<Token>, tbl_lower: str, lower_name: str) -> bool {
 fn drop_column(mut st: EngineState, mut tx: TxnState, ti: u64, col: u64, cascade: bool) needs { QueryWatch } fails { PgError } {
     let ci = col
     let oid = st.tables[ti].oid
+    if is_partition_key_col(st, tx.snapshot, ti, ci) {
+        fail pg_err(SqlState.InvalidObjectDefinition, "cannot drop column used in partition key")
+    }
+    if find_part_rec(st, tx.snapshot, oid, true) is .Some(_) {
+        fail pg_err(SqlState.InvalidObjectDefinition, "cannot drop inherited column of partition")
+    }
     let tbl_lower = ascii_lower(st.tables[ti].name)
     let lower_name = ascii_lower(st.tables[ti].cols[ci].name)
     for t in st.tables {
