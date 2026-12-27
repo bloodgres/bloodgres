@@ -346,17 +346,24 @@ function decodeNumeric(view) {
     if (view.byteLength < 8)
         throw new RangeError("truncated binary numeric");
     const count = view.getUint16(0);
-    if (view.byteLength < 8 + count * 2)
-        throw new RangeError("truncated binary numeric digits");
+    if (view.byteLength !== 8 + count * 2)
+        throw new RangeError("invalid binary numeric length");
     const weight = view.getInt16(2);
     const sign = view.getUint16(4);
     const scale = view.getUint16(6);
-    if (sign === 0xc000)
-        return "NaN";
-    if (sign === 0xd000)
-        return "Infinity";
-    if (sign === 0xf000)
-        return "-Infinity";
+    if (sign === 0xc000 || sign === 0xd000 || sign === 0xf000) {
+        if (count !== 0)
+            throw new RangeError("invalid binary numeric special value");
+        return sign === 0xc000 ? "NaN" : sign === 0xd000 ? "Infinity" : "-Infinity";
+    }
+    if (sign !== 0x0000 && sign !== 0x4000)
+        throw new RangeError("invalid binary numeric sign");
+    if ((scale & 0xc000) !== 0)
+        throw new RangeError("invalid binary numeric scale");
+    for (let i = 0; i < count; i++) {
+        if (view.getUint16(8 + i * 2) >= 10000)
+            throw new RangeError("invalid binary numeric digit");
+    }
     const group = (i) => (i >= 0 && i < count ? String(view.getUint16(8 + i * 2)) : "0").padStart(4, "0");
     let whole = "";
     for (let i = 0; i <= weight; i++)
@@ -548,16 +555,26 @@ function decodeInet(bytes, forceCidr) {
     }
     throw new RangeError(`unknown binary inet family ${family}`);
 }
+function hexNibble(code) {
+    if (code >= 48 && code <= 57)
+        return code - 48; // '0'-'9'
+    if (code >= 97 && code <= 102)
+        return code - 87; // 'a'-'f'
+    if (code >= 65 && code <= 70)
+        return code - 55; // 'A'-'F'
+    return -1;
+}
 function decodeHexBytea(text) {
     const body = text.slice(2);
     if (body.length % 2 !== 0)
         throw new RangeError("invalid hex bytea length");
     const out = new Uint8Array(body.length / 2);
     for (let i = 0; i < out.length; i++) {
-        const v = Number.parseInt(body.slice(i * 2, i * 2 + 2), 16);
-        if (Number.isNaN(v))
+        const hi = hexNibble(body.charCodeAt(i * 2));
+        const lo = hexNibble(body.charCodeAt(i * 2 + 1));
+        if (hi < 0 || lo < 0)
             throw new RangeError("invalid hex bytea digit");
-        out[i] = v;
+        out[i] = (hi << 4) | lo;
     }
     return out;
 }
@@ -621,17 +638,17 @@ function decodeTime(us) {
 /**
  * Convert a value in wire form (`format = 1` binary by default, or `format = 0` text).
  *
- * | PostgreSQL | JavaScript |
- * |---|---|
- * | `bool` | `boolean` |
- * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` |
- * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` |
- * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` |
- * | `json`, `jsonb` | the parsed value |
- * | `bytea` | `Uint8Array` |
- * | `vector` | `Float32Array` |
- * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` |
- * | arrays | `Array` |
+ * | PostgreSQL | JavaScript (`format = 1` binary) | JavaScript (`format = 0` text) |
+ * |---|---|---|
+ * | `bool` | `boolean` | `boolean` |
+ * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` | `number` |
+ * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` | `number` or `bigint` |
+ * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` | `string` |
+ * | `json`, `jsonb` | the parsed value | the parsed value |
+ * | `bytea` | `Uint8Array` | `Uint8Array` |
+ * | `vector` | `Float32Array` | `Float32Array` |
+ * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` | `string` |
+ * | arrays | `Array` | `string` |
  */
 export function decodeValue(bytes, oid, format = 1) {
     if (format === 0)

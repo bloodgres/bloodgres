@@ -270,6 +270,19 @@ function loadModule(options) {
 // --- Sessions ---
 /** Statements a session keeps prepared. */
 const MAX_STATEMENTS = 100;
+/** Maximum unread notifications buffered per session when no listener is registered. */
+const MAX_PENDING_NOTIFICATIONS = 10_000;
+function reportListenerError(err) {
+    const report = globalThis.reportError;
+    if (typeof report === "function") {
+        report(err);
+    }
+    else {
+        queueMicrotask(() => {
+            throw err;
+        });
+    }
+}
 /** Command tags of statements that change no definition of a table or type. */
 const PLAIN_COMMAND = /^(?:SELECT|INSERT|UPDATE|DELETE|MERGE|BEGIN|START|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|SET|SHOW|LISTEN|UNLISTEN|NOTIFY)\b/;
 /**
@@ -285,6 +298,7 @@ export class BloodgresSession {
     #statements = new Map();
     #listeners = new Set();
     #pendingNotifications = [];
+    #closingListeners;
     #statementCount = 0;
     #state = "new";
     /** The reply to {@link execProtocolRaw} was empty because a statement waits for a lock. */
@@ -362,6 +376,7 @@ export class BloodgresSession {
         this.#listeners.add(listener);
         return () => {
             this.#listeners.delete(listener);
+            this.#closingListeners?.delete(listener);
         };
     }
     /**
@@ -371,7 +386,6 @@ export class BloodgresSession {
      */
     pollNotifications() {
         this.#connect();
-        const drained = this.#pendingNotifications.length > 0 ? this.#pendingNotifications.splice(0) : [];
         const { status, output } = this.#feed(EMPTY);
         const flushed = [];
         let error;
@@ -383,22 +397,28 @@ export class BloodgresSession {
                 error ??= readError(body);
             }
         }
-        const listeners = flushed.length > 0 && this.#listeners.size > 0 ? [...this.#listeners] : [];
         if (status === TERMINATED) {
-            this.close();
-            for (const notification of flushed)
-                for (const listener of listeners)
-                    listener(notification);
+            this.#closeAndDeliverFinal(flushed);
             if (error)
                 throw error;
             throw new Error("the session has been terminated");
         }
-        for (const notification of flushed)
-            for (const listener of listeners)
-                listener(notification);
-        if (error)
+        const hadListeners = this.#listeners.size > 0;
+        if (flushed.length > 0 && hadListeners) {
+            this.#deliverNotifications(flushed);
+        }
+        if (error) {
+            if (flushed.length > 0 && !hadListeners) {
+                this.#enqueuePendingNotifications(flushed);
+            }
             throw error;
-        return drained.length > 0 ? [...drained, ...flushed] : flushed;
+        }
+        const drained = this.#pendingNotifications.length > 0 ? this.#pendingNotifications.splice(0) : [];
+        if (drained.length === 0)
+            return flushed;
+        for (let i = 0; i < flushed.length; i++)
+            drained.push(flushed[i]);
+        return drained;
     }
     /** Roll back what is not committed and end the session. */
     close() {
@@ -409,6 +429,73 @@ export class BloodgresSession {
         this.#pendingNotifications.length = 0;
         this.#onClose(this);
         this.#instance.closeSession(this.#handle);
+    }
+    #enqueuePendingNotifications(notifications) {
+        if (notifications.length === 0)
+            return;
+        if (notifications.length >= MAX_PENDING_NOTIFICATIONS) {
+            this.#pendingNotifications.length = 0;
+            for (let i = notifications.length - MAX_PENDING_NOTIFICATIONS; i < notifications.length; i++) {
+                this.#pendingNotifications.push(notifications[i]);
+            }
+            return;
+        }
+        const overflow = this.#pendingNotifications.length + notifications.length - MAX_PENDING_NOTIFICATIONS;
+        if (overflow > 0)
+            this.#pendingNotifications.splice(0, overflow);
+        for (let i = 0; i < notifications.length; i++) {
+            this.#pendingNotifications.push(notifications[i]);
+        }
+    }
+    #deliverNotifications(notifications) {
+        for (let i = 0; i < notifications.length; i++) {
+            if (this.closed)
+                break;
+            const notification = notifications[i];
+            for (const listener of [...this.#listeners]) {
+                if (this.closed)
+                    break;
+                if (!this.#listeners.has(listener))
+                    continue;
+                try {
+                    listener(notification);
+                }
+                catch (err) {
+                    reportListenerError(err);
+                }
+            }
+        }
+    }
+    #closeAndDeliverFinal(notifications) {
+        const finalListeners = notifications.length > 0 && this.#listeners.size > 0
+            ? new Set(this.#listeners)
+            : undefined;
+        this.#closingListeners = finalListeners;
+        this.close();
+        if (!finalListeners) {
+            this.#closingListeners = undefined;
+            return;
+        }
+        try {
+            for (let i = 0; i < notifications.length; i++) {
+                if (finalListeners.size === 0)
+                    break;
+                const notification = notifications[i];
+                for (const listener of [...finalListeners]) {
+                    if (!finalListeners.has(listener))
+                        continue;
+                    try {
+                        listener(notification);
+                    }
+                    catch (err) {
+                        reportListenerError(err);
+                    }
+                }
+            }
+        }
+        finally {
+            this.#closingListeners = undefined;
+        }
     }
     #feed(input) {
         if (this.#state === "closed")
@@ -503,24 +590,18 @@ export class BloodgresSession {
                     break;
             }
         }
-        const listeners = notifications.length > 0 && this.#listeners.size > 0 ? [...this.#listeners] : [];
         if (status === TERMINATED) {
-            this.close();
-            for (const notification of notifications)
-                for (const listener of listeners)
-                    listener(notification);
+            this.#closeAndDeliverFinal(notifications);
             if (error)
                 throw error;
             throw new Error("the session has been terminated");
         }
         if (notifications.length > 0) {
-            if (listeners.length > 0) {
-                for (const notification of notifications)
-                    for (const listener of listeners)
-                        listener(notification);
+            if (this.#listeners.size > 0) {
+                this.#deliverNotifications(notifications);
             }
             else {
-                this.#pendingNotifications.push(...notifications);
+                this.#enqueuePendingNotifications(notifications);
             }
         }
         if (error)

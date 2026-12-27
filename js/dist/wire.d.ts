@@ -103,17 +103,17 @@ export declare function readNotification(body: Uint8Array): PgNotification;
 /**
  * Convert a value in wire form (`format = 1` binary by default, or `format = 0` text).
  *
- * | PostgreSQL | JavaScript |
- * |---|---|
- * | `bool` | `boolean` |
- * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` |
- * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` |
- * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` |
- * | `json`, `jsonb` | the parsed value |
- * | `bytea` | `Uint8Array` |
- * | `vector` | `Float32Array` |
- * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` |
- * | arrays | `Array` |
+ * | PostgreSQL | JavaScript (`format = 1` binary) | JavaScript (`format = 0` text) |
+ * |---|---|---|
+ * | `bool` | `boolean` | `boolean` |
+ * | `int2`, `int4`, `float4`, `float8`, `oid` | `number` | `number` |
+ * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` | `number` or `bigint` |
+ * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` | `string` |
+ * | `json`, `jsonb` | the parsed value | the parsed value |
+ * | `bytea` | `Uint8Array` | `Uint8Array` |
+ * | `vector` | `Float32Array` | `Float32Array` |
+ * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` | `string` |
+ * | arrays | `Array` | `string` |
  */
 export declare function decodeValue(bytes: Uint8Array, oid: number, format?: 0 | 1): unknown;
 /** A parameter in wire form; `null` is SQL's NULL. */

@@ -669,6 +669,198 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
       assert.equal(live.length, 3);
       assert.deepEqual(tail, [{ pid: 107, channel: "bye", payload: "last-words" }]);
     }),
+
+    "notification hardening: throwing listeners, mid-batch unsubscribe/close, poll error preservation, and queue cap": () => {
+      const notifMsg = (pid, ch, payload) => {
+        const chB = text.encode(ch);
+        const plB = text.encode(payload);
+        const body = new Uint8Array(4 + chB.length + 1 + plB.length + 1);
+        new DataView(body.buffer).setInt32(0, pid);
+        body.set(chB, 4);
+        body.set(plB, 4 + chB.length + 1);
+        return message("A", body);
+      };
+      const concat = (...parts) => {
+        const total = parts.reduce((n, p) => n + p.length, 0);
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const p of parts) {
+          out.set(p, off);
+          off += p.length;
+        }
+        return out;
+      };
+      const readyI = message("Z", "I");
+      const cmdComplete = (tag) => message("C", `${tag}\0`);
+      const errFrame = message("E", "SERROR\0VERROR\0C42000\0Mdb-err\0\0");
+
+      // #3: Throwing listener never skips other listeners, never drops later frames, never masks
+      // DB ErrorResponse / TERMINATED, and never loses drained queue when pollNotifications() fails.
+      const prevReportError = globalThis.reportError;
+      const reported = [];
+      globalThis.reportError = (err) => reported.push(err);
+      try {
+        const replies = [
+          { status: 1, output: readyI },
+          // exec with 2 notifications: listener1 throws on first, listener2 still gets both
+          { status: 1, output: concat(notifMsg(1, "c", "n1"), notifMsg(2, "c", "n2"), cmdComplete("COMMIT"), readyI) },
+          // exec with ErrorResponse + notification: DB error still thrown, listener error isolated
+          { status: 1, output: concat(notifMsg(3, "c", "n3"), errFrame, readyI) },
+          // pollNotifications with 2 notifications while listener1 throws
+          { status: 1, output: concat(notifMsg(4, "c", "n4"), notifMsg(5, "c", "n5")) },
+        ];
+        const s = new BloodgresSession(
+          { catalogVersion: 0, feed: () => replies.shift(), closeSession: () => {} },
+          1n,
+          "postgres",
+          () => {},
+        );
+        const seen2 = [];
+        s.onNotification((n) => {
+          throw new Error(`listener-boom:${n.payload}`);
+        });
+        s.onNotification((n) => seen2.push(n.payload));
+
+        s.exec("COMMIT");
+        assert.deepEqual(seen2, ["n1", "n2"]);
+        throwsCode("42000", () => s.exec("BAD"));
+        assert.deepEqual(seen2, ["n1", "n2", "n3"]);
+        const polled = s.pollNotifications();
+        assert.deepEqual(polled.map((n) => n.payload), ["n4", "n5"]);
+        assert.deepEqual(seen2, ["n1", "n2", "n3", "n4", "n5"]);
+        assert.deepEqual(reported.map((e) => e.message), [
+          "listener-boom:n1",
+          "listener-boom:n2",
+          "listener-boom:n3",
+          "listener-boom:n4",
+          "listener-boom:n5",
+        ]);
+      } finally {
+        if (prevReportError === undefined) delete globalThis.reportError;
+        else globalThis.reportError = prevReportError;
+      }
+
+      // #3: pollNotifications() preserves buffered #pendingNotifications if feed() throws.
+      {
+        let failOnce = true;
+        const replies = [
+          { status: 1, output: readyI },
+          { status: 1, output: concat(notifMsg(10, "q", "saved"), cmdComplete("SELECT 1"), readyI) },
+          { status: 1, output: notifMsg(11, "q", "after-retry") },
+        ];
+        const s = new BloodgresSession(
+          {
+            catalogVersion: 0,
+            feed(_h, input) {
+              if (input && input.length === 0 && failOnce) {
+                failOnce = false;
+                throw new Error("transient-feed-error");
+              }
+              return replies.shift();
+            },
+            closeSession: () => {},
+          },
+          1n,
+          "postgres",
+          () => {},
+        );
+        s.exec("SELECT 1");
+        assert.throws(() => s.pollNotifications(), /transient-feed-error/);
+        assert.deepEqual(s.pollNotifications().map((n) => n.payload), ["saved", "after-retry"]);
+      }
+
+      // #4: Self-unsubscribe, cross-unsubscribe, session.close(), and TERMINATED unsubscribe
+      // immediately take effect for remaining listeners and notifications in the same batch.
+      {
+        const replies = [
+          { status: 1, output: readyI },
+          { status: 1, output: concat(notifMsg(1, "c", "a"), notifMsg(2, "c", "b"), cmdComplete("SELECT 1"), readyI) },
+          { status: 1, output: concat(notifMsg(3, "c", "c"), notifMsg(4, "c", "d"), cmdComplete("SELECT 1"), readyI) },
+        ];
+        const s = new BloodgresSession(
+          { catalogVersion: 0, feed: () => replies.shift(), closeSession: () => {} },
+          1n,
+          "postgres",
+          () => {},
+        );
+        const log = [];
+        let unsub1;
+        let unsub2;
+        unsub1 = s.onNotification((n) => {
+          log.push(`1:${n.payload}`);
+          unsub1();
+          unsub2();
+        });
+        unsub2 = s.onNotification((n) => log.push(`2:${n.payload}`));
+        const unsub3 = s.onNotification((n) => log.push(`3:${n.payload}`));
+
+        s.exec("SELECT 1");
+        // listener1 unsubscribes itself and listener2 on 'a': listener2 is skipped even for 'a',
+        // and neither listener1 nor listener2 runs on 'b'; listener3 receives both 'a' and 'b'.
+        assert.deepEqual(log, ["1:a", "3:a", "3:b"]);
+        unsub3();
+
+        // session.close() inside a listener halts delivery of remaining notifications in the batch.
+        const closeLog = [];
+        s.onNotification((n) => {
+          closeLog.push(`close1:${n.payload}`);
+          s.close();
+        });
+        s.onNotification((n) => closeLog.push(`close2:${n.payload}`));
+        s.exec("SELECT 1");
+        assert.deepEqual(closeLog, ["close1:c"]);
+        assert.equal(s.closed, true);
+      }
+
+      // #4: Unsubscribe inside final TERMINATED batch stops subsequent notifications/listeners.
+      {
+        const replies = [
+          { status: 1, output: readyI },
+          { status: 5, output: concat(notifMsg(1, "bye", "f1"), notifMsg(2, "bye", "f2")) },
+        ];
+        const s = new BloodgresSession(
+          { catalogVersion: 0, feed: () => replies.shift(), closeSession: () => {} },
+          1n,
+          "postgres",
+          () => {},
+        );
+        const log = [];
+        let u1;
+        let u2;
+        u1 = s.onNotification((n) => {
+          log.push(`t1:${n.payload}`);
+          u1();
+          u2();
+        });
+        u2 = s.onNotification((n) => log.push(`t2:${n.payload}`));
+        s.onNotification((n) => log.push(`t3:${n.payload}`));
+        assert.throws(() => s.pollNotifications(), /terminated/);
+        assert.deepEqual(log, ["t1:f1", "t3:f1", "t3:f2"]);
+      }
+
+      // #5: Unlistened #pendingNotifications is capped at 10,000 (dropping oldest) without spread overflow.
+      {
+        const frames = [];
+        for (let i = 0; i < 10_050; i++) frames.push(notifMsg(i, "c", String(i)));
+        frames.push(cmdComplete("SELECT 1"), readyI);
+        const replies = [
+          { status: 1, output: readyI },
+          { status: 1, output: concat(...frames) },
+          { status: 1, output: new Uint8Array(0) },
+        ];
+        const s = new BloodgresSession(
+          { catalogVersion: 0, feed: () => replies.shift(), closeSession: () => {} },
+          1n,
+          "postgres",
+          () => {},
+        );
+        s.exec("SELECT 1");
+        const polled = s.pollNotifications();
+        assert.equal(polled.length, 10_000);
+        assert.equal(polled[0].payload, "50");
+        assert.equal(polled.at(-1).payload, "10049");
+      }
+    },
   };
 }
 
@@ -818,6 +1010,19 @@ export function wireCases(wire) {
       assert.throws(() => decodeValue(Uint8Array.of(0x0a), Oid.INT4RANGE), RangeError);
       assert.throws(() => decodeValue(Uint8Array.of(0x14), Oid.INT4RANGE), RangeError);
       assert.throws(() => decodeValue(concat(rangeBin(0x02, i32(1), i32(2)), Uint8Array.of(0)), Oid.INT4RANGE), RangeError);
+
+      // #7: Strict hex nibble validation in text-format bytea
+      assert.deepEqual(decodeValue(text.encode("\\xdeadBEEF"), Oid.BYTEA, 0), Uint8Array.of(0xde, 0xad, 0xbe, 0xef));
+      for (const bad of ["\\x1g", "\\x-1", "\\x 1", "\\x+1", "\\x123"]) {
+        assert.throws(() => decodeValue(text.encode(bad), Oid.BYTEA, 0), RangeError, bad);
+      }
+
+      // #8: Strict binary numeric validation (trailing bytes, bad sign, non-zero ndigits on special, digit >= 10000, bad scale)
+      assert.throws(() => decodeValue(concat(num15, Uint8Array.of(0, 0)), Oid.NUMERIC), RangeError);
+      assert.throws(() => decodeValue(concat(u16(0), u16(0), u16(0x1234), u16(0)), Oid.NUMERIC), RangeError);
+      assert.throws(() => decodeValue(concat(u16(1), u16(0), u16(0xc000), u16(0), u16(1)), Oid.NUMERIC), RangeError);
+      assert.throws(() => decodeValue(concat(u16(1), u16(0), u16(0x0000), u16(0), u16(10000)), Oid.NUMERIC), RangeError);
+      assert.throws(() => decodeValue(concat(u16(0), u16(0), u16(0x0000), u16(0x4000)), Oid.NUMERIC), RangeError);
     },
   };
 }
