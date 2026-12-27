@@ -324,6 +324,9 @@ pub struct Snapshot {
     pub active_xids: Vec<u64>
     pub db_name: str
     pub catalog_epoch: u64 = 0u64   // when it was taken: what is planned with it is good for that catalog
+    pub role: u32 = ROLE_POSTGRES   // current_user (see security11.blood)
+    pub session_role: u32 = ROLE_POSTGRES
+    pub definer: bool = false       // in a SECURITY DEFINER function
 }
 
 /// A redo operation of a running transaction, written to the log only if that commits
@@ -387,6 +390,7 @@ pub struct DatabaseUndo {
     pub extensions: Vec<(u64, ExtensionEntry)> = []
     pub functions: Vec<FunctionDef> = []
     pub triggers: Vec<TriggerDef> = []
+    pub secs: Vec<ObjSec> = []
 }
 
 pub struct SavepointState {
@@ -418,6 +422,8 @@ pub struct DbSnapshot {
     pub databases: Vec<str>
     pub unfinished: Vec<u64>        // ascending: transactions with traces here that had not committed
     pub stats: Vec<TableStats> = []
+    pub roles: Vec<RoleDef>
+    pub secs: Vec<ObjSec>
 }
 
 /// A transaction that rolled back, for as long as somebody may come across its XID.
@@ -497,6 +503,14 @@ pub struct EngineState {
     pub ssi: Vec<SsiTxn> = []                   // SERIALIZABLE transactions, oldest first (ssi10.blood)
     pub ssi_seq: u64 = 0u64
     pub running_reads: Vec<SiRead> = []         // what the running statement has read
+    // Roles and rights (security11.blood).
+    pub roles: Vec<RoleDef>
+    pub secs: Vec<ObjSec> = []
+    pub login_role: u32 = ROLE_POSTGRES         // as whom the client of the running statement connected
+    pub running_session_role: u32 = ROLE_POSTGRES
+    pub running_role: u32 = ROLE_POSTGRES       // for the snapshots the running statement takes
+    pub activity: Vec<SessionInfo> = []
+    pub counters: Vec<UseCount> = []            // by OID, ascending
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -525,6 +539,7 @@ pub fn engine_state_new(move path: str) -> EngineState {
         wal_commits: 0u64,
         now_pg_us: 820000000000000i64, // ~2026-12-25 in PG epoch us
         index_builds: 0u64,
+        roles: bootstrap_roles(),
     }
 }
 
@@ -620,7 +635,7 @@ pub fn engine_take_snapshot(st: EngineState, self_xid: u64) -> Snapshot {
         act.push(st.active_xids[i])
         i = i + 1u64
     }
-    Snapshot { self_xid, xmax: st.next_xid, active_xids: move act, db_name: "postgres", catalog_epoch: st.catalog_epoch }
+    Snapshot { self_xid, xmax: st.next_xid, active_xids: move act, db_name: "postgres", catalog_epoch: st.catalog_epoch, role: st.running_role, session_role: st.running_session_role }
 }
 
 pub fn engine_take_snapshot_in(st: EngineState, self_xid: u64, db_name: str) -> Snapshot {
@@ -739,6 +754,7 @@ pub fn end_session(mut st: EngineState, session_id: u32) {
     release_session_advisory(mut st, session_id)
     forget_waits(mut st, session_node(session_id))
     forget_listener(mut st, session_id)
+    st.activity.retain { a => a.pid != session_id }
     let kept: Vec<(u32, IsolationLevel)> = []
     for e in st.session_iso { if e.0 != session_id { kept.push(e) } }
     st.session_iso = move kept
@@ -990,6 +1006,8 @@ fn prune_dropped(mut st: EngineState, xid: u64) {
         }
     }
     prune_routines(mut st, xid, dead_tables, horizon)
+    prune_security(mut st, xid)
+    drop_counters(mut st, xid)
 }
 
 /// Commit a transaction: make its redo frame durable, mark the XID committed, release its locks.
@@ -1053,6 +1071,7 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) {
 
 pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) needs { QueryWatch } {
     let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, database_undo, touched_tables, .. } = move txn
+    count_in_database(mut st, snapshot.db_name, COUNT_ROLLBACK)
     if move database_undo is .Some(undo) { undo_database_change(mut st, move undo) }
     // Scoped to the transaction's own database so other databases are never rewound.
     let had_ddl = ddl_backup is .Some(_)
@@ -1116,6 +1135,9 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
     for t in move std.mem.take(mut st.triggers) { if dead.contains(t.table_oid) { undo.triggers.push(move t) } else { triggers.push(move t) } }
     st.triggers = move triggers
     st.databases.retain { d => d != name }
+    undo.secs = st.secs.clone()
+    tidy_security(mut st)
+    st.counters.retain { c => c.oid != 0u32 || c.db != name }
     st.catalog_epoch = st.catalog_epoch + 1u64
     txn.database_undo = .Some(move undo)
 }
@@ -1123,8 +1145,9 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
 /// Put everything back in its old place, first to last, so that each place is right when its turn
 /// comes. The indexes were kept with their contents.
 fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
-    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers } = move undo
+    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers, secs } = move undo
     st.databases = move databases
+    if secs.len() > 0u64 { st.secs = move secs }
     for e in move tables { let (at, t) = move e; st.tables.insert(at, move t) catch { NotFound => {} } }
     for e in move types { let (at, ty) = move e; st.types.insert(at, move ty) catch { NotFound => {} } }
     for e in move indexes { let (at, ix) = move e; st.indexes.insert(at, move ix) catch { NotFound => {} } }
@@ -1484,6 +1507,7 @@ pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 {
 /// so branches and images observe strictly committed state without false unique conflicts or leaked
 /// ALTER TABLE columns.
 pub fn committed_copy(st: EngineState) -> DbSnapshot {
+    let (roles, secs) = committed_security(st)
     let has_open = st.active_xids.len() > 0u64
     let snap = engine_take_snapshot(st, 0u64)
     let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
@@ -1535,6 +1559,8 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot {
         databases: st.databases.clone(),
         unfinished: move ascending,
         stats: committed_stats(st),
+        roles: move roles,
+        secs: move secs,
     }
 }
 
@@ -1603,7 +1629,7 @@ pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Opti
 pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     let aborted: Vec<AbortedXid> = []
     for xid in copy.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, .. } = move copy
+    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, .. } = move copy
     EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
@@ -1627,6 +1653,8 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
         functions: move functions,
         triggers: move triggers,
         stats: move stats,
+        roles: move roles,
+        secs: move secs,
     }
 }
 

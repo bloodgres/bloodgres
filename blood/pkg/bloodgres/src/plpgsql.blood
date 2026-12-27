@@ -193,6 +193,7 @@ fn eval_routine_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, m
     if fn_id == FN_REGCLASS_NAME { return Val.Text(regclass_name(st, env.snap, val_as_i64(args[0u64]))) }
     let ti = sequence_arg(st, env.snap, args[0u64])?
     let oid = st.tables[ti].oid
+    need_sequence(st, env.snap, ti, if fn_id == FN_NEXTVAL { PRIV_USAGE | PRIV_UPDATE } else { PRIV_UPDATE })?
     let at: u64 = 0u64
     while at < cx.seqs.len() && cx.seqs[at].oid != oid { at = at + 1u64 }
     if at == cx.seqs.len() { cx.seqs.push(SeqMove { oid, next: st.tables[ti].next_seq, back: false }) }
@@ -502,6 +503,7 @@ pub fn undo_routines(mut st: EngineState, xid: u64, mark: u64) {
     let changed = n != st.functions.len() + st.triggers.len()
     for f in mut st.functions { if f.dropped_xid == xid && f.dropped_seq > mark { f.dropped_xid = 0u64; changed = true } }
     for t in mut st.triggers { if t.dropped_xid == xid && t.dropped_seq > mark { t.dropped_xid = 0u64; changed = true } }
+    if undo_security(mut st, xid, mark) { changed = true }
     if changed { st.catalog_epoch = st.catalog_epoch + 1u64 }
 }
 
@@ -819,7 +821,7 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
         oid: 0u32, name: move name, db_name: tx.snapshot.db_name.clone(), arg_names: move ra.names, arg_oids: move ra.oids, arg_rows: move ra.rows, arg_defaults: move ra.defaults, arg_modes: move ra.modes,
         ret_oid, ret_set, ret_cols: move ret_cols, lang: LANG_SQL, volatility: 118u8, strict: false, source: "", expr_toks: [], prog: PlProg {}, created_xid: tx.xid,
     }
-    parse_function_options(mut p, mut f)?
+    let definer = parse_function_options(mut p, mut f)?
     if f.ret_set && f.lang != LANG_SQL { fail pg_err(SqlState.FeatureNotSupported, "PL/pgSQL set-returning functions are not supported") }
     if f.lang == LANG_SQL && f.ret_oid == OID_TRIGGER { fail pg_err(custom_state("42P13"), "SQL functions cannot return type trigger") }
     if f.ret_oid == OID_TRIGGER && f.arg_oids.len() > 0u64 { fail pg_err(custom_state("42P13"), "trigger functions cannot have declared arguments") }
@@ -843,17 +845,23 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
             fail pg_err(custom_state("42P13"), "cannot change return type of existing function")
         }
         f.oid = st.functions[i].oid
+        need_right(st, tx.snapshot, SEC_FUNCTION, f.oid, PRIV_OWNER)?
         st.functions[i].dropped_xid = tx.xid
         st.functions[i].dropped_seq = next_seq_mark(mut st)
     }
-    if f.oid == 0u32 { f.oid = allocate_oid(mut st)? }
+    // One that is replaced keeps its owner and its grants.
+    if f.oid == 0u32 { f.oid = allocate_oid(mut st)?; own_new(mut st, mut tx, SEC_FUNCTION, f.oid)? }
+    set_definer(mut st, mut tx, f.oid, definer)?
     f.created_seq = next_seq_mark(mut st)
     st.functions.push(move f)
     catalog_changed(mut st, mut tx)
     exec_tag_only("CREATE FUNCTION")
 }
 
-fn parse_function_options(mut p: Parser, mut f: FunctionDef) fails { PgError } {
+/// Returns whether it is SECURITY DEFINER.
+@overflow(wrap)
+fn parse_function_options(mut p: Parser, mut f: FunctionDef) -> bool fails { PgError } {
+    let definer = false
     let has_body = false
     let has_lang = false
     while !p_at_end(p) && !p_is_sym(p, ";") {
@@ -875,7 +883,7 @@ fn parse_function_options(mut p: Parser, mut f: FunctionDef) fails { PgError } {
             f.strict = p_eat_kw(mut p, "null")
             for w in ["on", "null", "input"] { p_require_kw(mut p, std.bytes.of_str(w))? }
         } else if p_eat_kw(mut p, "external") {}
-        else if p_eat_kw(mut p, "security") { if !p_eat_kw(mut p, "definer") { p_require_kw(mut p, "invoker")? } }
+        else if p_eat_kw(mut p, "security") { definer = p_eat_kw(mut p, "definer"); if !definer { p_require_kw(mut p, "invoker")? } }
         else if p_eat_kw(mut p, "parallel") || p_eat_kw(mut p, "cost") || p_eat_kw(mut p, "rows") { p.pos = p.pos + 1u64 }
         else if p_eat_kw(mut p, "set") {
             let guc = parse_guc_name(mut p)?
@@ -905,6 +913,7 @@ fn parse_function_options(mut p: Parser, mut f: FunctionDef) fails { PgError } {
     if !has_body { fail pg_err(custom_state("42P13"), "no function body specified") }
     if !has_lang && f.expr_toks.len() == 0u64 { fail pg_err(custom_state("42P13"), "no language specified") }
     if f.expr_toks.len() > 0u64 && f.lang != LANG_SQL { fail pg_err(custom_state("42P13"), "inline SQL function body only valid for language SQL") }
+    definer
 }
 
 fn select_of(toks: Vec<Token>) -> Vec<Token> {
@@ -980,31 +989,40 @@ fn calls_function(toks: Vec<Token>, name: str) -> bool {
     false
 }
 
+/// `name [(type, ...)]`, and the function it means as a place in `st.functions`, if there is one.
+fn parse_function_name(mut p: Parser, st: EngineState, snap: Snapshot) -> (str, Vec<u64>) fails { PgError } {
+    let name = parse_object_name(mut p)?
+    let found = functions_named(st, snap, name)
+    if p_is_sym(p, "(") {
+        let start = p.pos
+        // One of an unknown type cannot exist either.
+        let args = try parse_routine_args(mut p, st, snap)
+        if args is .Ok(want) {
+            let want_in: Vec<u32> = []
+            for a in 0u64..want.oids.len() { if fn_is_input_mode(want.modes[a]) { want_in.push(want.oids[a]) } }
+            found.retain { i => fn_input_oids(st.functions[i]) == want_in }
+        }
+        else { p.pos = start; let _ = paren_tokens(mut p)?; found.truncate(0u64) }
+    } else if found.len() > 1u64 {
+        fail pg_err_of(custom_state("42725"), "function name \"%\" is not unique", name)
+    }
+    (move name, move found)
+}
+
 /// DROP { FUNCTION | ROUTINE | PROCEDURE }, after the word.
 pub fn drop_functions(mut st: EngineState, mut tx: TxnState, mut p: Parser, tag: str) -> ExecOutput fails { PgError } {
     let if_exists = parse_if_exists(mut p)
     let doomed: Vec<u64> = []
     while true {
-        let name = parse_object_name(mut p)?
-        let found = functions_named(st, tx.snapshot, name)
-        if p_is_sym(p, "(") {
-            let start = p.pos
-            // One of an unknown type cannot exist either.
-            let args = try parse_routine_args(mut p, st, tx.snapshot)
-            if args is .Ok(want) {
-                let want_in: Vec<u32> = []
-                for a in 0u64..want.oids.len() { if fn_is_input_mode(want.modes[a]) { want_in.push(want.oids[a]) } }
-                found.retain { i => fn_input_oids(st.functions[i]) == want_in }
-            }
-            else { p.pos = start; let _ = paren_tokens(mut p)?; found.truncate(0u64) }
-        } else if found.len() > 1u64 {
-            fail pg_err_of(custom_state("42725"), "function name \"%\" is not unique", name)
-        }
+        let (name, found) = parse_function_name(mut p, st, tx.snapshot)?
         if found.len() == 0u64 {
             refuse_extension_member(st, tx, name)?
             if !if_exists { fail pg_err_of(SqlState.UndefinedFunction, "function % does not exist", name) }
         }
-        for i in found { if !doomed.contains(i) { doomed.push(i) } }
+        for i in found {
+            need_right(st, tx.snapshot, SEC_FUNCTION, st.functions[i].oid, PRIV_OWNER)?
+            if !doomed.contains(i) { doomed.push(i) }
+        }
         if !p_eat_sym(mut p, ",") { break }
     }
     let cascade = parse_drop_behavior(mut p)
@@ -1118,6 +1136,7 @@ pub fn function_arg_list(st: EngineState, snap: Snapshot, oid: i64) -> Option<st
 }
 
 /// The rows of pg_proc that are user functions.
+@overflow(wrap)
 pub fn function_rows(st: EngineState, snap: Snapshot, mut rows: Vec<Vec<Val>>) {
     for i in 0u64..st.functions.len() {
         if !function_seen(st, snap, i) { continue }
@@ -1134,6 +1153,7 @@ pub fn function_rows(st: EngineState, snap: Snapshot, mut rows: Vec<Vec<Val>>) {
         }
         rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(NS_PUBLIC), Val.Text("f"), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(move types),
             Val.Text(f.source.clone()), Val.Text(if f.volatility == 105u8 { "i" } else if f.volatility == 115u8 { "s" } else { "v" }), Val.Bool(f.strict), Val.Bool(f.ret_set)])
+        add_security_columns(st, snap, SEC_FUNCTION, f.oid, [SEC_DEFINER], mut rows)
     }
 }
 
@@ -1173,6 +1193,7 @@ fn type_match(have: u32, want: u32, is_row: bool) -> u64 {
 }
 
 /// Which of the functions `name` takes arguments of these types.
+@overflow(wrap)
 fn choose_function(st: EngineState, snap: Snapshot, name: str, args: Vec<u32>, has_variadic_kw: bool) -> u64 fails { PgError } {
     let best: i64 = -1i64
     let best_score: u64 = 0u64
@@ -1255,6 +1276,7 @@ pub fn compile_user_call(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
     let f: view FunctionDef = st.functions[fi]
     if f.ret_oid == OID_TRIGGER { fail pg_err(SqlState.FeatureNotSupported, "trigger functions can only be called as triggers") }
     if f.ret_set { fail pg_err(SqlState.FeatureNotSupported, "set-returning user functions are only supported in FROM") }
+    need_execute(mut pl, st, f.oid)?
     starts.push(prog.code.len())
     let in_idx = fn_input_indices(f)
     let v_pos = fn_variadic_pos(f)
@@ -1287,6 +1309,7 @@ pub fn compile_user_call(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
 
 /// `name` as a whole row in an expression: every column of the relation `name`, as one document.
 /// Or a PL/pgSQL variable. False when it is neither.
+@overflow(wrap)
 pub fn compile_variable(mut pl: Planner, mut prog: ExprProg, qual: str, name: str) -> bool fails { PgError } {
     for v in pl.vars {
         if v.name == name && v.rel == qual {
@@ -1431,6 +1454,7 @@ pub fn compile_from_user_fn(mut p: Parser, mut pl: Planner, st: EngineState, nam
     let fi = choose_function(st, pl.env.snap, name, oids, has_variadic_kw)?
     let f: view FunctionDef = st.functions[fi]
     if f.ret_oid == OID_TRIGGER { fail pg_err(SqlState.FeatureNotSupported, "trigger functions can only be called as triggers") }
+    need_execute(mut pl, st, f.oid)?
     let in_idx = fn_input_indices(f)
     let v_pos = fn_variadic_pos(f)
     let pack = !has_variadic_kw && v_pos >= 0i64 && args.len() > v_pos.to_u64()
@@ -1534,6 +1558,7 @@ fn extract_out_row(st: EngineState, f: FunctionDef, fr: PlFrame) -> Vec<Val> fai
 }
 
 /// Execute a user function called in FROM, returning all its rows.
+@overflow(wrap)
 pub fn call_user_srf(oid: u32, given: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { QueryWatch } fails { PgError } {
     let .Some(i) = function_with_oid(st, env.snap, oid) else { fail pg_err(SqlState.UndefinedFunction, "function with OID ${oid} does not exist") }
     if st.functions[i].strict && has_null(given) {
@@ -1544,6 +1569,7 @@ pub fn call_user_srf(oid: u32, given: Vec<Val>, st: EngineState, env: QueryEnv, 
     if cx.call_depth + st.call_depth >= MAX_CALL_DEPTH { fail too_deep() }
     let fr = pl_frame(st, env.snap, st.functions[i].prog)?
     fr.env.now_pg_us = env.now_pg_us
+    let _ = act_as_definer(st, mut fr.env.snap, oid)
     cx.call_depth = cx.call_depth + 1u64
     let nest = cx.nest
     cx.nest = nest + 1u64
@@ -1585,6 +1611,7 @@ pub fn call_user_srf(oid: u32, given: Vec<Val>, st: EngineState, env: QueryEnv, 
 
 /// Call a function from an expression. The engine is only read: what the function does beyond that is
 /// collected in `cx`, and changing data is refused.
+@overflow(wrap)
 fn call_user_function(args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { QueryWatch } fails { PgError } {
     let oid = val_as_i64(args[0u64]).to_u32()
     let .Some(i) = function_with_oid(st, env.snap, oid) else { fail pg_err(SqlState.UndefinedFunction, "function with OID ${oid} does not exist") }
@@ -1594,6 +1621,7 @@ fn call_user_function(args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: Ex
     if cx.call_depth + st.call_depth >= MAX_CALL_DEPTH { fail too_deep() }
     let fr = pl_frame(st, env.snap, st.functions[i].prog)?
     fr.env.now_pg_us = env.now_pg_us
+    let _ = act_as_definer(st, mut fr.env.snap, oid)
     // Defaults of parameters may call functions too, so they are part of the call.
     cx.call_depth = cx.call_depth + 1u64
     let nest = cx.nest
@@ -1659,6 +1687,7 @@ struct PlCompiler {
 fn scalar_var(move name: str, oid: u32) -> PlVar { PlVar { name: move name, kind: VAR_SCALAR, col: output_column("", oid), of: "" } }
 
 /// A compiler that knows the variables every body has, and the arguments of `f`.
+@overflow(wrap)
 fn pl_compiler(f: FunctionDef) -> PlCompiler {
     let out_cols = if !f.ret_set && f.ret_cols.len() > 0u64 { f.ret_cols.len() } else { 0u64 }
     let c = PlCompiler { p: Parser { toks: [], pos: 0u64 }, prog: PlProg { ret_set: f.ret_set, out_cols }, names: [], fname: ascii_lower(f.name), args_at: 0u64, argc: 0u64, ret_oid: f.ret_oid, loops: [], tries: 0u64, handling: 0u64, nesting: 0u64 }
@@ -1771,6 +1800,7 @@ fn pl_use(mut op: PlOp, slot: u64, field: str, rel: str, name: str) {
 }
 
 /// Does a `WITH` statement contain a data-modifying CTE?
+@overflow(wrap)
 fn toks_has_dml_cte(toks: Vec<Token>) -> bool {
     if !text_is(statement_head(toks), "with") { return false }
     let depth: u64 = 0u64
@@ -1798,6 +1828,7 @@ fn pl_query_op(mut c: PlCompiler, kind: u8, move toks: Vec<Token>) -> u64 fails 
 
 /// The tokens up to one of the words `stops` or a `;`, outside parentheses and CASE. They must be
 /// there, and the parser is left at the end.
+@overflow(wrap)
 fn pl_until(mut c: PlCompiler, stops: [str]) -> Vec<Token> fails { PgError } {
     let out: Vec<Token> = []
     let depth: u64 = 0u64
@@ -1846,6 +1877,7 @@ fn pl_label(mut c: PlCompiler) -> str fails { PgError } {
 }
 
 /// [DECLARE ...] BEGIN ... [EXCEPTION ...] END [label]
+@overflow(wrap)
 fn pl_block(mut c: PlCompiler, st: EngineState, snap: Snapshot, move label: str) fails { PgError } {
     let scope = c.names.len()
     c.loops.push(PlLoop { label: move label, is_block: true, next: 0u64, tries: c.tries, exits: [] })
@@ -1895,6 +1927,7 @@ fn pl_leave_loop(mut c: PlCompiler, cursor: Option<u64>) {
     if cursor is .Some(n) { let _ = pl_emit(mut c, PlOp { kind: PL_END_LOOP, a: n }) }
 }
 
+@overflow(wrap)
 fn pl_condition(mut c: PlCompiler) -> str fails { PgError } {
     if p_eat_kw(mut c.p, "sqlstate") {
         let t = p_peek(c.p)
@@ -2042,14 +2075,17 @@ fn pl_declare(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgErro
 }
 
 /// `:=` or `=`
+@overflow(wrap)
 fn pl_eat_assign(mut c: PlCompiler) -> bool {
     if p_is_sym(c.p, ":") && p_sym_at(c.p, c.p.pos + 1u64, "=") { c.p.pos = c.p.pos + 2u64; return true }
     p_eat_sym(mut c.p, "=")
 }
 
+@overflow(wrap)
 fn pl_assign_at(p: Parser, i: u64) -> bool { p_sym_at(p, i, "=") || (p_sym_at(p, i, ":") && p_sym_at(p, i + 1u64, "=")) }
 
 /// Statements up to a word that ends their list.
+@overflow(wrap)
 fn pl_statements(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError } {
     c.nesting = c.nesting + 1u64
     if c.nesting > MAX_PL_NESTING { fail pg_err(SqlState.ProgramLimitExceeded, "the statements of the function nest too deeply") }
@@ -2654,6 +2690,7 @@ fn pl_exit(mut c: PlCompiler) fails { PgError } {
 }
 
 /// After RETURN.
+@overflow(wrap)
 fn pl_return(mut c: PlCompiler) fails { PgError } {
     if p_is_kw(c.p, "next") || p_is_kw(c.p, "query") { fail pg_err(SqlState.FeatureNotSupported, "functions returning sets are not supported") }
     let has_out = c.prog.out_slots.len() > 0u64
@@ -2674,6 +2711,7 @@ fn pl_return(mut c: PlCompiler) fails { PgError } {
 }
 
 /// After RAISE.
+@overflow(wrap)
 fn pl_raise(mut c: PlCompiler) fails { PgError } {
     if p_is_sym(c.p, ";") {
         if c.handling == 0u64 { let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "0Z002", text: "RAISE without parameters cannot be used outside an exception handler" }) }
@@ -2725,6 +2763,7 @@ fn pl_raise(mut c: PlCompiler) fails { PgError } {
 }
 
 /// One expression of a list, up to the next comma outside parentheses, `;` or USING.
+@overflow(wrap)
 fn pl_list_item(mut c: PlCompiler, mut list: Vec<Token>) fails { PgError } {
     let depth: u64 = 0u64
     let from = c.p.pos
@@ -2757,14 +2796,17 @@ fn pl_diagnostics(mut c: PlCompiler) fails { PgError } {
 }
 
 /// SET [SESSION | LOCAL] name { = | TO } { value | DEFAULT }
+@overflow(wrap)
 fn pl_set_statement(mut c: PlCompiler) fails { PgError } {
     pl_word(mut c, "set")?
     let op = PlOp { kind: PL_SET }
     let p = Parser { toks: with_eof(pl_until(mut c, [])?), pos: 0u64 }
     if p_eat_kw(mut p, "local") { op.strict = true } else { let _ = p_eat_kw(mut p, "session") }
-    if p_is_kw(p, "constraints") || p_is_kw(p, "transaction") || p_is_kw(p, "role") || p_is_kw(p, "time") { fail pg_err_of(SqlState.FeatureNotSupported, "SET % is not supported in functions", p_peek(p).text) }
+    if p_is_kw(p, "constraints") || p_is_kw(p, "transaction") || p_is_kw(p, "time") { fail pg_err_of(SqlState.FeatureNotSupported, "SET % is not supported in functions", p_peek(p).text) }
+    let _ = p_kw_at(p, p.pos + 1u64, "authorization") && p_eat_kw(mut p, "session")
     op.text = parse_guc_name(mut p)?
-    if !p_eat_sym(mut p, "=") { p_require_kw(mut p, "to")? }
+    if text_is(op.text, "authorization") { op.text = "session_authorization" }
+    if !p_eat_sym(mut p, "=") && !p_eat_kw(mut p, "to") && !is_role_setting(op.text) { p_require_kw(mut p, "to")? }
     if parse_setting_value(mut p)? is .Some(value) { op.names.push(value.clone()) }
     let _ = pl_emit(mut c, move op)
 }
@@ -2780,7 +2822,7 @@ fn pl_sql(mut c: PlCompiler) fails { PgError } {
     let head = ascii_lower(p_peek(c.p).text)
     let dml = is_query_head(head) || text_is(head, "insert") || text_is(head, "update") || text_is(head, "delete") || text_is(head, "merge")
     if p_peek(c.p).kind != TOK_IDENT || !(dml || changes_catalog(head)) {
-        if one_of(head, "call do lock grant revoke comment analyze copy notify listen") { fail pg_err_of(SqlState.FeatureNotSupported, "% is not supported in functions", ascii_upper(head)) }
+        if one_of(head, "call do lock comment analyze copy notify listen") { fail pg_err_of(SqlState.FeatureNotSupported, "% is not supported in functions", ascii_upper(head)) }
         fail pl_near(c)
     }
     let toks = pl_until(mut c, [])?
@@ -2971,6 +3013,7 @@ fn compile_arg_default(st: EngineState, snap: Snapshot, f: FunctionDef, a: u64) 
 }
 
 /// Give a function its arguments, those left out their defaults.
+@overflow(wrap)
 fn set_args(st: EngineState, snap: Snapshot, f: FunctionDef, mut fr: PlFrame, args: Vec<Val>, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
     // The arguments follow the variables that every body has.
     let base = pl_fixed_slots(f.ret_oid)
@@ -3032,6 +3075,7 @@ fn fill_record(st: EngineState, mut r: PlRecord, doc: str) fails { PgError } {
 }
 
 /// A record as one document: what to_jsonb makes of it.
+@overflow(wrap)
 fn record_json(r: PlRecord) -> Val fails { PgError } {
     let args: Vec<Val> = Vec.with_capacity(r.names.len() * 2u64)
     for i in 0u64..r.names.len() {
@@ -3458,9 +3502,7 @@ fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8
             pl_set_target(st, prog, mut fr, op.into[i], v)?
         }
     } else if op.kind == PL_SET {
-        let raw_value: Option<str> = if op.names.len() > 0u64 { .Some(op.names[0u64].clone()) } else { .None }
-        let value = normalize_guc_value(op.text, move raw_value)?
-        cx.gucs.push(TxnGuc { name: op.text.clone(), value: move value, local: op.strict })
+        cx.gucs.push(pl_setting(op, fr.env.snap.definer)?)
     } else {
         fail pg_err(SqlState.InternalError, "plpgsql: unknown step")
     }
@@ -3680,6 +3722,7 @@ fn pl_enter_handler(mut fr: PlFrame, to: u64, depth: u64, state: SqlState, move 
 fn too_many_steps() -> PgError { pg_err_of(SqlState.ProgramLimitExceeded, "functions ran more than % statements", "${MAX_PL_STEPS}") }
 
 /// Run a function to its end without changing the engine.
+@overflow(wrap)
 fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) needs { QueryWatch } fails { PgError } {
     let nest = cx.nest
     let step_ticks: u64 = 0u64
@@ -3747,13 +3790,27 @@ fn call_function_mut(mut st: EngineState, mut tx: TxnState, i: u64, args: Vec<Va
 }
 
 /// Run function `i` to its end. Returns its place then.
+@overflow(wrap)
 fn run_function(mut st: EngineState, mut tx: TxnState, i: u64, mut fr: PlFrame) -> u64 needs { QueryWatch } fails { PgError } {
     if st.call_depth >= MAX_CALL_DEPTH { fail too_deep() }
     st.call_depth = st.call_depth + 1u64
     st.nest = st.nest + 2u64
     let points = tx.savepoints.len()
     let at = i
+    // What it does with the engine goes by the snapshot of the transaction, and helpers take theirs anew.
+    let oid = st.functions[i].oid
+    let caller = tx.snapshot.role
+    let restricted = tx.snapshot.definer
+    let running = st.running_role
+    if act_as_definer(st, mut fr.env.snap, oid) {
+        tx.snapshot.role = fr.env.snap.role
+        tx.snapshot.definer = true
+        st.running_role = fr.env.snap.role
+    }
     let res = try run_steps(mut st, mut tx, mut at, mut fr)
+    tx.snapshot.role = caller
+    tx.snapshot.definer = restricted
+    st.running_role = running
     // What a RETURN out of exception blocks, or an error, has left open.
     drop_savepoints_from(mut tx, points)
     st.call_depth = st.call_depth - 1u64
@@ -3764,6 +3821,7 @@ fn run_function(mut st: EngineState, mut tx: TxnState, i: u64, mut fr: PlFrame) 
     }
 }
 
+@overflow(wrap)
 fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame) needs { QueryWatch } fails { PgError } {
     let oid = st.functions[at].oid
     let seq = st.functions[at].created_seq
@@ -3966,7 +4024,15 @@ fn pl_write(mut st: EngineState, mut tx: TxnState, at: u64, mut fr: PlFrame, mut
     pl_finish(st, st.functions[here].prog, mut fr, move rows, cols, tag_count(tag))?
 }
 
+/// What a SET of a function changes. It can't change whose rights the rest of the function has.
+fn pl_setting(op: PlOp, definer: bool) -> TxnGuc fails { PgError } {
+    if is_role_setting(op.text) { fail pg_err_of(SqlState.FeatureNotSupported, if definer { "cannot set parameter \"%\" within security-definer function" } else { "setting \"%\" in a function is not supported" }, op.text) }
+    let raw_value: Option<str> = if op.names.len() > 0u64 { .Some(op.names[0u64].clone()) } else { .None }
+    TxnGuc { name: op.text.clone(), value: normalize_guc_value(op.text, move raw_value)?, local: op.strict }
+}
+
 /// One statement of EXECUTE.
+@overflow(wrap)
 fn pl_execute(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, oids: Vec<u32>, vals: Vec<Val>) -> ExecOutput needs { QueryWatch } fails { PgError } {
     let head = statement_head(toks)
     if text_is(head, "commit") || text_is(head, "rollback") || text_is(head, "begin") || text_is(head, "savepoint") || text_is(head, "release") { fail pg_err(custom_state("0A000"), "EXECUTE of transaction commands is not implemented") }
@@ -3976,9 +4042,7 @@ fn pl_execute(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, oids:
         toks.insert(last, Token { kind: TOK_SYM, text: ";", num: 0i64 }) catch { NotFound => {} }
         c.p.toks = std.mem.take(mut toks)
         pl_set_statement(mut c)?
-        let raw_value: Option<str> = if c.prog.ops[0u64].names.len() > 0u64 { .Some(c.prog.ops[0u64].names[0u64].clone()) } else { .None }
-        let value = normalize_guc_value(c.prog.ops[0u64].text, move raw_value)?
-        st.running_gucs.push(TxnGuc { name: c.prog.ops[0u64].text.clone(), value: move value, local: c.prog.ops[0u64].strict })
+        st.running_gucs.push(pl_setting(c.prog.ops[0u64], tx.snapshot.definer)?)
         return exec_tag_only("SET")
     }
     pl_dispatch(mut st, mut tx, mut toks, [], oids.clone(), vals)?
@@ -3993,6 +4057,7 @@ fn tag_count(tag: str) -> i64 {
 }
 
 /// `DO [LANGUAGE plpgsql] 'body'`
+@overflow(wrap)
 pub fn exec_do(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>) -> ExecOutput needs { QueryWatch } fails { PgError } {
     let p = Parser { toks: toks.clone(), pos: 1u64 }
     let body: Option<str> = .None
@@ -4203,6 +4268,7 @@ fn event_word(mut p: Parser) -> u8 fails { PgError } {
 }
 
 /// CREATE [OR REPLACE] [CONSTRAINT] TRIGGER, from the word after REPLACE.
+@overflow(wrap)
 pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_replace: bool) -> ExecOutput fails { PgError } {
     let constraint = p_eat_kw(mut p, "constraint")
     p_require_kw(mut p, "trigger")?
@@ -4228,6 +4294,7 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
     if at < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", table) }
     let ti = at.to_u64()
     if st.tables[ti].relkind != REL_TABLE { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table", table) }
+    need_right(st, tx.snapshot, SEC_RELATION, st.tables[ti].oid, PRIV_TRIGGER)?
     t.table_oid = st.tables[ti].oid
     if p_eat_kw(mut p, "from") { let _ = parse_object_name(mut p)? }
     if p_eat_kw(mut p, "not") { p_require_kw(mut p, "deferrable")? } else { t.deferrable = p_eat_kw(mut p, "deferrable") }
@@ -4263,6 +4330,7 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
     let .Some(f) = fi else { fail pg_err_of(SqlState.UndefinedFunction, "function %() does not exist", fname) }
     if st.functions[f].ret_oid != OID_TRIGGER { fail pg_err_of(SqlState.InvalidObjectDefinition, "function % must return type trigger", fname) }
     t.function_oid = st.functions[f].oid
+    need_right(st, tx.snapshot, SEC_FUNCTION, t.function_oid, PRIV_EXECUTE)?
     t.when = compile_when(t.when_toks)?
     check_when(st, tx.snapshot, t, ti, f)?
 
@@ -4331,6 +4399,7 @@ pub fn drop_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> Exe
         fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", table)
     }
     let table_oid = st.tables[ti.to_u64()].oid
+    need_right(st, tx.snapshot, SEC_RELATION, table_oid, PRIV_OWNER)?
     let holder = triggers_held_by_other(st, table_oid, tx.xid)
     if holder == 0u64 { holder = foreign_writer(st, ti.to_u64(), tx.xid) }
     if holder != 0u64 { return exec_would_block(holder) }
@@ -4762,6 +4831,8 @@ pub fn run_deferred(mut st: EngineState, mut tx: TxnState, session_id: u32, all:
         let db = tx.snapshot.db_name.clone()
         tx.snapshot = engine_take_snapshot_in(st, tx.xid, db)
     }
+    tx.snapshot.role = st.running_role
+    tx.snapshot.session_role = st.running_session_role
     let wall = std.mem.replace(mut st.now_pg_us, tx.now_us)
     st.running_xid = tx.xid
     st.running_session = session_id
