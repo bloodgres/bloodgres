@@ -1,0 +1,1020 @@
+namespace bloodgres
+
+// Large values (TOAST). A row whose size is over `toast_tuple_target` has its largest text, bytea, jsonb
+// and vector values compressed with LZ4, where that makes them smaller. If the row is still too large and
+// the database is on disk, the largest values move to `<path>/toast.bg`, and the row keeps a pointer.
+//
+// Stored that way a value is a Val.Toast. Scans hand it on as it is, and whoever looks at the value
+// itself resolves it: the evaluator when it loads the column, everybody else with detoast_val. So a
+// query does not pay for columns it does not use, and an UPDATE keeps those it does not assign.
+//
+//   Val.Toast(flags, data)   flags: the kind (the tag encode_val has for it), TOAST_LZ4, TOAST_EXTERNAL
+//     in the row             orig_len:u32 LZ4 block
+//     external               toast_id:u64 orig_len:u32 stored_len:u32 crc32c:u32
+//
+//   toast.bg   "BGTS0001" version:u32 generation:u64 packed_end:u64 crc32c:u32, then values
+//   value      chunks of at most 2 KiB: toast_id:u64 seq:u32 stored_len:u32 crc32c:u32 data
+//
+// Integers are little-endian. The checksum of a chunk covers its header too, and the one in a pointer
+// covers those of the chunks, so that one pass over the data verifies both.
+//
+// A new value stays in memory until its transaction commits. Then it is appended to toast.bg and synced
+// before the commit's log record, which says where it is (OP_TOAST_PUT), is written. A commit that fails
+// leaves bytes behind that nothing refers to; they are never written over, only left out when a
+// checkpoint packs the file. Where each value is, is in the BGTS section of db.bg and in the log.
+//
+// Packing happens after db.bg is written and the log is empty, and gives the file another generation.
+// If db.bg has the old one, power was lost between the two: the places are then read from the file itself,
+// of which the part up to `packed_end` holds exactly what db.bg refers to.
+
+pub const TOAST_LZ4: u8 = 16u8
+pub const TOAST_EXTERNAL: u8 = 32u8
+pub const TOAST_KIND_TEXT: u8 = 5u8
+pub const TOAST_KIND_BYTES: u8 = 6u8
+pub const TOAST_KIND_JSONB: u8 = 10u8
+pub const TOAST_KIND_VECTOR: u8 = 11u8
+pub const TOAST_POINTER_BYTES: u64 = 20u64
+pub const TOAST_CHUNK_BYTES: u64 = 2048u64
+pub const TOAST_MAGIC: str = "BGTS"
+pub const TOAST_SECTION_VER: u8 = 1u8
+
+/// No value may claim to be larger than this, whatever a file says.
+pub const MAX_DECOMPRESSED_BYTES: u64 = 67108864u64
+
+const TOAST_FILE_MAGIC: str = "BGTS0001"
+const TOAST_FILE_VERSION: u32 = 1u32
+const TOAST_HEADER_BYTES: u64 = 32u64
+const TOAST_CHUNK_HEADER: u64 = 20u64
+
+/// Smaller values are left alone: a pointer is hardly shorter.
+const TOAST_MIN_BYTES: u64 = 64u64
+
+/// Where a value is.
+@derive(Copy)
+pub struct ToastSpot {
+    pub id: u64
+    pub at: u64         // in toast.bg, or 0 for one still in memory (EngineState.toast_held)
+    pub stored: u32
+    pub xid: u64        // the open transaction that made it, or 0
+}
+
+// --- LZ4 blocks ---
+
+const LZ4_HASH_SIZE: u64 = 4096u64
+const LZ4_MAX_DISTANCE: u64 = 65535u64
+
+@overflow(wrap)
+fn lz4_put_length(mut out: std.bytes.Bytes, len: u64) {
+    let rest = len
+    while rest >= 255u64 {
+        out.push_byte(255u8)
+        rest = rest - 255u64
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Literals, and then a match of `len` bytes from `distance` back, or no match if `len` is 0.
+@overflow(wrap)
+fn lz4_put_sequence(mut out: std.bytes.Bytes, literals: [u8], distance: u64, len: u64) {
+    let n = literals.len()
+    let more = if len >= 4u64 { len - 4u64 } else { 0u64 }
+    let high = if n < 15u64 { n } else { 15u64 }
+    let low = if more < 15u64 { more } else { 15u64 }
+    out.push_byte((high << 4u64 | low).to_u8())
+    if high == 15u64 { lz4_put_length(mut out, n - 15u64) }
+    out.push_bytes(literals)
+    if len == 0u64 { return }
+    out.push_u16_le(distance.to_u16())
+    if low == 15u64 { lz4_put_length(mut out, more - 15u64) }
+}
+
+@overflow(wrap)
+fn lz4_hash(word: u32) -> u64 { ((word * 2654435761u32) >> 20u32).to_u64() }
+
+/// `src` as an LZ4 block, or .None if that would save less than 16 bytes.
+@overflow(wrap)
+pub fn lz4_compress(src: [u8]) -> Option<Vec<u8>> {
+    let n = src.len()
+    if n < 32u64 || n > MAX_DECOMPRESSED_BYTES { return .None }
+    let table: Vec<u32> = Vec.filled(LZ4_HASH_SIZE, 0u32)     // position + 1
+    let out = std.bytes.Bytes.with_capacity(n / 2u64)
+    // The format wants the last match to begin 12 bytes before the end, and 5 literals after it.
+    let last_start = n - 12u64
+    let last_match = n - 5u64
+    let anchor: u64 = 0u64
+    let i: u64 = 0u64
+    let misses: u64 = 0u64
+    while i <= last_start {
+        let word = std.bytes.load_u32_le(src, i)
+        let slot = lz4_hash(word)
+        let prior = table[slot].to_u64()
+        table[slot] = (i + 1u64).to_u32()
+        if prior == 0u64 || i + 1u64 - prior > LZ4_MAX_DISTANCE || std.bytes.load_u32_le(src, prior - 1u64) != word {
+            // The longer nothing is found, the larger the steps.
+            misses = misses + 1u64
+            i = i + 1u64 + (misses >> 6u64)
+            continue
+        }
+        let from = prior - 1u64
+        let len: u64 = 4u64
+        while i + len + 8u64 <= last_match && std.bytes.load_u64_le(src, from + len) == std.bytes.load_u64_le(src, i + len) { len = len + 8u64 }
+        while i + len < last_match && src[from + len] == src[i + len] { len = len + 1u64 }
+        lz4_put_sequence(mut out, src[anchor..i], i - from, len)
+        i = i + len
+        anchor = i
+        misses = 0u64
+        if out.len() + 16u64 >= n { return .None }
+    }
+    if out.len() + (n - anchor) + 16u64 >= n { return .None }
+    lz4_put_sequence(mut out, src[anchor..n], 0u64, 0u64)
+    if out.len() + 16u64 >= n { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn bad_lz4() -> PgError { corrupted("a compressed value is damaged") }
+
+/// A length that began with 15 in the token.
+@overflow(wrap)
+fn lz4_get_length(src: [u8], mut at: u64) -> u64 fails { PgError } {
+    let len: u64 = 15u64
+    while true {
+        if at >= src.len() { fail bad_lz4() }
+        let b = src[at]
+        at = at + 1u64
+        len = len + b.to_u64()
+        if b != 255u8 { break }
+    }
+    len
+}
+
+/// The `orig_len` bytes that the LZ4 block `src` stands for. Any other block is an error.
+@overflow(wrap)
+pub fn lz4_decompress(src: [u8], orig_len: u64) -> Vec<u8> fails { PgError } {
+    // A byte of a block makes at most 255, so a short one cannot ask for much memory.
+    if orig_len > MAX_DECOMPRESSED_BYTES || orig_len > src.len() * 255u64 { fail bad_lz4() }
+    let out = std.bytes.Bytes.with_capacity(orig_len)
+    let at: u64 = 0u64
+    while true {
+        if at >= src.len() { fail bad_lz4() }
+        let token = src[at].to_u64()
+        at = at + 1u64
+        let n = token >> 4u64
+        if n == 15u64 { n = lz4_get_length(src, mut at)? }
+        if n > src.len() - at || n > orig_len - out.len() { fail bad_lz4() }
+        out.push_bytes(src[at..at + n])
+        at = at + n
+        if at == src.len() { break }
+        if src.len() - at < 2u64 { fail bad_lz4() }
+        let distance = std.bytes.load_u16_le(src, at).to_u64()
+        at = at + 2u64
+        let len = token & 15u64
+        if len == 15u64 { len = lz4_get_length(src, mut at)? }
+        len = len + 4u64
+        if distance == 0u64 || distance > out.len() || len > orig_len - out.len() { fail bad_lz4() }
+        // A match may reach into what it makes: it then repeats.
+        let done: u64 = 0u64
+        let to = out.len()
+        out.resize(to + len, 0u8)
+        while done < len {
+            let part = if len - done < distance + done { len - done } else { distance + done }
+            out.copy_within(to + done, to - distance, part)
+            done = done + part
+        }
+    }
+    if out.len() != orig_len { fail bad_lz4() }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// --- Values ---
+
+pub fn is_toast(v: Val) -> bool { v is Val.Toast(_, _) }
+
+pub fn is_external(v: Val) -> bool { v is Val.Toast(flags, _) && (flags & TOAST_EXTERNAL) != 0u8 }
+
+/// Is `v` a vector, however it is stored?
+pub fn holds_vector(v: Val) -> bool { v is Val.Vector(_) || (v is Val.Toast(flags, _) && (flags & 15u8) == TOAST_KIND_VECTOR) }
+
+/// An empty value of the kind that a Val.Toast with `flags` stands for.
+pub fn toast_sample(flags: u8) -> Val {
+    match flags & 15u8 {
+        5u8 => Val.Text(""),
+        6u8 => Val.Bytes([]),
+        10u8 => Val.Jsonb(""),
+        11u8 => Val.Vector([]),
+        _ => Val.Null,
+    }
+}
+
+pub fn toast_sample_of(v: Val) -> Val {
+    if v is Val.Toast(flags, _) { toast_sample(flags) } else { v.clone() }
+}
+
+/// The length of the value itself, however little of it is in the row.
+pub fn toast_plain_bytes(v: Val) -> u64 {
+    match v {
+        Val.Toast(flags, data) => if toast_well_formed(flags, data) { toast_word(data, if (flags & TOAST_EXTERNAL) != 0u8 { 8u64 } else { 0u64 }) } else { 0u64 },
+        _ => val_stored_bytes(v),
+    }
+}
+
+/// Are these the same row as stored? Unlike a comparison of the values this needs none of them.
+pub fn same_stored_row(a: Vec<Val>, b: Vec<Val>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] is Val.Toast(f, x) && b[i] is Val.Toast(g, y) {
+            if f != g || x != y { return false }
+        } else if is_toast(a[i]) != is_toast(b[i]) || val_cmp_nullable(a[i], b[i]) != 0i32 { return false }
+    }
+    true
+}
+
+/// May a file hold a Val.Toast like this? What it refers to is another matter.
+pub fn toast_well_formed(flags: u8, data: Vec<u8>) -> bool {
+    if val_is_null(toast_sample(flags)) || (flags & 192u8) != 0u8 { return false }
+    if (flags & TOAST_EXTERNAL) != 0u8 { return data.len() == TOAST_POINTER_BYTES && toast_word(data, 8u64) <= MAX_DECOMPRESSED_BYTES }
+    (flags & TOAST_LZ4) != 0u8 && data.len() > 4u64 && toast_word(data, 0u64) <= MAX_DECOMPRESSED_BYTES
+}
+
+priv fn toast_word(data: Vec<u8>, at: u64) -> u64 { std.bytes.load_u32_le(data.view_of(), at).to_u64() }
+
+priv fn toast_id_of(data: Vec<u8>) -> u64 { std.bytes.load_u64_le(data.view_of(), 0u64) }
+
+/// What `v` takes in a row, or, if it is external, in toast.bg. Values of a fixed size count 8 bytes.
+@overflow(wrap)
+pub fn val_stored_bytes(v: Val) -> u64 {
+    match v {
+        Val.Null => 0u64,
+        Val.Text(s) => s.len(),
+        Val.Jsonb(s) => s.len(),
+        Val.Numeric(s) => s.len(),
+        Val.Range(_, s) => s.len(),
+        Val.Inet(_, s) => s.len(),
+        Val.Enum(_, _) => 4u64,
+        Val.Bytes(bs) => bs.len(),
+        Val.Vector(vs) => vs.len() * 4u64,
+        Val.Uuid(_) => 16u64,
+        Val.Interval(_, _, _) => 16u64,
+        Val.Toast(flags, data) => if (flags & TOAST_EXTERNAL) != 0u8 && data.len() == TOAST_POINTER_BYTES { toast_word(data, 12u64) } else { data.len() },
+        Val.Array(_, items) => {
+            let n: u64 = 0u64
+            for it in items { n = n + 4u64 + val_stored_bytes(it) }
+            n
+        },
+        _ => 8u64,
+    }
+}
+
+/// The bytes of a value that can be toasted.
+fn toast_payload(v: Val) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(val_stored_bytes(v))
+    match v {
+        Val.Text(s) => out.push_str(s),
+        Val.Jsonb(s) => out.push_str(s),
+        Val.Bytes(bs) => out.push_bytes(bs.view_of()),
+        Val.Vector(vs) => { for f in vs { out.push_u32_le(std.f32.to_bits(f)) } },
+        _ => {},
+    }
+    move out
+}
+
+fn toast_kind(v: Val) -> u8 {
+    match v {
+        Val.Text(_) => TOAST_KIND_TEXT,
+        Val.Bytes(_) => TOAST_KIND_BYTES,
+        Val.Jsonb(_) => TOAST_KIND_JSONB,
+        Val.Vector(_) => TOAST_KIND_VECTOR,
+        _ => 0u8,
+    }
+}
+
+/// The value with the bytes `raw`.
+fn toast_rebuild(flags: u8, move raw: Vec<u8>) -> Val fails { PgError } {
+    let kind = flags & 15u8
+    if kind == TOAST_KIND_BYTES { return Val.Bytes(move raw) }
+    if kind == TOAST_KIND_VECTOR {
+        if raw.len() % 4u64 != 0u64 { fail corrupted("a stored vector is damaged") }
+        let vs: Vec<f32> = Vec.with_capacity(raw.len() / 4u64)
+        for i in 0u64..raw.len() / 4u64 { vs.push(std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), i * 4u64))) }
+        return Val.Vector(move vs)
+    }
+    let s = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => fail corrupted("text is not UTF-8") }
+    if kind == TOAST_KIND_TEXT { return Val.Text(move s) }
+    if kind == TOAST_KIND_JSONB { return Val.Jsonb(move s) }
+    fail corrupted("unknown kind of toasted value")
+}
+
+/// `v` compressed, or .None if it is not of a kind that can be or would not get smaller.
+pub fn toast_val(v: Val) -> Option<Val> {
+    let kind = toast_kind(v)
+    if kind == 0u8 { return .None }
+    let raw = toast_payload(v)
+    let .Some(packed) = lz4_compress(raw.view_of()) else { return .None }
+    let data = std.bytes.Bytes.with_capacity(packed.len() + 4u64)
+    data.push_u32_le(raw.len().to_u32())
+    data.push_bytes(packed.view_of())
+    .Some(Val.Toast(kind | TOAST_LZ4, std.bytes.Bytes.into_vec(move data)))
+}
+
+/// The value a Val.Toast that is complete in itself stands for; any other value as it is.
+fn toast_unpack(v: Val) -> Val fails { PgError } {
+    match v {
+        Val.Toast(flags, data) => {
+            if !toast_well_formed(flags, data) || (flags & TOAST_EXTERNAL) != 0u8 { fail corrupted("a toasted value is damaged") }
+            toast_rebuild(flags, lz4_decompress(data.view_of()[4u64..data.len()], toast_word(data, 0u64))?)?
+        },
+        _ => v.clone(),
+    }
+}
+
+/// For whoever cannot fail and has no engine at hand: NULL if `v` needs one or is damaged. Values get
+/// here resolved, so this is never the way to an external one.
+pub fn toast_unpack_or_null(v: Val) -> Val { toast_unpack(v) catch { PgError { .. } => Val.Null } }
+
+/// The value itself, wherever it is stored.
+pub fn detoast_val(st: EngineState, v: Val) -> Val needs { std.sys.Fs } fails { PgError } {
+    if is_external(v) { toast_unpack(toast_fetch(st, v)?)? } else { toast_unpack(v)? }
+}
+
+/// Resolve every value of a row.
+pub fn detoast_row(st: EngineState, mut row: Vec<Val>) needs { std.sys.Fs } fails { PgError } {
+    for i in 0u64..row.len() { if is_toast(row[i]) { row[i] = detoast_val(st, row[i])? } }
+}
+
+pub fn detoast_optional(st: EngineState, row: Option<Vec<Val>>) -> Option<Vec<Val>> needs { std.sys.Fs } fails { PgError } {
+    let .Some(vals) = row else { return .None }
+    let out = vals.clone()
+    detoast_row(st, mut out)?
+    .Some(move out)
+}
+
+/// An external value as it would be in the row: still compressed if it is.
+priv fn toast_fetch(st: EngineState, v: Val) -> Val needs { std.sys.Fs } fails { PgError } {
+    let Val.Toast(flags, data) = v else { return v.clone() }
+    if !toast_well_formed(flags, data) { fail corrupted("a toast pointer is damaged") }
+    toast_embed(flags, data, toast_read(st, data)?)?
+}
+
+/// The external value of `pointer`, given its bytes.
+priv fn toast_embed(flags: u8, pointer: Vec<u8>, move stored: Vec<u8>) -> Val fails { PgError } {
+    if stored.len() != toast_word(pointer, 12u64) || toast_sum(stored.view_of()).to_u64() != toast_word(pointer, 16u64) { fail corrupted("a toasted value does not match its checksum") }
+    if (flags & TOAST_LZ4) == 0u8 {
+        if stored.len() != toast_word(pointer, 8u64) { fail corrupted("a toasted value has the wrong length") }
+        return toast_rebuild(flags, move stored)?
+    }
+    let whole = std.bytes.Bytes.with_capacity(stored.len() + 4u64)
+    whole.push_bytes(pointer.view_of()[8u64..12u64])
+    whole.push_bytes(stored.view_of())
+    Val.Toast(flags ^ TOAST_EXTERNAL, std.bytes.Bytes.into_vec(move whole))
+}
+
+// --- Storing ---
+
+/// Make a row about to be stored as small as `toast_tuple_target` asks for, if it can be. New external
+/// values belong to `tx`, whose log operations they precede.
+@overflow(wrap)
+pub fn toast_row(mut st: EngineState, mut tx: TxnState, mut row: Vec<Val>) {
+    let size: u64 = 0u64
+    for v in row { size = size + if is_external(v) { TOAST_POINTER_BYTES } else { val_stored_bytes(v) } }
+    if size <= TOAST_TUPLE_TARGET_MIN { return }
+    let target = active_toast_tuple_target(st, [])
+    let tried: Vec<bool> = Vec.filled(row.len(), false)
+    while size > target {
+        let .Some(c) = toast_largest(row, tried, false) else { break }
+        tried[c] = true
+        if toast_val(row[c]) is .Some(small) {
+            size = size - val_stored_bytes(row[c]) + val_stored_bytes(small)
+            row[c] = move small
+        }
+    }
+    if !is_durable(st) { return }
+    while size > target {
+        let .Some(c) = toast_largest(row, [], true) else { break }
+        size = size - val_stored_bytes(row[c]) + TOAST_POINTER_BYTES
+        row[c] = toast_put(mut st, mut tx, row[c])
+    }
+}
+
+/// The largest value that can still be made smaller: compressed, or moved out if `out`.
+@overflow(wrap)
+priv fn toast_largest(row: Vec<Val>, tried: Vec<bool>, out: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most = TOAST_MIN_BYTES
+    for c in 0u64..row.len() {
+        if out { if is_external(row[c]) || (toast_kind(row[c]) == 0u8 && !is_toast(row[c])) { continue } }
+        else if tried[c] || toast_kind(row[c]) == 0u8 { continue }
+        let n = val_stored_bytes(row[c])
+        if n > most && n <= MAX_DECOMPRESSED_BYTES { most = n; best = .Some(c) }
+    }
+    best
+}
+
+/// Keep `v`, plain or compressed, outside the row. Returns the pointer to it.
+@overflow(wrap)
+priv fn toast_put(mut st: EngineState, mut tx: TxnState, v: Val) -> Val {
+    let flags = toast_kind(v)
+    let stored = std.bytes.Bytes.new()
+    let orig: u32 = 0u32
+    if v is Val.Toast(have, data) {
+        flags = have
+        orig = std.bytes.load_u32_le(data.view_of(), 0u64)
+        stored.push_bytes(data.view_of()[4u64..data.len()])
+    } else {
+        stored = toast_payload(v)
+        orig = stored.len().to_u32()
+    }
+    let id = st.toast_next
+    st.toast_next = id + 1u64
+    let pointer = std.bytes.Bytes.with_capacity(TOAST_POINTER_BYTES)
+    pointer.push_u64_le(id)
+    pointer.push_u32_le(orig)
+    pointer.push_u32_le(stored.len().to_u32())
+    pointer.push_u32_le(toast_sum(stored.view_of()))
+    st.toast_spots.push(ToastSpot { id, at: 0u64, stored: stored.len().to_u32(), xid: tx.xid })
+    st.toast_held_ids.push(id)
+    st.toast_held.push(Val.Bytes(std.bytes.Bytes.into_vec(move stored)))
+    wal_toast_put(mut tx, id)
+    Val.Toast(flags | TOAST_EXTERNAL, std.bytes.Bytes.into_vec(move pointer))
+}
+
+/// Before `row` replaces `old`: an external value that has not changed keeps its place. An UPDATE only
+/// assigns some columns, but the row a trigger returns is all new.
+pub fn toast_keep_same(st: EngineState, old: Vec<Val>, mut row: Vec<Val>) needs { std.sys.Fs } fails { PgError } {
+    for c in 0u64..row.len() {
+        if c >= old.len() || !is_external(old[c]) || toast_kind(row[c]) == 0u8 { continue }
+        let Val.Toast(flags, data) = old[c] else { continue }
+        if (flags & 15u8) != toast_kind(row[c]) || toast_word(data, 8u64) != val_stored_bytes(row[c]) { continue }
+        if toast_payload(detoast_val(st, old[c])?).view_of() == toast_payload(row[c]).view_of() { row[c] = old[c].clone() }
+    }
+}
+
+// --- Where values are ---
+
+/// Position of value `id` in `st.toast_spots`, which are in the order of ids, or of the next one.
+@overflow(wrap)
+priv fn toast_seek(spots: Vec<ToastSpot>, id: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi = spots.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if spots[mid].id < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn toast_find(spots: Vec<ToastSpot>, id: u64) -> Option<ToastSpot> {
+    let at = toast_seek(spots, id)
+    if at < spots.len() && spots[at].id == id { .Some(spots[at]) } else { .None }
+}
+
+/// Bytes that a value takes in toast.bg.
+@overflow(wrap)
+priv fn toast_span(stored: u64) -> u64 { stored + (stored + TOAST_CHUNK_BYTES - 1u64) / TOAST_CHUNK_BYTES * TOAST_CHUNK_HEADER }
+
+priv fn toast_file(path: str) -> str { "${path}/toast.bg" }
+priv fn toast_tmp_file(path: str) -> str { "${path}/toast.bg.tmp" }
+
+/// Position of value `id` in `st.toast_held`.
+@overflow(wrap)
+priv fn toast_held_at(st: EngineState, id: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi = st.toast_held_ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if st.toast_held_ids[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < st.toast_held_ids.len() && st.toast_held_ids[lo] == id { .Some(lo) } else { .None }
+}
+
+/// Free the bytes of the values that are no longer waiting for a commit.
+priv fn toast_let_go(mut st: EngineState) {
+    let ids: Vec<u64> = []
+    let held: Vec<Val> = []
+    let i: u64 = 0u64
+    for v in move std.mem.take(mut st.toast_held) {
+        let id = st.toast_held_ids[i]
+        i = i + 1u64
+        if toast_find(st.toast_spots, id) is .Some(s) && s.at == 0u64 {
+            ids.push(id)
+            held.push(move v)
+        }
+    }
+    st.toast_held_ids = move ids
+    st.toast_held = move held
+}
+
+/// It has rolled back to a savepoint: the values that `undone`, its log operations since, stored are gone.
+pub fn toast_undo_ops(mut st: EngineState, pending: Vec<PendingWalOp>, from: u64) {
+    let any = false
+    for i in from..pending.len() {
+        if pending[i].op_tag != OP_TOAST_PUT { continue }
+        let id = std.bytes.load_u64_le(pending[i].body.view_of(), 0u64)
+        let at = toast_seek(st.toast_spots, id)
+        if at < st.toast_spots.len() && st.toast_spots[at].id == id {
+            let _ = try st.toast_spots.remove(at)
+            any = true
+        }
+    }
+    if any { toast_let_go(mut st) }
+}
+
+/// Transaction `xid` has ended. If it committed its values are there to stay, except those of a statement
+/// that then had to start over: they were never written, and nothing refers to them.
+@overflow(wrap)
+pub fn toast_end_txn(mut st: EngineState, xid: u64, committed: bool) {
+    if st.toast_open_from == st.toast_next { return }
+    let lost = false
+    let open = false
+    for i in toast_seek(st.toast_spots, st.toast_open_from)..st.toast_spots.len() {
+        if st.toast_spots[i].xid == 0u64 { continue }
+        if st.toast_spots[i].xid != xid { open = true }
+        else if committed && st.toast_spots[i].at != 0u64 { st.toast_spots[i].xid = 0u64 }
+        else { lost = true }
+    }
+    // The values of all open transactions are behind this one, so others need not be looked at.
+    if !open { st.toast_open_from = st.toast_next }
+    if !lost { return }
+    st.toast_spots.retain { s => s.xid != xid }
+    toast_let_go(mut st)
+}
+
+// --- toast.bg ---
+
+priv fn toast_header(generation: u64, packed_end: u64) -> std.bytes.Bytes {
+    let h = std.bytes.Bytes.with_capacity(TOAST_HEADER_BYTES)
+    h.push_str(TOAST_FILE_MAGIC)
+    h.push_u32_le(TOAST_FILE_VERSION)
+    h.push_u64_le(generation)
+    h.push_u64_le(packed_end)
+    h.push_u32_le(crc32c(h.view_of()))
+    move h
+}
+
+/// The checksum in a pointer: that of the checksums of the chunks, less their headers.
+priv fn toast_sum(stored: [u8]) -> u32 {
+    let sums = std.bytes.Bytes.with_capacity(stored.len() / 512u64 + 4u64)
+    let at: u64 = 0u64
+    while at < stored.len() {
+        let end = if stored.len() - at < TOAST_CHUNK_BYTES { stored.len() } else { at + TOAST_CHUNK_BYTES }
+        sums.push_u32_le(crc32c(stored[at..end]))
+        at = end
+    }
+    crc32c(sums.view_of())
+}
+
+/// The value `id` as toast.bg has it.
+priv fn toast_put_chunks(mut out: std.bytes.Bytes, id: u64, stored: [u8]) {
+    let at: u64 = 0u64
+    let seq: u32 = 0u32
+    while at < stored.len() {
+        let end = if stored.len() - at < TOAST_CHUNK_BYTES { stored.len() } else { at + TOAST_CHUNK_BYTES }
+        let start = out.len()
+        out.push_u64_le(id)
+        out.push_u32_le(seq)
+        out.push_u32_le(stored.len().to_u32())
+        out.push_u32_le(0u32)
+        out.push_bytes(stored[at..end])
+        out.put_u32_le(start + 16u64, toast_chunk_sum(out.view_of()[start..out.len()]))
+        at = end
+        seq = seq + 1u32
+    }
+}
+
+/// Checksum of a chunk: of its data, mixed with that of the header before it.
+priv fn toast_chunk_sum(chunk: [u8]) -> u32 { crc32c(chunk[0u64..16u64]) ^ crc32c(chunk[TOAST_CHUNK_HEADER..chunk.len()]) }
+
+/// The bytes of value `id` out of its chunks.
+priv fn toast_join_chunks(chunks: [u8], id: u64, stored: u64) -> Vec<u8> fails { PgError } {
+    if chunks.len() != toast_span(stored) { fail corrupted("toast.bg ends early") }
+    let out = std.bytes.Bytes.with_capacity(stored)
+    let at: u64 = 0u64
+    let seq: u32 = 0u32
+    while at < chunks.len() {
+        let end = if chunks.len() - at < TOAST_CHUNK_HEADER + TOAST_CHUNK_BYTES { chunks.len() } else { at + TOAST_CHUNK_HEADER + TOAST_CHUNK_BYTES }
+        let same = std.bytes.load_u64_le(chunks, at) == id && std.bytes.load_u32_le(chunks, at + 8u64) == seq && std.bytes.load_u32_le(chunks, at + 12u64).to_u64() == stored
+        if !same || std.bytes.load_u32_le(chunks, at + 16u64) != toast_chunk_sum(chunks[at..end]) { fail corrupted("a chunk of toast.bg does not match its checksum") }
+        out.push_bytes(chunks[at + TOAST_CHUNK_HEADER..end])
+        at = end
+        seq = seq + 1u32
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The stored bytes of the value that `pointer` names.
+priv fn toast_read(st: EngineState, pointer: Vec<u8>) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+    let .Some(spot) = toast_find(st.toast_spots, toast_id_of(pointer)) else { fail corrupted("a toasted value is missing") }
+    if spot.stored.to_u64() != toast_word(pointer, 12u64) { fail corrupted("a toast pointer does not fit its value") }
+    if spot.at == 0u64 {
+        if toast_held_at(st, spot.id) is .Some(i) && st.toast_held[i] is Val.Bytes(bs) { return bs.clone() }
+        fail corrupted("a toasted value is missing")
+    }
+    toast_read_spot(st.path, spot)?
+}
+
+priv fn toast_read_spot(path: str, spot: ToastSpot) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+    let chunks = std.bytes.Bytes.new()
+    try {
+        let fd = open_file(toast_file(path), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        read_fully(fd, spot.at, toast_span(spot.stored.to_u64()), mut chunks)?
+    } catch {
+        std.sys.IoError { kind, path: file } => {
+            if kind is std.sys.IoKind.NotFound { fail corrupted("toast.bg is missing") }
+            fail io_error(kind, file)
+        },
+    }
+    toast_join_chunks(chunks.view_of(), spot.id, spot.stored.to_u64())?
+}
+
+/// Append to `into` the `len` bytes at `at`, or as many as there are.
+fn read_fully(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got: u64 = 0u64
+    while got < len {
+        let n = std.sys.Fs.read_at(fd, at + got, len - got, mut into)?
+        if n == 0u64 { return }
+        got = got + n
+    }
+}
+
+/// Before the log record of `xid` is made: put the values it stored into toast.bg, on stable storage.
+/// If that fails nothing refers to them, and the caller rolls the transaction back.
+pub fn toast_flush(mut st: EngineState, pending: Vec<PendingWalOp>, xid: u64) needs { std.sys.Fs } fails { PgError } {
+    if st.toast_held.len() == 0u64 || !is_durable(st) { return }
+    let out = std.bytes.Bytes.new()
+    let placed: Vec<(u64, u64)> = []
+    for op in pending {
+        if op.op_tag != OP_TOAST_PUT { continue }
+        let id = std.bytes.load_u64_le(op.body.view_of(), 0u64)
+        let at = toast_seek(st.toast_spots, id)
+        if at >= st.toast_spots.len() || st.toast_spots[at].id != id || st.toast_spots[at].at != 0u64 || st.toast_spots[at].xid != xid { continue }
+        if toast_held_at(st, id) is .Some(i) && st.toast_held[i] is Val.Bytes(bs) {
+            placed.push((at, out.len()))
+            toast_put_chunks(mut out, id, bs.view_of())
+        }
+    }
+    if placed.len() == 0u64 { return }
+    try { toast_append(mut st, out.view_of())? } catch {
+        std.sys.IoError { kind, path } => {
+            st.toast_dirty = true
+            fail io_error(kind, path)
+        },
+        _ => ?,
+    }
+    let base = st.toast_end - out.len()
+    for p in placed { st.toast_spots[p.0].at = base + p.1 }
+    toast_let_go(mut st)
+}
+
+/// Write `data` behind all that toast.bg holds, and sync it. Another engine that has the file open too
+/// would have made it longer, or another one.
+priv fn toast_append(mut st: EngineState, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
+    if st.toast_end == 0u64 {
+        if !st.toast_dirty && std.sys.Fs.exists(toast_file(st.path))? { fail changed_elsewhere(st.path) }
+        let generation = next_salt(st)
+        let whole = toast_header(generation, TOAST_HEADER_BYTES)
+        whole.push_bytes(data)
+        st.toast_dirty = true
+        write_synced(toast_file(st.path), whole.view_of())?
+        sync_dir(st.path)?
+        st.toast_generation = generation
+        st.toast_end = whole.len()
+        st.toast_dirty = false
+        return
+    }
+    let fd = open_file(toast_file(st.path), std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    read_fully(fd, 0u64, TOAST_HEADER_BYTES, mut head)?
+    let size = std.sys.Fs.size(fd)?
+    if !toast_is_header(head.view_of()) || std.bytes.load_u64_le(head.view_of(), 12u64) != st.toast_generation || size < st.toast_end || (size > st.toast_end && !st.toast_dirty) { fail changed_elsewhere(st.path) }
+    if st.toast_dirty {
+        // A write or a rename before this one may not have been completed.
+        std.sys.Fs.truncate(fd, st.toast_end)?
+        sync_dir(st.path)?
+        st.toast_dirty = false
+    }
+    let _ = std.sys.Fs.write_at(fd, st.toast_end, data)?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+    st.toast_end = st.toast_end + data.len()
+}
+
+priv fn toast_is_header(head: [u8]) -> bool {
+    head.len() == TOAST_HEADER_BYTES && head == toast_header(std.bytes.load_u64_le(head, 12u64), std.bytes.load_u64_le(head, 20u64)).view_of()
+}
+
+/// See what toast.bg there is, before db.bg and the log tell what is in it. Whatever is wrong with it only
+/// matters if they refer to something.
+pub fn toast_open(mut st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(toast_file(st.path))? { return }
+    let fd = open_file(toast_file(st.path), std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    read_fully(fd, 0u64, TOAST_HEADER_BYTES, mut head)?
+    let size = std.sys.Fs.size(fd)?
+    if !toast_is_header(head.view_of()) || std.bytes.load_u64_le(head.view_of(), 20u64) > size {
+        st.toast_dirty = true
+        return
+    }
+    st.toast_generation = std.bytes.load_u64_le(head.view_of(), 12u64)
+    st.toast_packed_end = std.bytes.load_u64_le(head.view_of(), 20u64)
+    st.toast_end = size
+}
+
+/// Once the log is replayed: remove what an interrupted checkpoint left behind.
+pub fn toast_tidy(st: EngineState) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(toast_tmp_file(st.path))? { std.sys.Fs.remove(toast_tmp_file(st.path))? }
+}
+
+/// Note the place of a value. A later one with the same id takes its place: ids of values that were
+/// never committed are used again after a restart.
+priv fn toast_place(mut st: EngineState, spot: ToastSpot) fails { PgError } {
+    if spot.id == 0u64 || spot.id >= XID_LIMIT { fail corrupted("a toasted value has no id") }
+    if st.toast_end == 0u64 { fail corrupted("toast.bg is missing or damaged") }
+    if spot.stored == 0u32 || spot.stored.to_u64() > MAX_DECOMPRESSED_BYTES || spot.at < TOAST_HEADER_BYTES || spot.at > st.toast_end || toast_span(spot.stored.to_u64()) > st.toast_end - spot.at { fail corrupted("a toasted value lies outside toast.bg") }
+    let i = toast_seek(st.toast_spots, spot.id)
+    if i < st.toast_spots.len() && st.toast_spots[i].id == spot.id { st.toast_spots[i] = spot }
+    else { st.toast_spots.insert(i, spot) catch { NotFound => fail corrupted("a toasted value has no place") } }
+    if spot.id >= st.toast_next {
+        st.toast_next = spot.id + 1u64
+        st.toast_open_from = st.toast_next
+    }
+}
+
+// --- In the log and in db.bg ---
+
+/// The log operations for the values that `pending` stored. They come before all others. Returns how many.
+pub fn put_toast_ops(st: EngineState, pending: Vec<PendingWalOp>, mut out: std.bytes.Bytes) -> u32 {
+    let n: u32 = 0u32
+    if st.toast_spots.len() == 0u64 { return n }
+    for op in pending {
+        if op.op_tag != OP_TOAST_PUT { continue }
+        let .Some(s) = toast_find(st.toast_spots, std.bytes.load_u64_le(op.body.view_of(), 0u64)) else { continue }
+        if s.at == 0u64 { continue }
+        out.push_byte(OP_TOAST_PUT)
+        out.push_u64_le(s.id)
+        out.push_u64_le(s.at)
+        out.push_u32_le(s.stored)
+        n = n + 1u32
+    }
+    n
+}
+
+/// Replay OP_TOAST_PUT or OP_TOAST_DROP. The latter is not written by this version, which finds out what
+/// is dead when it packs toast.bg.
+pub fn apply_toast_op(mut st: EngineState, tag: u8, mut r: std.bytes.Reader) fails { PgError } {
+    let id = get_u64(mut r)?
+    if tag == OP_TOAST_DROP {
+        let .Some(_) = toast_find(st.toast_spots, id) else { fail corrupted("the log drops an unknown toasted value") }
+        st.toast_spots.retain { s => s.id != id }
+        return
+    }
+    let at = get_u64(mut r)?
+    toast_place(mut st, ToastSpot { id, at, stored: get_u32(mut r)?, xid: 0u64 })?
+}
+
+const TOAST_PLACES: u8 = 1u8        // the section says where in toast.bg the values are
+const TOAST_VALUES: u8 = 2u8        // it has them itself, as no toast.bg goes with the image
+
+/// Ids of the external values in the rows, ascending. With `committed`, only those in the versions that an
+/// image holds.
+priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for t in st.tables {
+        for row in t.rows {
+            if committed {
+                let version = committed_version(st, row, 0u64)
+                if version != NO_VERSION { toast_note_ids(if version == 0u64 { row.cols } else { row.undo[version - 1u64].cols }, mut ids) }
+                continue
+            }
+            toast_note_ids(row.cols, mut ids)
+            for u in row.undo { toast_note_ids(u.cols, mut ids) }
+        }
+        if !committed {
+            for row in t.prior_rows {
+                toast_note_ids(row.cols, mut ids)
+                for u in row.undo { toast_note_ids(u.cols, mut ids) }
+            }
+        }
+    }
+    toast_sorted(move ids)
+}
+
+priv fn toast_note_ids(vals: Vec<Val>, mut ids: Vec<u64>) {
+    for v in vals { if v is Val.Toast(flags, data) && (flags & TOAST_EXTERNAL) != 0u8 && data.len() == TOAST_POINTER_BYTES { ids.push(toast_id_of(data)) } }
+}
+
+priv fn toast_sorted(move ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in (merge_order(ids.len()) { a, b => ids[a] < ids[b] }) { if out.len() == 0u64 || out[out.len() - 1u64] != ids[i] { out.push(ids[i]) } }
+    move out
+}
+
+priv fn toast_forget(mut vals: Vec<Val>) { for c in 0u64..vals.len() { if is_external(vals[c]) { vals[c] = Val.Null } } }
+
+pub fn has_toast_section(st: EngineState) -> bool { st.toast_spots.len() > 0u64 }
+
+/// The section BGTS. For db.bg (`places`) it lists where the values are, for an image that goes elsewhere
+/// it has the values. One that cannot be read is left out, and whoever loads the image is told.
+pub fn put_toast_section(st: EngineState, places: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    out.push_str(TOAST_MAGIC)
+    out.push_byte(TOAST_SECTION_VER)
+    out.push_byte(if places { TOAST_PLACES } else { TOAST_VALUES })
+    out.push_u64_le(if places { st.toast_generation } else { 0u64 })
+    let count_at = out.len()
+    out.push_u64_le(0u64)
+    let n: u64 = 0u64
+    for id in toast_ids_in_use(st, true) {
+        let .Some(s) = toast_find(st.toast_spots, id) else { continue }
+        if places {
+            if s.at == 0u64 { continue }
+            out.push_u64_le(id)
+            out.push_u64_le(s.at)
+            out.push_u32_le(s.stored)
+            n = n + 1u64
+            continue
+        }
+        let pointer = std.bytes.Bytes.with_capacity(TOAST_POINTER_BYTES)
+        pointer.push_u64_le(id)
+        pointer.push_u32_le(0u32)
+        pointer.push_u32_le(s.stored)
+        pointer.push_u32_le(0u32)
+        let stored = toast_read(st, std.bytes.Bytes.into_vec(move pointer)) catch { PgError { .. } => continue }
+        out.push_u64_le(id)
+        out.push_u32_le(s.stored)
+        out.push_bytes(stored.view_of())
+        n = n + 1u64
+    }
+    out.put_u64_le(count_at, n)
+}
+
+/// Read the section, from behind its name. The rows are already there.
+pub fn apply_toast_section(mut st: EngineState, mut r: std.bytes.Reader) needs { std.sys.Fs } fails { PgError } {
+    let version = get_u8(mut r)?
+    if version != TOAST_SECTION_VER { fail pg_err(SqlState.FeatureNotSupported, "TOAST section version ${version} is not supported") }
+    let what = get_u8(mut r)?
+    let generation = get_u64(mut r)?
+    let count = get_u64(mut r)?
+    if count > r.remaining() / 12u64 { fail corrupted("the TOAST section ends early") }
+    if what == TOAST_VALUES {
+        let ids: Vec<u64> = []
+        let values: Vec<Val> = []
+        for _ in 0u64..count {
+            let id = get_u64(mut r)?
+            if ids.len() > 0u64 && ids[ids.len() - 1u64] >= id { fail corrupted("toasted values are out of order") }
+            let n = get_u32(mut r)?
+            let .Some(part) = r.take(n.to_u64()) else { fail corrupted("the TOAST section ends early") }
+            let bs = std.bytes.Bytes.with_capacity(part.len())
+            bs.push_bytes(part)
+            ids.push(id)
+            values.push(Val.Bytes(std.bytes.Bytes.into_vec(move bs)))
+        }
+        for t in mut st.tables { for row in mut t.rows { for c in 0u64..row.cols.len() {
+            if row.cols[c] is Val.Toast(flags, data) && (flags & TOAST_EXTERNAL) != 0u8 { row.cols[c] = toast_from_list(flags, data, ids, values)? }
+        } } }
+        return
+    }
+    if what != TOAST_PLACES || !is_durable(st) { fail corrupted("an image lacks its toasted values") }
+    let spots: Vec<ToastSpot> = []
+    for _ in 0u64..count {
+        let id = get_u64(mut r)?
+        let at = get_u64(mut r)?
+        spots.push(ToastSpot { id, at, stored: get_u32(mut r)?, xid: 0u64 })
+    }
+    if count == 0u64 { return }
+    if st.toast_end > 0u64 && generation != st.toast_generation {
+        let found = toast_scan(st)?
+        for i in 0u64..spots.len() {
+            let .Some(s) = toast_find(found, spots[i].id) else { fail corrupted("toast.bg lacks a value of db.bg") }
+            spots[i] = s
+        }
+    }
+    for s in spots { toast_place(mut st, s)? }
+}
+
+priv fn toast_from_list(flags: u8, pointer: Vec<u8>, ids: Vec<u64>, values: Vec<Val>) -> Val fails { PgError } {
+    let id = toast_id_of(pointer)
+    let lo: u64 = 0u64
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if ids[mid] < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < ids.len() && ids[lo] == id && values[lo] is Val.Bytes(bs) { return toast_embed(flags, pointer, bs.clone())? }
+    fail corrupted("an image lacks a toasted value")
+}
+
+/// The values in the packed part of toast.bg, which is as long as its header says and holds nothing else.
+priv fn toast_scan(st: EngineState) -> Vec<ToastSpot> needs { std.sys.Fs } fails { PgError } {
+    let out: Vec<ToastSpot> = []
+    try {
+        let fd = open_file(toast_file(st.path), std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let at = TOAST_HEADER_BYTES
+        while at < st.toast_packed_end {
+            let head = std.bytes.Bytes.new()
+            read_fully(fd, at, TOAST_CHUNK_HEADER, mut head)?
+            if head.len() < TOAST_CHUNK_HEADER { fail corrupted("toast.bg ends early") }
+            let id = std.bytes.load_u64_le(head.view_of(), 0u64)
+            let stored = std.bytes.load_u32_le(head.view_of(), 12u64)
+            let sorted = out.len() == 0u64 || out[out.len() - 1u64].id < id
+            if !sorted || std.bytes.load_u32_le(head.view_of(), 8u64) != 0u32 || stored == 0u32 || stored.to_u64() > MAX_DECOMPRESSED_BYTES { fail corrupted("toast.bg is damaged") }
+            out.push(ToastSpot { id, at, stored, xid: 0u64 })
+            at = at + toast_span(stored.to_u64())
+        }
+        if at > TOAST_HEADER_BYTES && at != st.toast_packed_end { fail corrupted("toast.bg is damaged") }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(kind, path),
+        _ => ?,
+    }
+    move out
+}
+
+/// Before a checkpoint: forget the committed values that no version of any row refers to any more.
+pub fn toast_prune(mut st: EngineState) {
+    if st.toast_spots.len() == 0u64 { return }
+    if st.active_xids.len() == 0u64 {
+        // Nobody can see deleted rows and superseded versions, now or later, so these need no values.
+        for t in mut st.tables {
+            for row in mut t.rows {
+                if row.xmax != 0u64 { toast_forget(mut row.cols) }
+                for u in mut row.undo { toast_forget(mut u.cols) }
+            }
+        }
+    }
+    let used = toast_ids_in_use(st, false)
+    let kept: Vec<ToastSpot> = []
+    let i: u64 = 0u64
+    for s in st.toast_spots {
+        while i < used.len() && used[i] < s.id { i = i + 1u64 }
+        if s.xid != 0u64 || (i < used.len() && used[i] == s.id) { kept.push(s) }
+    }
+    st.toast_spots = move kept
+}
+
+/// After a checkpoint, when the log is empty: leave the dead values out of toast.bg if they take a quarter
+/// of it. Should that fail, everything still is where db.bg says.
+pub fn toast_pack(mut st: EngineState) needs { std.sys.Fs } {
+    if st.toast_end <= TOAST_HEADER_BYTES || st.toast_dirty { return }
+    let live: u64 = 0u64
+    for s in st.toast_spots {
+        if s.at == 0u64 { continue }
+        // A log record that has yet to be written says where this one is.
+        if s.xid != 0u64 { return }
+        live = live + toast_span(s.stored.to_u64())
+    }
+    let used = st.toast_end - TOAST_HEADER_BYTES
+    if live >= used || (used - live) * 4u64 < used { return }
+    let packed: Vec<ToastSpot> = []
+    let generation = next_salt(st)
+    let done: Result<(), PgError> = try { toast_write_packed(st, generation, TOAST_HEADER_BYTES + live, mut packed)?; Result.Ok(()) } catch {
+        std.sys.IoError { kind, path } => Result.Err(io_error(kind, path)),
+        PgError { state, message } => Result.Err(PgError { state, message: move message }),
+    }
+    let moved = done is .Ok(_) && !(try std.sys.Fs.rename(toast_tmp_file(st.path), toast_file(st.path))).is_err()
+    if !moved {
+        let _ = try std.sys.Fs.remove(toast_tmp_file(st.path))
+        return
+    }
+    st.toast_generation = generation
+    st.toast_packed_end = TOAST_HEADER_BYTES + live
+    st.toast_end = st.toast_packed_end
+    // Without this the old file could be back after a power loss, so the next append tries again.
+    st.toast_dirty = (try sync_dir(st.path)).is_err()
+    for s in packed {
+        let i = toast_seek(st.toast_spots, s.id)
+        st.toast_spots[i].at = s.at
+    }
+}
+
+priv fn toast_write_packed(st: EngineState, generation: u64, end: u64, mut packed: Vec<ToastSpot>) needs { std.sys.Fs } fails { std.sys.IoError, PgError } {
+    let fd = open_file(toast_tmp_file(st.path), std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, toast_header(generation, end).view_of())?
+    let at = TOAST_HEADER_BYTES
+    let part = std.bytes.Bytes.new()
+    for s in st.toast_spots {
+        if s.at == 0u64 { continue }
+        let stored = toast_read_spot(st.path, s)?
+        packed.push(ToastSpot { id: s.id, at, stored: s.stored, xid: 0u64 })
+        at = at + toast_span(s.stored.to_u64())
+        toast_put_chunks(mut part, s.id, stored.view_of())
+        if part.len() >= 1048576u64 { std.sys.Fs.write_all(fd, part.view_of())?; part.clear() }
+    }
+    std.sys.Fs.write_all(fd, part.view_of())?
+    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+}
+
+/// Tables that leave this engine for one in memory: put the external values into their rows. One that
+/// cannot be read stays a pointer, and the query that wants it fails.
+pub fn toast_bring_home(st: EngineState, mut tables: Vec<TableDef>) needs { std.sys.Fs } {
+    if st.toast_spots.len() == 0u64 { return }
+    for t in mut tables {
+        for row in mut t.rows {
+            toast_bring_vals(st, mut row.cols)
+            for u in mut row.undo { toast_bring_vals(st, mut u.cols) }
+        }
+    }
+}
+
+priv fn toast_bring_vals(st: EngineState, mut vals: Vec<Val>) needs { std.sys.Fs } {
+    for c in 0u64..vals.len() { if is_external(vals[c]) { vals[c] = toast_fetch(st, vals[c]) catch { PgError { .. } => continue } } }
+}
