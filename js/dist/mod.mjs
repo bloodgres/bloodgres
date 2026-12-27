@@ -557,6 +557,7 @@ export class BloodgresSession {
         const notifications = [];
         let error;
         let ready = false;
+        let copyIn = false;
         for (const { tag, body } of readMessages(output)) {
             switch (tag) {
                 case "A":
@@ -577,6 +578,9 @@ export class BloodgresSession {
                     if (!PLAIN_COMMAND.test(reply.command))
                         this.#changesCatalog = true;
                     break;
+                case "G":
+                    copyIn = true;
+                    break;
                 case "E":
                     error ??= readError(body);
                     break;
@@ -589,6 +593,25 @@ export class BloodgresSession {
                         this.#changesCatalog = false; // 'I', idle
                     break;
             }
+        }
+        if (copyIn && !ready && status !== TERMINATED) {
+            const failMsg = "COPY FROM STDIN is not supported by exec() or query(); use execProtocolRaw()";
+            const abort = this.#feed(new MessageWriter().copyFail(failMsg).finish());
+            if (abort.status === TERMINATED) {
+                status = TERMINATED;
+            }
+            else {
+                for (const { tag, body } of readMessages(abort.output)) {
+                    if (tag === "A")
+                        notifications.push(readNotification(body));
+                    else if (tag === "Z") {
+                        ready = true;
+                        if (body[0] === 73)
+                            this.#changesCatalog = false;
+                    }
+                }
+            }
+            error ??= new BloodgresError(failMsg, "0A000");
         }
         if (status === TERMINATED) {
             this.#closeAndDeliverFinal(notifications);

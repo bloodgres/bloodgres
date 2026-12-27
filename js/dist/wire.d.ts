@@ -24,6 +24,7 @@ export declare const Oid: {
     readonly TIME: 1083;
     readonly TIMESTAMP: 1114;
     readonly TIMESTAMPTZ: 1184;
+    readonly INTERVAL: 1186;
     readonly NUMERIC: 1700;
     readonly UUID: 2950;
     readonly JSONB: 3802;
@@ -63,6 +64,8 @@ export declare class MessageWriter {
     closeStatement(name: string): this;
     /** End a series of extended-protocol messages. */
     sync(): this;
+    /** Abort an active COPY IN subprotocol with an error message. */
+    copyFail(message: string): this;
     /** Everything written so far. */
     finish(): Uint8Array;
 }

@@ -26,6 +26,7 @@ export const Oid = {
     TIME: 1083,
     TIMESTAMP: 1114,
     TIMESTAMPTZ: 1184,
+    INTERVAL: 1186,
     NUMERIC: 1700,
     UUID: 2950,
     JSONB: 3802,
@@ -57,6 +58,7 @@ const ARRAY_ELEMENT = new Map([
     [1182, Oid.DATE],
     [1183, Oid.TIME],
     [1185, Oid.TIMESTAMPTZ],
+    [1187, Oid.INTERVAL],
     [1231, Oid.NUMERIC],
     [2951, Oid.UUID],
     [3807, Oid.JSONB],
@@ -216,6 +218,12 @@ export class MessageWriter {
     /** End a series of extended-protocol messages. */
     sync() {
         this.#begin("S");
+        return this.#end();
+    }
+    /** Abort an active COPY IN subprotocol with an error message. */
+    copyFail(message) {
+        this.#begin("f");
+        this.#cstr(message);
         return this.#end();
     }
     /** Everything written so far. */
@@ -639,6 +647,28 @@ function decodeTime(us) {
     const fraction = rest === 0n ? "" : `.${String(rest).padStart(6, "0").replace(/0+$/, "")}`;
     return `${two(s / 3600n)}:${two((s / 60n) % 60n)}:${two(s % 60n)}${fraction}`;
 }
+function decodeInterval(view) {
+    if (view.byteLength !== 16)
+        throw new RangeError("invalid binary interval length");
+    const us = view.getBigInt64(0);
+    const days = view.getInt32(8);
+    const months = view.getInt32(12);
+    const parts = [];
+    const years = Math.trunc(months / 12);
+    const mons = months % 12;
+    if (years !== 0)
+        parts.push(`${years} ${Math.abs(years) === 1 ? "year" : "years"}`);
+    if (mons !== 0)
+        parts.push(`${mons} ${Math.abs(mons) === 1 ? "mon" : "mons"}`);
+    if (days !== 0)
+        parts.push(`${days} ${Math.abs(days) === 1 ? "day" : "days"}`);
+    if (us !== 0n || parts.length === 0) {
+        const neg = us < 0n;
+        const abs = neg ? -us : us;
+        parts.push(`${neg ? "-" : ""}${decodeTime(abs)}`);
+    }
+    return parts.join(" ");
+}
 /**
  * Convert a value in wire form (`format = 1` binary by default, or `format = 0` text).
  *
@@ -707,6 +737,8 @@ export function decodeValue(bytes, oid, format = 1) {
         }
         case Oid.TIME:
             return decodeTime(view.getBigInt64(0));
+        case Oid.INTERVAL:
+            return decodeInterval(view);
         case Oid.VECTOR: {
             const out = new Float32Array(view.getUint16(0));
             for (let i = 0; i < out.length; i++)

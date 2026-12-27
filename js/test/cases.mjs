@@ -800,6 +800,14 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
       } finally {
         restored.close();
       }
+
+      // Binary INTERVAL decoding & COPY FROM STDIN clean abort in exec()/query()
+      assert.deepEqual(
+        rows(db, "SELECT INTERVAL '1 year 2 mons 3 days 04:05:06.5' AS a, INTERVAL '-2 days -00:30:00' AS b, INTERVAL '0 seconds' AS c"),
+        [["1 year 2 mons 3 days 04:05:06.5", "-2 days -00:30:00", "00:00:00"]],
+      );
+      throwsCode("0A000", () => db.exec("COPY items (title) FROM STDIN"));
+      assert.deepEqual(rows(db, "SELECT 42"), [[42]]);
     }),
 
     "onNotification and pollNotifications on Bloodgres and BloodgresSession": withDb((db) => {
