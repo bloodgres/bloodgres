@@ -255,7 +255,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `pg_get_constraintdef(oid)` | `text` |
 | `pg_get_expr(expr, relation_oid)` | `text` |
 | `pg_get_function_identity_arguments(oid)` | `text` |
-| `col_description(oid, n)`, `obj_description(oid [, catalog])` | Always `NULL`; comments are not stored |
+| `col_description(oid, n)`, `obj_description(oid [, catalog])` | Always `NULL`; comments are not stored (see [Phase 13B](index.md#phase-13b)) |
 
 ## Sequence functions {#sequences}
 

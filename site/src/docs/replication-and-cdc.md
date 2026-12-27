@@ -29,7 +29,9 @@ sources: blood/pkg/bloodgres/src/repl13.blood, crates/bloodgres/src/repl.rs, cra
 ## Run a standby {#standby}
 
 ```sh Primary and standby on one machine
-bloodgres serve --dir ./primary --ready-file ./primary.env
+rm -f ./primary.env
+bloodgres serve --dir ./primary --ready-file ./primary.env &
+until [ -s ./primary.env ]; do sleep 0.05; done
 TCP_URL=$(grep ^TCP_URL= ./primary.env | cut -d= -f2-)
 bloodgres serve --dir ./standby --replica-of "$TCP_URL" --ready-file ./standby.env
 ```
@@ -73,8 +75,10 @@ The primary can only stream WAL that it still has: the last 256 frames or 8 MiB 
 
 ```sh Seed a standby from an image
 bloodgres snapshot --dir ./primary --out seed.bg          # primary stopped
-bloodgres serve --dir ./primary --ready-file ./primary.env &
 bloodgres restore --in seed.bg --dir ./standby
+rm -f ./primary.env
+bloodgres serve --dir ./primary --ready-file ./primary.env &
+until [ -s ./primary.env ]; do sleep 0.05; done
 TCP_URL=$(grep ^TCP_URL= ./primary.env | cut -d= -f2-)
 bloodgres serve --dir ./standby --replica-of "$TCP_URL" --ready-file ./standby.env &
 ```

@@ -533,4 +533,4 @@ Checks the checksum and the schema of an image; `--in FILE` works too. Output: `
 | Interactive SQL shell | `psql "$DATABASE_URL"` for SQL. The listing commands (`\d`, `\dt`, `\di`, `\du`, `\dn`, `\df`, `\l`) fail, see [catalogs](system-catalogs-and-gucs.md#missing-relations) |
 | Promote a standby | `Server::promote()` in Rust |
 | Backup of a running server | WAL archive with a base image, or `dump_image()` in the owner process |
-| `pg_dump` and `pg_restore` | `bloodgres dump` and `restore --sql`. Full catalog support for the PostgreSQL tools is Phase 13B of the same v0.5.0 milestone and is not in this checkout |
+| `pg_dump` and `pg_restore` | `bloodgres dump` and `restore --sql`. Full catalog support for the PostgreSQL tools is [Phase 13B](index.md#phase-13b) of the same v0.5.0 milestone, which this reference does not cover |

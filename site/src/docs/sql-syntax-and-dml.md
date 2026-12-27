@@ -29,7 +29,7 @@ Reading rule for this page: **Supported** means the statement does what PostgreS
 | `LISTEN`, `NOTIFY`, `UNLISTEN` | Supported | [LISTEN and NOTIFY](#listen-notify) |
 | `VACUUM`, `ANALYZE`, `CHECKPOINT` | Supported | [Maintenance](#maintenance) |
 | `DISCARD`, `DEALLOCATE` | Partial | [Session cleanup](#session-cleanup) |
-| `PREPARE`, `EXECUTE` (SQL level) | Rejected `0A000` | Use the wire-protocol Parse/Bind/Execute messages |
+| `PREPARE`, `EXECUTE` (SQL level) | Rejected `0A000` | Use the wire-protocol Parse/Bind/Execute messages; see [Phase 13B](index.md#phase-13b) |
 | `PREPARE TRANSACTION` | Rejected `0A000` | No two-phase commit. **`COMMIT PREPARED 'x'` and `ROLLBACK PREPARED 'x'` are read as plain `COMMIT` and `ROLLBACK`** |
 | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (SQL level) | Rejected `0A000` | Cursors exist only inside PL/pgSQL |
 | `CALL`, `LOCK`, `CLUSTER`, `REINDEX`, `LOAD`, `SECURITY LABEL`, `IMPORT FOREIGN SCHEMA`, `REASSIGN OWNED`, `TABLE name` | Rejected `0A000` | Message: `unsupported SQL statement '<word>'` |

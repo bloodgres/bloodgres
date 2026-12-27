@@ -166,7 +166,7 @@ A cancel request is accepted without TLS, also with `--require-tls`. In process,
 
 ## What is not supported {#boundaries}
 
-Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table gives today's answer.
+Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table gives the answer of commit `8074e32`.
 
 ### Phase 14: schemas and DDL {#phase-14}
 
@@ -176,7 +176,7 @@ Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table give
 | `search_path` | Accepted, no effect | |
 | `GRANT` on columns | `0A000` | A view |
 | `ALTER ROLE … SET` | `0A000` | `SET` after connecting |
-| `CREATE TABLE (LIKE t)`, `CREATE TABLE AS` | `0A000` | Write the columns, then `INSERT … SELECT` |
+| `CREATE TABLE (LIKE t)` | `0A000` | Write the columns |
 | `ALTER COLUMN … TYPE … USING` | `0A000` | New column, `UPDATE`, drop the old one. Without `USING` it works for allowed casts |
 | `ALTER TYPE … ADD VALUE … BEFORE` or `AFTER` | `0A000` | Add at the end |
 | Sequence `INCREMENT` other than 1, `MINVALUE` other than 1, `MAXVALUE`, `CYCLE` | `0A000` | |
@@ -238,12 +238,13 @@ Version 0.5.0 contains Phases 0 to 13. The plan leads to `v1.0`; each table give
 | `FETCH FIRST n ROWS`, `WITH TIES`, `TABLESAMPLE`, `SIMILAR TO` | `42601` | `LIMIT`; `~` |
 | `ROLLUP`, `CUBE`, `GROUPING SETS` | `42883`, `42703` | `UNION ALL` |
 | `PREPARE`, `EXECUTE`, `DECLARE CURSOR` | `0A000` | Driver statements; `LIMIT` with a key |
+| `CREATE TABLE AS` | `0A000` | `CREATE TABLE`, then `INSERT … SELECT` |
 | `LOCK TABLE`, `REINDEX`, `CLUSTER`, `TABLE t` | `0A000` | |
 | `CREATE PUBLICATION`, `SUBSCRIPTION`, `AGGREGATE`, `OPERATOR`, `CAST`, `COLLATION`, `STATISTICS`, `TABLESPACE`, `EVENT TRIGGER`, `LANGUAGE` | `0A000` | |
 | `INSERT` or `UPDATE` through a view | `42809` | Write to the table |
 | `JSON_TABLE`, `jsonb_path_query` | `42883` | `jsonb_array_elements`, `->`, `#>>` |
 
-`pg_dump` and `pg_restore` need catalogs of Phase 13B, which belongs to v0.5.0 and is not in this checkout. Use the [`dump`](rust-api-and-cli.md#dump) command.
+`LOCK TABLE`, `PREPARE`, `EXECUTE`, `pg_dump` and `pg_restore` belong to [Phase 13B](index.md#phase-13b) of v0.5.0, which this reference does not cover. Until then, `pg_dump` fails on missing catalogs. Use the [`dump`](rust-api-and-cli.md#dump) command.
 
 ## Silent differences {#silent}
 

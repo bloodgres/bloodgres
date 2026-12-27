@@ -231,7 +231,7 @@ Images are portable between the native engine and WASM.
 | Readable SQL, or a move to PostgreSQL | `bloodgres dump` (plain SQL with `COPY`) |
 | Go back to any commit or time | Base image and [WAL archive](#archive) |
 | A second live copy | [Streaming replication](replication-and-cdc.md#standby) |
-| PostgreSQL `pg_dump` and `pg_restore` | Not in this checkout: Phase 13B, planned for v0.5.0. `pg_basebackup` is not supported |
+| PostgreSQL `pg_dump` and `pg_restore` | Not supported at commit `8074e32`; see [Phase 13B](index.md#phase-13b). `pg_basebackup` is not supported |
 
 ## WAL archiving {#archive}
 
@@ -256,7 +256,7 @@ There is no `archive_command`. Copy finished `.bgwal` files to other storage wit
 
 ```sh Base image, archive, then restore to a time
 bloodgres snapshot --dir ./data --out base.bg          # server stopped
-bloodgres serve --dir ./data --archive-dir ./archive   # work goes on, then a mistake happens
+bloodgres serve --dir ./data --archive-dir ./archive   # work goes on, then a mistake happens; stop it with Ctrl+C
 bloodgres restore --in base.bg --wal-archive ./archive \
   --pitr-time 2026-12-27T16:01:20Z --dir ./recovered
 bloodgres serve --dir ./recovered

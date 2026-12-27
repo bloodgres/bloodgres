@@ -102,7 +102,7 @@ SELECT column_name, data_type, is_nullable, character_maximum_length
 
 ## Missing relations {#missing-relations}
 
-All of these fail with `42P01`.
+All of these fail with `42P01` at commit `8074e32`. [Phase 13B](index.md#phase-13b) adds catalogs.
 
 | Schema | Relations |
 | --- | --- |
@@ -118,7 +118,7 @@ All of these fail with `42P01`.
 | `pg_user`, `pg_shadow` | `pg_roles`, `pg_authid` |
 | `information_schema.table_constraints`, `key_column_usage` | `pg_constraint` |
 | `pg_policy` | `pg_policies` |
-| `pg_description` | Nothing: comments are not stored |
+| `pg_description` | Nothing: comments are not stored ([Phase 13B](index.md#phase-13b)) |
 | `pg_available_extensions` | [Extension list](ddl-and-schema.md) |
 
 These gaps make several tools fail. Tested results: [driver and ORM compatibility](c-abi-and-connectors.md#drivers).

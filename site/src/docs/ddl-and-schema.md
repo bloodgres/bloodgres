@@ -390,7 +390,7 @@ ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 | `DROP ROUTINE` | Same as `DROP FUNCTION` |
 | `DROP SCHEMA`, `DROP OWNED` | `0A000` |
 | `TRUNCATE [TABLE] t [, ...] [RESTART IDENTITY \| CONTINUE IDENTITY] [CASCADE]` | Another table references it: `0A000` without `CASCADE`. Can be rolled back. Tag `TRUNCATE TABLE` |
-| `COMMENT ON object IS 'text'` | Checked for tables and columns (`42P01`), but the text is not stored |
+| `COMMENT ON object IS 'text'` | Checked for tables and columns (`42P01`), but the text is not stored; see [Phase 13B](index.md#phase-13b) |
 
 ## Migration tool checklist {#migration-checklist}
 

@@ -23,7 +23,7 @@ sources: blood/pkg/bloodgres_cabi/src/abi.blood, crates/bloodgres-sys/src/lib.rs
 
 ## Driver and ORM compatibility {#drivers}
 
-Tested against the engine of this checkout. Failures come from catalog columns and functions that do not exist yet ([list](system-catalogs-and-gucs.md#missing-relations)).
+Tested with real drivers against commit `8074e32`. Failures come from catalog columns and functions that this version does not have ([list](system-catalogs-and-gucs.md#missing-relations)). [Phase 13B](index.md#phase-13b) changes the catalogs: with a newer build, test the failing rows again.
 
 | Driver or ORM | Result | What to do |
 | --- | --- | --- |
@@ -241,7 +241,7 @@ cc -std=c11 -Iconnectors/c -Iblood/target/include main.c blood/target/libbloodgr
 | `BG_ERR_POISONED` | 8 |
 | `BG_ERR_THREAD` | 9 |
 
-- Values are text. There are no bound parameters. DO NOT build SQL from user input; use the C++ or Rust API with a driver, or `quote_literal` in SQL.
+- Values are text. There are no bound parameters. DO NOT put user input into the SQL text. For input, send Parse and Bind messages through [`bloodgres_session_feed`](#session-functions), or run `bloodgres serve` and use a driver with parameters, such as libpq.
 - `bg_open` returns `NULL` on failure and gives no reason.
 - `bg_open` takes no directory lock. DO NOT open a directory that another process uses.
 - There is no wrapper for archive, standby, WAL and PITR; call the C ABI.
@@ -280,6 +280,8 @@ int main() {
 | `Error` | `message`, `sqlstate`, `severity`, `routine`, `abi_code`, `is_trap` |
 | `Snapshot` | `id` |
 
+There are no bound parameters here either: DO NOT put user input into the SQL text (see the C connector).
+
 SQLSTATE codes made by the header itself: `08006` open failed, `08003` object was moved from, `22004` `NULL` read into a type that is not optional, `22P02` value or image cannot be parsed, `22023` bad argument, `54000` too large.
 
 ## Connectors that start the server {#wire-connectors}
@@ -292,6 +294,7 @@ The Python, Go, Java, Kotlin and JavaScript connectors run `bloodgres serve` as 
 | Built-in client | For tests and scripts: text values, no parameters, no TLS, no SCRAM. For applications, give the URL to a real driver |
 | Data directory | The child takes the [lock](rust-api-and-cli.md#shared). A second start on the directory fails |
 | End | Closing stops the child with a checkpoint |
+| Examples below | The Python and Java programs were run. The Go, Kotlin and TypeScript ones follow the source and were not compiled |
 
 ### Python {#python}
 
@@ -457,6 +460,7 @@ The Prisma and NestJS/TypeORM recipes in `connectors/js-frameworks/README.md` do
 Start the server, then give its TCP address to the normal driver. These recipes follow the repository and were not run for this page.
 
 ```sh
+rm -f bloodgres.env
 bloodgres serve --dir ./data --db app --ready-file bloodgres.env &
 until [ -s bloodgres.env ]; do sleep 0.05; done
 export BLOODGRES_TCP_URL="$(sed -n 's/^TCP_URL=//p' bloodgres.env)"

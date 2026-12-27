@@ -3,7 +3,7 @@ title: Bloodgres reference for LLMs and agents
 description: Entry point of the Bloodgres reference. States what Bloodgres is, which file answers which question, how to run it, what it does not do, and the rules to follow when you write SQL or code for it.
 canonical_url: https://luis-silva.me/bloodgres/docs/index.md
 order: 0
-applies_to: Bloodgres 0.1.0 manifests; content of the v0.5.0 milestone (Phases 0-13). Phase 13B (pg_dump and pg_restore catalogs) is not in this checkout
+applies_to: Bloodgres 0.1.0 manifests; content of the v0.5.0 milestone (Phases 0-13). verified against commit 8074e32, before Phase 13B
 scope: Routing table, execution modes, architecture facts, capability summary, versions, rules for generated code
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md)
 sources: README.md, docs/PACKAGING.md, crates/bloodgres/src/lib.rs, js/src/mod.ts, blood/pkg/bloodgres/src/engine.blood
@@ -71,7 +71,9 @@ Everything in one file: [llms-full.txt](../llms-full.txt). Short index: [llms.tx
 First steps:
 
 ```sh Server for any driver
-bloodgres serve --dir ./data --db app --ready-file ./bloodgres.env
+rm -f ./bloodgres.env
+bloodgres serve --dir ./data --db app --ready-file ./bloodgres.env &
+until [ -s ./bloodgres.env ]; do sleep 0.05; done
 psql "$(sed -n 's/^DATABASE_URL=//p' ./bloodgres.env)" -c 'SELECT version()'
 ```
 
@@ -117,7 +119,7 @@ db.close();
 | Schema | Constraints, foreign keys, exclusion, identity and generated columns, partitions, materialized views | Other schemas, inheritance, rules, `CREATE TABLE AS` |
 | Code | SQL and PL/pgSQL functions, `DO`, row, statement and constraint triggers | Procedures, PL/pgSQL functions that return sets, `INSTEAD OF` triggers |
 | Security | Roles, table privileges, row-level security, SCRAM, TLS 1.3 | Column privileges, `pg_hba.conf`, client certificates |
-| Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `dump`, `restore` | Two-phase commit, foreign data, `pg_dump` in this checkout |
+| Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `dump`, `restore` | Two-phase commit, foreign data, `pg_dump` ([Phase 13B](#phase-13b)) |
 
 Bloodgres is not a cluster manager, and has no automatic failover. A standby is another Bloodgres; it cannot follow PostgreSQL, and PostgreSQL cannot follow it with physical replication.
 
@@ -127,10 +129,23 @@ Bloodgres is not a cluster manager, and has no automatic failover. A standby is 
 | --- | --- |
 | Manifests of crates, npm package and connectors | `0.1.0` |
 | Registries (crates.io, npm, JSR, PyPI, Maven Central) | Nothing published yet; [install from the repository](c-abi-and-connectors.md#packaging) |
-| Milestone of this content | `v0.5.0`: Phases 0 to 13. Phase 13B is not in this checkout |
+| Milestone of this content | `v0.5.0`: Phases 0 to 13 as of commit `8074e32`, before [Phase 13B](#phase-13b) |
 | Planned | Phases 14 to 18, up to `v1.0`; [list with today's errors](wire-protocol-and-troubleshooting.md#boundaries) |
 | Reported server version | `16.0` |
 | Formats of files, ABI and wire | C ABI version 1. Not frozen before `v1.0` |
+
+### Phase 13B changes some answers {#phase-13b}
+
+This reference was verified against commit `8074e32`. Phase 13B belongs to the same `v0.5.0` milestone and is **not** covered. If your build contains it, test these areas before you rely on this reference:
+
+| Area | What this reference says for `8074e32` |
+| --- | --- |
+| Catalog relations and columns | [Missing relations](system-catalogs-and-gucs.md#missing-relations) fail with `42P01`, missing columns with `42703` |
+| `pg_dump` and `pg_restore` | Not supported |
+| Tools and ORMs that read catalogs | [Driver table](c-abi-and-connectors.md#drivers) |
+| `LOCK TABLE` | `0A000` |
+| `PREPARE` and `EXECUTE` as SQL | `0A000` |
+| `COMMENT ON` | Accepted, the text is not stored |
 
 ## Conventions {#conventions}
 

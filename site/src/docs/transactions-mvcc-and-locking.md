@@ -30,7 +30,8 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 | `SET TRANSACTION ISOLATION LEVEL ...` | Before the first query, otherwise `25001` |
 | `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...` | Default for the session; same as `default_transaction_isolation` |
 | `SET CONSTRAINTS { ALL \| name, ... } { DEFERRED \| IMMEDIATE }` | Unknown constraint: `42704`; not deferrable: `42809` |
-| `PREPARE TRANSACTION`, `LOCK TABLE` | `0A000` |
+| `PREPARE TRANSACTION` | `0A000` |
+| `LOCK TABLE` | `0A000`; see [Phase 13B](index.md#phase-13b) |
 | `COMMIT PREPARED 'x'`, `ROLLBACK PREPARED 'x'` | **Read as plain `COMMIT` and `ROLLBACK`**, without an error. DO NOT send them |
 | `SET TRANSACTION SNAPSHOT` | `42601` |
 
