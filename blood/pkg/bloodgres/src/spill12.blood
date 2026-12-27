@@ -53,6 +53,12 @@ priv fn spill_nesting(v: Val) -> u64 {
     most
 }
 
+/// Has `row` arrays that could not be read back? They have to stay in memory.
+fn nests_too_deep(row: Vec<Val>) -> bool {
+    for v in row { if v is Val.Array(_, _) && spill_nesting(v) > SPILL_MAX_NESTING { return true } }
+    false
+}
+
 /// About how many bytes a row takes in memory.
 @overflow(wrap)
 priv fn row_weight(row: Vec<Val>) -> u64 {
@@ -67,13 +73,13 @@ priv fn rows_weight(rows: Vec<Vec<Val>>) -> u64 {
     let n: u64 = 0u64
     for r in rows {
         n = n + row_weight(r)
-        for v in r { if v is Val.Array(_, _) && spill_nesting(v) > SPILL_MAX_NESTING { return 0u64 } }
+        if nests_too_deep(r) { return 0u64 }
     }
     n
 }
 
 /// About how many bytes the keys of an index on `cols` take, or enough of them to be over `room`. A key that
-/// an expression makes (-1) counts as much as its row.
+/// an expression makes (-1) counts as much as its row. It is 0 if one was seen that cannot go to a file.
 @overflow(wrap)
 fn index_weight(rows: Vec<RowRecord>, cols: Vec<i64>, room: u64) -> u64 {
     let n: u64 = 0u64
@@ -83,7 +89,10 @@ fn index_weight(rows: Vec<RowRecord>, cols: Vec<i64>, room: u64) -> u64 {
         n = n + 40u64
         for c in cols {
             if c < 0i64 { n = n + row_weight(r.cols) }
-            else if c.to_u64() < r.cols.len() { n = n + 16u64 + val_stored_bytes(r.cols[c.to_u64()]) }
+            else if c.to_u64() < r.cols.len() {
+                if spill_nesting(r.cols[c.to_u64()]) > SPILL_MAX_NESTING { return 0u64 }
+                n = n + 16u64 + val_stored_bytes(r.cols[c.to_u64()])
+            }
         }
     }
     n
@@ -107,12 +116,33 @@ priv fn spill_note_sort(mut cx: ExecCx, runs: u64, bytes: u64) {
 
 priv fn spill_dir(path: str) -> str { "${path}/tmp" }
 
+/// Is <path>/tmp a directory of its own? .None if there is nothing. `stat` does not follow a link, so a
+/// link to a directory is not one: through it files would be made, and removed, in a place that somebody
+/// else has chosen. Names below it are not checked again. Whoever can replace the directory after this can
+/// write to the database itself; and a file is only ever made where nothing is, not even a link, with mode 0600.
+priv fn spill_dir_is_real(path: str) -> Option<bool> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = std.sys.Fs.stat(spill_dir(path)) catch {
+        std.sys.IoError { kind, path: file } => {
+            if kind is std.sys.IoKind.NotFound { return .None }
+            fail std.sys.IoError { kind, path: file }
+        },
+    }
+    .Some(found.kind is std.sys.FileKind.Dir)
+}
+
 /// Make an empty file, and add it to `files`.
 priv fn spill_file(st: EngineState, mut cx: ExecCx, mut files: Vec<str>) -> str needs { std.sys.Fs, QueryWatch } fails { PgError } {
     try {
-        let dir = spill_dir(st.path)
-        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, SPILL_DIR_MODE)? }
-    } catch { std.sys.IoError { kind, path } => { if !(kind is std.sys.IoKind.Exists) { fail io_error(kind, path) } } }
+        let real = spill_dir_is_real(st.path)?
+        if real is .None {
+            std.sys.Fs.create_dir_mode(spill_dir(st.path), SPILL_DIR_MODE)?
+            real = .Some(true)
+        }
+        if !(real ?? false) { fail io_error(std.sys.IoKind.NotDir, spill_dir(st.path)) }
+    } catch {
+        std.sys.IoError { kind, path } => fail io_error(kind, path),
+        _ => ?,
+    }
     while true {
         tick_cx(mut cx)?
         cx.spill_files = cx.spill_files + 1u64
@@ -135,8 +165,9 @@ priv fn spill_file(st: EngineState, mut cx: ExecCx, mut files: Vec<str>) -> str 
 
 fn spill_drop(files: Vec<str>) needs { std.sys.Fs } { for f in files { let _ = try std.sys.Fs.remove(f) } }
 
-/// Remove what a crash has left in <path>/tmp.
+/// Remove what a crash has left in <path>/tmp, if that is a directory. What a link leads to is not ours.
 pub fn spill_sweep(path: str) needs { std.sys.Fs } {
+    if !((spill_dir_is_real(path) catch { std.sys.IoError { .. } => return }) ?? false) { return }
     let entries = std.sys.Fs.list(spill_dir(path)) catch { std.sys.IoError { .. } => return }
     for e in entries { if e.name.starts_with("spill-") && e.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove("${spill_dir(path)}/${e.name}") } }
 }
@@ -392,9 +423,10 @@ priv fn top_rows(mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>, keep: u64, mut cx:
 /// Sort `rows`, of which only the first `keep` are wanted: others may be left out.
 @overflow(wrap)
 pub fn sort_all(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>, keep: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if keep == 0u64 { rows.clear(); return }
     if !spill_due(st, cx, rows) { sort_rows(mut rows, keys); return }
     let each = rows_weight(rows) / rows.len()
-    if keep > 0u64 && keep < rows.len() && keep * each <= active_work_mem(st, cx.gucs) { top_rows(mut rows, keys, keep, mut cx)? }
+    if keep < rows.len() && keep * each <= active_work_mem(st, cx.gucs) { top_rows(mut rows, keys, keep, mut cx)? }
     else { spill_sort_rows(st, mut cx, mut rows, keys, keep, false)? }
 }
 
@@ -469,14 +501,23 @@ priv fn spill_subtract_into(st: EngineState, mut cx: ExecCx, mut s: SpillSort, m
 
 // --- GROUP BY ---
 
-/// aggregate_rows with the groups together in a file, or .None if `rows` have room in memory.
-pub fn spill_group_rows(core: CorePlan, mut rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+/// aggregate_rows with the groups together in a file, or .None if `rows` have room in memory. It is .None
+/// as well if a key cannot go to a file: then `keys` has those of all rows, which are not to be made twice.
+pub fn spill_group_rows(core: CorePlan, mut rows: Vec<Vec<Val>>, mut keys: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if core.group.len() == 0u64 || !spill_due(st, cx, rows) { return .None }
+    let deep = false
+    for r in rows {
+        tick_cx(mut cx)?
+        let key = group_key(core, r, st, env, mut cx)?
+        if nests_too_deep(key) { deep = true }
+        keys.push(move key)
+    }
+    if deep { return .None }
     let width = rows[0u64].len()
-    let keys: Vec<SortKey> = []
-    for i in 0u64..core.group.len() { keys.push(SortKey { col: width + i, desc: false, nulls_first: false }) }
-    let s = spill_sort_new(move keys, active_work_mem(st, cx.gucs))
-    let res = try spill_groups_into(core, std.mem.take(mut rows), width, st, env, mut cx, mut s)
+    let by: Vec<SortKey> = []
+    for i in 0u64..core.group.len() { by.push(SortKey { col: width + i, desc: false, nulls_first: false }) }
+    let s = spill_sort_new(move by, active_work_mem(st, cx.gucs))
+    let res = try spill_groups_into(core, std.mem.take(mut rows), std.mem.take(mut keys), width, st, env, mut cx, mut s)
     spill_drop(s.files)
     match move res {
         .Ok(found) => {
@@ -488,12 +529,11 @@ pub fn spill_group_rows(core: CorePlan, mut rows: Vec<Vec<Val>>, st: EngineState
     }
 }
 
-priv fn spill_groups_into(core: CorePlan, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: SpillSort) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+priv fn spill_groups_into(core: CorePlan, move rows: Vec<Vec<Val>>, move keys: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: SpillSort) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let n: i64 = 0i64
     for r in move rows {
         tick_cx(mut cx)?
-        let key = group_key(core, r, st, env, mut cx)?
-        r.append_move(move key)
+        r.append_move(std.mem.take(mut keys[n.to_u64()]))
         r.push(Val.Int(n))
         n = n + 1i64
         spill_sort_add(st, mut cx, mut s, move r)?
