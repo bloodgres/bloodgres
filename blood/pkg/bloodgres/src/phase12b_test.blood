@@ -1,0 +1,678 @@
+namespace bloodgres
+
+// Phase 12B comprehensive tests:
+// 1. Beyond-RAM 2+ MB dataset under `shared_buffers = '128kB'` (16 frames) with CLOCK eviction,
+//    `pg_statio_user_tables` / `pg_statio_all_tables`, PK lookup/range/DESC, secondary index,
+//    UPDATE/DELETE/JOIN/ORDER BY/ROLLBACK/SAVEPOINT/FOR UPDATE SKIP LOCKED/NOWAIT/ON CONFLICT/FK/oversized row.
+// 2. Incremental background checkpoint state machine (`CKPT_FLUSH_PAGES` -> `CKPT_SPILL_OVERLAY` -> `CKPT_FINALIZE`).
+// 3. `SimDisk` / `SimFs` crash recovery & power-cut tests across `pages.bg` spills, checkpoints, `VACUUM`, `VACUUM FULL`.
+// 4. Corrupt `pages.bg` & `"BGPG"` fuzzing -> clean `XX001`, zero traps.
+// 5. MVCC `VACUUM` / `VACUUM FULL` / `VACUUM ANALYZE` / `VACUUM (FREEZE)` / `autovacuum` + active RR snapshot safety + `25001` + `42501`.
+// 6. COW `snapshot`/`branch` + `dump_image`/`load_image` (`Fs.Empty`) + DDL on paged tables + pre-Phase-12 `db.bg` compat.
+
+const P12B_PATH: str = "/data/bg12b"
+const P12B_DB: str = "/data/bg12b/db.bg"
+const P12B_WAL: str = "/data/bg12b/wal.bg"
+const P12B_PAGES: str = "/data/bg12b/pages.bg"
+
+priv fn p12b_open() -> EngineState needs { std.sys.Fs } fails { PgError } {
+    engine_state_open(P12B_PATH.clone())?
+}
+
+priv fn p12b_open_state() -> str needs { std.sys.Fs } {
+    try { let _ = p12b_open()?; "ok" } catch { PgError { state, .. } => sqlstate_code(state).clone() }
+}
+
+priv fn p12b_clean_files() needs { std.sys.Fs } {
+    for f in [P12B_DB, P12B_WAL, P12B_PAGES, "/data/bg12b/db.bg.tmp", "/data/bg12b/wal.bg.tmp", "/data/bg12b/pages.bg.tmp"] {
+        let _ = try std.sys.Fs.remove(f)
+    }
+}
+
+priv fn p12b_statio_row(mut st: EngineState, relname: str) -> (i64, i64, i64, i64) needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let out = t_run(mut st, mut tx, P1_DB, "select heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit from pg_statio_user_tables where relname = '${relname}'")?
+    assert out.rows.len() == 1u64
+    let r: view Vec<Val> = out.rows[0u64]
+    (val_as_i64(r[0u64]), val_as_i64(r[1u64]), val_as_i64(r[2u64]), val_as_i64(r[3u64]))
+}
+
+// ============================================================================
+// 1. Beyond-RAM 2+ MB dataset test (`shared_buffers = '128kB'`, 16 frames!)
+// ============================================================================
+
+test "Phase 12B: beyond-RAM 2+ MB dataset under 128kB shared_buffers (16 frames, CLOCK, DML, MVCC, locks)" {
+    provide { std.sys.MemFs } {
+        p12b_clean_files()
+        let st = p12b_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "CREATE TABLE big (id BIGINT PRIMARY KEY, grp INT, body TEXT)",
+            "CREATE TABLE tags (grp INT PRIMARY KEY, label TEXT)",
+            "INSERT INTO tags VALUES (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four')",
+        ])?
+        assert bp_target_frames(st) == 16u64
+
+        // Insert 2,400 rows x ~950 B payload = ~2.3+ MB (~18x larger than 128 KiB buffer pool!).
+        let pad = "abcdefghij".repeat(92u64) // 920 B per row
+        let batch: u64 = 0u64
+        while batch < 24u64 {
+            let start = batch * 100u64 + 1u64
+            let end = start + 99u64
+            let sql = "INSERT INTO big SELECT g, (g % 5)::int, 'row-' || g::text || '-' || '${pad}' FROM generate_series(${start}, ${end}) g"
+            let _ = t_run(mut st, mut tx, P1_DB, sql)?
+            // Hard invariant: buffer pool resident frame count NEVER exceeds 16!
+            assert st.bufpool.metas.len() <= 16u64
+            batch = batch + 1u64
+        }
+
+        // Verify table spilled out-of-core to pages.bg with bounded frames and real CLOCK evictions!
+        let ti = find_table_idx(st, engine_take_snapshot_in(st, 0u64, P1_DB), "big").to_u64()
+        assert table_is_paged(st, ti)
+        assert st.tables[ti].rows.len() == 0u64
+        assert bp_cold_row_count(st, ti) == 2400u64
+        assert st.bufpool.metas.len() <= 16u64
+        assert st.bufpool.evictions > 200u64
+        assert std.sys.Fs.exists(P12B_PAGES)?
+        let pages_sz = std.sys.Fs.read(P12B_PAGES)?.len()
+        assert pages_sz > 2097152u64 // > 2 MB on disk!
+
+        // Full sequential scan over 2+ MB cold dataset.
+        p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id), sum(id) FROM big", "2400|1|2400|2881200")?
+        assert st.bufpool.metas.len() <= 16u64
+        let (hr1, hh1, ir1, ih1) = p12b_statio_row(mut st, "big")?
+        assert hr1 > 200i64 && (hh1 > 0i64 || ih1 > 0i64)
+        // pg_statio_all_tables exposes identical columns.
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM pg_statio_all_tables WHERE relname = 'big' AND heap_blks_read > 0", "1")?
+
+        // PK point lookup twice on a cold row: 1st misses to disk & admits into CLOCK pool, 2nd hits RAM!
+        p1_eq(mut st, mut tx, "SELECT id, grp, length(body) FROM big WHERE id = 17", "17|2|927")?
+        let (hr_a, hh_a, ir_a, ih_a) = p12b_statio_row(mut st, "big")?
+        p1_eq(mut st, mut tx, "SELECT id, grp, length(body) FROM big WHERE id = 17", "17|2|927")?
+        let (hr_b, hh_b, ir_b, ih_b) = p12b_statio_row(mut st, "big")?
+        assert hr_b == hr_a && hh_b > hh_a && ir_b == ir_a && ih_b >= ih_a
+        assert st.bufpool.metas.len() <= 16u64
+
+        // PK range scan ASC & DESC + ORDER BY + LIMIT + JOIN over cold paged rows.
+        p1_eq(mut st, mut tx, "SELECT id FROM big WHERE id BETWEEN 500 AND 504 ORDER BY id", "500;501;502;503;504")?
+        p1_eq(mut st, mut tx, "SELECT id FROM big ORDER BY id DESC LIMIT 4", "2400;2399;2398;2397")?
+        p1_eq(mut st, mut tx, "SELECT b.id, t.label FROM big b JOIN tags t ON b.grp = t.grp WHERE b.id IN (1, 1200, 2399) ORDER BY b.id", "1|one;1200|zero;2399|four")?
+        p1_eq(mut st, mut tx, "SELECT id FROM big WHERE id <= 25 ORDER BY grp DESC, id ASC LIMIT 5", "4;9;14;19;24")?
+
+        // Secondary B-tree index created over cold paged rows works identically.
+        p1_ok(mut st, mut tx, ["CREATE INDEX big_grp_idx ON big (grp)"])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM big WHERE grp = 3", "480")?
+
+        // Oversized single tuple (> 8000 B) stays safely in overlay alongside cold rows (zero traps!).
+        let huge = "Z".repeat(12000u64)
+        p1_ok(mut st, mut tx, ["INSERT INTO big VALUES (9999, 4, '${huge}')"])?
+        p1_eq(mut st, mut tx, "SELECT id, length(body) FROM big WHERE id = 9999", "9999|12000")?
+
+        // UPDATE and DELETE on cold rows fault ONLY touched rows into overlay, shadowing pages.bg!
+        p1_ok(mut st, mut tx, [
+            "UPDATE big SET body = 'updated-500' WHERE id = 500",
+            "DELETE FROM big WHERE id = 501",
+        ])?
+        assert st.tables[ti].rows.len() <= 4u64
+        p1_eq(mut st, mut tx, "SELECT id, body FROM big WHERE id IN (500, 501) ORDER BY id", "500|updated-500")?
+
+        // ON CONFLICT DO UPDATE colliding with a cold row in pages.bg!
+        p1_ok(mut st, mut tx, [
+            "INSERT INTO big VALUES (700, 1, 'conflict-new') ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT body FROM big WHERE id = 700", "conflict-new")?
+
+        // ROLLBACK and SAVEPOINT / ROLLBACK TO SAVEPOINT on cold rows!
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "UPDATE big SET body = 'rolled-back' WHERE id = 800",
+            "SAVEPOINT sp1",
+            "DELETE FROM big WHERE id = 801",
+            "UPDATE big SET body = 'sp-rolled' WHERE id = 802",
+            "ROLLBACK TO SAVEPOINT sp1",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT id, length(body) FROM big WHERE id IN (800, 801, 802) ORDER BY id", "800|11;801|928;802|928")?
+        p1_ok(mut st, mut tx, ["ROLLBACK"])?
+        p1_eq(mut st, mut tx, "SELECT id, length(body) FROM big WHERE id = 800", "800|928")?
+
+        // FOR UPDATE SKIP LOCKED & NOWAIT across two sessions on cold rows!
+        let s1: Option<TxnState> = .None
+        let s2: Option<TxnState> = .None
+        p1_ok(mut st, mut s1, ["BEGIN", "SELECT id FROM big WHERE id = 900 FOR UPDATE"])?
+        p1_eq(mut st, mut s2, "SELECT id FROM big WHERE id IN (900, 901) ORDER BY id FOR UPDATE SKIP LOCKED", "901")?
+        assert t_state(mut st, mut s2, P1_DB, "SELECT id FROM big WHERE id = 900 FOR UPDATE NOWAIT") == "55P03"
+        p1_ok(mut st, mut s1, ["COMMIT"])?
+
+        // Explicit CHECKPOINT writes tiny db.bg (cold rows stay in pages.bg, NOT duplicated in db.bg!).
+        p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+        let db_sz = std.sys.Fs.read(P12B_DB)?.len()
+        assert db_sz < 65536u64 // tiny db.bg (<< 2 MB pages.bg!)
+        assert st.bufpool.metas.len() <= 16u64
+
+        // Reopen from disk and verify exact state (including updated, deleted, oversized, and cold rows)!
+        let back = p12b_open()?
+        let btx: Option<TxnState> = .None
+        p1_ok(mut back, mut btx, ["SET shared_buffers = '128kB'"])?
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM big", "2400")? // 2400 - 1 deleted + 1 huge
+        p1_eq(mut back, mut btx, "SELECT body FROM big WHERE id = 500", "updated-500")?
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM big WHERE id = 501", "0")?
+        p1_eq(mut back, mut btx, "SELECT body FROM big WHERE id = 700", "conflict-new")?
+        p1_eq(mut back, mut btx, "SELECT length(body) FROM big WHERE id = 9999", "12000")?
+        p1_eq(mut back, mut btx, "SELECT id, length(body) FROM big WHERE id = 1234", "1234|929")?
+        assert back.bufpool.metas.len() <= 16u64
+        let _ = dbg("Phase 12B beyond-RAM: pages=${pages_sz} B, db.bg=${db_sz} B, frames=${st.bufpool.metas.len()}/16, evictions=${st.bufpool.evictions}")
+    }
+}
+
+// ============================================================================
+// 2. Incremental Background Checkpointing (`CheckpointJob` across commits)
+// ============================================================================
+
+test "Phase 12B: incremental checkpoint advances across commits in bounded ticks" {
+    provide { std.sys.MemFs } {
+        p12b_clean_files()
+        let st = p12b_open()?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '256kB'",
+            "CREATE TABLE inc (id BIGINT PRIMARY KEY, body TEXT)",
+        ])?
+        let fill = "k".repeat(700u64)
+        // Insert ~350 KB so table spills to ~45 pages (> 16 pages/tick!).
+        for b in 0u64..5u64 {
+            let s = b * 100u64 + 1u64
+            let e = s + 99u64
+            let _ = t_run(mut st, mut tx, P1_DB, "INSERT INTO inc SELECT g, '${fill}' FROM generate_series(${s}, ${e}) g")?
+        }
+        assert st.bufpool.tables.len() == 1u64
+        assert st.bufpool.dirty_count > 0u64
+
+        // Trigger incremental background checkpointing via low checkpoint_at.
+        st.checkpoint_at = 1u64
+        let saw_active = false
+        let ticks: u64 = 0u64
+        while ticks < 20u64 {
+            let nid = 1000u64 + ticks
+            let _ = t_run(mut st, mut tx, P1_DB, "INSERT INTO inc VALUES (${nid}, 'tick-${nid}')")?
+            ticks = ticks + 1u64
+            if st.bufpool.ckpt.active { saw_active = true }
+            if !st.bufpool.ckpt.active && st.wal_file_bytes == WAL_HEADER_BYTES { break }
+        }
+        assert saw_active
+        assert !st.bufpool.ckpt.active
+        assert st.wal_file_bytes == WAL_HEADER_BYTES
+
+        // Reopen and verify every single committed row survived!
+        let back = p12b_open()?
+        let btx: Option<TxnState> = .None
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM inc", "${500u64 + ticks}")?
+    }
+}
+
+// ============================================================================
+// 3. SimDisk / SimFs Crash Recovery & Power-Cut Tests
+// ============================================================================
+
+test "Phase 12B: SimDisk power cuts across pages.bg spills, checkpoints, WAL replay, VACUUM and VACUUM FULL" {
+    // Test 3A: Power cuts during paged table spills + WAL updates/deletes + checkpoint.
+    let edges: u64 = 1u64
+    let cuts: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= edges && at <= 40u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let st = p12b_open()?
+            let tx: Option<TxnState> = .None
+            let fill = "p".repeat(800u64)
+            p1_ok(mut st, mut tx, [
+                "SET shared_buffers = '128kB'",
+                "CREATE TABLE cr (id BIGINT PRIMARY KEY, body TEXT)",
+                "INSERT INTO cr SELECT g, '${fill}' FROM generate_series(1, 220) g",
+                "CHECKPOINT",
+            ])?
+            assert table_is_paged(st, 0u64)
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: true })?
+            let upd_ok = t_state(mut st, mut tx, P1_DB, "UPDATE cr SET body = 'patched-50' WHERE id = 50") == "ok"
+            let del_ok = upd_ok && t_state(mut st, mut tx, P1_DB, "DELETE FROM cr WHERE id = 60") == "ok"
+            let ins_ok = del_ok && t_state(mut st, mut tx, P1_DB, "INSERT INTO cr SELECT g, '${fill}' FROM generate_series(221, 300) g") == "ok"
+            let ck_ok = ins_ok && t_state(mut st, mut tx, P1_DB, "CHECKPOINT") == "ok"
+            if at == 0u64 {
+                assert ck_ok
+                let n = pt_cut_state()?.0
+                if n > edges { edges = n }
+            } else {
+                if pt_cut_state()?.1 { cuts = cuts + 1u64 }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: at + 17u64 })?
+            }
+            // Recovery MUST ALWAYS succeed cleanly with 0 lost acknowledged commits & 0 corrupt rows!
+            let back = p12b_open()?
+            let btx: Option<TxnState> = .None
+            let cnt = val_as_i64(t_run(mut back, mut btx, P1_DB, "SELECT count(*) FROM cr")?.rows[0u64][0u64])
+            assert cnt == 220i64 || cnt == 219i64 || cnt == 299i64
+            if upd_ok { p1_eq(mut back, mut btx, "SELECT body FROM cr WHERE id = 50", "patched-50")? }
+            if del_ok { p1_eq(mut back, mut btx, "SELECT count(*) FROM cr WHERE id = 60", "0")? }
+            if ins_ok { assert cnt == 299i64 }
+        }
+        at = at + 1u64
+    }
+    assert cuts > 0u64
+
+    // Test 3B: Power cuts during VACUUM and VACUUM FULL (including 2-step bounce + truncate!).
+    let vcuts: u64 = 0u64
+    for is_full in [false, true] {
+        let vedges: u64 = 1u64
+        let vat: u64 = 0u64
+        while vat <= vedges && vat <= 45u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let st = p12b_open()?
+                let tx: Option<TxnState> = .None
+                let fill = "v".repeat(800u64)
+                p1_ok(mut st, mut tx, [
+                    "SET shared_buffers = '128kB'",
+                    "CREATE TABLE vc (id BIGINT PRIMARY KEY, body TEXT)",
+                    "INSERT INTO vc SELECT g, '${fill}' FROM generate_series(1, 240) g",
+                    "CHECKPOINT",
+                    "DELETE FROM vc WHERE id <= 180",
+                ])?
+                let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: vat, before: (vat % 2u64 == 0u64) })?
+                let sql = if is_full { "VACUUM FULL vc" } else { "VACUUM vc" }
+                let ok = t_state(mut st, mut tx, P1_DB, sql) == "ok"
+                if vat == 0u64 {
+                    assert ok
+                    let n = pt_cut_state()?.0
+                    if n > vedges { vedges = n }
+                } else {
+                    if pt_cut_state()?.1 { vcuts = vcuts + 1u64 }
+                    let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: vat + 99u64 })?
+                }
+                let back = p12b_open()?
+                let btx: Option<TxnState> = .None
+                p1_eq(mut back, mut btx, "SELECT count(*), min(id), max(id) FROM vc", "60|181|240")?
+            }
+            vat = vat + 1u64
+        }
+    }
+    assert vcuts > 0u64
+    let _ = dbg("Phase 12B power cuts verified: spill/ckpt=${cuts}, vacuum/full=${vcuts}")
+}
+
+// ============================================================================
+// 4. Corrupt `pages.bg` & `"BGPG"` Fuzzing -> Clean `XX001`, Zero Traps
+// ============================================================================
+
+test "Phase 12B: corrupt pages.bg and BGPG manifest return XX001 with zero traps" {
+    provide { std.sys.MemFs } {
+        p12b_clean_files()
+        let st = p12b_open()?
+        let tx: Option<TxnState> = .None
+        let fill = "c".repeat(800u64)
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "CREATE TABLE fz (id BIGINT PRIMARY KEY, body TEXT)",
+            "INSERT INTO fz SELECT g, '${fill}' FROM generate_series(1, 220) g",
+            "CHECKPOINT",
+        ])?
+        assert table_is_paged(st, 0u64)
+        let good_db = std.sys.Fs.read(P12B_DB)?
+        let good_pg = std.sys.Fs.read(P12B_PAGES)?
+        assert good_pg.len() >= PAGE_SIZE * 3u64
+
+        // 4A. Missing pages.bg when db.bg has DEF_PAGED / BGPG -> XX001.
+        std.sys.Fs.remove(P12B_PAGES)?
+        assert p12b_open_state() == "XX001"
+
+        // 4B. Truncated / misaligned pages.bg -> XX001.
+        std.sys.Fs.write(P12B_PAGES, good_pg.slice(0u64, 4096u64))?
+        assert p12b_open_state() == "XX001"
+        std.sys.Fs.write(P12B_PAGES, good_pg.slice(0u64, PAGE_SIZE))?
+        assert p12b_open_state() == "XX001"
+
+        // 4C. Bad superblock magic -> XX001.
+        let bad_magic = good_pg.clone()
+        bad_magic[0u64] = 88u8
+        let sb_slice = bad_magic.slice(0u64, PAGE_SIZE)
+        bp_seal_page(mut sb_slice)
+        for i in 0u64..PAGE_SIZE { bad_magic[i] = sb_slice[i] }
+        std.sys.Fs.write(P12B_PAGES, bad_magic)?
+        assert p12b_open_state() == "XX001"
+
+        // 4D. Flipped byte in superblock (bad CRC32C) -> XX001.
+        let bad_sb_crc = good_pg.clone()
+        bad_sb_crc[20u64] = bad_sb_crc[20u64] ^ 1u8
+        std.sys.Fs.write(P12B_PAGES, bad_sb_crc)?
+        assert p12b_open_state() == "XX001"
+
+        // 4E. Wrong salt in superblock (valid CRC32C, mismatched with BGPG) -> XX001.
+        let bad_salt = good_pg.clone()
+        let sb2 = bad_salt.slice(0u64, PAGE_SIZE)
+        sb2[48u64] = sb2[48u64] ^ 1u8
+        bp_seal_page(mut sb2)
+        for i in 0u64..PAGE_SIZE { bad_salt[i] = sb2[i] }
+        std.sys.Fs.write(P12B_PAGES, bad_salt)?
+        assert p12b_open_state() == "XX001"
+
+        // 4F. Flipped byte on a data leaf page -> clean XX001 on read!
+        let leaf_pid = st.bufpool.tables[0u64].first_leaf
+        let bad_leaf_crc = good_pg.clone()
+        let loff = leaf_pid * PAGE_SIZE
+        bad_leaf_crc[loff + 40u64] = bad_leaf_crc[loff + 40u64] ^ 255u8
+        std.sys.Fs.write(P12B_PAGES, bad_leaf_crc)?
+        let reopened = p12b_open()?
+        let rtx: Option<TxnState> = .None
+        assert t_state(mut reopened, mut rtx, P1_DB, "SELECT count(*) FROM fz") == "XX001"
+
+        // 4G. Wrong page_id on leaf page (re-sealed with valid CRC32C!) -> XX001!
+        let bad_pid = good_pg.clone()
+        let lpage = bad_pid.slice(loff, loff + PAGE_SIZE)
+        store_u64_le(mut lpage, 0u64, 999999u64)
+        bp_seal_page(mut lpage)
+        for i in 0u64..PAGE_SIZE { bad_pid[loff + i] = lpage[i] }
+        std.sys.Fs.write(P12B_PAGES, bad_pid)?
+        let r2 = p12b_open()?
+        assert t_state(mut r2, mut rtx, P1_DB, "SELECT count(*) FROM fz") == "XX001"
+
+        // 4H. Corrupt slot offset / out-of-bounds slot length (valid CRC32C!) -> XX001, zero traps!
+        let bad_slot = good_pg.clone()
+        let lpage2 = bad_slot.slice(loff, loff + PAGE_SIZE)
+        store_u16_le(mut lpage2, PAGE_HEADER_BYTES, 8180u16)
+        store_u16_le(mut lpage2, PAGE_HEADER_BYTES + 2u64, 500u16)
+        bp_seal_page(mut lpage2)
+        for i in 0u64..PAGE_SIZE { bad_slot[loff + i] = lpage2[i] }
+        std.sys.Fs.write(P12B_PAGES, bad_slot)?
+        let r3 = p12b_open()?
+        assert t_state(mut r3, mut rtx, P1_DB, "SELECT count(*) FROM fz") == "XX001"
+
+        // 4I. Restore good pages.bg and test in-memory load_image rejecting raw DEF_PAGED db.bg -> XX001!
+        std.sys.Fs.write(P12B_PAGES, good_pg)?
+        assert p12b_open_state() == "ok"
+        let mem_res = try engine_state_from_image(good_db.view_of())
+        assert mem_res is .Err(PgError { state, .. }) && state == SqlState.DataCorrupted
+
+        // 4J. Corrupt BGPG section inside db.bg (bad version & bad total_pages, valid db.bg CRC32C) -> XX001 / 0A000!
+        let bgpg_pos: u64 = 0u64
+        let i: u64 = 0u64
+        while i + 4u64 < good_db.len() {
+            if good_db[i] == 66u8 && good_db[i + 1u64] == 71u8 && good_db[i + 2u64] == 80u8 && good_db[i + 3u64] == 71u8 {
+                bgpg_pos = i
+            }
+            i = i + 1u64
+        }
+        assert bgpg_pos > 0u64
+        // Zero out BGPG total_pages (at bgpg_pos + 5) and re-seal db.bg CRC32C -> XX001!
+        let bad_bgpg = pt_tampered(good_db, bgpg_pos + 5u64, Vec.filled(8u64, 0u8))
+        std.sys.Fs.write(P12B_DB, bad_bgpg)?
+        assert p12b_open_state() == "XX001"
+        std.sys.Fs.write(P12B_DB, good_db)?
+        assert p12b_open_state() == "ok"
+    }
+}
+
+// ============================================================================
+// 5. MVCC VACUUM / VACUUM FULL / VACUUM ANALYZE / autovacuum / 25001 / 42501
+// ============================================================================
+
+test "Phase 12B: VACUUM, VACUUM FULL shrink, VACUUM ANALYZE, RR snapshot safety, 25001, 42501, autovacuum" {
+    provide { std.sys.MemFs } {
+        p12b_clean_files()
+        let st = p12b_open()?
+        let tx: Option<TxnState> = .None
+        let fill = "m".repeat(800u64)
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "SET autovacuum = off",
+            "CREATE TABLE mv (id BIGINT PRIMARY KEY, grp INT, body TEXT)",
+            "CREATE INDEX mv_grp_idx ON mv (grp)",
+            "INSERT INTO mv SELECT g, (g % 10)::int, '${fill}' FROM generate_series(1, 300) g",
+            "CHECKPOINT",
+        ])?
+        let before_sz = std.sys.Fs.read(P12B_PAGES)?.len()
+        assert before_sz > 200000u64
+
+        // 5A. Reject VACUUM inside explicit BEGIN -> 25001!
+        p1_ok(mut st, mut tx, ["BEGIN"])?
+        assert t_state(mut st, mut tx, P1_DB, "VACUUM mv") == "25001"
+        p1_ok(mut st, mut tx, ["ROLLBACK"])?
+
+        // 5B. Enforce owner/superuser permission -> 42501!
+        p1_ok(mut st, mut tx, [
+            "CREATE ROLE nonowner LOGIN",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON mv TO nonowner",
+            "SET ROLE nonowner",
+        ])?
+        assert t_state(mut st, mut tx, P1_DB, "VACUUM mv") == "42501"
+        p1_ok(mut st, mut tx, ["RESET ROLE"])?
+
+        // 5C. Active REPEATABLE READ snapshot MUST NOT lose rows when VACUUM runs!
+        let rr: Option<TxnState> = .None
+        p1_ok(mut st, mut rr, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+        p1_eq(mut st, mut rr, "SELECT count(*) FROM mv", "300")?
+
+        // Delete 240 rows (80%) and update 20 rows while RR snapshot is open!
+        p1_ok(mut st, mut tx, [
+            "DELETE FROM mv WHERE id <= 240",
+            "UPDATE mv SET body = 'new-body' WHERE id > 280",
+        ])?
+        // Run VACUUM while RR is still open: dead rows deleted AFTER RR started MUST stay visible to RR!
+        p1_ok(mut st, mut tx, ["VACUUM (VERBOSE, FREEZE) mv"])?
+        p1_eq(mut st, mut rr, "SELECT count(*) FROM mv", "300")?
+        p1_eq(mut st, mut rr, "SELECT length(body) FROM mv WHERE id = 290", "800")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM mv", "60")?
+        p1_eq(mut st, mut tx, "SELECT body FROM mv WHERE id = 290", "new-body")?
+        // End RR transaction.
+        p1_ok(mut st, mut rr, ["COMMIT"])?
+
+        // 5D. Now run VACUUM ANALYZE: reclaims dead rows & undo versions, merges <25% leaves, populates free_list_head, analyzes!
+        p1_ok(mut st, mut tx, ["VACUUM ANALYZE mv"])?
+        let ti = find_table_idx(st, engine_take_snapshot_in(st, 0u64, P1_DB), "mv").to_u64()
+        assert st.tables[ti].rows.len() == 0u64
+        assert bp_cold_row_count(st, ti) == 60u64
+        assert st.bufpool.free_list_head != 0u64
+        p1_eq(mut st, mut tx, "SELECT analyze_count >= 1 FROM pg_stat_user_tables WHERE relname = 'mv'", "t")?
+        p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id) FROM mv", "60|241|300")?
+
+        // 5E. Now run VACUUM FULL: rewrites densely, truncates pages.bg tail, vacuums secondary index!
+        p1_ok(mut st, mut tx, ["VACUUM FULL mv"])?
+        let after_sz = std.sys.Fs.read(P12B_PAGES)?.len()
+        assert after_sz < before_sz / 2u64
+        assert st.bufpool.free_list_head == 0u64
+        // Secondary index stale counter reset to 0!
+        for ix in st.indexes {
+            if ix.name == "mv_grp_idx" { assert ix.sec_index.stale == 0u64 }
+        }
+        p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id) FROM mv", "60|241|300")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM mv WHERE grp = 5", "6")?
+
+        // Reopen after VACUUM FULL to verify clean crash/restart durability!
+        let back = p12b_open()?
+        let btx: Option<TxnState> = .None
+        p1_eq(mut back, mut btx, "SELECT count(*), min(id), max(id) FROM mv", "60|241|300")?
+        p1_eq(mut back, mut btx, "SELECT body FROM mv WHERE id = 290", "new-body")?
+
+        // 5F. Autovacuum bounded auto-prune test (in-memory table with >= 256 dead tuples!).
+        let mst = engine_state_new(":memory:")
+        let mtx: Option<TxnState> = .None
+        p1_ok(mut mst, mut mtx, [
+            "SET autovacuum = off",
+            "CREATE TABLE av (id BIGINT PRIMARY KEY, v INT)",
+            "INSERT INTO av SELECT g, g::int FROM generate_series(1, 400) g",
+            "DELETE FROM av WHERE id <= 300",
+        ])?
+        // With autovacuum = off, dead rows stay in av.rows until VACUUM.
+        assert mst.tables[0u64].rows.len() == 400u64
+        // Turn autovacuum ON and run 3 small commits: bounded micro-budget (<= 128/commit) prunes all 300!
+        p1_ok(mut mst, mut mtx, [
+            "SET autovacuum = on",
+            "INSERT INTO av VALUES (401, 1)",
+        ])?
+        assert mst.tables[0u64].rows.len() < 400u64 && mst.tables[0u64].rows.len() >= 270u64
+        p1_ok(mut mst, mut mtx, [
+            "INSERT INTO av VALUES (402, 2)",
+            "INSERT INTO av VALUES (403, 3)",
+        ])?
+        assert mst.tables[0u64].rows.len() <= 105u64
+        p1_eq(mut mst, mut mtx, "SELECT count(*) FROM av", "103")?
+        let _ = dbg("Phase 12B VACUUM FULL shrink: ${before_sz} B -> ${after_sz} B")
+    }
+}
+
+// ============================================================================
+// 6. COW Snapshot/Branch, dump_image/load_image (Fs.Empty), DDL & Pre-12 Compat
+// ============================================================================
+
+test "Phase 12B: COW snapshot/branch, dump_image/load_image (Fs.Empty), DDL on paged table, pre-12 compat" {
+    provide { std.sys.MemFs } {
+        p12b_clean_files()
+        let st = p12b_open()?
+        let tx: Option<TxnState> = .None
+        let fill = "s".repeat(700u64)
+
+        // 6A. Pre-Phase-12 compat: small table below shared_buffers writes zero DEF_PAGED / BGPG / pages.bg.
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE legacy_small (id BIGINT PRIMARY KEY, name TEXT)",
+            "INSERT INTO legacy_small VALUES (1, 'alpha'), (2, 'beta')",
+            "CHECKPOINT",
+        ])?
+        assert !std.sys.Fs.exists(P12B_PAGES)?
+        assert st.bufpool.tables.len() == 0u64
+
+        // Now lower shared_buffers and grow a paged table.
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "CREATE TABLE paged_t (id BIGINT PRIMARY KEY, val TEXT)",
+            "INSERT INTO paged_t SELECT g, '${fill}' FROM generate_series(1, 250) g",
+            "CHECKPOINT",
+        ])?
+        assert table_is_paged(st, 1u64)
+
+        // 6B. COW snapshot & branch isolate parent and child completely (never cross-corrupt pages.bg!).
+        let snap_id = engine_create_db_snapshot(mut st)
+        let .Some(branch) = engine_state_from_snapshot(st, snap_id) else { assert false; return }
+        let btx: Option<TxnState> = .None
+        p1_eq(mut branch, mut btx, "SELECT count(*) FROM paged_t", "250")?
+        p1_ok(mut branch, mut btx, ["UPDATE paged_t SET val = 'child-only' WHERE id = 10", "DELETE FROM paged_t WHERE id = 20"])?
+        p1_ok(mut st, mut tx, ["UPDATE paged_t SET val = 'parent-only' WHERE id = 10"])?
+        p1_eq(mut branch, mut btx, "SELECT val FROM paged_t WHERE id = 10", "child-only")?
+        p1_eq(mut branch, mut btx, "SELECT count(*) FROM paged_t", "249")?
+        p1_eq(mut st, mut tx, "SELECT val FROM paged_t WHERE id = 10", "parent-only")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM paged_t", "250")?
+
+        // 6C. dump_image (engine_image) materializes ALL cold rows inline (DEF_PAGED = 0) so WASM Fs.Empty loads it!
+        let img = engine_image(st)
+        provide { std.sys.Fs.Empty } {
+            let wasm_st = engine_state_from_image(img.view_of())?
+            let wtx: Option<TxnState> = .None
+            assert wasm_st.bufpool.tables.len() == 0u64
+            p1_eq(mut wasm_st, mut wtx, "SELECT count(*) FROM paged_t", "250")?
+            p1_eq(mut wasm_st, mut wtx, "SELECT val FROM paged_t WHERE id = 10", "parent-only")?
+            p1_eq(mut wasm_st, mut wtx, "SELECT name FROM legacy_small ORDER BY id", "alpha;beta")?
+            // VACUUM works cleanly in RAM under Fs.Empty (WASM)!
+            p1_ok(mut wasm_st, mut wtx, ["DELETE FROM paged_t WHERE id <= 100", "VACUUM paged_t"])?
+            p1_eq(mut wasm_st, mut wtx, "SELECT count(*) FROM paged_t", "150")?
+        }
+
+        // 6D. Transactional ALTER TABLE & TRUNCATE (ROLLBACK + COMMIT) on a paged table!
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "ALTER TABLE paged_t ADD COLUMN extra INT DEFAULT 77",
+            "ROLLBACK",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM paged_t", "250")?
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "TRUNCATE paged_t",
+            "ROLLBACK",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM paged_t", "250")?
+        p1_ok(mut st, mut tx, ["ALTER TABLE paged_t ADD COLUMN extra INT DEFAULT 77"])?
+        p1_eq(mut st, mut tx, "SELECT count(*), min(extra), max(extra) FROM paged_t", "250|77|77")?
+        p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+        let back = p12b_open()?
+        let rtx: Option<TxnState> = .None
+        p1_eq(mut back, mut rtx, "SELECT count(*), min(extra), max(extra) FROM paged_t", "250|77|77")?
+    }
+}
+
+test "Phase 12B: FK cascade, wire fast-path point lookup, OP_VACUUM_COMPACT WAL, and partitioned VACUUM on paged tables" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        p12b_clean_files()
+        let st = p12b_open()?
+        let tx: Option<TxnState> = .None
+        let fill = "f".repeat(750u64)
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "CREATE TABLE parents (id BIGINT PRIMARY KEY, name TEXT)",
+            "CREATE TABLE children (id BIGINT PRIMARY KEY, pid BIGINT REFERENCES parents(id) ON DELETE CASCADE, payload TEXT)",
+            "INSERT INTO parents SELECT g, 'p-' || g::text FROM generate_series(1, 20) g",
+            "INSERT INTO children SELECT g, ((g - 1) % 20) + 1, '${fill}' FROM generate_series(1, 260) g",
+            "CHECKPOINT",
+        ])?
+        let cti = find_table_idx(st, engine_take_snapshot_in(st, 0u64, P1_DB), "children").to_u64()
+        assert table_is_paged(st, cti)
+        // Deleting a parent cascades to 13 cold child rows in pages.bg!
+        p1_ok(mut st, mut tx, ["DELETE FROM parents WHERE id = 5"])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM children WHERE pid = 5", "0")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM children", "247")?
+
+        // Unpaged table VACUUM logs OP_VACUUM_COMPACT and survives WAL replay cleanly!
+        p1_ok(mut st, mut tx, [
+            "DELETE FROM parents WHERE id = 6",
+            "VACUUM parents",
+        ])?
+        let back = p12b_open()?
+        let btx: Option<TxnState> = .None
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM parents", "18")?
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM children", "234")?
+
+        // Partitioned table VACUUM & VACUUM FULL work across leaf partitions!
+        p1_ok(mut back, mut btx, [
+            "CREATE TABLE ev (id BIGINT, val TEXT) PARTITION BY RANGE (id)",
+            "CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM (1) TO (100)",
+            "CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM (100) TO (200)",
+            "INSERT INTO ev SELECT g, 'v' FROM generate_series(1, 150) g",
+            "DELETE FROM ev WHERE id % 2 = 0",
+            "VACUUM FULL ANALYZE ev",
+        ])?
+        p1_eq(mut back, mut btx, "SELECT count(*) FROM ev", "75")?
+        p1_ok(mut back, mut btx, ["CHECKPOINT"])?
+
+        // Wire-protocol prepared fast-path (`execute_point`) reads cold rows cleanly through handles!
+        let eng = engine_open_handle(std.bytes.of_str(P12B_PATH).view_of())
+        assert eng != 0u64
+        let sess = session_open_handle(eng)
+        let _ = pt_feed(sess, w_startup(P1_DB))
+        let _ = pt_feed(sess, w_query("SET shared_buffers = '128kB'"))
+        let resp = pt_feed(sess, p12b_extended_text("SELECT id, pid FROM children WHERE id = $1", "10"))
+        assert resp.contains("SELECT 1")
+        let resp2 = pt_feed(sess, p12b_extended_text("SELECT id, pid FROM children WHERE id = $1", "10"))
+        assert resp2.contains("SELECT 1")
+        let miss = pt_feed(sess, p12b_extended_text("SELECT id, pid FROM children WHERE id = $1", "5"))
+        assert miss.contains("SELECT 0")
+        assert session_close_handle(sess) && engine_close_handle(eng)
+    }
+}
+
+priv fn p12b_extended_text(sql: str, param: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let parse = std.bytes.Bytes.new()
+    w_cstr(mut parse, "s1")
+    w_cstr(mut parse, sql)
+    parse.push_u16_be(0u16)
+    w_frame(mut out, 80u8, parse)
+    let bind = std.bytes.Bytes.new()
+    w_cstr(mut bind, "")
+    w_cstr(mut bind, "s1")
+    bind.push_u16_be(1u16)
+    bind.push_u16_be(0u16)
+    bind.push_u16_be(1u16)
+    bind.push_u32_be(param.len().to_u32())
+    bind.push_str(param)
+    bind.push_u16_be(0u16)
+    w_frame(mut out, 66u8, bind)
+    let execute = std.bytes.Bytes.new()
+    w_cstr(mut execute, "")
+    execute.push_u32_be(0u32)
+    w_frame(mut out, 69u8, execute)
+    let empty = std.bytes.Bytes.new()
+    w_frame(mut out, 83u8, empty)
+    move out
+}

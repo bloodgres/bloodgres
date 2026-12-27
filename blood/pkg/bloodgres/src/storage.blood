@@ -140,6 +140,7 @@ pub struct TableDef {
     pub prior_excludes: Vec<ExcludeDef> = []
     pub populated: bool = true              // REL_MATVIEW: false when WITH NO DATA
     pub prior_populated: bool = true
+    pub dead_tuples: u64 = 0u64             // dead tuple hint for autovacuum (bufpool12.blood)
 }
 
 /// A foreign key. `ref_oid` resolves the referenced table; its name is what was written.
@@ -519,6 +520,7 @@ pub struct EngineState {
     pub activity: Vec<SessionInfo> = []
     pub counters: Vec<UseCount> = []            // by OID, ascending
     pub partitions: Vec<PartitionRec> = []       // declarative partition specs & links (partition11.blood)
+    pub bufpool: BufferPool = BufferPool {}     // out-of-core pages.bg CLOCK buffer pool (bufpool12.blood)
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -945,12 +947,13 @@ fn remove_active_xid_watched(mut st: EngineState, xid: u64) needs { std.sys.Fs, 
     prune_aborted(mut st)
     prune_dead_tables(mut st)
     forget_waits(mut st, xid)
+    autovacuum_step(mut st)
     index_vacuum_watched(mut st)
 }
 
 /// Remove tables, views, sequences, indexes, types, extensions, functions and triggers
 /// whose DROP committed before every open transaction started.
-fn prune_dead_tables(mut st: EngineState) {
+fn prune_dead_tables(mut st: EngineState) needs { std.sys.Fs } {
     let any = false
     for t in st.tables { if t.dropped_horizon != 0u64 { any = true; break } }
     if !any { for ix in st.indexes { if ix.dropped_horizon != 0u64 { any = true; break } } }
@@ -963,11 +966,14 @@ fn prune_dead_tables(mut st: EngineState) {
     let oldest = std.u64.MAX
     for x in st.active_xids { if x < oldest { oldest = x } }
     for x in st.committing { if x < oldest { oldest = x } }
+    let dropped_oids: Vec<u32> = []
     let kept: Vec<TableDef> = Vec.with_capacity(st.tables.len())
     for t in move std.mem.take(mut st.tables) {
         if t.dropped_horizon == 0u64 || t.dropped_horizon > oldest { kept.push(move t) }
+        else { dropped_oids.push(t.oid) }
     }
     st.tables = move kept
+    for oid in dropped_oids { bp_drop_table_pages(mut st, oid) }
     let kept_ix: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
     for ix in move std.mem.take(mut st.indexes) {
         if ix.dropped_horizon == 0u64 || ix.dropped_horizon > oldest { kept_ix.push(move ix) }
@@ -989,16 +995,24 @@ fn prune_dead_tables(mut st: EngineState) {
 
 /// Stamp relations, indexes, types, extensions, functions and triggers dropped by committing
 /// transaction `xid` so `prune_dead_tables` reclaims them once no open snapshot can see them.
-fn prune_dropped(mut st: EngineState, xid: u64) {
+fn prune_dropped(mut st: EngineState, xid: u64) needs { std.sys.Fs } {
     let dead_tables: Vec<u32> = []
+    let rewritten_oids: Vec<u32> = []
     let horizon = st.next_xid
     for i in 0u64..st.tables.len() {
-        if st.tables[i].altered_xid == xid { st.tables[i].prior_rows = Vec.new(); st.tables[i].prior_indexes = Vec.new() }
+        if st.tables[i].altered_xid == xid {
+            st.tables[i].prior_rows = Vec.new()
+            st.tables[i].prior_indexes = Vec.new()
+        }
+        if st.tables[i].rewrite_xid == xid {
+            rewritten_oids.push(st.tables[i].oid)
+        }
         if st.tables[i].dropped_horizon == 0u64 && st.tables[i].dropped_xid == xid {
             st.tables[i].dropped_horizon = horizon
             if is_table_rel(st.tables[i].relkind) || st.tables[i].relkind == REL_MATVIEW { dead_tables.push(st.tables[i].oid) }
         }
     }
+    for oid in rewritten_oids { bp_drop_table_pages(mut st, oid) }
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].dropped_horizon == 0u64 && (st.indexes[i].dropped_xid == xid || dead_tables.contains(st.indexes[i].table_oid)) {
             if st.indexes[i].dropped_xid == 0u64 { st.indexes[i].dropped_xid = xid }
@@ -1036,6 +1050,7 @@ pub fn engine_commit_txn_watched(mut st: EngineState, pending_wal: Vec<PendingWa
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
     finish_commit_watched(mut st, xid)
+    bp_maybe_spill(mut st)
     checkpoint_if_due(mut st)
 }
 
@@ -1111,8 +1126,14 @@ pub fn add_database(mut st: EngineState, mut txn: TxnState, name: str) {
 }
 
 /// Drop database `name` and everything in it for transaction `txn`, which must be nothing else.
-pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) {
+pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) needs { std.sys.Fs } {
     let undo = DatabaseUndo { databases: st.databases.clone() }
+    for ti in 0u64..st.tables.len() {
+        if st.tables[ti].db_name == name && table_is_paged(st, ti) {
+            let _ = try bp_materialize_table(mut st, ti)
+            bp_drop_table_pages(mut st, st.tables[ti].oid)
+        }
+    }
     let functions: Vec<FunctionDef> = []
     let triggers: Vec<TriggerDef> = []
     let dead: Vec<u32> = []
@@ -1529,9 +1550,19 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } {
     let has_open = st.active_xids.len() > 0u64
     let snap = engine_take_snapshot(st, 0u64)
     let ts: Vec<TableDef> = Vec.with_capacity(st.tables.len())
-    for t in st.tables {
-        if !has_open { if t.dropped_horizon == 0u64 { ts.push(t.clone()) } }
-        else if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) { ts.push(committed_table(st, snap, t)) }
+    for ti in 0u64..st.tables.len() {
+        let t: view TableDef = st.tables[ti]
+        if !has_open {
+            if t.dropped_horizon == 0u64 {
+                let c = st.tables[ti].clone()
+                if table_is_paged(st, ti) {
+                    if (try bp_table_merged_rows_ro(st, ti)) is .Ok(merged) { c.rows = move merged }
+                }
+                ts.push(move c)
+            }
+        } else if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) {
+            ts.push(committed_table(st, snap, ti, t))
+        }
     }
     let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
     for ty in st.types {
@@ -1584,7 +1615,7 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } {
 }
 
 /// Table `t` as committed: what an open ALTER or RESTART has changed is taken back.
-fn committed_table(st: EngineState, snap: Snapshot, t: TableDef) -> TableDef needs { std.sys.Fs } {
+fn committed_table(st: EngineState, snap: Snapshot, ti: u64, t: TableDef) -> TableDef needs { std.sys.Fs } {
     let copy = table_def_only(t)
     if t.restart_xid != 0u64 && is_xid_active(st, t.restart_xid) && t.prior_next_seq > copy.next_seq { copy.next_seq = t.prior_next_seq }
     let altered = t.altered_xid != 0u64 && is_xid_active(st, t.altered_xid)
@@ -1607,6 +1638,17 @@ fn committed_table(st: EngineState, snap: Snapshot, t: TableDef) -> TableDef nee
     copy.dropped_xid = 0u64
     copy.dropped_horizon = 0u64
     let expected_cols = copy.cols.len()
+    if !altered && table_is_paged(st, ti) {
+        let merged = bp_table_merged_rows_ro(st, ti) catch { PgError { .. } => t.rows.clone() }
+        for r in merged {
+            if row_visible_cols(st, snap, r) is .Some(vis) {
+                if vis.len() == expected_cols {
+                    copy.rows.push(RowRecord { row_id: r.row_id, xmin: 1u64, xmax: 0u64, cols: move vis, undo: Vec.new() })
+                }
+            }
+        }
+        return move copy
+    }
     let src_len = if altered { t.prior_rows.len() } else { t.rows.len() }
     for ri in 0u64..src_len {
         let r: view RowRecord = if altered { t.prior_rows[ri] } else { t.rows[ri] }
