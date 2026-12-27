@@ -691,7 +691,11 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
         assert.match(plan2, /events_lo/);
         assert.doesNotMatch(plan2, /events_hi/);
         assert.deepEqual(rows(restored, "SELECT count(*) FROM pg_partitioned_table"), [[3]]);
-        assert.deepEqual(rows(restored, "SELECT count(*) FROM pg_inherits"), [[7]]);
+        assert.deepEqual(
+          rows(restored, "SELECT count(*) FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid WHERE c.relkind = 'r'"),
+          [[7]],
+        );
+        assert.deepEqual(rows(restored, "SELECT count(*) FROM pg_inherits"), [[10]]);
       } finally {
         restored.close();
       }
@@ -738,6 +742,61 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
         assert.deepEqual(restored.query("SELECT body, meta FROM docs WHERE id = 1").rows, [{ body: bigText, meta: bigJson }]);
         const [colSz2] = rows(restored, "SELECT pg_column_size(body) FROM docs WHERE id = 1")[0];
         assert.ok(colSz2 < 256);
+      } finally {
+        restored.close();
+      }
+    }),
+
+    "Phase 13: logical CDC slots, COMMENT ON, LOCK TABLE, SQL PREPARE/EXECUTE, pg_dump catalogs and image round-trip": withDb(async (db) => {
+      db.exec(`
+        CREATE TYPE "über" AS ENUM ('draft', 'live');
+        CREATE TABLE items (id SERIAL PRIMARY KEY, title TEXT NOT NULL, state "über" DEFAULT 'draft');
+        CREATE INDEX idx_items_title ON items (title);
+        COMMENT ON TABLE items IS 'catalogued items';
+        COMMENT ON COLUMN items.title IS 'item display title';
+      `);
+
+      // Logical CDC slots (test_decoding + pgoutput) & pg_replication_slots
+      assert.equal(rows(db, "SELECT pg_is_in_recovery()")[0][0], false);
+      const slot = db.query("SELECT slot_name, lsn FROM pg_create_logical_replication_slot('wasm_cdc', 'test_decoding')").rows;
+      assert.equal(slot[0].slot_name, "wasm_cdc");
+      assert.match(slot[0].lsn, /^[0-9A-F]+\/[0-9A-F]+$/);
+
+      db.exec("INSERT INTO items (title, state) VALUES ('alpha', 'live'), ('beta', 'draft')");
+      const peeked = db.query("SELECT data FROM pg_logical_slot_peek_changes('wasm_cdc', NULL, NULL)").rows.map((r) => r.data);
+      assert.ok(peeked.some((d) => d.includes("table public.items: INSERT:")), `expected INSERT CDC change, got ${JSON.stringify(peeked)}`);
+      const consumed = db.query("SELECT data FROM pg_logical_slot_get_changes('wasm_cdc', NULL, NULL)").rows;
+      assert.equal(consumed.length, peeked.length);
+      assert.equal(db.query("SELECT data FROM pg_logical_slot_peek_changes('wasm_cdc', NULL, NULL)").rows.length, 0);
+
+      const slots = db.query("SELECT slot_name, plugin, slot_type FROM pg_replication_slots ORDER BY slot_name").rows;
+      assert.deepEqual(slots, [{ slot_name: "wasm_cdc", plugin: "test_decoding", slot_type: "logical" }]);
+
+      // SQL PREPARE / EXECUTE / DEALLOCATE
+      db.exec("PREPARE find_item(text) AS SELECT id, state::text FROM items WHERE title = $1");
+      assert.deepEqual(rows(db, "EXECUTE find_item('alpha')"), [[1, "live"]]);
+      db.exec("DEALLOCATE find_item");
+      throwsCode("26000", () => db.exec("EXECUTE find_item('alpha')"));
+
+      // LOCK TABLE inside transaction succeeds; outside transaction returns 25P01
+      throwsCode("25P01", () => db.exec("LOCK TABLE items IN ACCESS SHARE MODE"));
+      db.exec("BEGIN; LOCK TABLE items IN SHARE MODE NOWAIT; COMMIT");
+
+      // pg_dump catalog & helper parity (comments, indexdef, serial sequence, format_type, pg_am)
+      assert.deepEqual(rows(db, "SELECT obj_description('public.items'::regclass, 'pg_class')"), [["catalogued items"]]);
+      assert.deepEqual(rows(db, "SELECT col_description('public.items'::regclass, 2)"), [["item display title"]]);
+      assert.deepEqual(rows(db, "SELECT pg_get_serial_sequence('public.items', 'id')"), [["public.items_id_seq"]]);
+      const idxDef = rows(db, "SELECT pg_get_indexdef('public.idx_items_title'::regclass)")[0][0];
+      assert.match(idxDef, /CREATE INDEX idx_items_title ON public\.items/);
+      assert.ok(rows(db, "SELECT count(*) FROM pg_am")[0][0] >= 3);
+
+      // dumpImage / fromImage preserves comments, sequences, and replication slots
+      const restored = await Bloodgres.fromImage(db.dumpImage());
+      try {
+        assert.deepEqual(rows(restored, "SELECT obj_description('public.items'::regclass, 'pg_class')"), [["catalogued items"]]);
+        assert.deepEqual(rows(restored, "SELECT col_description('public.items'::regclass, 2)"), [["item display title"]]);
+        assert.deepEqual(rows(restored, "SELECT slot_name FROM pg_replication_slots"), [["wasm_cdc"]]);
+        assert.deepEqual(rows(restored, "SELECT title FROM items ORDER BY id"), [["alpha"], ["beta"]]);
       } finally {
         restored.close();
       }

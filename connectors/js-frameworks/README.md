@@ -69,7 +69,7 @@ rm -f .bloodgres/ready.env
 npx prisma migrate deploy
 ```
 
-> **v0.1.0 ORM & Introspection Note:** Bloodgres v0.1.0 operates in the `public` schema (non-`public` schemas return `0A000`), requires `sslmode=disable` on loopback TCP, and implements a focused subset of `pg_catalog` (18 views) and `information_schema` (4 views). Prefer explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or `CREATE TABLE IF NOT EXISTS`) over live schema-diff introspection (`prisma db push` / TypeORM `synchronize: true`), which may query catalog views scheduled for later phases (`pg_sequences`, `pg_indexes`, `pg_description`, `information_schema.table_constraints`).
+> **v0.5.0 ORM & Introspection Note:** Bloodgres v0.5.0 operates in the `public` schema (multi-schema `CREATE SCHEMA` lands in Phase 14; non-`public` schemas return `0A000`), supports optional TLS 1.3 + `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS` (`--auth`, `--tls-cert`, `--tls-key`, `--require-tls`) alongside loopback TCP cleartext (`sslmode=disable`), and implements 60+ `pg_catalog` & `information_schema` views with live PostgreSQL 16 `pg_dump`/`pg_restore` parity. Explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or `CREATE TABLE IF NOT EXISTS`) remain the fastest deterministic workflow.
 
 ### Zero-Docker Vitest / Jest Integration Test
 

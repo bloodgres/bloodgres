@@ -2471,3 +2471,220 @@ async fn audit_m3_m4_m5_l1_l2_ffi_and_cli_hygiene() {
         "L2: --db with --replica-of must be rejected"
     );
 }
+
+#[cfg(unix)]
+fn find_pg_tool(name: &str) -> Option<PathBuf> {
+    for dir in [
+        "/usr/lib/postgresql/16/bin",
+        "/usr/lib/postgresql/17/bin",
+        "/usr/bin",
+        "/usr/local/bin",
+    ] {
+        let p = Path::new(dir).join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_pg_dump_and_pg_restore_roundtrip() {
+    let (Some(pg_dump), Some(pg_restore), Some(psql)) = (
+        find_pg_tool("pg_dump"),
+        find_pg_tool("pg_restore"),
+        find_pg_tool("psql"),
+    ) else {
+        eprintln!("skipping live_pg_dump_and_pg_restore_roundtrip: pg_dump/pg_restore/psql not found");
+        return;
+    };
+
+    let scratch = Scratch::new("pgdump-13b");
+    let src_dir = scratch.path("src");
+    let src_srv = Server::open(&src_dir).expect("start src server");
+    let src = connect(&src_srv.url("postgres")).await;
+
+    src.batch_execute(
+        r#"
+        CREATE ROLE "a=b/c" LOGIN;
+        CREATE TYPE "über" AS ENUM ('draft', 'paid');
+        CREATE SEQUENCE seq_owned START WITH 50;
+        CREATE TABLE plain_parent (
+            id SERIAL PRIMARY KEY,
+            label TEXT NOT NULL,
+            state "über" NOT NULL DEFAULT 'draft'
+        );
+        CREATE TABLE plain_child (
+            id BIGSERIAL PRIMARY KEY,
+            parent_id INT NOT NULL REFERENCES plain_parent(id) ON DELETE CASCADE,
+            note TEXT
+        );
+        CREATE TABLE t_seq_own (
+            id BIGINT PRIMARY KEY DEFAULT nextval('seq_owned'),
+            val TEXT NOT NULL
+        );
+        ALTER SEQUENCE seq_owned OWNED BY t_seq_own.id;
+        CREATE TABLE "a.b" (id SERIAL PRIMARY KEY, v TEXT NOT NULL);
+        CREATE INDEX idx_parent_label ON plain_parent (label);
+        CREATE VIEW paid_parents AS SELECT id, label FROM plain_parent WHERE state = 'paid';
+        COMMENT ON TABLE plain_parent IS 'parent table comment';
+        COMMENT ON COLUMN plain_parent.label IS 'label column comment';
+        GRANT SELECT ON plain_parent TO "a=b/c";
+        INSERT INTO plain_parent (label, state) VALUES ('one', 'paid'), ('two', 'draft');
+        INSERT INTO plain_child (parent_id, note) VALUES (1, 'child-1');
+        INSERT INTO t_seq_own (val) VALUES ('first'), ('second');
+        INSERT INTO "a.b" (v) VALUES ('dot-1'), ('dot-2');
+        CHECKPOINT;
+        "#,
+    )
+    .await
+    .expect("seed pg_dump schema");
+
+    let plain_sql = scratch.path("dump.sql");
+    let custom_fc = scratch.path("dump.fc");
+    let filtered_sql = scratch.path("dump_filtered.sql");
+
+    // 1. Plain SQL pg_dump
+    let out = Command::new(&pg_dump)
+        .arg("-h")
+        .arg(src_srv.socket_dir())
+        .arg("-p")
+        .arg(src_srv.port().to_string())
+        .args(["-U", "postgres", "-d", "postgres", "-f"])
+        .arg(&plain_sql)
+        .output()
+        .expect("run pg_dump plain");
+    assert!(
+        out.status.success(),
+        "pg_dump plain failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let dumped_sql = fs::read_to_string(&plain_sql).unwrap();
+    assert!(dumped_sql.contains("FOREIGN KEY"), "plain FK missing:\n{dumped_sql}");
+    assert!(dumped_sql.contains("COMMENT ON TABLE"), "table comment missing:\n{dumped_sql}");
+    assert!(dumped_sql.contains("OWNED BY"), "sequence ownership missing:\n{dumped_sql}");
+
+    // 2. Filtered pg_dump -t '"a.b"' (tests OPERATOR(pg_catalog.~) and dotted SERIAL)
+    let out_t = Command::new(&pg_dump)
+        .arg("-h")
+        .arg(src_srv.socket_dir())
+        .arg("-p")
+        .arg(src_srv.port().to_string())
+        .args(["-U", "postgres", "-d", "postgres", "-t", "\"a.b\"", "-f"])
+        .arg(&filtered_sql)
+        .output()
+        .expect("run pg_dump -t");
+    assert!(
+        out_t.status.success(),
+        "pg_dump -t failed: {}",
+        String::from_utf8_lossy(&out_t.stderr)
+    );
+
+    // 3. Custom-format pg_dump -Fc
+    let out_fc = Command::new(&pg_dump)
+        .arg("-h")
+        .arg(src_srv.socket_dir())
+        .arg("-p")
+        .arg(src_srv.port().to_string())
+        .args(["-U", "postgres", "-d", "postgres", "-Fc", "-f"])
+        .arg(&custom_fc)
+        .output()
+        .expect("run pg_dump -Fc");
+    assert!(
+        out_fc.status.success(),
+        "pg_dump -Fc failed: {}",
+        String::from_utf8_lossy(&out_fc.stderr)
+    );
+
+    // 4. Restore plain SQL via psql -v ON_ERROR_STOP=1 into a fresh Bloodgres server
+    let dst_plain_srv = Server::in_memory().expect("dst plain server");
+    let dst_plain_admin = connect(&dst_plain_srv.url("postgres")).await;
+    dst_plain_admin
+        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN;"#)
+        .await
+        .expect("precreate role for plain restore");
+    let psql_out = Command::new(&psql)
+        .arg("-h")
+        .arg(dst_plain_srv.socket_dir())
+        .arg("-p")
+        .arg(dst_plain_srv.port().to_string())
+        .args(["-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f"])
+        .arg(&plain_sql)
+        .output()
+        .expect("run psql restore");
+    assert!(
+        psql_out.status.success(),
+        "psql restore failed:\nstderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&psql_out.stderr),
+        String::from_utf8_lossy(&psql_out.stdout)
+    );
+
+    // 5. Restore custom-format -Fc via pg_restore --exit-on-error into a second fresh Bloodgres server
+    let dst_fc_srv = Server::in_memory().expect("dst fc server");
+    let dst_fc_admin = connect(&dst_fc_srv.url("postgres")).await;
+    dst_fc_admin
+        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN;"#)
+        .await
+        .expect("precreate role for fc restore");
+    let rest_out = Command::new(&pg_restore)
+        .arg("-h")
+        .arg(dst_fc_srv.socket_dir())
+        .arg("-p")
+        .arg(dst_fc_srv.port().to_string())
+        .args(["-U", "postgres", "-d", "postgres", "--exit-on-error"])
+        .arg(&custom_fc)
+        .output()
+        .expect("run pg_restore");
+    assert!(
+        rest_out.status.success(),
+        "pg_restore -Fc failed:\nstderr: {}",
+        String::from_utf8_lossy(&rest_out.stderr)
+    );
+
+    // 6. Verify 100% parity on BOTH restored servers (rows, views, comments, FKs, SERIAL & OWNED BY sequences)
+    for (label, client) in [("psql-plain", &dst_plain_admin), ("pg_restore-Fc", &dst_fc_admin)] {
+        let paid: Vec<(i32, String)> = client
+            .query("SELECT id, label FROM paid_parents ORDER BY id", &[])
+            .await
+            .expect(label)
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(paid, vec![(1, "one".to_owned())], "{label}: view mismatch");
+
+        let tbl_cmt: Option<String> = client
+            .query_one("SELECT obj_description('public.plain_parent'::regclass, 'pg_class')", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(tbl_cmt.as_deref(), Some("parent table comment"), "{label}: table comment");
+
+        let col_cmt: Option<String> = client
+            .query_one("SELECT col_description('public.plain_parent'::regclass, 2)", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(col_cmt.as_deref(), Some("label column comment"), "{label}: col comment");
+
+        let next_own: i64 = client
+            .query_one("SELECT nextval('seq_owned')", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(next_own, 52, "{label}: owned sequence position");
+
+        let next_dot: i64 = client
+            .query_one(r#"SELECT nextval('"a.b_id_seq"')"#, &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(next_dot, 3, "{label}: dotted serial sequence position");
+
+        let fk_err = client
+            .execute("INSERT INTO plain_child (parent_id, note) VALUES (999, 'orphan')", &[])
+            .await
+            .expect_err("FK must be enforced after pg_dump restore");
+        assert_eq!(fk_err.code().map(|c| c.code()), Some("23503"), "{label}: FK SQLSTATE");
+    }
+}

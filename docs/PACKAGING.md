@@ -38,7 +38,7 @@ release's `SHA256SUMS.txt`, unpack it and point at it:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.1.0.tar.gz
+tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.5.0.tar.gz
 export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
 ```
 
@@ -113,15 +113,15 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 ## Size budgets
 
-| Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.1.0) |
+| Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.5.0) |
 |---|---|---|---|
-| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 7,221,764 bytes (6.89 MiB) |
-| Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | about 1.4 MB |
-| `bloodgres.oz.wasm`, gzipped | ≤ 700 KiB (`716800` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 602.2 KiB (616,673 B; `bloodgres.wasm` 1,636,290 B, `bloodgres.oz.wasm` 1,436,632 B, zero imports) |
+| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 8,868,506 bytes (8.46 MiB, compacted) |
+| Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | about 2.1 MB |
+| `bloodgres.oz.wasm`, gzipped | ≤ 1 MiB (`1048576` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,014.6 KiB (1,038,919 B; `bloodgres.oz.wasm` 2,441,766 B, zero imports) |
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
-it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=716800`,
-700 KiB) leaves ~16% headroom above the current 602.2 KiB compressed module.
+it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1048576`,
+1 MiB) covers all of Phases 0–13 (`v0.5.0`) at ~3× smaller than PGlite with zero imports.
 
 ## Symbol hygiene
 

@@ -69,13 +69,13 @@ PORT=43869
   bloodgres restore --in backup.bgimg --dir ./data/restored
   ```
 
-### Bloodgres v0.1.0 Compatibility & Current Limits
+### Bloodgres v0.5.0 Compatibility & Current Limits
 
-Keep these v0.1.0 scope boundaries in mind when pairing third-party ORMs and migration tools with `bloodgres serve`:
+Keep these v0.5.0 scope boundaries in mind when pairing third-party ORMs and migration tools with `bloodgres serve`:
 
-- **Schema:** Single `public` schema (creating or targeting non-`public` schemas returns SQLSTATE `0A000`).
-- **System Catalogs:** Implements 18 core `pg_catalog` views and 4 `information_schema` views tailored for query builders and application drivers. Schema-diff introspection tools (`prisma db push`, TypeORM `synchronize: true`, EF Core/Hibernate auto-diff, Rails `schema:dump`, Ecto schema introspection) may query views not yet implemented (`pg_sequences`, `pg_indexes`, `pg_description`, `pg_settings`, `pg_stat_*`, `information_schema.table_constraints`, `information_schema.key_column_usage`). Use explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or raw DDL) for deterministic setup.
-- **Protocol & SQL Features Scheduled for Phases 10–11:** `COPY ... FROM/TO STDIN/STDOUT`, `LISTEN`/`NOTIFY`, `MERGE`, `MATERIALIZED VIEW`, `REPEATABLE READ`/`SERIALIZABLE`, roles & `GRANT`/`REVOKE`, Row-Level Security (`CREATE POLICY`), `SCRAM-SHA-256`, and TLS (`sslmode=disable` is required on loopback TCP).
+- **Schema:** Single `public` schema (multi-schema `CREATE SCHEMA` / custom `search_path` lands in Phase 14; targeting non-`public` schemas returns SQLSTATE `0A000`).
+- **System Catalogs & `pg_dump`:** Implements 60+ `pg_catalog` and `information_schema` views (`pg_class`, `pg_attribute`, `pg_index`, `pg_constraint`, `pg_depend`, `pg_sequence`/`pg_sequences`, `pg_indexes`, `pg_description`, `pg_settings`, `pg_roles`/`pg_authid`, `pg_policies`, `pg_inherits`/`pg_partitioned_table`, `pg_stat_*`, `pg_statio_*`, `pg_replication_slots`, `pg_stat_replication`, etc.) with live PostgreSQL 16 `pg_dump` / `pg_restore` parity. Explicit SQL migrations (`prisma migrate deploy`, Drizzle SQL migrations, Flyway, or raw DDL) remain the fastest deterministic path.
+- **Shipped Through v0.5.0 (Phases 0–13):** `COPY ... FROM/TO STDIN/STDOUT`, `LISTEN`/`NOTIFY`, `MERGE`, `MATERIALIZED VIEW`, `REPEATABLE READ` & `SERIALIZABLE` (SSI), roles & `GRANT`/`REVOKE`, Row-Level Security (`CREATE POLICY`), declarative partitioning, `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS` & TLS 1.3 (`--tls-cert`/`--tls-key`/`--require-tls`), out-of-core slotted pages/TOAST/spilling, WAL archiving & PITR, and physical/logical streaming replication. Remaining PostgreSQL features (multi-schema, composite types/domains, window frame clauses, FDW, two-phase commit) are tracked in Phases 14–18 (`v1.0`).
 
 ---
 
