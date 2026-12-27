@@ -141,6 +141,8 @@ pub struct TableDef {
     pub populated: bool = true              // REL_MATVIEW: false when WITH NO DATA
     pub prior_populated: bool = true
     pub dead_tuples: u64 = 0u64             // dead tuple hint for autovacuum (bufpool12.blood)
+    pub est_bytes: u64 = 0u64               // O(1) resident overlay byte estimate (bufpool12.blood)
+    pub autovac_blocked_xid: u64 = 0u64     // oldest active horizon that blocked last autovacuum scan
 }
 
 /// A foreign key. `ref_oid` resolves the referenced table; its name is what was written.
@@ -471,6 +473,7 @@ pub struct EngineState {
     pub wal_file_bytes: u64 = 0u64              // length of the frames in wal.bg, with its header
     pub wal_room: u64 = 0u64                    // length of wal.bg with the room behind them (see WalEnd)
     pub wal_last_xid: u64 = 0u64                // transaction of the last frame written
+    pub wal_durable_lsn: u64 = 0u64             // strictly monotonic WAL sync counter for buffer pool flushes
     pub db_last_xid: u64 = 0u64                 // the last one db.bg contains
     pub wal_tail_dirty: bool = false            // wal.bg may end in a frame whose write failed, or not be on
                                                 // stable storage under its name (see clean_wal_tail)
@@ -486,6 +489,7 @@ pub struct EngineState {
     pub stmt_seq: u64 = 0u64                    // number of statements begun so far (see next_statement)
     pub lock_seq: u64 = 0u64                    // number of row and advisory locks taken so far
     pub xid_sessions: Vec<(u64, u32)> = []      // which session runs an open transaction
+    pub xid_horizons: Vec<(u64, u64)> = []      // (xid, min active xid at begin) for true MVCC vacuum horizon
     pub running_session: u32 = 0u32             // session of the statement being executed
     pub running_iso: IsolationLevel = .ReadCommitted
     pub running_gucs: Vec<TxnGuc> = []          // setting changes of the running statement's transaction
@@ -657,7 +661,9 @@ pub fn engine_take_snapshot_in(st: EngineState, self_xid: u64, db_name: str) -> 
 pub fn engine_begin_xid(mut st: EngineState) -> u64 {
     let xid = st.next_xid
     st.next_xid = st.next_xid + 1u64
+    let oldest = if st.active_xids.len() > 0u64 { st.active_xids[0u64] } else { xid }
     st.active_xids.push(xid)
+    st.xid_horizons.push((xid, oldest))
     xid
 }
 
@@ -941,6 +947,7 @@ pub fn release_xid_locks(mut st: EngineState, xid: u64) {
 
 fn remove_active_xid_watched(mut st: EngineState, xid: u64) needs { std.sys.Fs, QueryWatch } {
     st.active_xids.retain { x => x != xid }
+    st.xid_horizons.retain { p => p.0 != xid }
     st.ddl_xids.retain { x => x != xid }
     if st.committing.len() > 0u64 { st.committing.retain { x => x != xid } }
     st.xid_sessions.retain { x => x.0 != xid }
@@ -963,9 +970,7 @@ fn prune_dead_tables(mut st: EngineState) needs { std.sys.Fs } {
     if !any { for tr in st.triggers { if tr.dropped_horizon != 0u64 { any = true; break } } }
     if !any { for pr in st.partitions { if pr.dropped_horizon != 0u64 { any = true; break } } }
     if !any { return }
-    let oldest = std.u64.MAX
-    for x in st.active_xids { if x < oldest { oldest = x } }
-    for x in st.committing { if x < oldest { oldest = x } }
+    let oldest = if st.active_xids.len() == 0u64 && st.committing.len() == 0u64 { std.u64.MAX } else { bp_oldest_active_xid(st) }
     let dropped_oids: Vec<u32> = []
     let kept: Vec<TableDef> = Vec.with_capacity(st.tables.len())
     for t in move std.mem.take(mut st.tables) {
@@ -1105,7 +1110,10 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
         restore_db_catalog_watched(mut st, snapshot.db_name, xid, touched_tables, tables, ddl_types_backup ?? [], ddl_indexes_backup ?? [], ddl_ext_backup ?? [])
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
-    for t in mut st.tables { if touched_tables.contains(t.oid) { undo_rows_of(mut t.rows, xid) } }
+    for t in mut st.tables {
+        if touched_tables.contains(t.oid) { undo_rows_of(mut t.rows, xid); t.est_bytes = bp_est_table_bytes(t) }
+        else if had_ddl { t.est_bytes = bp_est_table_bytes(t) }
+    }
     if had_ddl {
         undo_routines(mut st, xid, 0u64)
         maintain_partitions(mut st, 0u8, xid, 0u64, [], 0u64)
@@ -1244,6 +1252,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
     let sp: view SavepointState = tx.savepoints[idx]
     if tx.ddl_backup is .Some(_) {
         restore_db_catalog_watched(mut st, tx.snapshot.db_name, tx.xid, tx.touched_tables, sp.tables_snap, sp.types_snap, sp.indexes_snap, sp.exts_snap)
+        for t in mut st.tables { t.est_bytes = bp_est_table_bytes(t) }
         st.catalog_epoch = st.catalog_epoch + 1u64
         return
     }
@@ -1256,6 +1265,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
             if back.oid == t.oid && back.created_xid == t.created_xid { merge_rows(mut t.rows, back.rows, tx.xid); found = true; break }
         }
         if !found { merge_rows(mut t.rows, none, tx.xid) }
+        t.est_bytes = bp_est_table_bytes(t)
     }
 }
 
@@ -1536,8 +1546,8 @@ pub fn ensure_ddl_backup(mut st: EngineState, mut txn: TxnState) {
 }
 
 /// Capture a reusable database template snapshot for instant Laravel test branching.
-pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 needs { std.sys.Fs } {
-    let copy = committed_copy(st)
+pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 needs { std.sys.Fs } fails { PgError } {
+    let copy = committed_copy(st)?
     st.snapshots.push(move copy)
     st.snapshots.len() - 1u64
 }
@@ -1545,7 +1555,7 @@ pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 needs { std.sys.Fs 
 /// A copy of everything committed. Any in-flight open transaction's uncommitted DDL/DML is scrubbed
 /// so branches and images observe strictly committed state without false unique conflicts or leaked
 /// ALTER TABLE columns.
-pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } {
+pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } fails { PgError } {
     let (roles, secs) = committed_security(st)
     let has_open = st.active_xids.len() > 0u64
     let snap = engine_take_snapshot(st, 0u64)
@@ -1556,12 +1566,12 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } {
             if t.dropped_horizon == 0u64 {
                 let c = st.tables[ti].clone()
                 if table_is_paged(st, ti) {
-                    if (try bp_table_merged_rows_ro(st, ti)) is .Ok(merged) { c.rows = move merged }
+                    c.rows = bp_table_merged_rows_ro(st, ti)?
                 }
                 ts.push(move c)
             }
         } else if xid_visible(st, snap, t.created_xid) && (t.dropped_xid == 0u64 || !xid_visible(st, snap, t.dropped_xid)) {
-            ts.push(committed_table(st, snap, ti, t))
+            ts.push(committed_table(st, snap, ti, t)?)
         }
     }
     let tys: Vec<PgTypeEntry> = Vec.with_capacity(st.types.len())
@@ -1615,7 +1625,7 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } {
 }
 
 /// Table `t` as committed: what an open ALTER or RESTART has changed is taken back.
-fn committed_table(st: EngineState, snap: Snapshot, ti: u64, t: TableDef) -> TableDef needs { std.sys.Fs } {
+fn committed_table(st: EngineState, snap: Snapshot, ti: u64, t: TableDef) -> TableDef needs { std.sys.Fs } fails { PgError } {
     let copy = table_def_only(t)
     if t.restart_xid != 0u64 && is_xid_active(st, t.restart_xid) && t.prior_next_seq > copy.next_seq { copy.next_seq = t.prior_next_seq }
     let altered = t.altered_xid != 0u64 && is_xid_active(st, t.altered_xid)
@@ -1639,7 +1649,7 @@ fn committed_table(st: EngineState, snap: Snapshot, ti: u64, t: TableDef) -> Tab
     copy.dropped_horizon = 0u64
     let expected_cols = copy.cols.len()
     if !altered && table_is_paged(st, ti) {
-        let merged = bp_table_merged_rows_ro(st, ti) catch { PgError { .. } => t.rows.clone() }
+        let merged = bp_table_merged_rows_ro(st, ti)?
         for r in merged {
             if row_visible_cols(st, snap, r) is .Some(vis) {
                 if vis.len() == expected_cols {
