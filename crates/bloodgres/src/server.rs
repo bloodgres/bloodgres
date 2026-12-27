@@ -13,6 +13,7 @@
 //! - Local `0700` Unix domain socket (on Unix) with peer-trust authentication.
 
 use std::fmt;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -22,15 +23,19 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
 pub use crate::auth::{AuthMode, RoleLookup, ScramVerifier};
 use crate::auth::{
-    MAX_SASL_MESSAGE_BYTES, ScramServer, csprng_bytes, ct_eq, extract_startup_user, resolve_role,
+    DEFAULT_SCRAM_ITERATIONS, MAX_GENERATED_SCRAM_ITERATIONS, MAX_SASL_MESSAGE_BYTES,
+    MIN_GENERATED_SCRAM_ITERATIONS, ScramServer, csprng_bytes, ct_eq, extract_startup_user,
+    resolve_role, reverify_pg_authid_after_proof, zeroize_bytes,
 };
-use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot};
+use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot, prepare_db_dir};
+#[cfg(unix)]
+use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
 #[cfg(feature = "tls")]
 pub use crate::tls::TlsConfig;
 
@@ -43,14 +48,18 @@ const CANCEL_HEADROOM: usize = 16;
 /// Initial-frame deadline when a connection enters through [`CANCEL_HEADROOM`] while all session
 /// slots are full.
 const CANCEL_HEADROOM_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long a client has to complete its startup / TLS / authentication handshake.
+/// How long a client has to complete its startup / TLS / authentication handshake by default.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound on configurable `auth_timeout` (prevents `Instant` overflow on `Duration::MAX`).
+const MAX_AUTH_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long to wait for the 8-byte `(pid, secret)` body of a 16-byte `CancelRequest`.
 const CANCEL_BODY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Largest startup packet read from a client that has not authenticated.
 const MAX_STARTUP_BYTES: usize = 64 * 1024;
 /// Largest password message read from a client that has not authenticated.
 const MAX_PASSWORD_BYTES: usize = 1024;
+/// Maximum cleartext password length that fits in [`MAX_PASSWORD_BYTES`] (`4` len + `1` NUL).
+const MAX_CLEARTEXT_TOKEN_BYTES: usize = MAX_PASSWORD_BYTES - 5;
 /// A session's receive buffer, and the size its send buffer returns to.
 const BUFFER_BYTES: usize = 8192;
 /// How often an idle authenticated session wakes from its blocking socket read to flush queued
@@ -64,6 +73,10 @@ const WRITE_STEP_TIMEOUT: Duration = Duration::from_millis(250);
 /// to reclaim its session slot and prevent unbounded notification mailbox buildup.
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
 
+/// Persisted per-directory 256-bit mock salt secret filename (created mode `0600` only when a
+/// disk-backed server runs with SCRAM authentication enabled).
+const SCRAM_MOCK_KEY_FILE: &str = "scram_mock.key";
+
 /// Configuration for a Bloodgres [`Server`] (authentication mode, TLS 1.3, role lookup, and
 /// connection limits).
 #[derive(Clone)]
@@ -75,6 +88,7 @@ pub struct ServerConfig {
     role_lookup: Option<RoleLookup>,
     tcp_token: Option<String>,
     postgres_verifier: Option<ScramVerifier>,
+    scram_iterations: Option<u32>,
     max_sessions: usize,
     auth_timeout: Duration,
 }
@@ -89,6 +103,7 @@ impl Default for ServerConfig {
             role_lookup: None,
             tcp_token: None,
             postgres_verifier: None,
+            scram_iterations: None,
             max_sessions: MAX_SESSIONS,
             auth_timeout: AUTH_TIMEOUT,
         }
@@ -108,6 +123,7 @@ impl fmt::Debug for ServerConfig {
                 &self.tcp_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("postgres_verifier", &self.postgres_verifier)
+            .field("scram_iterations", &self.scram_iterations)
             .field("max_sessions", &self.max_sessions)
             .field("auth_timeout", &self.auth_timeout)
             .finish()
@@ -159,8 +175,19 @@ impl ServerConfig {
     }
 
     /// Set a precomputed [`ScramVerifier`] for `postgres` instead of deriving one from `tcp_token`.
+    ///
+    /// When set without an explicit [`Self::with_tcp_token`], [`Server::tcp_url`] and
+    /// [`Server::tls_url`] omit the password component so they never advertise a mismatched random
+    /// token.
     pub fn with_postgres_verifier(mut self, verifier: ScramVerifier) -> Self {
         self.postgres_verifier = Some(verifier);
+        self
+    }
+
+    /// Configure the SCRAM-SHA-256 PBKDF2 iteration count used for newly derived default verifiers
+    /// and unknown-role fake challenges (`4096..=1_000_000`, default `4096`).
+    pub fn with_scram_iterations(mut self, iterations: u32) -> Self {
+        self.scram_iterations = Some(iterations);
         self
     }
 
@@ -170,7 +197,7 @@ impl ServerConfig {
         self
     }
 
-    /// Set the startup / TLS / authentication handshake deadline.
+    /// Set the startup / TLS / authentication handshake deadline (non-zero, up to 1 hour).
     pub fn with_auth_timeout(mut self, timeout: Duration) -> Self {
         self.auth_timeout = timeout;
         self
@@ -197,6 +224,11 @@ impl ServerConfig {
         self.role_lookup.as_ref()
     }
 
+    /// Configured SCRAM iteration count override, if any.
+    pub const fn scram_iterations(&self) -> Option<u32> {
+        self.scram_iterations
+    }
+
     /// Maximum concurrent sessions per listener.
     pub const fn max_sessions(&self) -> usize {
         self.max_sessions
@@ -215,21 +247,75 @@ impl ServerConfig {
             )
             .into());
         }
-        if self.auth_timeout.is_zero() {
+        if self.auth_timeout.is_zero() || self.auth_timeout > MAX_AUTH_TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "auth_timeout must be non-zero",
+                format!(
+                    "auth_timeout must be non-zero and at most {}s",
+                    MAX_AUTH_TIMEOUT.as_secs()
+                ),
             )
             .into());
         }
-        if let Some(ref token) = self.tcp_token
-            && token.contains('\0')
+        if let Some(iterations) = self.scram_iterations
+            && !(MIN_GENERATED_SCRAM_ITERATIONS..=MAX_GENERATED_SCRAM_ITERATIONS)
+                .contains(&iterations)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "tcp_token must not contain NUL bytes",
+                format!(
+                    "scram_iterations must be in {MIN_GENERATED_SCRAM_ITERATIONS}..={MAX_GENERATED_SCRAM_ITERATIONS}"
+                ),
             )
             .into());
+        }
+        // M3: reject SCRAM-only options when AuthMode::Cleartext is selected.
+        if self.auth_mode == AuthMode::Cleartext && self.role_lookup.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "role_lookup / role_auth requires AuthMode::ScramSha256 or AuthMode::ScramSha256Plus",
+            )
+            .into());
+        }
+        if self.auth_mode == AuthMode::Cleartext && self.postgres_verifier.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "postgres_verifier requires AuthMode::ScramSha256 or AuthMode::ScramSha256Plus",
+            )
+            .into());
+        }
+        // M2, M6, M7: validate custom tcp_token strictly.
+        if let Some(ref token) = self.tcp_token {
+            if token.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tcp_token must not be empty",
+                )
+                .into());
+            }
+            if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "tcp_token must not contain ASCII control characters",
+                )
+                .into());
+            }
+            if self.auth_mode == AuthMode::Cleartext && token.len() > MAX_CLEARTEXT_TOKEN_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "tcp_token exceeds maximum cleartext PasswordMessage length ({MAX_CLEARTEXT_TOKEN_BYTES} bytes)"
+                    ),
+                )
+                .into());
+            }
+            if self.auth_mode != AuthMode::Cleartext && !token.is_ascii() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SCRAM tcp_token must be ASCII (or supply a precomputed ScramVerifier via postgres_verifier)",
+                )
+                .into());
+            }
         }
         #[cfg(feature = "tls")]
         {
@@ -240,12 +326,23 @@ impl ServerConfig {
                 )
                 .into());
             }
-            if self.auth_mode == AuthMode::ScramSha256Plus && self.tls.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "SCRAM-SHA-256-PLUS requires a TLS configuration",
-                )
-                .into());
+            if self.auth_mode == AuthMode::ScramSha256Plus {
+                let Some(tls) = &self.tls else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "SCRAM-SHA-256-PLUS requires a TLS configuration",
+                    )
+                    .into());
+                };
+                // M4: refuse ScramSha256Plus if the leaf cert has no RFC 5929 channel-binding hash
+                // (e.g. Ed25519).
+                if tls.channel_binding_hash().is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "SCRAM-SHA-256-PLUS requires a TLS certificate with an RFC 5929-compatible signature algorithm",
+                    )
+                    .into());
+                }
             }
         }
         #[cfg(not(feature = "tls"))]
@@ -321,8 +418,18 @@ impl ServerBuilder {
     }
 
     /// Set a precomputed [`ScramVerifier`] for `postgres`.
+    ///
+    /// When set without [`Self::tcp_token`], [`Server::tcp_url`] and [`Server::tls_url`] omit the
+    /// password component instead of advertising a random unrelated token.
     pub fn postgres_verifier(mut self, verifier: ScramVerifier) -> Self {
         self.config.postgres_verifier = Some(verifier);
+        self
+    }
+
+    /// Configure the SCRAM-SHA-256 PBKDF2 iteration count for derived verifiers and unknown-role
+    /// mock challenges (`4096..=1_000_000`, default `4096`).
+    pub fn scram_iterations(mut self, iterations: u32) -> Self {
+        self.config.scram_iterations = Some(iterations);
         self
     }
 
@@ -332,7 +439,7 @@ impl ServerBuilder {
         self
     }
 
-    /// Set the startup / TLS / authentication handshake deadline.
+    /// Set the startup / TLS / authentication handshake deadline (non-zero, up to 1 hour).
     pub fn auth_timeout(mut self, timeout: Duration) -> Self {
         self.config.auth_timeout = timeout;
         self
@@ -347,21 +454,26 @@ impl ServerBuilder {
     /// Validate configuration, open the underlying [`Engine`] if needed, and start listening.
     pub fn build(self) -> Result<Server> {
         self.config.validate()?;
-        let engine = match self.source {
-            EngineSource::Existing(engine) => engine,
-            EngineSource::InMemory => Engine::in_memory()?,
-            EngineSource::OpenDir(path) => Engine::open_dir(path)?,
+        let (engine, data_dir) = match self.source {
+            EngineSource::Existing(engine) => (engine, None),
+            EngineSource::InMemory => (Engine::in_memory()?, None),
+            EngineSource::OpenDir(path) => {
+                let canon = prepare_db_dir(&path)?;
+                let engine = Engine::open_dir(&canon)?;
+                (engine, Some(canon))
+            }
         };
-        Server::start(engine, self.config)
+        Server::start(engine, self.config, data_dir.as_deref())
     }
 }
 
 /// Shared runtime authentication and TLS configuration passed to TCP accept/session threads.
 struct TcpAuthConfig {
     auth_mode: AuthMode,
-    tcp_token: Arc<str>,
+    tcp_token: Option<Arc<str>>,
     postgres_verifier: Option<ScramVerifier>,
     mock_secret: [u8; 32],
+    mock_iterations: u32,
     role_lookup: Option<RoleLookup>,
     #[cfg(feature = "tls")]
     tls: Option<TlsConfig>,
@@ -369,13 +481,20 @@ struct TcpAuthConfig {
     auth_timeout: Duration,
 }
 
+impl Drop for TcpAuthConfig {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.mock_secret);
+    }
+}
+
 /// Running in-process PostgreSQL v3.0 server backed by a Bloodgres [`Engine`].
 pub struct Server {
     engine: Engine,
     shutdown: Arc<AtomicBool>,
     tcp_port: u16,
-    /// Password every loopback TCP `postgres` client presents (unless overridden via SCRAM verifier).
-    tcp_token: Arc<str>,
+    /// Password carried in `tcp_url` / `tls_url` (`None` only when `postgres_verifier` was set
+    /// without an explicit `tcp_token`, so URLs never advertise a mismatched random password).
+    tcp_token: Option<Arc<str>>,
     config: ServerConfig,
     #[cfg(unix)]
     socket_dir: PathBuf,
@@ -406,7 +525,7 @@ impl Server {
     /// This takes no cross-process lock; use [`shared`](crate::shared()) when more than one
     /// process may open the same directory.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::from_engine(Engine::open_dir(path)?)
+        Self::open_builder(path).build()
     }
 
     /// Create a [`ServerBuilder`] for the database directory `path`.
@@ -440,38 +559,55 @@ impl Server {
         Self::builder(engine).max_sessions(max_sessions).build()
     }
 
-    fn start(engine: Engine, config: ServerConfig) -> Result<Self> {
+    fn start(engine: Engine, config: ServerConfig, data_dir: Option<&Path>) -> Result<Self> {
         config.validate()?;
 
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
         let tcp_listener = TcpListener::bind("127.0.0.1:0")?;
         let tcp_port = tcp_listener.local_addr()?.port();
         tcp_listener.set_nonblocking(true)?;
-        let tcp_token: Arc<str> = match &config.tcp_token {
-            Some(tok) => Arc::from(tok.as_str()),
-            None => random_hex(16)?.into(),
+
+        // L8: if the caller provided a precomputed `postgres_verifier` without an explicit
+        // `tcp_token`, do not generate a mismatched random token that would mislead `tcp_url()`.
+        let tcp_token: Option<Arc<str>> = match (&config.tcp_token, &config.postgres_verifier) {
+            (Some(tok), _) => Some(Arc::from(tok.as_str())),
+            (None, Some(_)) => None,
+            (None, None) => Some(random_hex(16)?.into()),
         };
+
+        let scram_iters = config
+            .scram_iterations
+            .or_else(|| config.postgres_verifier.as_ref().map(|v| v.iterations()))
+            .unwrap_or(DEFAULT_SCRAM_ITERATIONS);
 
         // Only run PBKDF2 to derive the default `postgres` verifier when SCRAM is enabled, so
         // cleartext `Server::in_memory()` keeps its sub-millisecond cold start.
         let postgres_verifier = if config.auth_mode != AuthMode::Cleartext {
             match &config.postgres_verifier {
                 Some(v) => Some(v.clone()),
-                None => Some(ScramVerifier::from_password(&tcp_token)?),
+                None => {
+                    let tok = tcp_token.as_deref().expect("token generated when verifier absent");
+                    Some(ScramVerifier::from_password_with_iterations(tok, scram_iters)?)
+                }
             }
         } else {
             None
         };
-        let mut mock_secret = [0u8; 32];
-        if config.auth_mode != AuthMode::Cleartext {
-            csprng_bytes(&mut mock_secret)?;
-        }
+
+        // M8: persist a per-directory mock salt secret on disk-backed SCRAM servers so unknown
+        // role fake salts remain stable across restarts without touching cleartext directories.
+        let mock_secret = if config.auth_mode != AuthMode::Cleartext {
+            load_or_create_mock_secret(data_dir)?
+        } else {
+            [0u8; 32]
+        };
 
         let tcp_auth = Arc::new(TcpAuthConfig {
             auth_mode: config.auth_mode,
-            tcp_token: Arc::clone(&tcp_token),
+            tcp_token: tcp_token.clone(),
             postgres_verifier,
             mock_secret,
+            mock_iterations: scram_iters,
             role_lookup: config.role_lookup.clone(),
             #[cfg(feature = "tls")]
             tls: config.tls.clone(),
@@ -547,12 +683,7 @@ impl Server {
     /// Spawn a brand-new isolated [`Server`] branched from `snap` in sub-millisecond time.
     pub fn branch_server(&self, snap: Snapshot) -> Result<Self> {
         let child = self.engine.branch(snap)?;
-        let mut child_cfg = self.config.clone();
-        // Give each branched server its own random token unless the caller pinned one explicitly.
-        if self.config.tcp_token.is_none() {
-            child_cfg.tcp_token = None;
-        }
-        Self::start(child, child_cfg)
+        Self::start(child, self.config.clone(), None)
     }
 
     /// Ephemeral loopback TCP port.
@@ -577,6 +708,11 @@ impl Server {
         }
     }
 
+    /// Whether unencrypted TCP startups are rejected.
+    pub const fn require_tls(&self) -> bool {
+        self.config.require_tls
+    }
+
     /// Flush a durable checkpoint (`db.bg` + truncated `wal.bg`) on disk-backed engines.
     pub fn checkpoint(&self) -> Result<()> {
         self.engine.checkpoint()
@@ -590,28 +726,31 @@ impl Server {
 
     /// PostgreSQL connection URL over loopback TCP (`sslmode=disable`), usable directly as
     /// `DATABASE_URL` in Laravel Rust 0.5.0 and `tokio-postgres`. It carries this server's
-    /// password, so treat it as a secret.
+    /// password (unless `postgres_verifier` was configured without `tcp_token`), so treat it as a
+    /// secret.
     pub fn tcp_url(&self, database: &str) -> String {
-        format_tcp_url(self.tcp_port, &self.tcp_token, database)
+        format_tcp_url(self.tcp_port, self.tcp_token.as_deref(), database)
     }
 
     /// PostgreSQL connection URL over loopback TCP with `?sslmode=require` when TLS is configured
     /// (falling back to [`Server::tcp_url`] when TLS is not configured). It carries this server's
-    /// password, so treat it as a secret.
+    /// password (unless `postgres_verifier` was configured without `tcp_token`), so treat it as a
+    /// secret.
     pub fn tls_url(&self, database: &str) -> String {
         if self.has_tls() {
-            format_tls_url(self.tcp_port, &self.tcp_token, database)
+            format_tls_url(self.tcp_port, self.tcp_token.as_deref(), database)
         } else {
             self.tcp_url(database)
         }
     }
 
-    pub(crate) fn tcp_token(&self) -> &str {
-        &self.tcp_token
+    pub(crate) fn tcp_token(&self) -> Option<&str> {
+        self.tcp_token.as_deref()
     }
 
     /// Preferred PostgreSQL connection URL: Unix domain socket on Unix (`5–20 µs` RTT),
-    /// loopback TCP on Windows. Compatible with both `url::Url` (Laravel Rust 0.5.0) and `tokio-postgres`.
+    /// loopback TLS/TCP on Windows. Compatible with both `url::Url` (Laravel Rust 0.5.0) and
+    /// `tokio-postgres`.
     pub fn url(&self, database: &str) -> String {
         #[cfg(unix)]
         {
@@ -619,12 +758,68 @@ impl Server {
         }
         #[cfg(not(unix))]
         {
-            self.tcp_url(database)
+            if self.require_tls() {
+                self.tls_url(database)
+            } else {
+                self.tcp_url(database)
+            }
         }
     }
 }
 
-fn percent_encode_userinfo(input: &str) -> String {
+/// Load or atomically create `<dir>/scram_mock.key` (mode `0600`, 32 CSPRNG bytes) so unknown-role
+/// mock salts remain stable across restarts on disk-backed SCRAM directories.
+fn load_or_create_mock_secret(data_dir: Option<&Path>) -> io::Result<[u8; 32]> {
+    let Some(dir) = data_dir else {
+        let mut secret = [0u8; 32];
+        csprng_bytes(&mut secret)?;
+        return Ok(secret);
+    };
+
+    let key_path = dir.join(SCRAM_MOCK_KEY_FILE);
+    match fs::symlink_metadata(&key_path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", key_path.display()),
+            ));
+        }
+        Ok(_) => {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+            let mut f = opts.open(&key_path)?;
+            let mut buf = [0u8; 32];
+            if f.read_exact(&mut buf).is_ok() {
+                return Ok(buf);
+            }
+            // Fall through to replace a truncated/empty file atomically.
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let mut secret = [0u8; 32];
+    csprng_bytes(&mut secret)?;
+    let tmp = dir.join(format!("{SCRAM_MOCK_KEY_FILE}.tmp.{}", random_hex(8)?));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(&tmp)?;
+    let written = file
+        .write_all(&secret)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, &key_path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    Ok(secret)
+}
+
+fn percent_encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -637,14 +832,26 @@ fn percent_encode_userinfo(input: &str) -> String {
     out
 }
 
-pub(crate) fn format_tcp_url(port: u16, token: &str, database: &str) -> String {
-    let encoded = percent_encode_userinfo(token);
-    format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{database}?sslmode=disable")
+pub(crate) fn format_tcp_url(port: u16, token: Option<&str>, database: &str) -> String {
+    let db = percent_encode_uri_component(database);
+    match token {
+        Some(tok) => {
+            let encoded = percent_encode_uri_component(tok);
+            format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{db}?sslmode=disable")
+        }
+        None => format!("postgres://postgres@127.0.0.1:{port}/{db}?sslmode=disable"),
+    }
 }
 
-pub(crate) fn format_tls_url(port: u16, token: &str, database: &str) -> String {
-    let encoded = percent_encode_userinfo(token);
-    format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{database}?sslmode=require")
+pub(crate) fn format_tls_url(port: u16, token: Option<&str>, database: &str) -> String {
+    let db = percent_encode_uri_component(database);
+    match token {
+        Some(tok) => {
+            let encoded = percent_encode_uri_component(tok);
+            format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{db}?sslmode=require")
+        }
+        None => format!("postgres://postgres@127.0.0.1:{port}/{db}?sslmode=require"),
+    }
 }
 
 /// `bytes` random bytes, as lowercase hex.
@@ -680,8 +887,9 @@ fn create_socket_dir() -> io::Result<PathBuf> {
 
 #[cfg(unix)]
 pub(crate) fn format_unix_url(port: u16, socket_dir: &Path, database: &str) -> String {
+    let db = percent_encode_uri_component(database);
     format!(
-        "postgres://postgres@localhost:{port}/{database}?host={}&sslmode=disable",
+        "postgres://postgres@localhost:{port}/{db}?host={}&sslmode=disable",
         socket_dir.display()
     )
 }
@@ -702,6 +910,13 @@ impl Drop for Server {
             let _ = std::fs::remove_dir_all(&self.socket_dir);
         }
     }
+}
+
+/// Compute `Instant::now() + duration` safely without ever panicking on `Instant` overflow (L1).
+fn deadline_after(duration: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(duration)
+        .unwrap_or_else(|| now + MAX_AUTH_TIMEOUT)
 }
 
 /// A raw underlying socket that `Sessions::close` can cut off from another thread.
@@ -733,25 +948,126 @@ impl HangUp for UnixStream {
     }
 }
 
-/// Owned handle to a shared `Arc<TcpStream>` so `rustls::StreamOwned` can hold `Read + Write`
-/// without `dup(2)`-ing a second file descriptor while `Sessions` retains a `Weak<TcpStream>` to
-/// call `shutdown(Shutdown::Both)` during `Server::drop`.
+/// Owned handle to a shared `Arc<TcpStream>` with optional absolute read/write deadlines (H1).
+///
+/// Every inner `read`/`write` recomputes remaining time to the deadline and returns
+/// [`io::ErrorKind::TimedOut`] immediately once the deadline passes — preventing a slow-drip peer
+/// from resetting `SO_RCVTIMEO` inside `rustls::Connection::complete_io` or `StreamOwned::read`.
 #[derive(Clone)]
-struct SharedTcp(Arc<TcpStream>);
+struct SharedTcp {
+    stream: Arc<TcpStream>,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
+}
+
+impl SharedTcp {
+    fn new(stream: Arc<TcpStream>) -> Self {
+        Self {
+            stream,
+            read_deadline: None,
+            write_deadline: None,
+        }
+    }
+}
 
 impl Read for SharedTcp {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        (&*self.0).read(buf)
+        if let Some(deadline) = self.read_deadline {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP read deadline exceeded",
+                ));
+            };
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        (&*self.stream).read(buf)
     }
 }
 
 impl Write for SharedTcp {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        (&*self.0).write(buf)
+        if let Some(deadline) = self.write_deadline {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP write deadline exceeded",
+                ));
+            };
+            self.stream.set_write_timeout(Some(left))?;
+        }
+        (&*self.stream).write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        (&*self.0).flush()
+        (&*self.stream).flush()
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct SharedUnix {
+    stream: Arc<UnixStream>,
+    read_deadline: Option<Instant>,
+    write_deadline: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl SharedUnix {
+    fn new(stream: Arc<UnixStream>) -> Self {
+        Self {
+            stream,
+            read_deadline: None,
+            write_deadline: None,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for SharedUnix {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.read_deadline {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Unix socket read deadline exceeded",
+                ));
+            };
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        (&*self.stream).read(buf)
+    }
+}
+
+#[cfg(unix)]
+impl Write for SharedUnix {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(deadline) = self.write_deadline {
+            let Some(left) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Unix socket write deadline exceeded",
+                ));
+            };
+            self.stream.set_write_timeout(Some(left))?;
+        }
+        (&*self.stream).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.stream).flush()
     }
 }
 
@@ -761,7 +1077,7 @@ enum ClientTransport {
     #[cfg(feature = "tls")]
     Tls(Box<rustls::StreamOwned<rustls::ServerConnection, SharedTcp>>),
     #[cfg(unix)]
-    Unix(Arc<UnixStream>),
+    Unix(SharedUnix),
 }
 
 impl ClientTransport {
@@ -776,41 +1092,62 @@ impl ClientTransport {
         }
     }
 
+    fn set_read_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Tcp(s) => s.read_deadline = deadline,
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.read_deadline = deadline,
+            #[cfg(unix)]
+            Self::Unix(u) => u.read_deadline = deadline,
+        }
+    }
+
+    fn set_write_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Tcp(s) => s.write_deadline = deadline,
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.write_deadline = deadline,
+            #[cfg(unix)]
+            Self::Unix(u) => u.write_deadline = deadline,
+        }
+    }
+
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.0.set_read_timeout(timeout),
+            Self::Tcp(s) => s.stream.set_read_timeout(timeout),
             #[cfg(feature = "tls")]
-            Self::Tls(tls) => tls.sock.0.set_read_timeout(timeout),
+            Self::Tls(tls) => tls.sock.stream.set_read_timeout(timeout),
             #[cfg(unix)]
-            Self::Unix(u) => u.set_read_timeout(timeout),
+            Self::Unix(u) => u.stream.set_read_timeout(timeout),
         }
     }
 
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.0.set_write_timeout(timeout),
+            Self::Tcp(s) => s.stream.set_write_timeout(timeout),
             #[cfg(feature = "tls")]
-            Self::Tls(tls) => tls.sock.0.set_write_timeout(timeout),
+            Self::Tls(tls) => tls.sock.stream.set_write_timeout(timeout),
             #[cfg(unix)]
-            Self::Unix(u) => u.set_write_timeout(timeout),
+            Self::Unix(u) => u.stream.set_write_timeout(timeout),
         }
     }
 
     fn shutdown_write(&mut self) {
         match self {
             Self::Tcp(s) => {
-                let _ = s.0.shutdown(Shutdown::Write);
+                let _ = s.stream.shutdown(Shutdown::Write);
             }
             #[cfg(feature = "tls")]
             Self::Tls(tls) => {
                 tls.conn.send_close_notify();
-                let _ = tls.sock.0.set_write_timeout(Some(WRITE_STEP_TIMEOUT));
+                tls.sock.write_deadline = Some(deadline_after(WRITE_STEP_TIMEOUT));
                 let _ = tls.flush();
-                let _ = tls.sock.0.shutdown(Shutdown::Write);
+                tls.sock.write_deadline = None;
+                let _ = tls.sock.stream.shutdown(Shutdown::Write);
             }
             #[cfg(unix)]
             Self::Unix(u) => {
-                let _ = u.shutdown(Shutdown::Write);
+                let _ = u.stream.shutdown(Shutdown::Write);
             }
         }
     }
@@ -818,15 +1155,15 @@ impl ClientTransport {
     fn hang_up(&self) {
         match self {
             Self::Tcp(s) => {
-                let _ = s.0.shutdown(Shutdown::Both);
+                let _ = s.stream.shutdown(Shutdown::Both);
             }
             #[cfg(feature = "tls")]
             Self::Tls(tls) => {
-                let _ = tls.sock.0.shutdown(Shutdown::Both);
+                let _ = tls.sock.stream.shutdown(Shutdown::Both);
             }
             #[cfg(unix)]
             Self::Unix(u) => {
-                let _ = u.shutdown(Shutdown::Both);
+                let _ = u.stream.shutdown(Shutdown::Both);
             }
         }
     }
@@ -839,13 +1176,11 @@ impl ClientTransport {
         shutdown: &AtomicBool,
         stall_limit: Duration,
     ) -> bool {
+        self.set_write_deadline(None);
         match self {
             Self::Tcp(s) => write_all_checked(s, data, shutdown, stall_limit),
             #[cfg(unix)]
-            Self::Unix(u) => {
-                let mut stream = &**u;
-                write_all_checked(&mut stream, data, shutdown, stall_limit)
-            }
+            Self::Unix(u) => write_all_checked(u, data, shutdown, stall_limit),
             #[cfg(feature = "tls")]
             Self::Tls(tls) => {
                 // Chunk at TLS 1.3's 16 KiB max plaintext record size so large responses (e.g.
@@ -895,7 +1230,7 @@ impl Read for ClientTransport {
             #[cfg(feature = "tls")]
             Self::Tls(tls) => tls.read(buf),
             #[cfg(unix)]
-            Self::Unix(u) => (&**u).read(buf),
+            Self::Unix(u) => u.read(buf),
         }
     }
 }
@@ -907,7 +1242,7 @@ impl Write for ClientTransport {
             #[cfg(feature = "tls")]
             Self::Tls(tls) => tls.write(buf),
             #[cfg(unix)]
-            Self::Unix(u) => (&**u).write(buf),
+            Self::Unix(u) => u.write(buf),
         }
     }
 
@@ -917,7 +1252,7 @@ impl Write for ClientTransport {
             #[cfg(feature = "tls")]
             Self::Tls(tls) => tls.flush(),
             #[cfg(unix)]
-            Self::Unix(u) => (&**u).flush(),
+            Self::Unix(u) => u.flush(),
         }
     }
 }
@@ -1157,9 +1492,9 @@ fn initial_frame_deadline(
     auth_timeout: Duration,
 ) -> Instant {
     if active.load(Ordering::Acquire) >= max_sessions {
-        Instant::now() + CANCEL_HEADROOM_TIMEOUT.min(auth_timeout)
+        deadline_after(CANCEL_HEADROOM_TIMEOUT.min(auth_timeout))
     } else {
-        Instant::now() + auth_timeout
+        deadline_after(auth_timeout)
     }
 }
 
@@ -1173,7 +1508,7 @@ fn admit_unix(
     auth_timeout: Duration,
 ) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)> {
     let deadline = initial_frame_deadline(active, max_sessions, auth_timeout);
-    let mut transport = ClientTransport::Unix(stream);
+    let mut transport = ClientTransport::Unix(SharedUnix::new(stream));
     match read_initial_frame_plain(&mut transport, deadline)? {
         InitialFrame::Cancel { pid, secret } => {
             handle_cancel(engine, shutdown, pid, secret);
@@ -1190,6 +1525,8 @@ fn admit_unix(
                 return None;
             };
             // Wake periodically while idle to flush async notifications and check COPY deadlines.
+            transport.set_read_deadline(None);
+            transport.set_write_deadline(None);
             transport.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
             transport.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
             Some((transport, startup, slot))
@@ -1208,9 +1545,9 @@ fn admit_tcp(
     active: &Arc<AtomicUsize>,
     max_sessions: usize,
 ) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)> {
-    let auth_deadline = Instant::now() + auth.auth_timeout;
+    let auth_deadline = deadline_after(auth.auth_timeout);
     let initial_deadline = initial_frame_deadline(active, max_sessions, auth.auth_timeout);
-    let mut transport = ClientTransport::Tcp(SharedTcp(stream));
+    let mut transport = ClientTransport::Tcp(SharedTcp::new(stream));
 
     let startup = match read_initial_frame_tcp(&mut transport, auth, shutdown, initial_deadline)? {
         InitialFrame::Cancel { pid, secret } => {
@@ -1243,9 +1580,16 @@ fn admit_tcp(
     match auth.auth_mode {
         AuthMode::Cleartext => {
             write_all_by(&mut transport, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3], auth_deadline)?;
-            if !read_password(&mut transport, auth_deadline)
-                .is_some_and(|p| ct_eq(&p, auth.tcp_token.as_bytes()))
-            {
+            let expected = auth.tcp_token.as_deref().unwrap_or_default();
+            let authed = match read_password(&mut transport, auth_deadline) {
+                Some(mut p) => {
+                    let ok = ct_eq(&p, expected.as_bytes());
+                    zeroize_bytes(&mut p);
+                    ok
+                }
+                None => false,
+            };
+            if !authed {
                 reject(
                     &mut transport,
                     "28P01",
@@ -1269,6 +1613,8 @@ fn admit_tcp(
 
     // An authenticated session may idle indefinitely; wake periodically to flush async
     // notifications and check idle COPY deadlines without busy-spinning.
+    transport.set_read_deadline(None);
+    transport.set_write_deadline(None);
     transport.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
     transport.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
     Some((transport, startup, slot))
@@ -1292,7 +1638,7 @@ fn authenticate_scram(
 
     #[cfg(feature = "tls")]
     let channel_binding = if transport.is_tls() {
-        auth.tls.as_ref().map(|t| t.channel_binding_hash())
+        auth.tls.as_ref().and_then(|t| t.channel_binding_hash())
     } else {
         None
     };
@@ -1311,7 +1657,7 @@ fn authenticate_scram(
     let sasl_frame = scram.authentication_sasl_frame();
     write_all_by(transport, &sasl_frame, deadline)?;
 
-    // 2. Read SASLInitialResponse ('p').
+    // 2. Read SASLInitialResponse ('p') and strictly validate BEFORE querying any role catalog (M1).
     let init_body = match read_sasl_message(transport, deadline) {
         SaslRead::Message(body) => body,
         SaslRead::Malformed(msg) => {
@@ -1320,23 +1666,29 @@ fn authenticate_scram(
         }
         SaslRead::ClosedOrTimeout => return None,
     };
+    let parsed_first = match scram.parse_initial_response(&init_body) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            reject(transport, err.sqlstate, err.message, deadline);
+            return None;
+        }
+    };
 
     let Some(postgres_verifier) = auth.postgres_verifier.as_ref() else {
-        reject(
-            transport,
-            "XX000",
-            "SCRAM verifier unavailable",
-            deadline,
-        );
+        reject(transport, "XX000", "SCRAM verifier unavailable", deadline);
         return None;
     };
 
+    // 3. Resolve role credentials with explicit deadline & shutdown bounds (H2, M1).
     let resolved = match resolve_role(
         engine,
         auth.role_lookup.as_ref(),
         postgres_verifier,
         &auth.mock_secret,
+        auth.mock_iterations,
         &username,
+        deadline,
+        shutdown,
     ) {
         Ok(role) => role,
         Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
@@ -1344,6 +1696,9 @@ fn authenticate_scram(
             return None;
         }
         Err(_) => {
+            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return None;
+            }
             reject(
                 transport,
                 "XX000",
@@ -1354,8 +1709,8 @@ fn authenticate_scram(
         }
     };
 
-    // 3. Validate client-first-message & send AuthenticationSASLContinue (code 11).
-    let continue_frame = match scram.handle_initial_response(&init_body, resolved) {
+    // 4. Send AuthenticationSASLContinue (code 11).
+    let continue_frame = match scram.build_server_first(parsed_first, resolved) {
         Ok(frame) => frame,
         Err(err) => {
             reject(transport, err.sqlstate, err.message, deadline);
@@ -1364,7 +1719,7 @@ fn authenticate_scram(
     };
     write_all_by(transport, &continue_frame, deadline)?;
 
-    // 4. Read SASLResponse ('p').
+    // 5. Read SASLResponse ('p').
     let final_body = match read_sasl_message(transport, deadline) {
         SaslRead::Message(body) => body,
         SaslRead::Malformed(msg) => {
@@ -1374,15 +1729,44 @@ fn authenticate_scram(
         SaslRead::ClosedOrTimeout => return None,
     };
 
-    // 5. Verify channel binding, nonce, and ClientProof; send AuthenticationSASLFinal (code 12).
-    let final_frame = match scram.handle_client_final(&final_body) {
-        Ok(frame) => frame,
+    // 6. Verify channel binding, nonce, and ClientProof in constant time.
+    let verified = match scram.handle_client_final(&final_body) {
+        Ok(v) => v,
         Err(err) => {
             reject(transport, err.sqlstate, err.message, deadline);
             return None;
         }
     };
-    write_all_by(transport, &final_frame, deadline)?;
+
+    // 7. Re-verify pg_catalog.pg_authid immediately after proof verification (H3 drop-role /
+    //    NOLOGIN / password-rotation race guard).
+    match reverify_pg_authid_after_proof(engine, &username, &verified.resolved, deadline, shutdown)
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            reject(transport, err.sqlstate, err.message, deadline);
+            return None;
+        }
+        Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+            shut_down_poisoned(shutdown, Some(&e));
+            return None;
+        }
+        Err(_) => {
+            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return None;
+            }
+            reject(
+                transport,
+                "XX000",
+                "failed to verify role status",
+                deadline,
+            );
+            return None;
+        }
+    }
+
+    // 8. Send AuthenticationSASLFinal (code 12).
+    write_all_by(transport, &verified.final_frame, deadline)?;
     Some(())
 }
 
@@ -1418,7 +1802,7 @@ fn read_initial_frame_plain(
                     return None;
                 }
                 let mut payload = [0u8; 8];
-                let cancel_deadline = deadline.min(Instant::now() + CANCEL_BODY_TIMEOUT);
+                let cancel_deadline = deadline.min(deadline_after(CANCEL_BODY_TIMEOUT));
                 read_exact_by(transport, &mut payload, cancel_deadline)?;
                 let pid = i32::from_be_bytes(payload[..4].try_into().ok()?);
                 let secret = i32::from_be_bytes(payload[4..8].try_into().ok()?);
@@ -1488,7 +1872,7 @@ fn read_initial_frame_tcp(
                     return None;
                 }
                 let mut payload = [0u8; 8];
-                let cancel_deadline = deadline.min(Instant::now() + CANCEL_BODY_TIMEOUT);
+                let cancel_deadline = deadline.min(deadline_after(CANCEL_BODY_TIMEOUT));
                 read_exact_by(transport, &mut payload, cancel_deadline)?;
                 let pid = i32::from_be_bytes(payload[..4].try_into().ok()?);
                 let secret = i32::from_be_bytes(payload[4..8].try_into().ok()?);
@@ -1503,8 +1887,8 @@ fn read_initial_frame_tcp(
     None
 }
 
-/// Perform a blocking TLS 1.3 server handshake on `transport` within `deadline`, replacing
-/// `ClientTransport::Tcp` with `ClientTransport::Tls`.
+/// Perform a blocking TLS 1.3 server handshake on `transport` strictly within `deadline` (H1),
+/// replacing `ClientTransport::Tcp` with `ClientTransport::Tls`.
 #[cfg(feature = "tls")]
 fn upgrade_transport_to_tls(
     transport: &mut ClientTransport,
@@ -1512,27 +1896,26 @@ fn upgrade_transport_to_tls(
     shutdown: &AtomicBool,
     deadline: Instant,
 ) -> Option<()> {
-    let shared_tcp = match transport {
+    let mut io_stream = match transport {
         ClientTransport::Tcp(s) => s.clone(),
         _ => return None,
     };
+    io_stream.read_deadline = Some(deadline);
+    io_stream.write_deadline = Some(deadline);
+
     let mut conn = rustls::ServerConnection::new(Arc::clone(tls_cfg.server_config())).ok()?;
-    let mut io_stream = shared_tcp.clone();
     while conn.is_handshaking() {
-        if shutdown.load(Ordering::Acquire) {
+        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
             return None;
         }
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())?;
-        shared_tcp.0.set_read_timeout(Some(left)).ok()?;
-        shared_tcp.0.set_write_timeout(Some(left)).ok()?;
         match conn.complete_io(&mut io_stream) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         }
     }
+    io_stream.read_deadline = None;
+    io_stream.write_deadline = None;
     *transport = ClientTransport::Tls(Box::new(rustls::StreamOwned::new(conn, io_stream)));
     Some(())
 }
@@ -1546,8 +1929,16 @@ fn read_password(transport: &mut ClientTransport, deadline: Instant) -> Option<V
         return None;
     }
     let mut password = vec![0u8; len - 4];
-    read_exact_by(transport, &mut password, deadline)?;
-    (password.pop() == Some(0)).then_some(password)
+    if read_exact_by(transport, &mut password, deadline).is_none() {
+        zeroize_bytes(&mut password);
+        return None;
+    }
+    if password.pop() == Some(0) {
+        Some(password)
+    } else {
+        zeroize_bytes(&mut password);
+        None
+    }
 }
 
 enum SaslRead {
@@ -1579,56 +1970,86 @@ fn read_sasl_message(transport: &mut ClientTransport, deadline: Instant) -> Sasl
     SaslRead::Message(body)
 }
 
-/// `read_exact` that gives up at `deadline`, however slowly the bytes arrive.
+/// `read_exact` that enforces an absolute `deadline` across every underlying socket read (H1),
+/// even when a peer slow-drips 1 byte at a time inside a TLS record.
 fn read_exact_by(
     transport: &mut ClientTransport,
     mut buf: &mut [u8],
     deadline: Instant,
 ) -> Option<()> {
+    transport.set_read_deadline(Some(deadline));
+    transport.set_write_deadline(Some(deadline));
+    let mut ok = true;
     while !buf.is_empty() {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())?;
-        transport.set_read_timeout(Some(left)).ok()?;
+        if Instant::now() >= deadline {
+            ok = false;
+            break;
+        }
         match transport.read(buf) {
-            Ok(0) => return None,
+            Ok(0) => {
+                ok = false;
+                break;
+            }
             Ok(n) => buf = &mut buf[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => {
+                ok = false;
+                break;
+            }
         }
     }
-    Some(())
+    transport.set_read_deadline(None);
+    transport.set_write_deadline(None);
+    ok.then_some(())
 }
 
-/// `write_all` + `flush` that gives up at `deadline`, ensuring TLS records hit the wire.
+/// `write_all` + `flush` that enforces an absolute `deadline` across every underlying socket write,
+/// ensuring TLS records hit the wire.
 fn write_all_by(
     transport: &mut ClientTransport,
     mut data: &[u8],
     deadline: Instant,
 ) -> Option<()> {
+    transport.set_write_deadline(Some(deadline));
+    transport.set_read_deadline(Some(deadline));
+    let mut ok = true;
     while !data.is_empty() {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())?;
-        transport.set_write_timeout(Some(left)).ok()?;
+        if Instant::now() >= deadline {
+            ok = false;
+            break;
+        }
         match transport.write(data) {
-            Ok(0) => return None,
+            Ok(0) => {
+                ok = false;
+                break;
+            }
             Ok(n) => data = &data[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => {
+                ok = false;
+                break;
+            }
         }
     }
-    loop {
-        let left = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())?;
-        transport.set_write_timeout(Some(left)).ok()?;
-        match transport.flush() {
-            Ok(()) => return Some(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+    if ok {
+        loop {
+            if Instant::now() >= deadline {
+                ok = false;
+                break;
+            }
+            match transport.flush() {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
         }
     }
+    transport.set_write_deadline(None);
+    transport.set_read_deadline(None);
+    ok.then_some(())
 }
 
 /// Send a fatal error and close the connection.
@@ -1636,13 +2057,14 @@ fn reject(transport: &mut ClientTransport, code: &str, message: &str, deadline: 
     let now = Instant::now();
     // Always allow a brief bounded window to flush the FATAL ErrorResponse even if `deadline` is
     // nearly reached, while never stalling shutdown.
-    let err_deadline = (now + Duration::from_millis(250)).max(deadline.min(now + Duration::from_millis(500)));
+    let err_deadline = (now + Duration::from_millis(250))
+        .max(deadline.min(now + Duration::from_millis(500)));
     let _ = write_all_by(transport, &fatal_error(code, message), err_deadline);
     transport.shutdown_write();
     // Closing with unread input would reset the connection and could lose the error.
-    let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+    let drain_deadline = deadline.min(deadline_after(Duration::from_millis(250)));
     let mut discard = [0u8; 1024];
-    // Ends when the client closes, or at the deadline.
+    // Ends when the client closes, or strictly at `drain_deadline` (H1: even on slow-drip!).
     while read_exact_by(transport, &mut discard, drain_deadline).is_some() {}
     transport.hang_up();
 }
@@ -1665,6 +2087,14 @@ fn fatal_error(code: &str, message: &str) -> Vec<u8> {
     frame.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
     frame.extend_from_slice(&fields);
     frame
+}
+
+enum PumpOutcome {
+    Continue,
+    /// Client cleanly sent PostgreSQL `'X'` Terminate.
+    CleanTerminate,
+    /// Write error, server shutdown, or trap.
+    Abort,
 }
 
 /// Serve one connection until the client leaves or the server shuts down. `startup` is what was
@@ -1696,15 +2126,37 @@ fn run_session(
     };
     let mut rx = vec![0u8; BUFFER_BYTES];
     let mut tx = vec![0u8; BUFFER_BYTES];
-    if !startup.is_empty() && !pump(&mut session, transport, startup, &mut tx, shutdown) {
-        return;
+    let mut clean_close = false;
+
+    if !startup.is_empty() {
+        match pump(&mut session, transport, startup, &mut tx, shutdown) {
+            PumpOutcome::Continue => {}
+            PumpOutcome::CleanTerminate => {
+                if !shutdown.load(Ordering::Acquire) {
+                    transport.shutdown_write();
+                }
+                return;
+            }
+            PumpOutcome::Abort => return,
+        }
     }
+
     loop {
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        let n = match transport.read(&mut rx) {
-            Ok(0) => break,
+        // H1: cap each read with an absolute `IDLE_POLL_INTERVAL` deadline so a client slow-dripping
+        // bytes inside an incomplete TLS record cannot starve async `LISTEN`/`NOTIFY` delivery or
+        // `COPY FROM STDIN` statement timeouts!
+        transport.set_read_deadline(Some(deadline_after(IDLE_POLL_INTERVAL)));
+        let read_res = transport.read(&mut rx);
+        transport.set_read_deadline(None);
+
+        let n = match read_res {
+            Ok(0) => {
+                clean_close = true;
+                break;
+            }
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
@@ -1714,19 +2166,34 @@ fn run_session(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                if !pump(&mut session, transport, &[], &mut tx, shutdown) {
-                    break;
+                match pump(&mut session, transport, &[], &mut tx, shutdown) {
+                    PumpOutcome::Continue => continue,
+                    PumpOutcome::CleanTerminate => {
+                        clean_close = true;
+                        break;
+                    }
+                    PumpOutcome::Abort => break,
                 }
-                continue;
             }
             Err(_) => break,
         };
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        if !pump(&mut session, transport, &rx[..n], &mut tx, shutdown) {
-            break;
+        match pump(&mut session, transport, &rx[..n], &mut tx, shutdown) {
+            PumpOutcome::Continue => {}
+            PumpOutcome::CleanTerminate => {
+                clean_close = true;
+                break;
+            }
+            PumpOutcome::Abort => break,
         }
+    }
+
+    // L2: send TLS 1.3 `close_notify` cleanly on normal client disconnect / `'X'` Terminate,
+    // skipping during forced server shutdown so `Server::drop` never blocks.
+    if clean_close && !shutdown.load(Ordering::Acquire) {
+        transport.shutdown_write();
     }
 }
 
@@ -1768,14 +2235,14 @@ fn write_all_checked<W: Write>(
     true
 }
 
-/// Feed `input` to the session and send what it answers. `false` ends the connection.
+/// Feed `input` to the session and send what it answers.
 fn pump(
     session: &mut Session,
     transport: &mut ClientTransport,
     mut input: &[u8],
     tx: &mut Vec<u8>,
     shutdown: &AtomicBool,
-) -> bool {
+) -> PumpOutcome {
     loop {
         match session.feed(input, tx) {
             Ok(FeedStatus::Ok(written)) => {
@@ -1786,26 +2253,30 @@ fn pump(
                     tx.truncate(BUFFER_BYTES);
                     tx.shrink_to_fit();
                 }
-                return sent;
+                return if sent {
+                    PumpOutcome::Continue
+                } else {
+                    PumpOutcome::Abort
+                };
             }
-            Ok(FeedStatus::NeedMore) => return true,
+            Ok(FeedStatus::NeedMore) => return PumpOutcome::Continue,
             Ok(FeedStatus::WouldBlock) => {
                 // Resumable row-lock wait: sleep briefly so the lock holder can
                 // commit, then re-enter `feed` with empty input to retry cleanly!
                 input = &[];
                 if shutdown.load(Ordering::Acquire) {
-                    return false;
+                    return PumpOutcome::Abort;
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            Ok(FeedStatus::Terminated) => return false,
+            Ok(FeedStatus::Terminated) => return PumpOutcome::CleanTerminate,
             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
                 shut_down_poisoned(shutdown, Some(&e));
-                return false;
+                return PumpOutcome::Abort;
             }
             Err(e) => {
                 eprintln!("bloodgres: closing a session: {e}");
-                return false;
+                return PumpOutcome::Abort;
             }
         }
     }
@@ -2022,7 +2493,7 @@ mod tests {
         let srv = Server::from_engine_with_max_sessions(Engine::in_memory().expect("engine"), 2)
             .expect("server");
         let port = srv.port();
-        let token = srv.tcp_token().to_owned();
+        let token = srv.tcp_token().expect("tcp token").to_owned();
 
         // Fill both TCP session slots.
         let (mut s1, pid1, secret1) = start_tcp_session(port, &token);

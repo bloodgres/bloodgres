@@ -308,16 +308,19 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
 
     let server = handle.server();
     let primary_db = dbs.first().map(String::as_str).unwrap_or("postgres");
-    let encoded_primary_db = percent_encode_path_segment(primary_db);
-    let uds_url = server.url(&encoded_primary_db);
-    let tcp_url = server.tcp_url(&encoded_primary_db);
+    let uds_url = server.url(primary_db);
+    let tcp_url = server.tcp_url(primary_db);
     let port = server.port();
 
     let payload = if server.has_tls() {
-        let tls_url = server.tls_url(&encoded_primary_db);
-        format!(
-            "UDS_URL={uds_url}\nTCP_URL={tcp_url}\nTLS_URL={tls_url}\nDATABASE_URL={uds_url}\nPORT={port}\n"
-        )
+        let tls_url = server.tls_url(primary_db);
+        if require_tls {
+            format!("UDS_URL={uds_url}\nTLS_URL={tls_url}\nDATABASE_URL={uds_url}\nPORT={port}\n")
+        } else {
+            format!(
+                "UDS_URL={uds_url}\nTCP_URL={tcp_url}\nTLS_URL={tls_url}\nDATABASE_URL={uds_url}\nPORT={port}\n"
+            )
+        }
     } else {
         format!("UDS_URL={uds_url}\nTCP_URL={tcp_url}\nDATABASE_URL={uds_url}\nPORT={port}\n")
     };
@@ -826,19 +829,6 @@ impl Drop for TempDirGuard {
 
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Percent-encode a single URI path segment per RFC 3986 (leaving unreserved bytes intact).
-fn percent_encode_path_segment(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
 }
 
 /// Extract `(version, next_xid)` from an already-validated `BGDB0001` snapshot image.

@@ -28,12 +28,14 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 
 use crate::ffi::{Result, prepare_db_dir};
-use crate::server::{Server, ServerConfig, format_tcp_url, random_hex};
+use crate::server::{Server, ServerConfig, format_tcp_url, format_tls_url, random_hex};
 
 const LOCK_FILE: &str = "owner.lock";
 const META_FILE: &str = "endpoint.meta";
 /// A well-formed `endpoint.meta` is well under this.
 const MAX_META_BYTES: u64 = 4096;
+/// Maximum hex-encoded custom token length in `endpoint.meta` (1024 raw bytes = 2048 hex chars).
+const MAX_HEX_TOKEN_CHARS: usize = 2048;
 /// How long a client waits for the lock holder to publish a live endpoint (or to exit).
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -152,7 +154,7 @@ pub fn shared_with_config(dir: impl AsRef<Path>, config: ServerConfig) -> Result
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         if let Some(endpoint) = Endpoint::read(&meta_path)
-            && endpoint.tcp_token.is_some()
+            && endpoint.auth_published
             && trusted(&endpoint)
             && endpoint.is_live()
         {
@@ -173,7 +175,7 @@ pub fn shared_with_config(dir: impl AsRef<Path>, config: ServerConfig) -> Result
     }
 }
 
-/// A handle on a database directory opened with [`shared`].
+/// A handle on a database directory opened with [`shared`] or [`shared_with_config`].
 ///
 /// Dropping the owner's handle stops the server, closes its client connections and releases the
 /// directory. Keep the handle alive for as long as its URL is in use. Do not keep clones of the
@@ -210,7 +212,10 @@ impl SharedHandle {
         let endpoint = Endpoint {
             pid: std::process::id(),
             port: server.port(),
-            tcp_token: Some(server.tcp_token().to_owned()),
+            tcp_token: server.tcp_token().map(str::to_owned),
+            auth_published: true,
+            tls: server.has_tls(),
+            require_tls: server.require_tls(),
             #[cfg(unix)]
             socket_dir: server.socket_dir().to_path_buf(),
         };
@@ -238,7 +243,7 @@ impl SharedHandle {
         self.endpoint.port
     }
 
-    /// Preferred connection URL: the owner's Unix domain socket on Unix, loopback TCP elsewhere.
+    /// Preferred connection URL: the owner's Unix domain socket on Unix, loopback TLS/TCP elsewhere.
     pub fn url(&self, database: &str) -> String {
         #[cfg(unix)]
         {
@@ -246,15 +251,27 @@ impl SharedHandle {
         }
         #[cfg(not(unix))]
         {
-            self.tcp_url(database)
+            if self.endpoint.require_tls {
+                self.tls_url(database)
+                    .unwrap_or_else(|| self.tcp_url(database))
+            } else {
+                self.tcp_url(database)
+            }
         }
     }
 
-    /// Connection URL over loopback TCP. It carries the owner's password, so treat it as a secret.
+    /// Connection URL over loopback TCP (`sslmode=disable`). It carries the owner's password, so
+    /// treat it as a secret.
     pub fn tcp_url(&self, database: &str) -> String {
-        // Every handle is built from an endpoint that has a token.
-        let token = self.endpoint.tcp_token.as_deref().unwrap_or_default();
-        format_tcp_url(self.endpoint.port, token, database)
+        format_tcp_url(self.endpoint.port, self.endpoint.tcp_token.as_deref(), database)
+    }
+
+    /// Connection URL over loopback TLS (`sslmode=require`) if the owner has TLS enabled, or
+    /// `None` if TLS is not enabled on the owner.
+    pub fn tls_url(&self, database: &str) -> Option<String> {
+        self.endpoint.tls.then(|| {
+            format_tls_url(self.endpoint.port, self.endpoint.tcp_token.as_deref(), database)
+        })
     }
 
     /// The server, if this handle is the owner.
@@ -297,6 +314,8 @@ impl fmt::Debug for SharedHandle {
         f.debug_struct("SharedHandle")
             .field("is_owner", &self.is_owner())
             .field("port", &self.port())
+            .field("tls", &self.endpoint.tls)
+            .field("require_tls", &self.endpoint.require_tls)
             .finish_non_exhaustive()
     }
 }
@@ -362,7 +381,10 @@ fn read_meta(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     file.take(MAX_META_BYTES + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_META_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "endpoint file too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "endpoint file too large",
+        ));
     }
     Ok(text)
 }
@@ -375,12 +397,61 @@ fn is_socket_dir_of(dir: &str, pid: u32) -> bool {
         .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode_token(hex: &str) -> Option<String> {
+    if hex.is_empty()
+        || hex.len() > MAX_HEX_TOKEN_CHARS
+        || !hex.len().is_multiple_of(2)
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        bytes.push((hi << 4) | lo);
+    }
+    let s = String::from_utf8(bytes).ok()?;
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(s)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_standard_32_hex(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Where an owner's server listens, as recorded in `endpoint.meta`.
 struct Endpoint {
     pid: u32,
     port: u16,
-    /// The TCP password. Without one the endpoint is only good for cleaning up after.
+    /// The TCP password (decoded).
     tcp_token: Option<String>,
+    /// Whether this metadata explicitly published TCP auth info (standard `tcp_token`,
+    /// `tcp_token_hex`, or `tcp_token_none=1`). Legacy/incomplete metadata without it is only used
+    /// for stale-socket cleanup.
+    auth_published: bool,
+    tls: bool,
+    require_tls: bool,
     #[cfg(unix)]
     socket_dir: PathBuf,
 }
@@ -396,12 +467,59 @@ impl Endpoint {
                 .find_map(|(k, v)| (k == key).then_some(v))
         };
         let pid: u32 = value("pid")?.parse().ok()?;
+        let port: u16 = value("port")?.parse().ok().filter(|&port| port != 0)?;
+
+        let raw_std = value("tcp_token");
+        let raw_hex = value("tcp_token_hex");
+        let raw_none = value("tcp_token_none");
+
+        // At most one token representation may appear; malformed token values fail closed.
+        let token_fields = usize::from(raw_std.is_some())
+            + usize::from(raw_hex.is_some())
+            + usize::from(raw_none.is_some());
+        if token_fields > 1 {
+            return None;
+        }
+        let (tcp_token, auth_published) = if let Some(t) = raw_std {
+            if is_standard_32_hex(t) {
+                (Some(t.to_owned()), true)
+            } else {
+                // Keep exact backwards-compatible behavior: crafted `tcp_token=x@example.com`
+                // cannot be attached to (and isn't treated as a valid token).
+                (None, false)
+            }
+        } else if let Some(h) = raw_hex {
+            (Some(hex_decode_token(h)?), true)
+        } else if let Some(n) = raw_none {
+            if n != "1" {
+                return None;
+            }
+            (None, true)
+        } else {
+            (None, false)
+        };
+
+        let tls = match value("tls") {
+            None => false,
+            Some("1") => true,
+            Some(_) => return None,
+        };
+        let require_tls = match value("require_tls") {
+            None => false,
+            Some("1") => true,
+            Some(_) => return None,
+        };
+        if require_tls && !tls {
+            return None;
+        }
+
         Some(Self {
             pid,
-            port: value("port")?.parse().ok().filter(|&port| port != 0)?,
-            tcp_token: value("tcp_token")
-                .filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-                .map(str::to_owned),
+            port,
+            tcp_token,
+            auth_published,
+            tls,
+            require_tls,
             #[cfg(unix)]
             socket_dir: value("socket_dir")
                 .filter(|dir| is_socket_dir_of(dir, pid))
@@ -416,12 +534,23 @@ impl Endpoint {
         #[cfg(not(unix))]
         let socket_dir = "";
 
-        let text = format!(
-            "pid={}\nport={}\ntcp_token={}\nsocket_dir={socket_dir}\n",
-            self.pid,
-            self.port,
-            self.tcp_token.as_deref().unwrap_or_default(),
+        let token_line = match self.tcp_token.as_deref() {
+            Some(tok) if is_standard_32_hex(tok) => format!("tcp_token={tok}\n"),
+            Some(tok) => format!("tcp_token_hex={}\n", hex_encode(tok.as_bytes())),
+            None => "tcp_token_none=1\n".to_owned(),
+        };
+
+        let mut text = format!(
+            "pid={}\nport={}\n{token_line}socket_dir={socket_dir}\n",
+            self.pid, self.port,
         );
+        if self.tls {
+            text.push_str("tls=1\n");
+        }
+        if self.require_tls {
+            text.push_str("require_tls=1\n");
+        }
+
         let tmp = path.with_file_name(format!("{META_FILE}.tmp.{}", random_hex(8)?));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);

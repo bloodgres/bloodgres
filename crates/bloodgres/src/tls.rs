@@ -13,14 +13,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use rustls::ServerConfig;
 use rustls_pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
 };
 
-use crate::auth::{base64_decode, sha256, sha384, sha512};
+use crate::auth::{base64_decode, sha224, sha256, sha384, sha512, zeroize_bytes};
 use crate::ffi::Result;
 #[cfg(unix)]
 use crate::shared::O_NONBLOCK;
@@ -28,20 +28,23 @@ use crate::shared::O_NONBLOCK;
 /// Maximum PEM file size accepted by [`TlsConfig::from_pem_files`] (1 MiB).
 const MAX_PEM_BYTES: u64 = 1024 * 1024;
 
-/// TLS 1.3 server configuration and precomputed RFC 5929 `tls-server-end-point` channel-binding
-/// digest for `SCRAM-SHA-256-PLUS`.
+/// TLS 1.3 server configuration and optional precomputed RFC 5929 `tls-server-end-point`
+/// channel-binding digest for `SCRAM-SHA-256-PLUS`.
 #[derive(Clone)]
 pub struct TlsConfig {
     server_config: Arc<ServerConfig>,
     leaf_cert_der: Arc<[u8]>,
-    channel_binding_hash: Arc<[u8]>,
+    channel_binding_hash: Option<Arc<[u8]>>,
 }
 
 impl fmt::Debug for TlsConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TlsConfig")
             .field("leaf_cert_der_len", &self.leaf_cert_der.len())
-            .field("channel_binding_hash_len", &self.channel_binding_hash.len())
+            .field(
+                "channel_binding_hash_len",
+                &self.channel_binding_hash.as_ref().map(|h| h.len()),
+            )
             .finish()
     }
 }
@@ -82,15 +85,28 @@ impl TlsConfig {
 
     /// Build a TLS 1.3-only [`TlsConfig`] by reading PEM certificate and private key files from
     /// disk (regular files only, capped at 1 MiB).
+    ///
+    /// On Unix, rejects private key files that are readable, writable, or executable by group or
+    /// others (`mode & 0o077 != 0`, matching OpenSSH and PostgreSQL).
     pub fn from_pem_files(cert_path: impl AsRef<Path>, key_path: impl AsRef<Path>) -> Result<Self> {
-        let cert_pem = read_pem_file(cert_path.as_ref())?;
-        let key_pem = read_pem_file(key_path.as_ref())?;
-        Self::from_pem_bytes(&cert_pem, &key_pem)
+        let cert_pem = read_pem_file(cert_path.as_ref(), false)?;
+        let mut key_pem = read_pem_file(key_path.as_ref(), true)?;
+        let res = Self::from_pem_bytes(&cert_pem, &key_pem);
+        zeroize_bytes(&mut key_pem);
+        res
     }
 
     /// Construct a [`TlsConfig`] from an existing [`rustls::ServerConfig`] and the leaf
     /// certificate's DER-encoded bytes (used to derive RFC 5929 `tls-server-end-point` channel
     /// binding for `SCRAM-SHA-256-PLUS`).
+    ///
+    /// # Caller Contract
+    /// - `config` should restrict protocol versions appropriately (e.g. `&[&rustls::version::TLS13]`
+    ///   for TLS 1.3-only operation; [`Self::from_pem_bytes`] and [`Self::from_pem_files`] enforce
+    ///   TLS 1.3 automatically).
+    /// - `leaf_cert_der` **must** be the exact DER-encoded leaf X.509 certificate presented by
+    ///   `config`; passing a mismatched certificate will cause `SCRAM-SHA-256-PLUS` channel-binding
+    ///   verification to fail for honest clients.
     pub fn from_server_config(config: Arc<ServerConfig>, leaf_cert_der: Vec<u8>) -> Result<Self> {
         if leaf_cert_der.is_empty() {
             return Err(io::Error::new(
@@ -99,11 +115,23 @@ impl TlsConfig {
             )
             .into());
         }
-        let channel_binding_hash = rfc5929_tls_server_end_point(&leaf_cert_der);
+        // Basic structural validation: an X.509 certificate DER MUST be an outer SEQUENCE (0x30)
+        // covering the entire buffer cleanly.
+        match read_der_tlv(&leaf_cert_der) {
+            Some((0x30, _, [])) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "leaf certificate DER is not a valid ASN.1 SEQUENCE",
+                )
+                .into());
+            }
+        }
+        let channel_binding_hash = rfc5929_tls_server_end_point(&leaf_cert_der).map(Arc::from);
         Ok(Self {
             server_config: config,
             leaf_cert_der: leaf_cert_der.into(),
-            channel_binding_hash: channel_binding_hash.into(),
+            channel_binding_hash,
         })
     }
 
@@ -117,14 +145,17 @@ impl TlsConfig {
         &self.leaf_cert_der
     }
 
-    /// Precomputed RFC 5929 `tls-server-end-point` channel-binding digest of the leaf certificate.
-    pub fn channel_binding_hash(&self) -> &[u8] {
-        &self.channel_binding_hash
+    /// Precomputed RFC 5929 `tls-server-end-point` channel-binding digest of the leaf certificate,
+    /// or `None` if the certificate uses a signature algorithm with no defined RFC 5929 digest
+    /// (such as Ed25519).
+    pub fn channel_binding_hash(&self) -> Option<&[u8]> {
+        self.channel_binding_hash.as_deref()
     }
 }
 
 /// Read a regular PEM file safely without blocking on FIFOs or exceeding [`MAX_PEM_BYTES`].
-fn read_pem_file(path: &Path) -> io::Result<Vec<u8>> {
+/// When `strict_key_perms` is true on Unix, refuses group/world-accessible private keys.
+fn read_pem_file(path: &Path, strict_key_perms: bool) -> io::Result<Vec<u8>> {
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::new(
@@ -143,15 +174,31 @@ fn read_pem_file(path: &Path) -> io::Result<Vec<u8>> {
     #[cfg(unix)]
     opts.custom_flags(O_NONBLOCK);
     let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", path.display()),
         ));
     }
-    let mut buf = Vec::with_capacity(meta.len() as usize);
+    #[cfg(unix)]
+    if strict_key_perms && (fd_meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "private key file {} has overly permissive mode {:04o} (must not be group/world accessible, e.g. chmod 0600)",
+                path.display(),
+                fd_meta.mode() & 0o777,
+            ),
+        ));
+    }
+    #[cfg(not(unix))]
+    let _ = strict_key_perms;
+
+    let mut buf = Vec::with_capacity(fd_meta.len() as usize);
     file.take(MAX_PEM_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > MAX_PEM_BYTES {
+        zeroize_bytes(&mut buf);
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} exceeds the 1 MiB PEM limit", path.display()),
@@ -260,12 +307,15 @@ fn parse_cert_chain_pem(cert_pem: &[u8]) -> io::Result<Vec<CertificateDer<'stati
 fn parse_private_key_pem(key_pem: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
     let blocks = parse_pem_blocks(key_pem)?;
     let mut found: Option<PrivateKeyDer<'static>> = None;
-    for block in blocks {
+    for mut block in blocks {
         let key = match block.label.as_str() {
             "PRIVATE KEY" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(block.der)),
             "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(block.der)),
             "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(block.der)),
-            _ => continue,
+            _ => {
+                zeroize_bytes(&mut block.der);
+                continue;
+            }
         };
         if found.is_some() {
             return Err(io::Error::new(
@@ -288,16 +338,33 @@ fn parse_private_key_pem(key_pem: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
 // ---------------------------------------------------------------------------
 
 // DER-encoded OID value bytes (without tag 0x06 and length).
+const OID_MD5_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x04];
+const OID_ID_MD5: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x02, 0x05];
+const OID_SHA1_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x05];
+const OID_ECDSA_WITH_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
+const OID_ID_SHA1: &[u8] = &[0x2b, 0x0e, 0x03, 0x02, 0x1a];
+
+const OID_SHA224_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0e];
+const OID_ECDSA_WITH_SHA224: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x01];
+const OID_ID_SHA224: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x04];
+
+const OID_SHA256_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
+const OID_ECDSA_WITH_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
+
 const OID_SHA384_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0c];
-const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
 const OID_ECDSA_WITH_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
-const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 const OID_ID_SHA384: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
+const OID_SHA512_WITH_RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0d];
+const OID_ECDSA_WITH_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
 const OID_ID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+
 const OID_RSASSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CertHashAlg {
+    Sha224,
     Sha256,
     Sha384,
     Sha512,
@@ -305,59 +372,85 @@ enum CertHashAlg {
 
 /// Compute the RFC 5929 §4.1 `tls-server-end-point` channel-binding hash of `leaf_cert_der`.
 ///
-/// Selects SHA-384 or SHA-512 when the certificate's X.509 `signatureAlgorithm` OID uses SHA-384
-/// or SHA-512, and falls back to SHA-256 for SHA-256 / SHA-1 / MD5 and any other algorithm.
-pub fn rfc5929_tls_server_end_point(leaf_cert_der: &[u8]) -> Vec<u8> {
-    match detect_cert_hash_alg(leaf_cert_der) {
-        CertHashAlg::Sha256 => sha256(leaf_cert_der).to_vec(),
-        CertHashAlg::Sha384 => sha384(leaf_cert_der).to_vec(),
-        CertHashAlg::Sha512 => sha512(leaf_cert_der).to_vec(),
+/// Maps MD5 and SHA-1 to SHA-256 (per RFC 5929 §4.1), preserves SHA-224 / SHA-256 / SHA-384 /
+/// SHA-512, inspects `RSASSA-PSS` hash parameters, and returns `None` for signature algorithms
+/// without a defined RFC 5929 hash (such as Ed25519, Ed448, SHA-3, or malformed DER).
+pub fn rfc5929_tls_server_end_point(leaf_cert_der: &[u8]) -> Option<Vec<u8>> {
+    match detect_cert_hash_alg(leaf_cert_der)? {
+        CertHashAlg::Sha224 => Some(sha224(leaf_cert_der).to_vec()),
+        CertHashAlg::Sha256 => Some(sha256(leaf_cert_der).to_vec()),
+        CertHashAlg::Sha384 => Some(sha384(leaf_cert_der).to_vec()),
+        CertHashAlg::Sha512 => Some(sha512(leaf_cert_der).to_vec()),
     }
 }
 
-fn detect_cert_hash_alg(cert_der: &[u8]) -> CertHashAlg {
-    let Some((0x30, cert_body, _)) = read_der_tlv(cert_der) else {
-        return CertHashAlg::Sha256;
+fn detect_cert_hash_alg(cert_der: &[u8]) -> Option<CertHashAlg> {
+    let (0x30, cert_body, rem) = read_der_tlv(cert_der)? else {
+        return None;
     };
+    if !rem.is_empty() {
+        return None;
+    }
     // Skip TBSCertificate (SEQUENCE 0x30).
-    let Some((0x30, _tbs, rest)) = read_der_tlv(cert_body) else {
-        return CertHashAlg::Sha256;
+    let (0x30, _tbs, rest) = read_der_tlv(cert_body)? else {
+        return None;
     };
-    // Read signatureAlgorithm (AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }).
-    let Some((0x30, alg_body, _)) = read_der_tlv(rest) else {
-        return CertHashAlg::Sha256;
+    // Read outer Certificate.signatureAlgorithm (AlgorithmIdentifier ::= SEQUENCE { algorithm OID, ... }).
+    let (0x30, alg_body, _) = read_der_tlv(rest)? else {
+        return None;
     };
-    let Some((0x06, oid, params)) = read_der_tlv(alg_body) else {
-        return CertHashAlg::Sha256;
+    let (0x06, oid, params) = read_der_tlv(alg_body)? else {
+        return None;
     };
 
     match oid {
-        OID_SHA384_WITH_RSA | OID_ECDSA_WITH_SHA384 | OID_ID_SHA384 => CertHashAlg::Sha384,
-        OID_SHA512_WITH_RSA | OID_ECDSA_WITH_SHA512 | OID_ID_SHA512 => CertHashAlg::Sha512,
-        OID_RSASSA_PSS => detect_rsassa_pss_hash(params).unwrap_or(CertHashAlg::Sha256),
-        _ => CertHashAlg::Sha256,
+        // RFC 5929 §4.1: MD5 and SHA-1 upgrade to SHA-256.
+        OID_MD5_WITH_RSA
+        | OID_ID_MD5
+        | OID_SHA1_WITH_RSA
+        | OID_ECDSA_WITH_SHA1
+        | OID_ID_SHA1
+        | OID_SHA256_WITH_RSA
+        | OID_ECDSA_WITH_SHA256
+        | OID_ID_SHA256 => Some(CertHashAlg::Sha256),
+        OID_SHA224_WITH_RSA | OID_ECDSA_WITH_SHA224 | OID_ID_SHA224 => Some(CertHashAlg::Sha224),
+        OID_SHA384_WITH_RSA | OID_ECDSA_WITH_SHA384 | OID_ID_SHA384 => Some(CertHashAlg::Sha384),
+        OID_SHA512_WITH_RSA | OID_ECDSA_WITH_SHA512 | OID_ID_SHA512 => Some(CertHashAlg::Sha512),
+        OID_RSASSA_PSS => detect_rsassa_pss_hash(params),
+        // Unknown / pure signature algorithms (e.g. Ed25519, Ed448, SHA-3): no RFC 5929 digest.
+        _ => None,
     }
 }
 
-/// Inspect RSASSA-PSS-params (`SEQUENCE { [0] EXPLICIT AlgorithmIdentifier OPTIONAL, ... }`) for
-/// `id-sha384` or `id-sha512`.
+/// Inspect RSASSA-PSS-params (`SEQUENCE { [0] EXPLICIT AlgorithmIdentifier OPTIONAL, ... }`).
+/// Per RFC 4055 §3.1, if `hashAlgorithm` (`[0]`) is omitted, the default is SHA-1 -> SHA-256.
 fn detect_rsassa_pss_hash(params: &[u8]) -> Option<CertHashAlg> {
+    if params.is_empty() {
+        return Some(CertHashAlg::Sha256);
+    }
     let (0x30, seq_body, _) = read_der_tlv(params)? else {
         return None;
     };
-    let (0xa0, ctx0_body, _) = read_der_tlv(seq_body)? else {
-        return None;
-    };
-    let (0x30, hash_alg_body, _) = read_der_tlv(ctx0_body)? else {
+    if seq_body.is_empty() {
+        return Some(CertHashAlg::Sha256);
+    }
+    let (tag, elem_body, _) = read_der_tlv(seq_body)?;
+    if tag != 0xa0 {
+        // `[0]` omitted -> default SHA-1 -> upgraded to SHA-256 per RFC 5929 §4.1.
+        return Some(CertHashAlg::Sha256);
+    }
+    let (0x30, hash_alg_body, _) = read_der_tlv(elem_body)? else {
         return None;
     };
     let (0x06, hash_oid, _) = read_der_tlv(hash_alg_body)? else {
         return None;
     };
     match hash_oid {
+        OID_ID_SHA1 | OID_ID_SHA256 => Some(CertHashAlg::Sha256),
+        OID_ID_SHA224 => Some(CertHashAlg::Sha224),
         OID_ID_SHA384 => Some(CertHashAlg::Sha384),
         OID_ID_SHA512 => Some(CertHashAlg::Sha512),
-        _ => Some(CertHashAlg::Sha256),
+        _ => None,
     }
 }
 
@@ -420,18 +513,20 @@ mod tests {
             .is_err(),
             "invalid base64"
         );
-        assert!(parse_private_key_pem(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").is_err());
+        assert!(
+            parse_private_key_pem(
+                b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn der_oid_detection_selects_sha256_sha384_sha512() {
+    fn der_oid_detection_maps_supported_and_returns_none_for_unsupported() {
         let make_fake_cert = |alg_oid: &[u8]| -> Vec<u8> {
-            // AlgorithmIdentifier ::= SEQUENCE { OID }
             let mut alg = vec![0x30, (2 + alg_oid.len()) as u8, 0x06, alg_oid.len() as u8];
             alg.extend_from_slice(alg_oid);
-            // TBSCertificate ::= SEQUENCE {} (empty for OID parsing test)
             let tbs = [0x30u8, 0x00];
-            // signatureValue ::= BIT STRING {}
             let sig = [0x03u8, 0x01, 0x00];
             let total = tbs.len() + alg.len() + sig.len();
             let mut cert = vec![0x30, total as u8];
@@ -441,30 +536,58 @@ mod tests {
             cert
         };
 
-        let c256 = make_fake_cert(&[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]); // ecdsa-with-SHA256
-        assert_eq!(detect_cert_hash_alg(&c256), CertHashAlg::Sha256);
-        assert_eq!(rfc5929_tls_server_end_point(&c256), sha256(&c256).to_vec());
+        // MD5 and SHA-1 upgrade to SHA-256
+        let cmd5 = make_fake_cert(OID_MD5_WITH_RSA);
+        assert_eq!(detect_cert_hash_alg(&cmd5), Some(CertHashAlg::Sha256));
+        let csha1 = make_fake_cert(OID_SHA1_WITH_RSA);
+        assert_eq!(detect_cert_hash_alg(&csha1), Some(CertHashAlg::Sha256));
 
-        let c384 = make_fake_cert(OID_ECDSA_WITH_SHA384);
-        assert_eq!(detect_cert_hash_alg(&c384), CertHashAlg::Sha384);
-        assert_eq!(rfc5929_tls_server_end_point(&c384), sha384(&c384).to_vec());
-
-        let c512 = make_fake_cert(OID_SHA512_WITH_RSA);
-        assert_eq!(detect_cert_hash_alg(&c512), CertHashAlg::Sha512);
-        assert_eq!(rfc5929_tls_server_end_point(&c512), sha512(&c512).to_vec());
-
-        // Malformed DER gracefully falls back to SHA-256.
-        assert_eq!(detect_cert_hash_alg(b"garbage"), CertHashAlg::Sha256);
+        // SHA-224
+        let c224 = make_fake_cert(OID_ECDSA_WITH_SHA224);
+        assert_eq!(detect_cert_hash_alg(&c224), Some(CertHashAlg::Sha224));
         assert_eq!(
-            rfc5929_tls_server_end_point(b"garbage"),
-            sha256(b"garbage").to_vec()
+            rfc5929_tls_server_end_point(&c224),
+            Some(sha224(&c224).to_vec())
         );
+
+        // SHA-256
+        let c256 = make_fake_cert(OID_ECDSA_WITH_SHA256);
+        assert_eq!(detect_cert_hash_alg(&c256), Some(CertHashAlg::Sha256));
+        assert_eq!(
+            rfc5929_tls_server_end_point(&c256),
+            Some(sha256(&c256).to_vec())
+        );
+
+        // SHA-384
+        let c384 = make_fake_cert(OID_ECDSA_WITH_SHA384);
+        assert_eq!(detect_cert_hash_alg(&c384), Some(CertHashAlg::Sha384));
+        assert_eq!(
+            rfc5929_tls_server_end_point(&c384),
+            Some(sha384(&c384).to_vec())
+        );
+
+        // SHA-512
+        let c512 = make_fake_cert(OID_SHA512_WITH_RSA);
+        assert_eq!(detect_cert_hash_alg(&c512), Some(CertHashAlg::Sha512));
+        assert_eq!(
+            rfc5929_tls_server_end_point(&c512),
+            Some(sha512(&c512).to_vec())
+        );
+
+        // Ed25519 (1.3.101.112 -> 0x2b 0x65 0x70) and malformed DER return None!
+        let ced25519 = make_fake_cert(&[0x2b, 0x65, 0x70]);
+        assert_eq!(detect_cert_hash_alg(&ced25519), None);
+        assert_eq!(rfc5929_tls_server_end_point(&ced25519), None);
+
+        assert_eq!(detect_cert_hash_alg(b"garbage"), None);
+        assert_eq!(rfc5929_tls_server_end_point(b"garbage"), None);
     }
 
     #[test]
-    fn rcgen_self_signed_ecdsa_p256_and_p384_load_and_hash() {
-        // Explicit ECDSA P-256 (ecdsa-with-SHA256 -> 32-byte SHA-256 hash)
-        let key256 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
+    fn rcgen_self_signed_p256_p384_and_ed25519_load_and_hash() {
+        // Explicit ECDSA P-256 (ecdsa-with-SHA256 -> Some(32-byte SHA-256))
+        let key256 =
+            rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("p256 key");
         let params256 =
             rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
                 .expect("params256");
@@ -474,13 +597,12 @@ mod tests {
             key256.serialize_pem().as_bytes(),
         )
         .expect("load p256 pem");
-        assert_eq!(tls256.channel_binding_hash().len(), 32);
         assert_eq!(
             tls256.channel_binding_hash(),
-            sha256(cert256.der().as_ref()).as_slice()
+            Some(sha256(cert256.der().as_ref()).as_slice())
         );
 
-        // ECDSA P-384 (rcgen 0.14 default: ecdsa-with-SHA384 -> 48-byte SHA-384 hash)
+        // ECDSA P-384 (rcgen 0.14 default: ecdsa-with-SHA384 -> Some(48-byte SHA-384))
         let ck384 = rcgen::generate_simple_self_signed(vec![
             "localhost".to_owned(),
             "127.0.0.1".to_owned(),
@@ -491,10 +613,52 @@ mod tests {
             ck384.signing_key.serialize_pem().as_bytes(),
         )
         .expect("load p384 pem");
-        assert_eq!(tls384.channel_binding_hash().len(), 48);
         assert_eq!(
             tls384.channel_binding_hash(),
-            sha384(ck384.cert.der().as_ref()).as_slice()
+            Some(sha384(ck384.cert.der().as_ref()).as_slice())
         );
+
+        // Ed25519 (M4): loads cleanly for TLS 1.3, channel_binding_hash() is None!
+        let key_ed = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("ed25519 key");
+        let params_ed =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                .expect("params_ed");
+        let cert_ed = params_ed.self_signed(&key_ed).expect("sign ed25519");
+        let tls_ed = TlsConfig::from_pem_bytes(
+            cert_ed.pem().as_bytes(),
+            key_ed.serialize_pem().as_bytes(),
+        )
+        .expect("load ed25519 pem");
+        assert_eq!(tls_ed.channel_binding_hash(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_pem_files_rejects_group_or_world_readable_private_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("bloodgres-tls-perm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        fs::write(&cert_path, ck.cert.pem()).expect("write cert");
+        fs::write(&key_path, ck.signing_key.serialize_pem()).expect("write key");
+
+        // 0644 private key MUST be rejected with PermissionDenied (L5).
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        let err = TlsConfig::from_pem_files(&cert_path, &key_path).unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Io(ref e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err:?}"
+        );
+
+        // 0600 private key succeeds.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(TlsConfig::from_pem_files(&cert_path, &key_path).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
