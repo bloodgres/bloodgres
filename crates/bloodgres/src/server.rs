@@ -40,6 +40,16 @@ const MAX_STARTUP_BYTES: usize = 64 * 1024;
 const MAX_PASSWORD_BYTES: usize = 1024;
 /// A session's receive buffer, and the size its send buffer returns to.
 const BUFFER_BYTES: usize = 8192;
+/// How often an idle authenticated session wakes from its blocking socket read to flush queued
+/// async `NotificationResponse` frames, check idle `COPY FROM STDIN` deadlines, and observe
+/// server shutdown without busy-spinning.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Per-call write timeout on authenticated sessions so a zero-window stalled peer cannot block
+/// server shutdown (`Drop` / `SIGTERM`) indefinitely in the kernel.
+const WRITE_STEP_TIMEOUT: Duration = Duration::from_millis(250);
+/// Maximum time a session may make zero write progress to a stalled peer before disconnecting it
+/// to reclaim its session slot and prevent unbounded notification mailbox buildup.
+const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Running in-process PostgreSQL v3.0 server backed by a Bloodgres [`Engine`].
 pub struct Server {
@@ -527,7 +537,9 @@ fn admit_unix(
                 reject(stream, "53300", "sorry, too many clients already", deadline);
                 return None;
             };
-            stream.set_read_timeout(None).ok()?;
+            // Wake periodically while idle to flush async notifications and check COPY deadlines.
+            stream.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
+            stream.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
             Some((startup, slot))
         }
     }
@@ -564,8 +576,10 @@ fn authenticate(
         reject(stream, "28P01", "password authentication failed", auth_deadline);
         return None;
     }
-    // An authenticated session may idle for as long as it likes.
-    stream.set_read_timeout(None).ok()?;
+    // An authenticated session may idle indefinitely; wake periodically to flush async
+    // notifications and check idle COPY deadlines without busy-spinning.
+    stream.set_read_timeout(Some(IDLE_POLL_INTERVAL)).ok()?;
+    stream.set_write_timeout(Some(WRITE_STEP_TIMEOUT)).ok()?;
     Some((startup, slot))
 }
 
@@ -718,6 +732,18 @@ where
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                if !pump(&mut session, stream, &[], &mut tx, shutdown) {
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
         };
         if shutdown.load(Ordering::Acquire) {
@@ -729,10 +755,51 @@ where
     }
 }
 
+/// Write all of `data` to `stream`, aborting promptly on `shutdown` or if the peer makes
+/// zero forward progress for `stall_limit`.
+fn write_all_checked<S>(
+    mut stream: &S,
+    mut data: &[u8],
+    shutdown: &AtomicBool,
+    stall_limit: Duration,
+) -> bool
+where
+    for<'a> &'a S: Write,
+{
+    let mut stalled_since: Option<Instant> = None;
+    while !data.is_empty() {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        match stream.write(data) {
+            Ok(0) => return false,
+            Ok(n) => {
+                data = &data[n..];
+                stalled_since = None;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if shutdown.load(Ordering::Acquire) {
+                    return false;
+                }
+                let start = *stalled_since.get_or_insert_with(Instant::now);
+                if start.elapsed() >= stall_limit {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Feed `input` to the session and send what it answers. `false` ends the connection.
 fn pump<S>(
     session: &mut Session,
-    mut stream: &S,
+    stream: &S,
     mut input: &[u8],
     tx: &mut Vec<u8>,
     shutdown: &AtomicBool,
@@ -743,7 +810,8 @@ where
     loop {
         match session.feed(input, tx) {
             Ok(FeedStatus::Ok(written)) => {
-                let sent = written == 0 || stream.write_all(&tx[..written]).is_ok();
+                let sent = written == 0
+                    || write_all_checked(stream, &tx[..written], shutdown, WRITE_STALL_LIMIT);
                 // One large result must not stay allocated for the life of the session.
                 if tx.len() > 64 * 1024 {
                     tx.truncate(BUFFER_BYTES);
@@ -788,6 +856,91 @@ mod tests {
         assert!(worth_logging(true, None));
         assert!(!worth_logging(false, None));
         assert!(!worth_logging(false, Some(&Error::Poisoned)));
+    }
+
+    #[test]
+    fn write_all_checked_aborts_on_shutdown_and_stalls_but_allows_slow_progress() {
+        use std::cell::RefCell;
+
+        struct ScriptedWriter {
+            steps: RefCell<Vec<io::Result<usize>>>,
+            out: RefCell<Vec<u8>>,
+            flip_shutdown: Option<Arc<AtomicBool>>,
+        }
+
+        impl Write for &ScriptedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let step = {
+                    let mut steps = self.steps.borrow_mut();
+                    if steps.is_empty() {
+                        Err(io::Error::new(io::ErrorKind::TimedOut, "stalled"))
+                    } else {
+                        steps.remove(0)
+                    }
+                };
+                if let Ok(n) = step {
+                    self.out.borrow_mut().extend_from_slice(&buf[..n]);
+                } else if let Some(flag) = &self.flip_shutdown {
+                    flag.store(true, Ordering::Release);
+                }
+                step
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // 1. Slow forward progress across WouldBlock + Interrupted + partial writes succeeds.
+        let shutdown = AtomicBool::new(false);
+        let slow = ScriptedWriter {
+            steps: RefCell::new(vec![
+                Err(io::Error::new(io::ErrorKind::WouldBlock, "full")),
+                Ok(2),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow")),
+                Ok(3),
+            ]),
+            out: RefCell::new(Vec::new()),
+            flip_shutdown: None,
+        };
+        assert!(write_all_checked(
+            &slow,
+            b"hello",
+            &shutdown,
+            Duration::from_secs(5),
+        ));
+        assert_eq!(*slow.out.borrow(), b"hello");
+
+        // 2. Shutdown arriving during a write timeout aborts immediately.
+        let stop = Arc::new(AtomicBool::new(false));
+        let shutting = ScriptedWriter {
+            steps: RefCell::new(vec![Err(io::Error::new(io::ErrorKind::TimedOut, "stalled"))]),
+            out: RefCell::new(Vec::new()),
+            flip_shutdown: Some(Arc::clone(&stop)),
+        };
+        assert!(!write_all_checked(
+            &shutting,
+            b"hello",
+            &stop,
+            Duration::from_secs(10),
+        ));
+
+        // 3. Persistent zero-progress stall disconnects once stall_limit elapses.
+        let stall = ScriptedWriter {
+            steps: RefCell::new(Vec::new()),
+            out: RefCell::new(Vec::new()),
+            flip_shutdown: None,
+        };
+        let t0 = Instant::now();
+        assert!(!write_all_checked(
+            &stall,
+            b"hello",
+            &AtomicBool::new(false),
+            Duration::from_millis(15),
+        ));
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+        assert!(t0.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

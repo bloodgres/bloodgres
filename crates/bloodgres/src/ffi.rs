@@ -38,6 +38,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Largest buffered response [`Session::feed`] will allocate for.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum consecutive `BLOODGRES_BUF_SMALL` retries in [`Session::feed`] when concurrent
+/// async notifications arrive while draining a growing response buffer.
+const MAX_BUF_SMALL_RETRIES: u32 = 16;
 /// Largest database snapshot image [`Engine::dump_image`] will allocate for.
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Initial buffer allocated by [`Engine::dump_image`] before retrying on `BUF_SMALL`.
@@ -515,7 +518,16 @@ impl Session {
             )
         };
 
-        if status == sys::BLOODGRES_BUF_SMALL {
+        let mut retries = 0u32;
+        while status == sys::BLOODGRES_BUF_SMALL {
+            if retries >= MAX_BUF_SMALL_RETRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "session response kept growing past buffer retry limit",
+                )
+                .into());
+            }
+            retries += 1;
             grow_response(out, needed)?;
             needed = 0;
             // Drain buffered response without re-feeding `input`
