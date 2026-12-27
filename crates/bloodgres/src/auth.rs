@@ -617,7 +617,8 @@ pub(crate) fn lookup_pg_authid(
     }
 
     let mut session = engine.open_session()?;
-    let startup = build_internal_startup("postgres", "postgres");
+    // No name stands for the bootstrap superuser, which may have been renamed.
+    let startup = build_internal_startup("", "postgres");
     let Some(startup_reply) = exchange_internal(&mut session, &startup, deadline, shutdown)? else {
         return Ok(LookupOutcome::Failed);
     };
