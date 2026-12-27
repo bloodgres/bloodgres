@@ -54,6 +54,12 @@ pub struct Session {
     pub wait_has_lock_mark: bool = false
     pub wait_lock_mark: u64 = 0u64  // EngineState.lock_seq before the parked statement began
     pub lock_timed_out: bool = false    // deliver 55P03 inside the retried statement
+    // COPY FROM STDIN (copy10.blood). CopyDone takes the place of the message that began it.
+    pub copy_state: u8 = 0u8            // COPY_*
+    pub copy_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub copy_sql: Option<str> = .None   // the simple query it is part of, going on at batch_pos, or
+    pub copy_portal: u64 = 0u64         // its portal
+    pub copy_start_ns: u64 = 0u64
 }
 
 @overflow(wrap)
@@ -176,6 +182,8 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         // Standard tagged PG v3.0 message: [u8 tag][u32 len][body: len-4 bytes]
         if avail < 5u64 {
             if !sess.waiting { sess.has_stmt_start = false }
+            if copy_expired(mut sess, mut st) { continue }
+            if !sess.waiting && sess.active_txn is .None && sess.copy_state == COPY_IDLE { deliver_notifications(mut st, sess.id, mut sess.tx_buf) }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
         }
         let view = sess.rx_buf.view_of()
@@ -190,6 +198,16 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         if avail < total {
             if !sess.waiting { sess.has_stmt_start = false }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
+        }
+
+        if tag == 100u8 {
+            // 'd' CopyData, or what is left of a COPY that has failed.
+            if sess.copy_state == COPY_RECEIVING {
+                if sess.copy_data.len() + total > MAX_COPY_BYTES { copy_failed(mut sess, mut st, SqlState.ProgramLimitExceeded, "COPY data is too large") }
+                else { sess.copy_data.push_bytes(view[5u64..total]) }
+            }
+            sess.rx_buf.consume(total)
+            continue
         }
 
         // Copy body into owned Vec so we can consume rx_buf safely (except on WouldBlock!)
@@ -218,6 +236,20 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             continue
         }
 
+        if sess.copy_state == COPY_RECEIVING {
+            if copy_expired(mut sess, mut st) { continue }
+            if tag != 99u8 {
+                sess.rx_buf.consume(total)
+                if tag == 102u8 { copy_failed(mut sess, mut st, SqlState.QueryCanceled, "COPY from stdin failed: ${read_cstr(body.view_of(), 0u64).0}") }
+                // Flush and Sync say nothing here. A driver may have sent them along with Execute.
+                else if tag != 72u8 && tag != 83u8 { copy_failed(mut sess, mut st, custom_state("08P01"), "unexpected message type ${tag} during COPY from stdin") }
+                continue
+            }
+            sess.copy_state = COPY_READY
+            sess.stmt_start_ns = sess.copy_start_ns
+            sess.has_stmt_start = QueryWatch.has_clock()
+        }
+
         // If re-entering a parked lock wait, enforce external cancellation, lock_timeout, and
         // statement_timeout before retrying the blocked statement.
         if sess.waiting {
@@ -238,7 +270,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                         // When only lock_timeout expired on a Query/Execute, deliver 55P03 inside
                         // the retried statement so PL/pgSQL EXCEPTION WHEN lock_not_available can
                         // catch it cleanly!
-                        if !stmt_hit && (tag == 81u8 || tag == 69u8) {
+                        if !stmt_hit && (tag == 81u8 || tag == 69u8 || tag == 99u8) {
                             sess.lock_timed_out = true
                         } else {
                             return abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
@@ -273,11 +305,11 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         }
         // Keep pre-mutex stmt_start_ns across non-waiting Parse/Bind/Describe into Execute in
         // pipelined extended queries; clear wait timing once an execution or Sync completes.
-        if sess.waiting || tag == 81u8 || tag == 69u8 || tag == 83u8 {
+        if sess.waiting || tag == 81u8 || tag == 69u8 || tag == 83u8 || tag == 99u8 {
             clear_wait_timing(mut sess)
         }
         sess.rx_buf.consume(total)
-        if tag == 81u8 || tag == 83u8 { QueryWatch.clear_cancel() }
+        if tag == 81u8 || tag == 83u8 || (tag == 99u8 && sess.copy_state == COPY_IDLE) { QueryWatch.clear_cancel() }
         if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
     }
     FEED_OK
@@ -309,8 +341,14 @@ fn abort_waiting_msg(mut sess: Session, mut st: EngineState, state: SqlState, me
         release_locks_since(mut st, xid, sess.wait_lock_mark)
     }
     clear_wait_timing(mut sess)
+    fail_message(mut sess, mut st, tag == 81u8 || (tag == 99u8 && sess.copy_sql is .Some(_)), state, message)
+    session_step_watched(mut sess, mut st, [])
+}
+
+/// Give up the statement at hand, which came by a simple query or by Execute.
+fn fail_message(mut sess: Session, mut st: EngineState, simple: bool, state: SqlState, message: str) needs { std.sys.Fs, QueryWatch } {
     sess.batch_pos = 0u64
-    if tag == 81u8 {
+    if simple {
         mark_aborted_if_in_tx(mut sess)
         end_failed_query(mut sess, mut st, state, message)
         finish_simple_query(mut sess)
@@ -319,7 +357,42 @@ fn abort_waiting_msg(mut sess: Session, mut st: EngineState, state: SqlState, me
         extended_error(mut sess, state, message)
         if state == SqlState.QueryCanceled { QueryWatch.clear_cancel() }
     }
-    session_step_watched(mut sess, mut st, [])
+}
+
+// --- COPY FROM STDIN ---
+
+/// Give up a COPY whose data is still coming. Nothing of it has been stored.
+fn copy_failed(mut sess: Session, mut st: EngineState, state: SqlState, message: str) needs { std.sys.Fs, QueryWatch } {
+    fail_message(mut sess, mut st, sess.copy_sql is .Some(_), state, message)
+}
+
+/// Has a COPY that waits for data been canceled, or run out of time? Then it is over.
+fn copy_expired(mut sess: Session, mut st: EngineState) -> bool needs { std.sys.Fs, QueryWatch } {
+    if sess.copy_state != COPY_RECEIVING { return false }
+    let canceled = QueryWatch.is_canceled()
+    let limit = if QueryWatch.has_clock() { session_timeout_ns(sess, "statement_timeout") } else { 0u64 }
+    if !canceled && (limit == 0u64 || QueryWatch.now_ns() < sat_add_u64(sess.copy_start_ns, limit)) { return false }
+    copy_failed(mut sess, mut st, SqlState.QueryCanceled, if canceled { "canceling statement due to user request" } else { "canceling statement due to statement timeout" })
+    true
+}
+
+fn end_copy(mut sess: Session) {
+    if sess.copy_state == COPY_IDLE { return }
+    sess.copy_state = COPY_IDLE
+    sess.copy_data = std.bytes.Bytes.new()
+    sess.copy_sql = .None
+}
+
+/// Send what COPY has to say. True if it now waits for data.
+fn send_copy(mut sess: Session, mut out: ExecOutput, began_ns: u64) -> bool {
+    let .Some(reply) = std.mem.take(mut out.copy) else { return false }
+    sess.tx_buf.push_bytes(reply.frames.view_of())
+    if reply.input {
+        sess.copy_state = COPY_RECEIVING
+        sess.copy_data = std.bytes.Bytes.new()
+        sess.copy_start_ns = began_ns
+    }
+    reply.input
 }
 
 /// Go on after FEED_COMMIT_SYNC: the commit is durable, or `failed` and rolled back. The response in
@@ -436,18 +509,20 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
         return false
     }
 
+    // 'c' CopyDone and 'f' CopyFail, unless they belong to a COPY that has failed
+    if tag == 99u8 || tag == 102u8 {
+        if tag == 102u8 || sess.copy_state == COPY_IDLE { return false }
+        if sess.copy_sql is .Some(sql) { return run_simple_query(mut sess, mut st, sql.clone()) }
+        let wait = execute_message(mut sess, mut st, sess.copy_portal)
+        if !wait { end_copy(mut sess) }
+        return wait
+    }
+
     // 'E' Execute
     if tag == 69u8 {
         let (portal_name, _) = read_cstr(body, 0u64)
         let .Some(at) = find_portal(sess.portals, portal_name) else { return no_such(mut sess, "portal", portal_name) }
-        let plan = sess.portals[at].plan
-        // Lent to the statement and put back whatever becomes of it.
-        let .Some(meta) = std.mem.take(mut sess.plans[plan]) else { return false }
-        let params = std.mem.take(mut sess.portals[at].params)
-        let wait = execute_portal(mut sess, mut st, at, mut meta, params)
-        sess.portals[at].params = move params
-        sess.plans[plan] = .Some(move meta)
-        return wait
+        return execute_message(mut sess, mut st, at)
     }
 
     // 'C' Close
@@ -470,12 +545,25 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
 
     // 'S' Sync
     if tag == 83u8 {
+        if sess.active_txn is .None { deliver_notifications(mut st, sess.id, mut sess.tx_buf) }
         sync_message(mut sess)
         return false
     }
 
     write_error_response(mut sess.tx_buf, SqlState.FeatureNotSupported, "unsupported frontend message tag")
     false
+}
+
+/// Execute portal `at`. Returns true to wait.
+fn execute_message(mut sess: Session, mut st: EngineState, at: u64) -> bool needs { std.sys.Fs, QueryWatch } {
+    let plan = sess.portals[at].plan
+    // Lent to the statement and put back whatever becomes of it.
+    let .Some(meta) = std.mem.take(mut sess.plans[plan]) else { return false }
+    let params = std.mem.take(mut sess.portals[at].params)
+    let wait = execute_portal(mut sess, mut st, at, mut meta, params)
+    sess.portals[at].params = move params
+    sess.plans[plan] = .Some(move meta)
+    wait
 }
 
 /// Handle a Bind message. Returns true to wait.
@@ -587,6 +675,7 @@ fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: Pre
         .Ok(out) => {
             if out.would_block { return true }
             sess.commit_mark = sess.tx_buf.len()
+            if send_copy(mut sess, mut out, sess.stmt_start_ns) { sess.copy_portal = at; return false }
             // Encode with the described types so rows can never disagree with them.
             if out.has_rows { write_data_rows(mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
             if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) } else { write_empty_query(mut sess.tx_buf) }
@@ -608,6 +697,9 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
         _ => return false,
     }
     let xid: u64 = 0u64
+    let iso = if sess.active_txn is .Some(tx) { tx.iso } else { session_isolation(st, sess.id) }
+    // It would not say what it read.
+    if iso == IsolationLevel.Serializable { return false }
     if sess.active_txn is .Some(tx) {
         if tx.aborted { return false }
         xid = tx.xid
@@ -675,8 +767,15 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                     sess.batch_pos = i
                     return true
                 }
+                let began_ns = sess.stmt_start_ns
                 clear_wait_timing(mut sess)
                 sess.commit_mark = sess.tx_buf.len()
+                if sess.copy_state == COPY_READY { sess.copy_state = COPY_DONE }
+                if send_copy(mut sess, mut out, began_ns) {
+                    sess.batch_pos = i
+                    sess.copy_sql = .Some(sql.clone())
+                    return false
+                }
                 if out.has_rows {
                     let fmts: Vec<u16> = Vec.new() // Simple query always uses text (0)
                     write_row_description(mut sess.tx_buf, out.cols, fmts)
@@ -712,6 +811,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
             .Err(PgError { state, message }) => write_error_response(mut sess.tx_buf, state, message),
         }
     }
+    if sess.active_txn is .None { deliver_notifications(mut st, sess.id, mut sess.tx_buf) }
     finish_simple_query(mut sess)
     false
 }
@@ -731,6 +831,7 @@ fn end_failed_query(mut sess: Session, mut st: EngineState, state: SqlState, mes
 }
 
 fn finish_simple_query(mut sess: Session) {
+    end_copy(mut sess)
     clear_wait_timing(mut sess)
     sess.implicit_block = false
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
@@ -809,6 +910,7 @@ fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<V
         sess.wait_has_lock_mark = true
     }
     st.session_gucs = std.mem.take(mut sess.gucs)
+    if sess.copy_state == COPY_READY { st.copy_in = .Some(std.mem.take(mut sess.copy_data)) }
     st.stmt_start_hint_set = sess.has_stmt_start
     st.stmt_start_hint_ns = sess.stmt_start_ns
     st.lock_timeout_fired = std.mem.replace(mut sess.lock_timed_out, false)
@@ -816,6 +918,7 @@ fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<V
     st.stmt_start_hint_set = false
     st.lock_timeout_fired = false
     sess.gucs = std.mem.take(mut st.session_gucs)
+    if move std.mem.take(mut st.copy_in) is .Some(data) { sess.copy_data = move data }
     if res is .Err(_) {
         if sess.wait_has_lock_mark {
             if sess.active_txn is .Some(tx) { release_locks_since(mut st, tx.xid, sess.wait_lock_mark) }
@@ -833,6 +936,7 @@ fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, 
     }
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
     st.session_gucs = std.mem.take(mut sess.gucs)
+    if sess.copy_state == COPY_READY { st.copy_in = .Some(std.mem.take(mut sess.copy_data)) }
     st.stmt_start_hint_set = sess.has_stmt_start
     st.stmt_start_hint_ns = sess.stmt_start_ns
     st.lock_timeout_fired = std.mem.replace(mut sess.lock_timed_out, false)
@@ -840,6 +944,7 @@ fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, 
     st.stmt_start_hint_set = false
     st.lock_timeout_fired = false
     sess.gucs = std.mem.take(mut st.session_gucs)
+    if move std.mem.take(mut st.copy_in) is .Some(data) { sess.copy_data = move data }
     if res is .Err(_) {
         if sess.wait_has_lock_mark {
             if sess.active_txn is .Some(tx) { release_locks_since(mut st, tx.xid, sess.wait_lock_mark) }
@@ -853,6 +958,7 @@ fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, 
 fn extended_error(mut sess: Session, state: SqlState, message: str) {
     mark_aborted_if_in_tx(mut sess)
     write_error_response(mut sess.tx_buf, state, message)
+    end_copy(mut sess)
     sess.skip_until_sync = true
 }
 

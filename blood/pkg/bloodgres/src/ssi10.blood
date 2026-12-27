@@ -1,0 +1,296 @@
+namespace bloodgres
+
+// Phase 10A: SERIALIZABLE by Serializable Snapshot Isolation (Cahill, Röhm and Fekete; Ports and Grittner).
+//
+// A serializable transaction runs on one snapshot like REPEATABLE READ. In addition the engine knows what
+// each one has read, and with that where one has read what a concurrent one overwrites: `reader --rw--> writer`,
+// so the reader must come first in any serial order. Every anomaly has a pivot P in T1 --rw--> P --rw--> T3
+// where T3 is the first of the three to commit (T1 and T3 may be the same). The transaction that would
+// complete such a structure, or P if it still can, fails with 40001.
+//
+// A read is the table and what the query demands of single columns (index_terms), which covers rows that are
+// not there yet as well as those found. A write is the id of a row: the versions its transaction made and
+// replaced are in the table, to be held against the reads. Both turn into the whole table when there are many.
+// Statements run one at a time, so conflicts are looked for when one ends.
+//
+// All times are values of `ssi_seq`. Records go once no running transaction overlaps theirs.
+
+pub const SSI_FAILURE: str = "could not serialize access due to read/write dependencies among transactions"
+
+const MAX_READS_PER_TABLE: u64 = 128u64
+const MAX_WRITES_PER_TABLE: u64 = 1024u64
+/// Past this many records the oldest running transaction, on whose account they are kept, has to go.
+const MAX_SSI_TXNS: u64 = 4096u64
+
+pub struct SiRead {
+    pub table_oid: u32              // 0: every table
+    pub terms: Vec<IndexTerm>       // all must hold for a row to matter
+}
+
+pub struct SiWrite {
+    pub table_oid: u32
+    pub all: bool
+    pub ids: Vec<i64>
+}
+
+pub struct SsiTxn {
+    pub xid: u64
+    pub snap_seq: u64               // when its snapshot was taken
+    pub commit_seq: u64 = 0u64      // when it was cleared to commit: it cannot fail any more
+    pub end_seq: u64 = 0u64         // when its changes became visible
+    pub out_seq: u64 = std.u64.MAX  // commit_seq of the first to commit of those it has a conflict out to
+    pub doomed: bool = false
+    pub reads: Vec<SiRead> = []
+    pub writes: Vec<SiWrite> = []
+    pub ins: Vec<u64> = []          // those with a conflict out to it
+}
+
+fn ssi_at(st: EngineState, xid: u64) -> Option<u64> {
+    let i = st.ssi.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if st.ssi[i].xid == xid { return .Some(i) }
+    }
+    .None
+}
+
+/// Serializable transaction `xid` takes its snapshot.
+pub fn ssi_begin(mut st: EngineState, xid: u64) {
+    if ssi_at(st, xid) is .Some(_) { return }
+    if st.ssi.len() >= MAX_SSI_TXNS {
+        for t in mut st.ssi { if t.commit_seq == 0u64 && !t.doomed { t.doomed = true; break } }
+        ssi_prune(mut st)
+    }
+    st.ssi.push(SsiTxn { xid, snap_seq: st.ssi_seq })
+}
+
+pub fn ssi_check(st: EngineState, xid: u64) fails { PgError } {
+    if ssi_at(st, xid) is .Some(at) && st.ssi[at].doomed { fail pg_err(SqlState.SerializationFailure, SSI_FAILURE.clone()) }
+}
+
+// --- Reads ---
+
+/// The running statement reads the rows of table `ti` that satisfy `filter`.
+pub fn ssi_note_read(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) needs { QueryWatch } fails { PgError } {
+    if st.running_iso != IsolationLevel.Serializable { return }
+    let terms: Vec<IndexTerm> = []
+    if filter.code.len() > 0u64 { terms = index_terms(st, env, mut cx, ti, filter)? ?? [] }
+    // What no row can satisfy reads nothing.
+    for t in terms { if t.vals.len() == 0u64 { return } }
+    let _ =     add_read(mut cx.reads, SiRead { table_oid: st.tables[ti].oid, terms: move terms })
+}
+
+fn same_terms(a: Vec<IndexTerm>, b: Vec<IndexTerm>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].col != b[i].col || a[i].op != b[i].op || a[i].vals.len() != b[i].vals.len() { return false }
+        for k in 0u64..a[i].vals.len() { if val_cmp(a[i].vals[k], b[i].vals[k]) != 0i32 { return false } }
+    }
+    true
+}
+
+/// False if `reads` covered it already.
+pub fn add_read(mut reads: Vec<SiRead>, move r: SiRead) -> bool {
+    let n: u64 = 0u64
+    for x in reads {
+        if x.table_oid == 0u32 { return false }
+        if x.table_oid != r.table_oid { continue }
+        if x.terms.len() == 0u64 || same_terms(x.terms, r.terms) { return false }
+        n = n + 1u64
+    }
+    if n >= MAX_READS_PER_TABLE { r.terms = [] }
+    if r.terms.len() == 0u64 {
+        let oid = r.table_oid
+        reads.retain { x => oid != 0u32 && x.table_oid != oid }
+    }
+    reads.push(move r)
+    true
+}
+
+/// A part of a statement has run: what it read belongs to the transaction.
+pub fn flush_reads(mut st: EngineState, mut cx: ExecCx) {
+    if cx.reads.len() == 0u64 { return }
+    for r in move std.mem.take(mut cx.reads) { let _ = add_read(mut st.running_reads, move r) }
+}
+
+// --- Conflicts ---
+
+/// Can a row with these columns be among those of `r`?
+fn read_covers(r: SiRead, cols: Vec<Val>) -> bool {
+    for t in r.terms {
+        // The table has been altered since.
+        if t.col >= cols.len() { continue }
+        if val_is_null(cols[t.col]) { return false }
+        let hit = false
+        for v in t.vals {
+            let c = val_cmp(cols[t.col], v)
+            hit = if t.op == OP_LT { c < 0i32 } else if t.op == OP_LE { c <= 0i32 } else if t.op == OP_GT { c > 0i32 } else if t.op == OP_GE { c >= 0i32 } else { c == 0i32 }
+            if hit { break }
+        }
+        if !hit { return false }
+    }
+    true
+}
+
+/// Has `xid` made or replaced a version of row `id` that `r` covers?
+fn row_conflicts(rows: Vec<RowRecord>, id: i64, xid: u64, r: SiRead) -> bool {
+    let at = lower_bound_row_id(rows, id)
+    while at < rows.len() && rows[at].row_id == id {
+        let row: view RowRecord = rows[at]
+        if (row.xmin == xid || row.xmax == xid) && read_covers(r, row.cols) { return true }
+        for u in row.undo { if (u.xmin == xid || u.xmax == xid) && read_covers(r, u.cols) { return true } }
+        at = at + 1u64
+    }
+    false
+}
+
+fn write_conflicts(st: EngineState, w: SiWrite, xid: u64, r: SiRead, mut ticks: u64) -> bool needs { QueryWatch } fails { PgError } {
+    if r.table_oid != 0u32 && r.table_oid != w.table_oid { return false }
+    if w.all { return true }
+    for t in st.tables {
+        if t.oid != w.table_oid { continue }
+        for id in w.ids {
+            tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+            if row_conflicts(t.rows, id, xid, r) { return true }
+        }
+    }
+    false
+}
+
+fn any_conflict(st: EngineState, writes: Vec<SiWrite>, xid: u64, reads: Vec<SiRead>, mut ticks: u64) -> bool needs { QueryWatch } fails { PgError } {
+    for w in writes {
+        for r in reads {
+            tick_interrupt(mut ticks, st.stmt_deadline_ns)?
+            if write_conflicts(st, w, xid, r, mut ticks)? { return true }
+        }
+    }
+    false
+}
+
+/// The rows that the operations of `tx` from `mark` on changed.
+fn writes_since(st: EngineState, tx: TxnState, mark: u64) -> Vec<SiWrite> {
+    let out: Vec<SiWrite> = []
+    for i in mark..tx.pending_wal.len() {
+        let op: view PendingWalOp = tx.pending_wal[i]
+        // Each of these begins with the id.
+        if op.op_tag == OP_INSERT || op.op_tag == OP_UPDATE || op.op_tag == OP_DELETE { add_write(mut out, op.table_oid, .Some(std.bytes.load_u64_le(op.body.view_of(), 0u64).to_i64())) }
+    }
+    // TRUNCATE logs no rows.
+    if tx.pending_wal.len() > mark { for t in st.tables { if t.rewrite_xid == tx.xid { add_write(mut out, t.oid, .None) } } }
+    move out
+}
+
+fn add_write(mut writes: Vec<SiWrite>, oid: u32, id: Option<i64>) {
+    let at: u64 = 0u64
+    while at < writes.len() && writes[at].table_oid != oid { at = at + 1u64 }
+    if at == writes.len() { writes.push(SiWrite { table_oid: oid, all: false, ids: [] }) }
+    if writes[at].all { return }
+    if id is .Some(n) && writes[at].ids.len() < MAX_WRITES_PER_TABLE { writes[at].ids.push(n); return }
+    writes[at].all = true
+    writes[at].ids = []
+}
+
+/// A statement of serializable transaction `tx` has run, whose log operations start at `mark`: find its
+/// conflicts with the transactions it overlaps, and fail if it may not go on.
+pub fn ssi_statement(mut st: EngineState, tx: TxnState, mark: u64) needs { QueryWatch } fails { PgError } {
+    let .Some(me) = ssi_at(st, tx.xid) else { return }
+    let reads = std.mem.take(mut st.running_reads)
+    let writes = writes_since(st, tx, mark)
+    let outs: Vec<u64> = []
+    let ins: Vec<u64> = []
+    let ticks: u64 = 0u64
+    for i in 0u64..st.ssi.len() {
+        let t: view SsiTxn = st.ssi[i]
+        if i == me || t.doomed || (t.end_seq != 0u64 && t.end_seq <= st.ssi[me].snap_seq) { continue }
+        if !t.ins.contains(tx.xid) && any_conflict(st, t.writes, t.xid, reads, mut ticks)? { outs.push(t.xid) }
+        if !st.ssi[me].ins.contains(t.xid) && any_conflict(st, writes, tx.xid, t.reads, mut ticks)? { ins.push(t.xid) }
+    }
+    for r in move reads { let _ = add_read(mut st.ssi[me].reads, move r) }
+    for w in writes {
+        for id in w.ids { add_write(mut st.ssi[me].writes, w.table_oid, .Some(id)) }
+        if w.all { add_write(mut st.ssi[me].writes, w.table_oid, .None) }
+    }
+    for x in outs { ssi_conflict(mut st, tx.xid, x, tx.xid) }
+    for x in ins { ssi_conflict(mut st, x, tx.xid, tx.xid) }
+    ssi_check(st, tx.xid)?
+}
+
+/// A statement of `tx` has failed. Without a savepoint nothing can come of the transaction any more, and
+/// with one the error itself may tell its client what is in any table.
+pub fn ssi_failed(mut st: EngineState, tx: TxnState) needs { QueryWatch } {
+    st.running_reads = []
+    let .Some(me) = ssi_at(st, tx.xid) else { return }
+    if tx.savepoints.len() == 0u64 { st.ssi[me].doomed = true; return }
+    st.running_reads.push(SiRead { table_oid: 0u32, terms: [] })
+    if (try ssi_statement(mut st, tx, tx.pending_wal.len())) is .Err(_) { st.ssi[me].doomed = true }
+}
+
+fn read_only(t: SsiTxn) -> bool { t.commit_seq != 0u64 && t.writes.len() == 0u64 }
+
+/// Note `reader --rw--> writer`, one of which is `me`, the transaction whose statement has just run. If
+/// that makes one of them a pivot, one has to fail: the pivot, unless it has committed already.
+fn ssi_conflict(mut st: EngineState, reader: u64, writer: u64, me: u64) {
+    let .Some(r) = ssi_at(st, reader) else { return }
+    let .Some(w) = ssi_at(st, writer) else { return }
+    let read_end = if st.ssi[r].commit_seq == 0u64 { std.u64.MAX } else { st.ssi[r].commit_seq }
+    let write_end = if st.ssi[w].commit_seq == 0u64 { std.u64.MAX } else { st.ssi[w].commit_seq }
+    // The writer as the pivot: it has a conflict out to one that committed before both. A reader that
+    // wrote nothing only matters if it saw what that one did.
+    let first = st.ssi[w].out_seq
+    let bad = first != std.u64.MAX && first <= write_end && first <= read_end && !(read_only(st.ssi[r]) && first > st.ssi[r].snap_seq)
+    // The reader as the pivot, and the writer has committed first.
+    if !bad && write_end != std.u64.MAX && read_end >= write_end {
+        for x in st.ssi[r].ins {
+            let .Some(z) = ssi_at(st, x) else { continue }
+            let t: view SsiTxn = st.ssi[z]
+            if t.doomed || (t.commit_seq != 0u64 && t.commit_seq < write_end) || (read_only(t) && t.snap_seq < write_end) { continue }
+            bad = true
+            break
+        }
+    }
+    st.ssi[w].ins.push(reader)
+    if write_end < st.ssi[r].out_seq { st.ssi[r].out_seq = write_end }
+    if !bad { return }
+    let victim = if writer != me && write_end == std.u64.MAX { w } else if writer == me { w } else { r }
+    st.ssi[victim].doomed = true
+}
+
+// --- The end ---
+
+/// Transaction `xid` is about to commit. Whoever would then be a pivot with it as the first to commit
+/// must fail; if it is doomed itself, it does. From here on nothing but the log can stop it.
+pub fn ssi_commit(mut st: EngineState, xid: u64) fails { PgError } {
+    ssi_check(st, xid)?
+    let .Some(me) = ssi_at(st, xid) else { return }
+    st.ssi_seq = st.ssi_seq + 1u64
+    st.ssi[me].commit_seq = st.ssi_seq
+    for x in st.ssi[me].ins.clone() {
+        let .Some(p) = ssi_at(st, x) else { continue }
+        if st.ssi_seq < st.ssi[p].out_seq { st.ssi[p].out_seq = st.ssi_seq }
+        if st.ssi[p].commit_seq != 0u64 { continue }
+        for y in st.ssi[p].ins.clone() {
+            let open = if ssi_at(st, y) is .Some(z) { st.ssi[z].commit_seq == 0u64 && !st.ssi[z].doomed } else { false }
+            if y == xid || open { st.ssi[p].doomed = true; break }
+        }
+    }
+}
+
+/// Transaction `xid` has ended. Forget it if it failed, and all that nobody needs any more.
+pub fn ssi_end(mut st: EngineState, xid: u64, committed: bool) {
+    if st.ssi.len() == 0u64 { return }
+    let .Some(at) = ssi_at(st, xid) else { return }
+    if committed {
+        st.ssi_seq = st.ssi_seq + 1u64
+        st.ssi[at].end_seq = st.ssi_seq
+    } else {
+        let _ = try st.ssi.remove(at)
+    }
+    ssi_prune(mut st)
+}
+
+/// Drop the records of what ended before any transaction that may still commit took its snapshot.
+fn ssi_prune(mut st: EngineState) {
+    let oldest = std.u64.MAX
+    for t in st.ssi { if t.end_seq == 0u64 && !t.doomed && t.snap_seq < oldest { oldest = t.snap_seq } }
+    st.ssi.retain { t => t.end_seq == 0u64 || t.end_seq > oldest }
+}
