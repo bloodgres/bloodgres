@@ -41,6 +41,39 @@ unsafe extern "C" {
     pub fn bloodgres_engine_cancel_query(engine: u64, pid: i32, secret_key: i32) -> i32;
     pub fn bloodgres_engine_cancel_all(engine: u64) -> i32;
 
+    // Phase 13A: Continuous WAL archiving, PITR, physical/logical streaming replication
+    pub fn bloodgres_engine_set_archive_dir(
+        eng: u64,
+        path_ptr: *const u8,
+        path_len: usize,
+    ) -> i32;
+    pub fn bloodgres_engine_set_standby(eng: u64, on: i32) -> i32;
+    pub fn bloodgres_engine_wal_read_since(
+        eng: u64,
+        from_lsn: u64,
+        out_ptr: *mut u8,
+        out_len: usize,
+        needed: *mut u64,
+    ) -> i32;
+    pub fn bloodgres_engine_apply_wal(
+        eng: u64,
+        data_ptr: *const u8,
+        data_len: usize,
+        out_lsn: *mut u64,
+    ) -> i32;
+    pub fn bloodgres_engine_restore_pitr(
+        img_ptr: *const u8,
+        img_len: usize,
+        archive_ptr: *const u8,
+        archive_len: usize,
+        target_dir_ptr: *const u8,
+        target_dir_len: usize,
+        target_kind: i32,
+        target_val: i64,
+        inclusive: i32,
+        out_lsn: *mut u64,
+    ) -> i32;
+
     pub fn bloodgres_session_open(engine: u64, out_session: *mut u64) -> i32;
     pub fn bloodgres_session_feed(
         session: u64,

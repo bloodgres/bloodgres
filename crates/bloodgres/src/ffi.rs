@@ -45,6 +45,39 @@ const MAX_BUF_SMALL_RETRIES: u32 = 16;
 const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 /// Initial buffer allocated by [`Engine::dump_image`] before retrying on `BUF_SMALL`.
 const INITIAL_IMAGE_BUFFER_BYTES: usize = 64 * 1024;
+/// Largest raw WAL batch [`Engine::wal_read_since`] will allocate for.
+const MAX_WAL_READ_BYTES: usize = 64 * 1024 * 1024;
+/// Initial buffer allocated by [`Engine::wal_read_since`] before retrying on `BUF_SMALL`.
+const INITIAL_WAL_READ_BYTES: usize = 64 * 1024;
+
+/// PITR target kind constants matching Blood's `pitr13.blood` C-ABI contract.
+const PITR_TARGET_LATEST: i32 = 0;
+const PITR_TARGET_XID: i32 = 1;
+const PITR_TARGET_TIME_US: i32 = 2;
+
+/// PostgreSQL epoch (`2000-01-01T00:00:00Z`) expressed as Unix epoch microseconds.
+pub const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+
+/// Point-in-Time Recovery (PITR) stop target passed to [`Engine::restore_pitr_to_dir`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PitrTarget {
+    /// Replay all available archived WAL segments through the latest committed LSN.
+    Latest,
+    /// Stop recovery at transaction ID `xid`.
+    Xid(u64),
+    /// Stop recovery at a PostgreSQL epoch timestamp (microseconds since `2000-01-01T00:00:00Z`).
+    TimestampUs(i64),
+}
+
+impl PitrTarget {
+    /// Convert a Unix epoch timestamp in microseconds (since `1970-01-01T00:00:00Z`) into a
+    /// [`PitrTarget::TimestampUs`] using checked arithmetic.
+    pub fn from_unix_micros(unix_micros: i64) -> Option<Self> {
+        unix_micros
+            .checked_sub(PG_EPOCH_UNIX_MICROS)
+            .map(Self::TimestampUs)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedStatus {
@@ -447,6 +480,216 @@ impl Engine {
         }
     }
 
+    /// Configure continuous WAL archiving to `path` (`Some(dir)` creates a real non-symlink
+    /// `0700` directory if missing and enables archiving; `None` disables archiving).
+    pub fn set_archive_dir(&self, path: Option<&Path>) -> Result<()> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+        let owned = match path {
+            Some(p) => {
+                let dir = prepare_db_dir(p)?;
+                let utf8 = dir
+                    .to_str()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "WAL archive directory path is not valid UTF-8",
+                        )
+                    })?
+                    .to_owned();
+                if utf8.contains('\0') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "WAL archive directory path must not contain NUL",
+                    )
+                    .into());
+                }
+                utf8
+            }
+            None => String::new(),
+        };
+        let bytes = owned.as_bytes();
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_set_archive_dir(self.inner.handle, bytes.as_ptr(), bytes.len())
+        });
+        match status {
+            sys::BLOODGRES_TRAP => {
+                self.inner.poisoned.store(true, Ordering::Release);
+                Err(read_thread_trap())
+            }
+            sys::BLOODGRES_OK => Ok(()),
+            other => Err(Error::Abi(other)),
+        }
+    }
+
+    /// Toggle read-only standby recovery mode (`true` enters standby mode, rejecting writes with
+    /// SQLSTATE `25006`; `false` promotes the standby to a writable primary and bumps the WAL
+    /// timeline).
+    pub fn set_standby(&self, standby: bool) -> Result<()> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+        let on = i32::from(standby);
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_set_standby(self.inner.handle, on)
+        });
+        match status {
+            sys::BLOODGRES_TRAP => {
+                self.inner.poisoned.store(true, Ordering::Release);
+                Err(read_thread_trap())
+            }
+            sys::BLOODGRES_OK => Ok(()),
+            other => Err(Error::Abi(other)),
+        }
+    }
+
+    /// Promote a read-only standby engine to a writable primary (equivalent to
+    /// `self.set_standby(false)`).
+    pub fn promote(&self) -> Result<()> {
+        self.set_standby(false)
+    }
+
+    /// Read concatenated self-contained WAL v3 frames with `frame.lsn > from_lsn` for physical
+    /// streaming replication. Returns an empty `Vec` when no newer committed WAL exists yet.
+    pub fn wal_read_since(&self, from_lsn: u64) -> Result<Vec<u8>> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+
+        let mut buf = vec![0u8; INITIAL_WAL_READ_BYTES];
+        for attempt in 0..16u32 {
+            let mut needed: u64 = 0;
+            let status = retry_transient_not_found(16, || unsafe {
+                sys::bloodgres_engine_wal_read_since(
+                    self.inner.handle,
+                    from_lsn,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut needed,
+                )
+            });
+            match status {
+                sys::BLOODGRES_TRAP => {
+                    self.inner.poisoned.store(true, Ordering::Release);
+                    return Err(read_thread_trap());
+                }
+                sys::BLOODGRES_OK => {
+                    let written = usize::try_from(needed)
+                        .ok()
+                        .filter(|&n| n <= buf.len())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "engine reported more WAL bytes than the buffer holds",
+                            )
+                        })?;
+                    if written == 0 {
+                        return Ok(Vec::new());
+                    }
+                    buf.truncate(written);
+                    buf.shrink_to_fit();
+                    return Ok(buf);
+                }
+                sys::BLOODGRES_BUF_SMALL => {
+                    let req = usize::try_from(needed)
+                        .ok()
+                        .filter(|&n| n > buf.len() && n <= MAX_WAL_READ_BYTES)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("WAL batch of {needed} bytes exceeds the 64 MiB limit"),
+                            )
+                        })?;
+                    let target = if attempt == 0 {
+                        req
+                    } else {
+                        req.saturating_add((req / 8).max(4096))
+                            .min(MAX_WAL_READ_BYTES)
+                    };
+                    buf.try_reserve_exact(target.saturating_sub(buf.len()))
+                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                    buf.resize(target, 0);
+                }
+                other => return Err(Error::Abi(other)),
+            }
+        }
+        Err(io::Error::other("WAL stream grew continuously while reading frames").into())
+    }
+
+    /// Validate CRC32C and exact LSN continuity on `data` and replay the WAL v3 frames atomically
+    /// onto a standby engine, returning the final applied LSN.
+    pub fn apply_wal_frames(&self, data: &[u8]) -> Result<u64> {
+        self.check_not_poisoned()?;
+        ensure_blood_thread();
+        let mut out_lsn: u64 = 0;
+        let status = retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_apply_wal(
+                self.inner.handle,
+                data.as_ptr(),
+                data.len(),
+                &mut out_lsn,
+            )
+        });
+        match status {
+            sys::BLOODGRES_TRAP => {
+                self.inner.poisoned.store(true, Ordering::Release);
+                Err(read_thread_trap())
+            }
+            sys::BLOODGRES_OK => Ok(out_lsn),
+            other => Err(Error::Abi(other)),
+        }
+    }
+
+    /// Restore a `base_image` plus archived WAL segments from `archive_dir` into an empty or
+    /// non-existent `target_dir`, stopping at `target` (inclusive when `inclusive == true`,
+    /// exclusive otherwise). Returns the final recovered LSN.
+    pub fn restore_pitr_to_dir(
+        base_image: &[u8],
+        archive_dir: &Path,
+        target_dir: &Path,
+        target: PitrTarget,
+        inclusive: bool,
+    ) -> Result<u64> {
+        let archive_str = prepare_pitr_archive_dir(archive_dir)?;
+        let target_str = prepare_pitr_target_dir(target_dir)?;
+
+        let (target_kind, target_val) = match target {
+            PitrTarget::Latest => (PITR_TARGET_LATEST, 0i64),
+            PitrTarget::Xid(x) => {
+                let val = i64::try_from(x).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("PITR target XID {x} exceeds i64::MAX"),
+                    )
+                })?;
+                (PITR_TARGET_XID, val)
+            }
+            PitrTarget::TimestampUs(us) => (PITR_TARGET_TIME_US, us),
+        };
+
+        ensure_blood_thread();
+        let mut out_lsn: u64 = 0;
+        let status = unsafe {
+            sys::bloodgres_engine_restore_pitr(
+                base_image.as_ptr(),
+                base_image.len(),
+                archive_str.as_ptr(),
+                archive_str.len(),
+                target_str.as_ptr(),
+                target_str.len(),
+                target_kind,
+                target_val,
+                i32::from(inclusive),
+                &mut out_lsn,
+            )
+        };
+        if status == sys::BLOODGRES_TRAP {
+            return Err(read_thread_trap());
+        }
+        if status != sys::BLOODGRES_OK {
+            return Err(Error::Abi(status));
+        }
+        Ok(out_lsn)
+    }
+
     /// Validate `image` and write it atomically as `db.bg` inside `dir`, creating `dir` (mode
     /// `0700` on Unix) if needed.
     ///
@@ -786,6 +1029,114 @@ fn write_staged_file(dir: &Path, prefix: &str, payload: &[u8]) -> io::Result<Pat
         io::ErrorKind::AlreadyExists,
         "could not allocate unique temporary file",
     ))
+}
+
+fn prepare_pitr_archive_dir(path: &Path) -> io::Result<String> {
+    if path.as_os_str().is_empty() {
+        return Ok(String::new());
+    }
+    let norm: PathBuf = path.components().collect();
+    let meta = fs::symlink_metadata(&norm)?;
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL archive directory must not be a symlink",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("WAL archive path {} is not a directory", norm.display()),
+        ));
+    }
+    let canon = norm.canonicalize()?;
+    let utf8 = canon.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL archive directory path is not valid UTF-8",
+        )
+    })?;
+    if utf8.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "WAL archive directory path must not contain NUL",
+        ));
+    }
+    Ok(utf8.to_owned())
+}
+
+fn prepare_pitr_target_dir(path: &Path) -> io::Result<String> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PITR target directory path must not be empty",
+        ));
+    }
+    let norm: PathBuf = path.components().collect();
+    let resolved = match fs::symlink_metadata(&norm) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "PITR target directory must not be a symlink",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("PITR target path {} is not a directory", norm.display()),
+                ));
+            }
+            norm.canonicalize()?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let abs = if norm.is_absolute() {
+                norm
+            } else {
+                std::env::current_dir()?.join(&norm)
+            };
+            // Resolve the deepest existing ancestor so Blood never sees `.`/`..` components,
+            // without creating `target_dir` before PITR validation succeeds.
+            let mut tail = Vec::new();
+            let mut cur = abs.as_path();
+            loop {
+                match fs::symlink_metadata(cur) {
+                    Ok(_) => {
+                        let mut base = cur.canonicalize()?;
+                        for seg in tail.into_iter().rev() {
+                            base.push(seg);
+                        }
+                        break base;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        let Some(name) = cur.file_name() else {
+                            return Err(err);
+                        };
+                        let Some(parent) = cur.parent() else {
+                            return Err(err);
+                        };
+                        tail.push(name.to_os_string());
+                        cur = parent;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Err(e) => return Err(e),
+    };
+    let utf8 = resolved.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PITR target directory path is not valid UTF-8",
+        )
+    })?;
+    if utf8.is_empty() || utf8 == ":memory:" || utf8.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid PITR target directory path",
+        ));
+    }
+    Ok(utf8.to_owned())
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

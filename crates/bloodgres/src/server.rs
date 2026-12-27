@@ -17,8 +17,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,9 @@ use crate::auth::{
     resolve_role, reverify_pg_authid_after_proof, zeroize_bytes,
 };
 use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot, prepare_db_dir};
+use crate::repl::{
+    self, ReplPrivResult, ReplicationMode, StartupParseError, WalsenderContext,
+};
 #[cfg(unix)]
 use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
 #[cfg(feature = "tls")]
@@ -91,6 +94,8 @@ pub struct ServerConfig {
     scram_iterations: Option<u32>,
     max_sessions: usize,
     auth_timeout: Duration,
+    archive_dir: Option<PathBuf>,
+    replica_of: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -106,6 +111,8 @@ impl Default for ServerConfig {
             scram_iterations: None,
             max_sessions: MAX_SESSIONS,
             auth_timeout: AUTH_TIMEOUT,
+            archive_dir: None,
+            replica_of: None,
         }
     }
 }
@@ -126,6 +133,11 @@ impl fmt::Debug for ServerConfig {
             .field("scram_iterations", &self.scram_iterations)
             .field("max_sessions", &self.max_sessions)
             .field("auth_timeout", &self.auth_timeout)
+            .field("archive_dir", &self.archive_dir)
+            .field(
+                "replica_of",
+                &self.replica_of.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -203,6 +215,19 @@ impl ServerConfig {
         self
     }
 
+    /// Enable continuous WAL v3 archiving to `path` for Point-in-Time Recovery (PITR).
+    pub fn with_archive_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.archive_dir = Some(path.into());
+        self
+    }
+
+    /// Configure this server as a read-only live streaming standby replicating WAL from
+    /// `primary_url` (`postgres://` / `postgresql://` over TCP or Unix domain socket).
+    pub fn with_replica_of(mut self, primary_url: impl Into<String>) -> Self {
+        self.replica_of = Some(primary_url.into());
+        self
+    }
+
     /// Configured TCP authentication mode.
     pub const fn auth_mode(&self) -> AuthMode {
         self.auth_mode
@@ -237,6 +262,16 @@ impl ServerConfig {
     /// Startup / TLS / authentication handshake timeout.
     pub const fn auth_timeout(&self) -> Duration {
         self.auth_timeout
+    }
+
+    /// Configured WAL archive directory, if any.
+    pub fn archive_dir(&self) -> Option<&Path> {
+        self.archive_dir.as_deref()
+    }
+
+    /// Configured streaming replication primary URL, if any.
+    pub fn replica_of(&self) -> Option<&str> {
+        self.replica_of.as_deref()
     }
 
     fn validate(&self) -> Result<()> {
@@ -362,6 +397,9 @@ impl ServerConfig {
                 .into());
             }
         }
+        if let Some(ref primary_url) = self.replica_of {
+            let _ = repl::parse_primary_url(primary_url)?;
+        }
         Ok(())
     }
 }
@@ -445,6 +483,19 @@ impl ServerBuilder {
         self
     }
 
+    /// Enable continuous WAL v3 archiving to `path` for Point-in-Time Recovery (PITR).
+    pub fn archive_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config.archive_dir = Some(path.into());
+        self
+    }
+
+    /// Configure this server as a read-only live streaming standby replicating WAL from
+    /// `primary_url`.
+    pub fn replica_of(mut self, primary_url: impl Into<String>) -> Self {
+        self.config.replica_of = Some(primary_url.into());
+        self
+    }
+
     /// Replace the builder's [`ServerConfig`] wholesale.
     pub fn config(mut self, config: ServerConfig) -> Self {
         self.config = config;
@@ -491,6 +542,10 @@ impl Drop for TcpAuthConfig {
 pub struct Server {
     engine: Engine,
     shutdown: Arc<AtomicBool>,
+    standby: Arc<AtomicBool>,
+    timeline: Arc<AtomicU32>,
+    walrecv_stop: Arc<AtomicBool>,
+    walrecv_handle: Mutex<Option<thread::JoinHandle<()>>>,
     tcp_port: u16,
     /// Password carried in `tcp_url` / `tls_url` (`None` only when `postgres_verifier` was set
     /// without an explicit `tcp_token`, so URLs never advertise a mismatched random password).
@@ -562,6 +617,25 @@ impl Server {
     fn start(engine: Engine, config: ServerConfig, data_dir: Option<&Path>) -> Result<Self> {
         config.validate()?;
 
+        if let Some(ref archive_dir) = config.archive_dir {
+            engine.set_archive_dir(Some(archive_dir))?;
+        }
+        let primary_endpoint = match config.replica_of.as_deref() {
+            Some(url) => {
+                let endpoint = repl::parse_primary_url(url)?;
+                engine.set_standby(true)?;
+                Some(endpoint)
+            }
+            None => None,
+        };
+        let is_standby = primary_endpoint.is_some() || repl::query_is_in_recovery(&engine);
+        let standby = Arc::new(AtomicBool::new(is_standby));
+        let timeline = Arc::new(AtomicU32::new(1));
+        let repl_ctx = Arc::new(WalsenderContext {
+            system_id: repl::generate_system_id()?,
+            timeline: Arc::clone(&timeline),
+        });
+
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
         let tcp_listener = TcpListener::bind("127.0.0.1:0")?;
         let tcp_port = tcp_listener.local_addr()?.port();
@@ -620,6 +694,10 @@ impl Server {
         let mut server = Self {
             engine,
             shutdown: Arc::new(AtomicBool::new(false)),
+            standby,
+            timeline,
+            walrecv_stop: Arc::new(AtomicBool::new(false)),
+            walrecv_handle: Mutex::new(None),
             tcp_port,
             tcp_token,
             config,
@@ -630,11 +708,12 @@ impl Server {
         {
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
+            let ctx = Arc::clone(&repl_ctx);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-tcp-accept".into())
                     .spawn(move || {
-                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions)
+                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions, ctx)
                     })?,
             );
         }
@@ -658,13 +737,28 @@ impl Server {
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
             let auth_timeout = server.config.auth_timeout;
+            let ctx = Arc::clone(&repl_ctx);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-uds-accept".into())
                     .spawn(move || {
-                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout)
+                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout, ctx)
                     })?,
             );
+        }
+
+        if let Some(endpoint) = primary_endpoint {
+            let eng = server.engine.clone();
+            let recv_stop = Arc::clone(&server.walrecv_stop);
+            let stop = Arc::clone(&server.shutdown);
+            let handle = thread::Builder::new()
+                .name("bloodgres-walrecv".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || repl::run_wal_receiver(eng, endpoint, recv_stop, stop))?;
+            *server
+                .walrecv_handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(handle);
         }
 
         Ok(server)
@@ -675,6 +769,32 @@ impl Server {
         &self.engine
     }
 
+    /// Whether this server is currently operating in read-only standby recovery mode.
+    pub fn is_standby(&self) -> bool {
+        self.standby.load(Ordering::Acquire)
+    }
+
+    /// Stop any live WAL receiver cleanly and promote a read-only standby server to a writable
+    /// primary (bumping its WAL timeline).
+    pub fn promote(&self) -> Result<()> {
+        // Stop and join the WAL receiver thread BEFORE calling `engine.promote()` so no
+        // concurrent `apply_wal_frames` call can race promotion.
+        self.walrecv_stop.store(true, Ordering::Release);
+        if let Some(handle) = self
+            .walrecv_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+        self.engine.promote()?;
+        if self.standby.swap(false, Ordering::AcqRel) {
+            self.timeline.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
     /// Capture a template snapshot of the current committed state.
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.engine.snapshot()
@@ -683,7 +803,10 @@ impl Server {
     /// Spawn a brand-new isolated [`Server`] branched from `snap` in sub-millisecond time.
     pub fn branch_server(&self, snap: Snapshot) -> Result<Self> {
         let child = self.engine.branch(snap)?;
-        Self::start(child, self.config.clone(), None)
+        let mut branch_cfg = self.config.clone();
+        branch_cfg.archive_dir = None;
+        branch_cfg.replica_of = None;
+        Self::start(child, branch_cfg, None)
     }
 
     /// Ephemeral loopback TCP port.
@@ -895,12 +1018,22 @@ pub(crate) fn format_unix_url(port: u16, socket_dir: &Path, database: &str) -> S
 }
 
 impl Drop for Server {
-    /// Cancels active queries, closes every client connection, and waits for the session threads,
-    /// so the server holds no reference to the engine once this returns.
+    /// Cancels active queries, stops any live WAL receiver, closes every client connection, and
+    /// waits for all background threads, so the server holds no reference to the engine once this
+    /// returns.
     fn drop(&mut self) {
+        self.walrecv_stop.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
         if !self.engine.is_poisoned() {
             let _ = self.engine.cancel_all();
+        }
+        if let Some(handle) = self
+            .walrecv_handle
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
         }
         for handle in self.accept_handles.drain(..) {
             let _ = handle.join();
@@ -913,7 +1046,7 @@ impl Drop for Server {
 }
 
 /// Compute `Instant::now() + duration` safely without ever panicking on `Instant` overflow (L1).
-fn deadline_after(duration: Duration) -> Instant {
+pub(crate) fn deadline_after(duration: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(duration)
         .unwrap_or_else(|| now + MAX_AUTH_TIMEOUT)
@@ -987,7 +1120,7 @@ fn apply_socket_timeout(
 /// [`io::ErrorKind::TimedOut`] immediately once the deadline passes — preventing a slow-drip peer
 /// from resetting `SO_RCVTIMEO` inside `rustls::Connection::complete_io` or `StreamOwned::read`.
 #[derive(Clone)]
-struct SharedTcp {
+pub(crate) struct SharedTcp {
     stream: Arc<TcpStream>,
     read_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
@@ -1045,7 +1178,7 @@ impl Write for SharedTcp {
 
 #[cfg(unix)]
 #[derive(Clone)]
-struct SharedUnix {
+pub(crate) struct SharedUnix {
     stream: Arc<UnixStream>,
     read_deadline: Option<Instant>,
     write_deadline: Option<Instant>,
@@ -1105,7 +1238,7 @@ impl Write for SharedUnix {
 }
 
 /// Unified client session transport across plaintext TCP, TLS 1.3 TCP, and Unix domain sockets.
-enum ClientTransport {
+pub(crate) enum ClientTransport {
     Tcp(SharedTcp),
     #[cfg(feature = "tls")]
     Tls(Box<rustls::StreamOwned<rustls::ServerConnection, SharedTcp>>),
@@ -1125,7 +1258,7 @@ impl ClientTransport {
         }
     }
 
-    fn set_read_deadline(&mut self, deadline: Option<Instant>) {
+    pub(crate) fn set_read_deadline(&mut self, deadline: Option<Instant>) {
         match self {
             Self::Tcp(s) => s.read_deadline = deadline,
             #[cfg(feature = "tls")]
@@ -1169,7 +1302,7 @@ impl ClientTransport {
         }
     }
 
-    fn shutdown_write(&mut self) {
+    pub(crate) fn shutdown_write(&mut self) {
         match self {
             Self::Tcp(s) => {
                 let _ = s.stream.shutdown(Shutdown::Write);
@@ -1207,7 +1340,7 @@ impl ClientTransport {
 
     /// Write all of `data` to the transport, aborting promptly on `shutdown` or if the peer makes
     /// zero forward progress for `stall_limit`.
-    fn write_all_checked(
+    pub(crate) fn write_all_checked(
         &mut self,
         data: &[u8],
         shutdown: &AtomicBool,
@@ -1324,6 +1457,22 @@ impl Drop for SessionSlotGuard {
     }
 }
 
+enum ClientMode {
+    Sql,
+    Replication {
+        mode: ReplicationMode,
+        user: String,
+        database: String,
+    },
+}
+
+struct AdmittedClient {
+    transport: ClientTransport,
+    startup: Vec<u8>,
+    slot: SessionSlotGuard,
+    mode: ClientMode,
+}
+
 /// The session threads of one accept loop.
 struct Sessions<S> {
     // Weak: a finished session thread must close its socket so the client sees EOF.
@@ -1343,17 +1492,23 @@ impl<S: HangUp> Sessions<S> {
 
     /// Serve `stream` on its own thread. `admit` runs there first, before any Blood session
     /// exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy), optional
-    /// TLS 1.3 upgrade, and authentication, returning the live [`ClientTransport`], initial
-    /// `StartupMessage` bytes, and reserved session slot, or `None` to close.
-    fn spawn<A>(&mut self, stream: S, engine: Engine, shutdown: Arc<AtomicBool>, admit: A)
-    where
+    /// TLS 1.3 upgrade, authentication, and replication privilege checks, returning an
+    /// [`AdmittedClient`] or `None` to close.
+    fn spawn<A>(
+        &mut self,
+        stream: S,
+        engine: Engine,
+        shutdown: Arc<AtomicBool>,
+        repl_ctx: Arc<WalsenderContext>,
+        admit: A,
+    ) where
         A: FnOnce(
                 Arc<S>,
                 &Engine,
                 &AtomicBool,
                 &Arc<AtomicUsize>,
                 usize,
-            ) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)>
+            ) -> Option<AdmittedClient>
             + Send
             + 'static,
     {
@@ -1371,10 +1526,33 @@ impl<S: HangUp> Sessions<S> {
             .name("bloodgres-session".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                if let Some((mut transport, startup, slot)) =
-                    admit(stream, &engine, &shutdown, &active, max_sessions)
+                if let Some(AdmittedClient {
+                    mut transport,
+                    startup,
+                    slot,
+                    mode,
+                }) = admit(stream, &engine, &shutdown, &active, max_sessions)
                 {
-                    run_session(&mut transport, engine, &shutdown, &startup);
+                    match mode {
+                        ClientMode::Sql => {
+                            run_session(&mut transport, engine, &shutdown, &startup);
+                        }
+                        ClientMode::Replication {
+                            mode,
+                            user,
+                            database,
+                        } => {
+                            repl::run_walsender(
+                                &mut transport,
+                                engine,
+                                &shutdown,
+                                &repl_ctx,
+                                mode,
+                                &user,
+                                &database,
+                            );
+                        }
+                    }
                     drop(transport);
                     drop(slot);
                 }
@@ -1417,6 +1595,7 @@ fn accept_tcp_loop(
     shutdown: Arc<AtomicBool>,
     auth: Arc<TcpAuthConfig>,
     max_sessions: usize,
+    repl_ctx: Arc<WalsenderContext>,
 ) {
     let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
@@ -1433,6 +1612,7 @@ fn accept_tcp_loop(
                     stream,
                     engine.clone(),
                     Arc::clone(&shutdown),
+                    Arc::clone(&repl_ctx),
                     move |stream, engine, shutdown, active, max_sessions| {
                         admit_tcp(stream, engine, shutdown, &auth, active, max_sessions)
                     },
@@ -1464,6 +1644,7 @@ fn accept_unix_loop(
     shutdown: Arc<AtomicBool>,
     max_sessions: usize,
     auth_timeout: Duration,
+    repl_ctx: Arc<WalsenderContext>,
 ) {
     let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
@@ -1481,6 +1662,7 @@ fn accept_unix_loop(
                     stream,
                     engine.clone(),
                     Arc::clone(&shutdown),
+                    Arc::clone(&repl_ctx),
                     move |stream, engine, shutdown, active, max_sessions| {
                         admit_unix(stream, engine, shutdown, active, max_sessions, auth_timeout)
                     },
@@ -1504,7 +1686,7 @@ fn accept_unix_loop(
 }
 
 /// Stop the whole server after a trap, and log why.
-fn shut_down_poisoned(shutdown: &AtomicBool, cause: Option<&Error>) {
+pub(crate) fn shut_down_poisoned(shutdown: &AtomicBool, cause: Option<&Error>) {
     let first = !shutdown.swap(true, Ordering::AcqRel);
     if worth_logging(first, cause) {
         eprintln!(
@@ -1549,6 +1731,77 @@ fn initial_frame_deadline(
     }
 }
 
+/// Parse `replication` startup parameters and enforce the replication privilege gate
+/// (`rolsuper || rolreplication`) after authentication succeeds.
+fn resolve_client_mode(
+    transport: &mut ClientTransport,
+    startup: &[u8],
+    engine: &Engine,
+    shutdown: &AtomicBool,
+    deadline: Instant,
+) -> Option<ClientMode> {
+    let info = match repl::parse_startup_info(startup) {
+        Ok(info) => info,
+        Err(StartupParseError::InvalidReplication(msg)) => {
+            reject(transport, "22023", &msg, deadline);
+            return None;
+        }
+        Err(StartupParseError::Malformed(msg)) => {
+            reject(transport, "08P01", msg, deadline);
+            return None;
+        }
+    };
+
+    let Some(repl_mode) = info.replication else {
+        return Some(ClientMode::Sql);
+    };
+
+    match repl::check_replication_privilege(engine, &info.user, deadline, shutdown) {
+        Ok(ReplPrivResult::Allowed) => Some(ClientMode::Replication {
+            mode: repl_mode,
+            user: info.user,
+            database: info.database,
+        }),
+        Ok(ReplPrivResult::Denied) => {
+            reject(
+                transport,
+                "42501",
+                "must be superuser or replication role to start walsender",
+                deadline,
+            );
+            None
+        }
+        Ok(ReplPrivResult::Failed) => {
+            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return None;
+            }
+            reject(
+                transport,
+                "XX000",
+                "failed to verify replication privileges",
+                deadline,
+            );
+            None
+        }
+        Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+            shut_down_poisoned(shutdown, Some(&e));
+            None
+        }
+        Err(_) => {
+            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return None;
+            }
+            reject(
+                transport,
+                "XX000",
+                "failed to verify replication privileges",
+                deadline,
+            );
+            None
+        }
+    }
+}
+
 #[cfg(unix)]
 fn admit_unix(
     stream: Arc<UnixStream>,
@@ -1557,7 +1810,7 @@ fn admit_unix(
     active: &Arc<AtomicUsize>,
     max_sessions: usize,
     auth_timeout: Duration,
-) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)> {
+) -> Option<AdmittedClient> {
     let deadline = initial_frame_deadline(active, max_sessions, auth_timeout);
     let mut transport = ClientTransport::Unix(SharedUnix::new(stream));
     match read_initial_frame_plain(&mut transport, deadline)? {
@@ -1575,12 +1828,18 @@ fn admit_unix(
                 );
                 return None;
             };
+            let mode = resolve_client_mode(&mut transport, &startup, engine, shutdown, deadline)?;
             // Wake periodically while idle to flush async notifications and check COPY deadlines.
             transport.set_read_deadline(None);
             transport.set_write_deadline(None);
             transport.set_read_timeout(IDLE_POLL_INTERVAL).ok()?;
             transport.set_write_timeout(WRITE_STEP_TIMEOUT).ok()?;
-            Some((transport, startup, slot))
+            Some(AdmittedClient {
+                transport,
+                startup,
+                slot,
+                mode,
+            })
         }
     }
 }
@@ -1595,7 +1854,7 @@ fn admit_tcp(
     auth: &TcpAuthConfig,
     active: &Arc<AtomicUsize>,
     max_sessions: usize,
-) -> Option<(ClientTransport, Vec<u8>, SessionSlotGuard)> {
+) -> Option<AdmittedClient> {
     let auth_deadline = deadline_after(auth.auth_timeout);
     let initial_deadline = initial_frame_deadline(active, max_sessions, auth.auth_timeout);
     let mut transport = ClientTransport::Tcp(SharedTcp::new(stream));
@@ -1662,13 +1921,20 @@ fn admit_tcp(
         }
     }
 
+    let mode = resolve_client_mode(&mut transport, &startup, engine, shutdown, auth_deadline)?;
+
     // An authenticated session may idle indefinitely; wake periodically to flush async
     // notifications and check idle COPY deadlines without busy-spinning.
     transport.set_read_deadline(None);
     transport.set_write_deadline(None);
     transport.set_read_timeout(IDLE_POLL_INTERVAL).ok()?;
     transport.set_write_timeout(WRITE_STEP_TIMEOUT).ok()?;
-    Some((transport, startup, slot))
+    Some(AdmittedClient {
+        transport,
+        startup,
+        slot,
+        mode,
+    })
 }
 
 /// Complete RFC 5802 / RFC 7677 `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS` authentication over

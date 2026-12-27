@@ -22,7 +22,9 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(feature = "tls")]
 use bloodgres::TlsConfig;
-use bloodgres::{AuthMode, Engine, FeedStatus, Server, ServerConfig, Session, SharedHandle};
+use bloodgres::{
+    AuthMode, Engine, FeedStatus, PitrTarget, Server, ServerConfig, Session, SharedHandle,
+};
 
 /// Largest snapshot image accepted by `restore` / `verify` (matches `Engine::dump_image`).
 const MAX_IMAGE_BYTES: u64 = 256 * 1024 * 1024;
@@ -154,11 +156,13 @@ fn print_main_help() -> io::Result<()> {
          \n\
          Usage:\n\
          \x20 bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
+         \x20                 [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
          \x20                 [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
          \x20                 [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
          \x20 bloodgres snapshot --dir PATH --out FILE\n\
          \x20 bloodgres dump --dir PATH [--db NAME] [--schema-only | --data-only] [--out FILE]\n\
-         \x20 bloodgres restore --in FILE --dir PATH [--force]\n\
+         \x20 bloodgres restore --in FILE --dir PATH [--wal-archive DIR]\n\
+         \x20                   [--pitr-xid N | --pitr-time RFC3339] [--exclusive] [--force]\n\
          \x20 bloodgres restore --sql FILE --dir PATH [--db NAME] [--force]\n\
          \x20 bloodgres verify FILE\n\
          \n\
@@ -184,6 +188,8 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let mut data_dir: Option<PathBuf> = None;
     let mut dbs: Vec<String> = Vec::new();
     let mut ready_file: Option<PathBuf> = None;
+    let mut archive_dir: Option<PathBuf> = None;
+    let mut replica_of: Option<String> = None;
     let mut auth_mode = AuthMode::Cleartext;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -204,6 +210,16 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
             dbs.push(name);
         } else if let Some(val) = take_opt_os(&arg, "--ready-file", &mut args)? {
             ready_file = Some(PathBuf::from(val));
+        } else if let Some(val) = take_opt_os(&arg, "--archive-dir", &mut args)? {
+            archive_dir = Some(PathBuf::from(val));
+        } else if let Some(val) = take_opt_os(&arg, "--replica-of", &mut args)? {
+            let url = val
+                .into_string()
+                .map_err(|_| "serve: --replica-of URL must be valid UTF-8")?;
+            if url.is_empty() || url.contains('\0') {
+                return Err("serve: --replica-of URL must be non-empty".into());
+            }
+            replica_of = Some(url);
         } else if let Some(val) = take_opt_os(&arg, "--auth", &mut args)? {
             let mode_str = val
                 .into_string()
@@ -222,6 +238,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
         } else if arg == "-h" || arg == "--help" {
             write_stdout(
                 "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
+                 \x20                      [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
                  \x20                      [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
                  \x20                      [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n",
             )?;
@@ -233,6 +250,9 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
 
     if use_memory && data_dir.is_some() {
         return Err("serve: --memory and --dir cannot be used together".into());
+    }
+    if archive_dir.is_some() && data_dir.is_none() {
+        return Err("serve: --archive-dir requires --dir PATH".into());
     }
     if tls_cert.is_some() != tls_key.is_some() {
         return Err("serve: --tls-cert and --tls-key must be provided together".into());
@@ -246,9 +266,18 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
         );
     }
 
-    let config = ServerConfig::new()
+    let mut config = ServerConfig::new()
         .with_auth_mode(auth_mode)
         .with_require_tls(require_tls);
+    if matches!(auth_mode, AuthMode::ScramSha256 | AuthMode::ScramSha256Plus) {
+        config = config.with_role_auth(true);
+    }
+    if let Some(ref dir) = archive_dir {
+        config = config.with_archive_dir(dir);
+    }
+    if let Some(ref primary_url) = replica_of {
+        config = config.with_replica_of(primary_url);
+    }
 
     #[cfg(feature = "tls")]
     let config = if let (Some(cert_path), Some(key_path)) = (&tls_cert, &tls_key) {
@@ -288,6 +317,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
         }
     }
 
+    let is_replica = replica_of.is_some();
     let handle = match &data_dir {
         Some(dir) => {
             let shared = bloodgres::shared_with_config(dir, config)?;
@@ -299,12 +329,16 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
                 )
                 .into());
             }
-            precreate_databases(shared.server().expect("owner").engine(), &dbs)?;
+            if !is_replica {
+                precreate_databases(shared.server().expect("owner").engine(), &dbs)?;
+            }
             ServeHandle::Dir(shared)
         }
         None => {
             let engine = Engine::in_memory()?;
-            precreate_databases(&engine, &dbs)?;
+            if !is_replica {
+                precreate_databases(&engine, &dbs)?;
+            }
             ServeHandle::Memory(Server::from_engine_with_config(engine, config)?)
         }
     };
@@ -722,6 +756,10 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
     let mut sql_input: Option<PathBuf> = None;
     let mut db_name: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
+    let mut wal_archive: Option<PathBuf> = None;
+    let mut pitr_xid: Option<u64> = None;
+    let mut pitr_time: Option<i64> = None;
+    let mut exclusive = false;
     let mut force = false;
 
     while let Some(arg) = args.next() {
@@ -741,12 +779,35 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
             db_name = Some(name);
         } else if let Some(val) = take_opt_os(&arg, "--dir", &mut args)? {
             dir = Some(PathBuf::from(val));
+        } else if let Some(val) = take_opt_os(&arg, "--wal-archive", &mut args)? {
+            wal_archive = Some(PathBuf::from(val));
+        } else if let Some(val) = take_opt_os(&arg, "--pitr-xid", &mut args)? {
+            let raw = val
+                .into_string()
+                .map_err(|_| "restore: --pitr-xid value must be valid UTF-8")?;
+            let xid: u64 = raw
+                .parse()
+                .map_err(|_| format!("restore: invalid --pitr-xid '{raw}' (expected positive integer)"))?;
+            if xid == 0 || i64::try_from(xid).is_err() {
+                return Err(format!("restore: --pitr-xid '{raw}' out of valid range").into());
+            }
+            pitr_xid = Some(xid);
+        } else if let Some(val) = take_opt_os(&arg, "--pitr-time", &mut args)? {
+            let raw = val
+                .into_string()
+                .map_err(|_| "restore: --pitr-time value must be valid UTF-8")?;
+            let pg_us = parse_rfc3339_to_pg_micros(&raw)
+                .map_err(|e| format!("restore: invalid --pitr-time '{raw}': {e}"))?;
+            pitr_time = Some(pg_us);
+        } else if arg == "--exclusive" {
+            exclusive = true;
         } else if arg == "--force" {
             force = true;
         } else if arg == "-h" || arg == "--help" {
             write_stdout(
                 "Usage:\n\
-                 \x20 bloodgres restore --in FILE --dir PATH [--force]\n\
+                 \x20 bloodgres restore --in FILE --dir PATH [--wal-archive DIR]\n\
+                 \x20                   [--pitr-xid N | --pitr-time RFC3339] [--exclusive] [--force]\n\
                  \x20 bloodgres restore --sql FILE --dir PATH [--db NAME] [--force]\n",
             )?;
             return Ok(());
@@ -758,6 +819,18 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
     if input.is_some() && sql_input.is_some() {
         return Err("restore: --in and --sql cannot be used together".into());
     }
+    if pitr_xid.is_some() && pitr_time.is_some() {
+        return Err("restore: --pitr-xid and --pitr-time are mutually exclusive".into());
+    }
+    if wal_archive.is_none() && (pitr_xid.is_some() || pitr_time.is_some() || exclusive) {
+        return Err(
+            "restore: --pitr-xid, --pitr-time, and --exclusive require --wal-archive DIR".into(),
+        );
+    }
+    if wal_archive.is_some() && sql_input.is_some() {
+        return Err("restore: --wal-archive requires --in FILE (incompatible with --sql)".into());
+    }
+
     let dir = dir.ok_or("restore: --dir PATH is required")?;
 
     if let Some(sql_path) = sql_input {
@@ -769,6 +842,17 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
         return Err("restore: --db can only be used with --sql".into());
     }
     let input = input.ok_or("restore: either --in FILE or --sql FILE is required")?;
+
+    if let Some(archive_dir) = wal_archive {
+        let target = if let Some(xid) = pitr_xid {
+            PitrTarget::Xid(xid)
+        } else if let Some(ts) = pitr_time {
+            PitrTarget::TimestampUs(ts)
+        } else {
+            PitrTarget::Latest
+        };
+        return restore_pitr_atomic(&input, &archive_dir, &dir, target, !exclusive, force);
+    }
 
     let image = read_image_file(&input)?;
     if force {
@@ -787,6 +871,310 @@ fn cmd_restore(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn s
         next_xid
     ))?;
     Ok(())
+}
+
+/// Restore a base image + WAL archive into a sibling staging directory on the same filesystem,
+/// swapping into `dir` ONLY after complete PITR validation and replay succeed so `--force` never
+/// destroys an existing database on failure.
+fn restore_pitr_atomic(
+    input: &Path,
+    archive_dir: &Path,
+    dir: &Path,
+    target: PitrTarget,
+    inclusive: bool,
+    force: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let base_image = read_image_file(input)?;
+    let norm_dir: PathBuf = dir.components().collect();
+    if norm_dir.as_os_str().is_empty() {
+        return Err("restore: --dir PATH must not be empty".into());
+    }
+
+    let mut existed = false;
+    let mut owner_lock: Option<File> = None;
+    match fs::symlink_metadata(&norm_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "restore: destination directory {} must not be a symlink",
+                    norm_dir.display()
+                )
+                .into());
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "restore: destination {} is not a directory",
+                    norm_dir.display()
+                )
+                .into());
+            }
+            // Hold exclusive `owner.lock` while staging & swapping so no live server races us.
+            owner_lock = Some(open_and_lock_owner_lock(&norm_dir)?);
+            if !force && dir_has_user_entries(&norm_dir)? {
+                return Err(format!(
+                    "restore: destination directory {} is not empty (pass --force to overwrite)",
+                    norm_dir.display()
+                )
+                .into());
+            }
+            existed = true;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let parent = norm_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        fs::create_dir_all(parent)?;
+    }
+
+    // Create sibling staging dir on the same filesystem (atomic rename guaranteed).
+    let stage = TempDirGuard::create_in(parent, ".bloodgres-pitr-stage")?;
+    let recovered_lsn = Engine::restore_pitr_to_dir(
+        &base_image,
+        archive_dir,
+        stage.path(),
+        target,
+        inclusive,
+    )?;
+
+    if !existed {
+        // Atomic directory swap into the previously non-existent destination.
+        fs::rename(stage.path(), &norm_dir)?;
+        #[cfg(unix)]
+        {
+            let _ = File::open(parent).and_then(|d| d.sync_all());
+        }
+    } else {
+        swap_pitr_dir_contents(stage.path(), &norm_dir)?;
+    }
+    drop(owner_lock);
+
+    write_stdout(&format!(
+        "PITR restored {} + WAL archive {} to {} (recovered LSN {:X}/{:X})\n",
+        input.display(),
+        archive_dir.display(),
+        norm_dir.display(),
+        recovered_lsn >> 32,
+        recovered_lsn & 0xFFFF_FFFF
+    ))?;
+    Ok(())
+}
+
+/// Swap all restored database files from `stage_dir` into an existing (locked) `dest_dir` with
+/// rollback if any rename fails before commit.
+fn swap_pitr_dir_contents(stage_dir: &Path, dest_dir: &Path) -> io::Result<()> {
+    const DB_FILES: [&str; 4] = ["db.bg", "wal.bg", "toast.bg", "pages.bg"];
+    const STALE_TMP_FILES: [&str; 4] = ["db.bg.tmp", "wal.bg.tmp", "toast.bg.tmp", "pages.bg.tmp"];
+
+    let pid = std::process::id();
+    let tag = random_hex(8, 0)?;
+    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut installed: Vec<PathBuf> = Vec::new();
+
+    let result = (|| -> io::Result<()> {
+        // 1. Move any existing DB files aside to backup names so rollback can restore them intact.
+        for name in DB_FILES {
+            let dst = dest_dir.join(name);
+            if path_exists_nofollow(&dst)? {
+                let bak = dest_dir.join(format!(".pitr-bak-{pid}-{tag}-{name}"));
+                fs::rename(&dst, &bak)?;
+                backups.push((bak, dst));
+            }
+        }
+        // 2. Rename all newly restored files from sibling `stage_dir` into `dest_dir`.
+        for name in DB_FILES {
+            let src = stage_dir.join(name);
+            if path_exists_nofollow(&src)? {
+                let dst = dest_dir.join(name);
+                fs::rename(&src, &dst)?;
+                installed.push(dst);
+            }
+        }
+        #[cfg(unix)]
+        {
+            File::open(dest_dir)?.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = result {
+        for dst in installed {
+            let _ = fs::remove_file(dst);
+        }
+        for (bak, orig) in backups {
+            let _ = fs::rename(bak, orig);
+        }
+        #[cfg(unix)]
+        {
+            let _ = File::open(dest_dir).and_then(|d| d.sync_all());
+        }
+        return Err(err);
+    }
+
+    // 3. Remove backups and stale temp files only after the new DB files are synced in place.
+    for (bak, _) in backups {
+        let _ = fs::remove_file(bak);
+    }
+    for stale in STALE_TMP_FILES {
+        let _ = fs::remove_file(dest_dir.join(stale));
+    }
+    #[cfg(unix)]
+    {
+        File::open(dest_dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Strictly parse an RFC-3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.frac](Z|z|+HH:MM|-HH:MM)`)
+/// into PostgreSQL epoch microseconds (microseconds since `2000-01-01T00:00:00Z`).
+fn parse_rfc3339_to_pg_micros(s: &str) -> Result<i64, String> {
+    if !s.is_ascii() {
+        return Err("timestamp must be ASCII".to_owned());
+    }
+    let b = s.as_bytes();
+    // Minimum length: "YYYY-MM-DDTHH:MM:SSZ" = 20 bytes
+    if b.len() < 20 {
+        return Err("timestamp too short (expected YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM))".to_owned());
+    }
+    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
+        return Err("malformed date/time delimiters".to_owned());
+    }
+
+    let year = parse_fixed_digits(&b[0..4])? as i64;
+    let month = parse_fixed_digits(&b[5..7])?;
+    let day = parse_fixed_digits(&b[8..10])?;
+    let hour = parse_fixed_digits(&b[11..13])?;
+    let minute = parse_fixed_digits(&b[14..16])?;
+    let second = parse_fixed_digits(&b[17..19])?;
+
+    if !(1..=12).contains(&month) {
+        return Err(format!("month {month} out of range 1..=12"));
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(format!("day {day} out of range 1..={max_day} for {year:04}-{month:02}"));
+    }
+    if hour > 23 {
+        return Err(format!("hour {hour} out of range 0..=23"));
+    }
+    if minute > 59 {
+        return Err(format!("minute {minute} out of range 0..=59"));
+    }
+    if second > 59 {
+        return Err(format!("second {second} out of range 0..=59"));
+    }
+
+    let mut pos = 19usize;
+    let mut frac_us: i64 = 0;
+    if pos < b.len() && b[pos] == b'.' {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale: i64 = 100_000;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            let d = (b[pos] - b'0') as i64;
+            if scale > 0 {
+                frac_us += d * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return Err("empty fractional seconds after '.'".to_owned());
+        }
+    }
+
+    if pos >= b.len() {
+        return Err("missing timezone offset (expected Z, +HH:MM, or -HH:MM)".to_owned());
+    }
+
+    let tz_offset_secs: i64 = match b[pos] {
+        b'Z' | b'z' => {
+            if pos + 1 != b.len() {
+                return Err("unexpected trailing characters after 'Z'".to_owned());
+            }
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if pos + 6 != b.len() || b[pos + 3] != b':' {
+                return Err("timezone offset must be +HH:MM or -HH:MM".to_owned());
+            }
+            let tz_hh = parse_fixed_digits(&b[pos + 1..pos + 3])?;
+            let tz_mm = parse_fixed_digits(&b[pos + 4..pos + 6])?;
+            if tz_hh > 23 {
+                return Err(format!("timezone offset hour {tz_hh} out of range 0..=23"));
+            }
+            if tz_mm > 59 {
+                return Err(format!("timezone offset minute {tz_mm} out of range 0..=59"));
+            }
+            let mag = i64::from(tz_hh) * 3600 + i64::from(tz_mm) * 60;
+            if sign == b'+' { mag } else { -mag }
+        }
+        _ => {
+            return Err("invalid timezone indicator (expected Z, +HH:MM, or -HH:MM)".to_owned());
+        }
+    };
+
+    // Days since 1970-01-01 (Howard Hinnant's civil calendar formula), then convert to PG epoch.
+    let unix_days = days_from_civil(year, month, day);
+    let pg_days = unix_days
+        .checked_sub(10_957) // 2000-01-01 is 10,957 days after 1970-01-01
+        .ok_or_else(|| "timestamp date overflow".to_owned())?;
+    let local_secs = pg_days
+        .checked_mul(86_400)
+        .and_then(|s| s.checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)))
+        .ok_or_else(|| "timestamp seconds overflow".to_owned())?;
+    let utc_pg_secs = local_secs
+        .checked_sub(tz_offset_secs)
+        .ok_or_else(|| "timestamp timezone adjustment overflow".to_owned())?;
+    utc_pg_secs
+        .checked_mul(1_000_000)
+        .and_then(|us| us.checked_add(frac_us))
+        .ok_or_else(|| "timestamp microsecond overflow".to_owned())
+}
+
+fn parse_fixed_digits(bytes: &[u8]) -> Result<u32, String> {
+    let mut v: u32 = 0;
+    for &c in bytes {
+        if !c.is_ascii_digit() {
+            return Err("non-digit in numeric timestamp field".to_owned());
+        }
+        v = v * 10 + u32::from(c - b'0');
+    }
+    Ok(v)
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
 }
 
 /// Execute a plain SQL dump file inside an isolated staging engine, then atomically write the
@@ -1030,7 +1418,10 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn create(prefix: &str) -> io::Result<Self> {
-        let base = env::temp_dir();
+        Self::create_in(&env::temp_dir(), prefix)
+    }
+
+    fn create_in(base: &Path, prefix: &str) -> io::Result<Self> {
         let pid = std::process::id();
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
@@ -4487,4 +4878,66 @@ impl ViewSortable for RelInfo {
 trait ViewSortable {
     fn rel_kind(&self) -> &str;
     fn rel_name(&self) -> &str;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_to_pg_micros_valid_and_edge_cases() {
+        // Exact PostgreSQL epoch 2000-01-01T00:00:00Z -> 0
+        assert_eq!(parse_rfc3339_to_pg_micros("2000-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(parse_rfc3339_to_pg_micros("2000-01-01 00:00:00z").unwrap(), 0);
+        // Unix epoch 1970-01-01T00:00:00Z -> -PG_EPOCH_UNIX_MICROS
+        assert_eq!(
+            parse_rfc3339_to_pg_micros("1970-01-01T00:00:00Z").unwrap(),
+            -bloodgres::ffi::PG_EPOCH_UNIX_MICROS
+        );
+        // Leap day in 2000 (divisible by 400) & 2024 (divisible by 4)
+        assert_eq!(
+            parse_rfc3339_to_pg_micros("2000-02-29T00:00:00Z").unwrap(),
+            59 * 86_400 * 1_000_000
+        );
+        assert!(parse_rfc3339_to_pg_micros("2024-02-29T23:59:59.123456Z").is_ok());
+        // Fractional digits & timezone offsets (+02:00 subtracts 2h; -05:30 adds 5h30m)
+        assert_eq!(
+            parse_rfc3339_to_pg_micros("2000-01-01T02:00:00.5+02:00").unwrap(),
+            500_000
+        );
+        assert_eq!(
+            parse_rfc3339_to_pg_micros("1999-12-31T18:30:00.000001-05:30").unwrap(),
+            1
+        );
+        // Sub-microsecond digits truncate cleanly
+        assert_eq!(
+            parse_rfc3339_to_pg_micros("2000-01-01T00:00:00.123456789Z").unwrap(),
+            123_456
+        );
+
+        // Strict rejections
+        for bad in [
+            "",
+            "2000-01-01T00:00:00",         // missing tz
+            "2000-01-01T00:00:00.Z",       // empty frac
+            "2000-02-30T00:00:00Z",        // invalid Feb 30
+            "1900-02-29T00:00:00Z",        // 1900 is NOT a leap year
+            "2023-02-29T00:00:00Z",        // 2023 is NOT a leap year
+            "2026-13-01T00:00:00Z",        // month 13
+            "2026-00-01T00:00:00Z",        // month 0
+            "2026-01-00T00:00:00Z",        // day 0
+            "2026-01-01T24:00:00Z",        // hour 24
+            "2026-01-01T00:60:00Z",        // minute 60
+            "2026-01-01T00:00:60Z",        // second 60
+            "2026-01-01T00:00:00+24:00",   // tz hour 24
+            "2026-01-01T00:00:00+00:60",   // tz minute 60
+            "2026-01-01T00:00:00Zextra",   // trailing junk
+            "2026-01-01T00:00:00+0200",    // missing colon in tz
+        ] {
+            assert!(
+                parse_rfc3339_to_pg_micros(bad).is_err(),
+                "must reject invalid RFC-3339 {bad:?}"
+            );
+        }
+    }
 }
