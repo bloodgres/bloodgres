@@ -433,6 +433,7 @@ pub struct TxnState {
     pub sub_xid: u64 = 0u64                             // current savepoint subtransaction XID for display xmin (0 = top-level)
     pub logical_ops: Vec<LogicalChange> = []            // logical CDC changes staged for commit (repl13.blood)
     pub sp_undo: Vec<SpRowUndo> = []                    // O(1) savepoint row undo log while no DDL has run
+    pub retired_rows: Vec<(u32, i64)> = []              // rows of forgotten redo operations, see retire_ops
 }
 
 /// One row mutation recorded while a non-DDL savepoint is open.
@@ -1107,8 +1108,8 @@ pub fn acquire_row_lock_as(mut st: EngineState, table_oid: u32, row_id: i64, sel
 /// ROLLBACK TO SAVEPOINT: give up the row and transaction-level advisory locks that `xid` took
 /// after lock number `mark`.
 pub fn release_locks_since(mut st: EngineState, xid: u64, mark: u64) {
-    let before = st.locks.len()
-    if before > 0u64 {
+    if !pop_newest_locks(mut st, xid, mark) {
+        let before = st.locks.len()
         st.locks.retain { l => l.owner_xid != xid || l.seq <= mark }
         if st.locks.len() != before { rebuild_lock_index(mut st) }
     }
@@ -1300,7 +1301,7 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) needs { std.
 }
 
 pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) needs { std.sys.Fs, QueryWatch } {
-    let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, ddl_schemas_backup, ddl_db_gucs_backup, database_undo, touched_tables, .. } = move txn
+    let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, ddl_schemas_backup, ddl_db_gucs_backup, database_undo, touched_tables, pending_wal, retired_rows, .. } = move txn
     count_in_database(mut st, snapshot.db_name, COUNT_ROLLBACK)
     if move database_undo is .Some(undo) { undo_database_change(mut st, move undo) }
     // Scoped to the transaction's own database so other databases are never rewound.
@@ -1311,17 +1312,18 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
         if move ddl_db_gucs_backup is .Some(gucs) { st.db_gucs = move gucs }
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
-    let undone: Vec<(u32, u64)> = []
-    for t in mut st.tables {
-        if touched_tables.contains(t.oid) {
-            let n = undo_rows_of(mut t.rows, xid)
-            if n > 0u64 { undone.push((t.oid, n)) }
-            t.est_bytes = bp_est_table_bytes(t)
-        } else if had_ddl {
+    if !had_ddl { undo_written_rows(mut st, xid, pending_wal, move retired_rows) }
+    else {
+        let undone: Vec<(u32, u64)> = []
+        for t in mut st.tables {
+            if touched_tables.contains(t.oid) {
+                let n = undo_rows_of(mut t.rows, xid)
+                if n > 0u64 { undone.push((t.oid, n)) }
+            }
             t.est_bytes = bp_est_table_bytes(t)
         }
+        for u in undone { index_mark_stale_table(mut st, u.0, u.1) }
     }
-    for u in undone { index_mark_stale_table(mut st, u.0, u.1) }
     toast_end_txn(mut st, xid, false)
     undo_repl_slots(mut st, xid, 0u64)
     if had_ddl {
@@ -1467,45 +1469,6 @@ fn restore_db_catalog_watched(
     restore_extensions(mut st, db, xid, exts)
 }
 
-/// Undo one `SpRowUndo` entry on row vector `rows` (clustered ascending by `row_id`).
-fn apply_sp_undo_to_rows(mut rows: Vec<RowRecord>, move entry: SpRowUndo, xid: u64) {
-    let at = lower_bound_row_id(rows, entry.row_id)
-    match move entry.prior {
-        .None => {
-            // Remove the most recently inserted version by `xid` for this `row_id`.
-            let hit: i64 = -1i64
-            let j = at
-            while j < rows.len() && rows[j].row_id == entry.row_id {
-                if rows[j].xmin == xid && rows[j].xmax == 0u64 { hit = j.to_i64() }
-                j = j + 1u64
-            }
-            if hit >= 0i64 { let _ = try rows.remove(hit.to_u64()) }
-        },
-        .Some(old) => {
-            // Restore the modified/deleted version matching `old` at `entry.row_id`.
-            // Updates only touch the currently live row (xmin == xid && xmax == 0);
-            // deletes match the last (LIFO) version deleted by `xid` matching `old`'s xmin/display_xmin.
-            let hit: i64 = -1i64
-            let j = at
-            while j < rows.len() && rows[j].row_id == entry.row_id {
-                if !entry.is_delete {
-                    if rows[j].xmin == xid && rows[j].xmax == 0u64 { hit = j.to_i64(); break }
-                } else {
-                    // `insert_clustered_row` prepends newer versions at `lower_bound_row_id`,
-                    // so the first matching deleted version in `rows` is the most recent (LIFO).
-                    if rows[j].xmax == xid && rows[j].xmin == old.xmin && rows[j].display_xmin == old.display_xmin {
-                        hit = j.to_i64()
-                        break
-                    }
-                }
-                j = j + 1u64
-            }
-            if hit >= 0i64 { rows[hit.to_u64()] = move old }
-            else { insert_clustered_row(mut rows, move old) }
-        },
-    }
-}
-
 /// Undo what `tx` did since its savepoint `idx`.
 pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs { std.sys.Fs, QueryWatch } {
     let sp_wal_len = tx.savepoints[idx].wal_len
@@ -1522,26 +1485,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
         return
     }
     // Fast-path: replay only the mutations recorded since `sp_undo_len` in reverse order.
-    let changed_oids: Vec<u32> = []
-    while tx.sp_undo.len() > sp_undo_len {
-        let entry = tx.sp_undo.pop() catch { NotFound => break }
-        let oid = entry.table_oid
-        let cxid = entry.created_xid
-        let mark_stale = (entry.prior is .None) || !entry.is_delete
-        for t in mut st.tables {
-            if t.oid == oid && t.created_xid == cxid {
-                apply_sp_undo_to_rows(mut t.rows, move entry, tx.xid)
-                if !changed_oids.contains(oid) { changed_oids.push(oid) }
-                break
-            }
-        }
-        if mark_stale { index_mark_stale_table(mut st, oid, 1u64) }
-    }
-    for oid in changed_oids {
-        for t in mut st.tables {
-            if t.oid == oid { t.est_bytes = bp_est_table_bytes(t) }
-        }
-    }
+    undo_savepoint_rows(mut st, mut tx, sp_undo_len)
 }
 
 /// Who had dropped an object before `xid` changed it: whoever else has now, or else `xid` itself if it
@@ -1813,7 +1757,7 @@ fn materialize_savepoints_for_ddl(st: EngineState, mut txn: TxnState) {
             let cxid = entry.created_xid
             for t in mut work {
                 if t.oid == oid && t.created_xid == cxid {
-                    apply_sp_undo_to_rows(mut t.rows, move entry, txn.xid)
+                    apply_sp_undo(mut t, move entry, txn.xid)
                     break
                 }
             }
