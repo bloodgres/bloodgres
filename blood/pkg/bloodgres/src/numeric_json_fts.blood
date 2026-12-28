@@ -1093,8 +1093,10 @@ priv fn json_string(s: [u8], mut at: u64) -> str fails { PgError } {
                 if lo < 56320u32 || lo > 57343u32 { fail json_bad() }
                 at += 6u64
                 cp = 65536u32 + ((cp - 55296u32) << 10u32) + (lo - 56320u32)
-            } else if cp == 0u32 || (cp >= 56320u32 && cp <= 57343u32) {
-                fail pg_err(SqlState.InvalidTextRep, "unsupported Unicode escape sequence")
+            } else if cp >= 56320u32 && cp <= 57343u32 {
+                fail json_bad()
+            } else if cp == 0u32 {
+                fail pg_err(custom_state("22P05"), "unsupported Unicode escape sequence")
             }
             let _ = out.push_scalar(cp)
         } else {
@@ -1438,6 +1440,230 @@ priv fn json_set_at(v: JsonNode, path: Vec<str>, at: u64, new_node: JsonNode, cr
         },
         _ => v.clone(),
     }
+}
+
+/// One element of a path: the object key it names and the array index it reads as. A NULL element is neither.
+pub struct JsonStep {
+    pub key: Option<str>
+    pub index: Option<i64>
+}
+
+/// Where a path leads: a value, and the key before it when it has one.
+@derive(Copy)
+struct JsonSpan {
+    from: u64       // the key, or else the value
+    start: u64
+    end: u64
+}
+
+/// A path element as C's strtol reads an int4: blanks may lead, nothing may follow.
+@overflow(wrap)
+pub fn json_path_step(move s: str) -> JsonStep {
+    let b: [u8] = s
+    let i: u64 = 0u64
+    while i < b.len() && txt_is_space(b[i]) { i += 1u64 }
+    let neg = i < b.len() && b[i] == '-'
+    if neg || (i < b.len() && b[i] == '+') { i += 1u64 }
+    let n: i64 = 0i64
+    let ok = i < b.len()
+    while i < b.len() && ok {
+        ok = b[i] >= '0' && b[i] <= '9'
+        if ok { n = n * 10i64 + (b[i] - '0').to_i64() }
+        if n > 2147483648i64 { ok = false }
+        i += 1u64
+    }
+    if neg { n = 0i64 - n }
+    let index: Option<i64> = if ok && n <= 2147483647i64 { .Some(n) } else { .None }
+    JsonStep { key: .Some(move s), index: move index }
+}
+
+/// Move past a string, and tell whether it is `key`. Escapes no text can hold are an error, as in PostgreSQL.
+priv fn json_string_is(s: [u8], mut at: u64, key: Option<str>) -> bool fails { PgError } {
+    let start = at
+    json_skip_string(s, mut at)?
+    let raw: [u8] = s[start + 1u64..at - 1u64]
+    let escaped = false
+    for c in raw { if c == '\\' { escaped = true; break } }
+    if escaped {
+        let text = json_string(s, mut start)?
+        return key is .Some(k) && k == text
+    }
+    if key is .Some(k) {
+        let want: [u8] = k
+        return want == raw
+    }
+    false
+}
+
+/// Elements in each array of `s`, in the order they open.
+@overflow(wrap)
+priv fn json_array_lengths(s: [u8]) -> Vec<i64> fails { PgError } {
+    let out: Vec<i64> = []
+    let open: Vec<u64> = []     // 1 + the number of each array around `at`, 0 for an object
+    let at: u64 = 0u64
+    while at < s.len() {
+        let c = s[at]
+        if c == '"' {
+            json_skip_string(s, mut at)?
+            continue
+        }
+        at += 1u64
+        if c == '{' { open.push(0u64) }
+        else if c == '[' {
+            json_skip_ws(s, mut at)
+            out.push(if at < s.len() && s[at] == ']' { 0i64 } else { 1i64 })
+            open.push(out.len())
+        } else if open.len() > 0u64 {
+            let top = open[open.len() - 1u64]
+            if c == '}' || c == ']' { open.truncate(open.len() - 1u64) }
+            else if c == ',' && top > 0u64 { out[top - 1u64] = out[top - 1u64] + 1i64 }
+        }
+    }
+    move out
+}
+
+/// Follow `path` through a document in one pass, which needs no stack however deep that nests. Of duplicate
+/// keys, which json keeps, every one is followed and the last value found counts; with `unique` keys the
+/// first value found ends the search. With `strict` a step that cannot be taken where it is needed is an
+/// error, as deleting has it.
+@overflow(wrap)
+priv fn json_walk(s: [u8], mut path: Vec<JsonStep>, unique: bool, strict: bool) -> Option<JsonSpan> fails { PgError } {
+    let lengths: Vec<i64> = []
+    for step in path { if step.index is .Some(n) && n < 0i64 { lengths = json_array_lengths(s)?; break } }
+    let arrays: u64 = 0u64      // opened so far
+    let at: u64 = 0u64
+    let open: Vec<u8> = []      // what closes each array and object around `at`
+    let left: Vec<i64> = []     // for those of them on the path, the elements before the one wanted
+    let wanted = true           // the next value is the one the path names in what is around it
+    let from: u64 = 0u64
+    let inside = false          // of a value the path leads to
+    let start: u64 = 0u64
+    let first: u64 = 0u64
+    let found: Option<JsonSpan> = .None
+    loop {
+        json_skip_ws(s, mut at)
+        if at >= s.len() { fail json_bad() }
+        let c = s[at]
+        let depth = open.len()
+        let here = wanted && left.len() == depth
+        if here && depth == path.len() {
+            inside = true
+            start = at
+            first = if depth > 0u64 && open[depth - 1u64] == '}' { from } else { at }
+        }
+        let on = here && depth < path.len()
+        if on && strict {
+            if path[depth].key is .None { fail pg_err(custom_state("22004"), "path element at position ${depth + 1u64} is null") }
+            if c == '[' && path[depth].index is .None {
+                let text = if path[depth].key is .Some(k) { k.clone() } else { "" }
+                fail pg_err(SqlState.InvalidTextRep, "path element at position ${depth + 1u64} is not an integer: \"${text}\"")
+            }
+        }
+        if c == '{' || c == '[' {
+            let close: u8 = if c == '{' { '}' } else { ']' }
+            let skip: i64 = -1i64
+            if c == '[' {
+                if depth < path.len() && path[depth].index is .Some(n) {
+                    skip = n
+                    // PostgreSQL counts from the end once: of the first array this deep that is long enough,
+                    // on the path or not. That is no rule anybody wants, but it is what json gives there; a
+                    // search of unique keys (jsonb) counts only on the path.
+                    if n < 0i64 && (on || !unique) && n >= 0i64 - lengths[arrays] {
+                        skip = n + lengths[arrays]
+                        path[depth].index = .Some(skip)
+                    }
+                }
+                arrays += 1u64
+            }
+            at += 1u64
+            json_skip_ws(s, mut at)
+            if at >= s.len() || s[at] != close {
+                open.push(close)
+                if on { left.push(skip) }
+                if c == '{' {
+                    from = at
+                    wanted = json_member(s, mut at, path, open.len(), left.len())?
+                } else {
+                    wanted = skip == 0i64
+                }
+                continue
+            }
+            at += 1u64
+        } else if c == '"' { let _ = json_string_is(s, mut at, .None)? } else { json_word(s, mut at)? }
+        // A value has ended, and maybe some of those around it.
+        loop {
+            if inside && open.len() == path.len() {
+                inside = false
+                found = .Some(JsonSpan { from: first, start, end: at })
+                if unique { return move found }
+            }
+            json_skip_ws(s, mut at)
+            let n = open.len()
+            if n == 0u64 {
+                if at != s.len() { fail json_bad() }
+                return move found
+            }
+            let close = open[n - 1u64]
+            if at >= s.len() || (s[at] != ',' && s[at] != close) { fail json_bad() }
+            at += 1u64
+            if s[at - 1u64] == ',' {
+                if close == '}' {
+                    json_skip_ws(s, mut at)
+                    from = at
+                    wanted = json_member(s, mut at, path, n, left.len())?
+                } else if left.len() == n {
+                    left[n - 1u64] = left[n - 1u64] - 1i64
+                    wanted = left[n - 1u64] == 0i64
+                }
+                break
+            }
+            open.truncate(n - 1u64)
+            left.truncate(n - 1u64)
+        }
+    }
+}
+
+/// Move past the key and colon of an object member; is it the one the path names?
+priv fn json_member(s: [u8], mut at: u64, path: Vec<JsonStep>, depth: u64, on_path: u64) -> bool fails { PgError } {
+    if at >= s.len() || s[at] != '"' { fail json_bad() }
+    let hit = if on_path == depth { json_string_is(s, mut at, path[depth - 1u64].key)? } else { json_string_is(s, mut at, .None)? }
+    json_skip_ws(s, mut at)
+    if at >= s.len() || s[at] != ':' { fail json_bad() }
+    at += 1u64
+    hit
+}
+
+/// `doc #> path` and `doc #>> path`: json as it is written with `raw`, or else canonical jsonb text.
+pub fn json_path_get(doc: str, mut path: Vec<JsonStep>, as_text: bool, raw: bool) -> Val fails { PgError } {
+    let s: [u8] = doc
+    let .Some(hit) = json_walk(s, mut path, !raw, false)? else { return Val.Null }
+    let c = s[hit.start]
+    if as_text && c == 'n' { return Val.Null }
+    if as_text && c == '"' {
+        let at = hit.start
+        return Val.Text(json_string(s, mut at)?)
+    }
+    // PostgreSQL keeps the blanks before a json document that is a scalar.
+    let start = if path.len() == 0u64 && c != '{' && c != '[' { 0u64 } else { hit.start }
+    let text = doc[start..hit.end].clone()
+    if as_text || raw { Val.Text(move text) } else { Val.Jsonb(move text) }
+}
+
+/// `doc #- path` on canonical jsonb text.
+@overflow(wrap)
+pub fn jsonb_delete_path(doc: str, mut path: Vec<JsonStep>) -> str fails { PgError } {
+    let s: [u8] = doc
+    if s.len() == 0u64 || (s[0u64] != '{' && s[0u64] != '[') { fail pg_err(SqlState.InvalidArgument, "cannot delete path in scalar") }
+    if s.len() == 2u64 || path.len() == 0u64 { return doc.clone() }
+    let .Some(hit) = json_walk(s, mut path, true, true)? else { return doc.clone() }
+    // The separator goes too: the one behind, or else the one before.
+    let from = hit.from
+    let end = hit.end
+    if end + 1u64 < s.len() && s[end] == ',' { end += 2u64 } else if s[from - 1u64] == ' ' { from -= 2u64 }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    out.push_str(doc[0u64..from])
+    out.push_str(doc[end..s.len()])
+    txt_from_bytes(out)
 }
 
 /// `to_jsonb(value)` for a non-NULL value.
