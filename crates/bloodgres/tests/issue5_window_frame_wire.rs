@@ -183,6 +183,14 @@ async fn moving_frames_do_not_go_over_every_row_of_the_frame() {
     let got: Vec<&str> = (0..4).map(|i| row.get(i)).collect();
     assert_eq!(got, ["770920835000", "112527500", "119985", "87482500"]);
     assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+    // What has to read its frames again stops at the statement timeout.
+    c.batch_execute("SET statement_timeout = '100ms'").await.unwrap();
+    for sql in [
+        "SELECT max(s) FROM (SELECT sum(x::float8) OVER (ORDER BY x ROWS 19999 PRECEDING) AS s FROM generate_series(1, 200000) x) q",
+        "SELECT sum(length(s)) FROM (SELECT string_agg('x', ',') OVER (ORDER BY x ROWS 999 PRECEDING) AS s FROM generate_series(1, 100000) x) q",
+    ] {
+        assert_eq!(c.simple_query(sql).await.unwrap_err().code().unwrap().code(), "57014", "{sql}");
+    }
 }
 
 fn find_pg_tool(name: &str) -> Option<PathBuf> {
