@@ -172,7 +172,7 @@ impl EphemeralPg16 {
                 "trust",
                 "-E",
                 "UTF8",
-                "--locale=C",
+                "--locale=en_US.UTF-8",
                 "-D",
             ])
             .arg(&data_dir)

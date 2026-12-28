@@ -33,6 +33,7 @@ pub struct SortKey {
     pub col: u64
     pub desc: bool
     pub nulls_first: bool
+    pub c_collate: bool = false
 }
 
 pub struct FromItem {
@@ -99,6 +100,77 @@ pub struct QueryPlan {
     pub for_update: bool             // has a FOR clause; its mode is on the FROM items
     pub skip_locked: bool
     pub nowait: bool
+    pub cache_id: u64 = 0u64         // non-zero: pure uncorrelated InitPlan cacheable per ExecCx
+}
+
+/// True when `prog` is pure and references no outer row at depth `>= outer_depth`.
+@overflow(wrap)
+fn prog_is_cacheable(prog: ExprProg, outer_depth: u64) -> bool {
+    for ins in prog.code {
+        if ins.op == OP_LOAD_OUTER && ins.aux.to_u64() >= outer_depth { return false }
+        if ins.op == OP_CALL_FN && (ins.arg == FN_GEN_RANDOM_UUID || ins.arg == FN_CLOCK_TIMESTAMP || ins.arg >= FN_SESSION_BASE || is_fn6b(ins.arg) || fn5c_volatile(ins.arg)) { return false }
+    }
+    for sub in prog.subs {
+        if !plan_is_cacheable(sub, outer_depth) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+fn core_is_cacheable(core: CorePlan, outer_depth: u64) -> bool {
+    for item in core.from {
+        if item.lock != 0u8 || item.locked_sub || item.src == SRC_FUNC || item.lateral { return false }
+        if !prog_is_cacheable(item.on, outer_depth) { return false }
+        for sub in item.sub { if !plan_is_cacheable(sub, outer_depth) { return false } }
+    }
+    if !prog_is_cacheable(core.where_prog, outer_depth) { return false }
+    for g in core.group { if !prog_is_cacheable(g.prog, outer_depth) { return false } }
+    for a in core.aggs {
+        for e in a.args { if !prog_is_cacheable(e, outer_depth) { return false } }
+        if !prog_is_cacheable(a.filter, outer_depth) { return false }
+        for e in a.order { if !prog_is_cacheable(e, outer_depth) { return false } }
+    }
+    if !prog_is_cacheable(core.having, outer_depth) { return false }
+    for t in core.targets { if !prog_is_cacheable(t, outer_depth) { return false } }
+    for r in core.const_rows {
+        for e in r { if !prog_is_cacheable(e, outer_depth) { return false } }
+    }
+    for op in core.post {
+        for e in op.args { if !prog_is_cacheable(e, outer_depth) { return false } }
+        for e in op.partition { if !prog_is_cacheable(e, outer_depth) { return false } }
+        for e in op.order { if !prog_is_cacheable(e, outer_depth) { return false } }
+        for e in op.doc { if !prog_is_cacheable(e, outer_depth) { return false } }
+        for a in op.agg {
+            for e in a.args { if !prog_is_cacheable(e, outer_depth) { return false } }
+            if !prog_is_cacheable(a.filter, outer_depth) { return false }
+        }
+        for call in op.srf {
+            for e in call.args { if !prog_is_cacheable(e, outer_depth) { return false } }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn set_is_cacheable(node: SetNode, outer_depth: u64) -> bool {
+    for c in node.core { if !core_is_cacheable(c, outer_depth + 1u64) { return false } }
+    for q in node.query { if !plan_is_cacheable(q, outer_depth) { return false } }
+    for k in node.kids { if !set_is_cacheable(k, outer_depth) { return false } }
+    true
+}
+
+/// True when `plan` has no locking/DML/volatile calls and no reference to outer rows beyond `outer_depth`.
+@overflow(wrap)
+pub fn plan_is_cacheable(plan: QueryPlan, outer_depth: u64) -> bool {
+    if plan.for_update { return false }
+    for c in plan.ctes {
+        if c.dml.len() > 0u64 { return false }
+        for b in c.base { if !plan_is_cacheable(b, outer_depth) { return false } }
+        for r in c.recursive { if !plan_is_cacheable(r, outer_depth) { return false } }
+    }
+    if !set_is_cacheable(plan.body, outer_depth) { return false }
+    if !prog_is_cacheable(plan.limit, outer_depth + 1u64) { return false }
+    prog_is_cacheable(plan.offset, outer_depth + 1u64)
 }
 
 fn column_defs_of(cols: Vec<ColDesc>) -> Vec<ColumnDef> {
@@ -133,7 +205,10 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
             if col < 0i64 {
                 fail pg_err(SqlState.FeatureNotSupported, "ORDER BY on a set operation must name an output column")
             }
-            order.push(parse_sort_direction(mut p, col.to_u64()))
+            let c_col = eat_order_collate_c(mut p)?
+            let sk = parse_sort_direction(mut p, col.to_u64())
+            sk.c_collate = c_col
+            order.push(sk)
             if !p_eat_sym(mut p, ",") { break }
         }
     }
@@ -529,7 +604,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     pl.post_allowed = false
     let where_prog = empty_prog()
     if p_eat_kw(mut p, "where") {
-        where_prog = compile_expr(mut p, mut pl, st)?
+        where_prog = compile_bool_expr(mut p, mut pl, st, "WHERE")?
     }
 
     let group: Vec<GroupKey> = Vec.new()
@@ -543,22 +618,36 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     pl.agg_allowed = true
     let having = empty_prog()
     if p_eat_kw(mut p, "having") {
-        having = compile_expr(mut p, mut pl, st)?
+        having = compile_bool_expr(mut p, mut pl, st, "HAVING")?
     }
     if p_is_kw(p, "window") { fail pg_err(SqlState.FeatureNotSupported, "the WINDOW clause is not supported") }
 
-    // ORDER BY of a plain SELECT may use any input expression (hidden output columns).
+    // ORDER BY of a plain SELECT may use any input expression (hidden output columns);
+    // SELECT DISTINCT requires every ORDER BY expression to appear in the select list (42P10).
     if first && p_eat_kw(mut p, "order") {
         if !p_eat_kw(mut p, "by") { fail pg_err(SqlState.SyntaxError, "expected BY after ORDER") }
         pl.post_allowed = true
         while true {
             let col = parse_output_ref(mut p, cols)?
+            let c_col = false
             if col < 0i64 {
                 let prog = compile_expr(mut p, mut pl, st)?
-                col = targets.len().to_i64()
-                targets.push(move prog)
+                c_col = prog.collate_c
+                if distinct == DISTINCT_ALL_COLS {
+                    col = find_matching_target(targets, cols.len(), prog)
+                    if col < 0i64 {
+                        fail pg_err(custom_state("42P10"), "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+                    }
+                } else {
+                    col = targets.len().to_i64()
+                    targets.push(move prog)
+                }
+            } else {
+                c_col = eat_order_collate_c(mut p)?
             }
-            order.push(parse_sort_direction(mut p, col.to_u64()))
+            let sk = parse_sort_direction(mut p, col.to_u64())
+            sk.c_collate = c_col
+            order.push(sk)
             if !p_eat_sym(mut p, ",") { break }
         }
     }
@@ -602,7 +691,7 @@ fn parse_output_ref(mut p: Parser, cols: Vec<ColDesc>) -> i64 fails { PgError } 
     let t = p.toks[p.pos]
     let next = p.pos + 1u64
     let ends = next >= p.toks.len() || p.toks[next].kind == TOK_EOF || p_sym_at(p, next, ",") || p_sym_at(p, next, ")") || p_sym_at(p, next, ";")
-        || p_kw_at(p, next, "asc") || p_kw_at(p, next, "desc") || p_kw_at(p, next, "nulls") || p_kw_at(p, next, "limit") || p_kw_at(p, next, "offset")
+        || p_kw_at(p, next, "asc") || p_kw_at(p, next, "desc") || p_kw_at(p, next, "nulls") || p_kw_at(p, next, "collate") || p_kw_at(p, next, "limit") || p_kw_at(p, next, "offset")
         || p_kw_at(p, next, "for") || p_kw_at(p, next, "having") || p_kw_at(p, next, "order") || p_kw_at(p, next, "union") || p_kw_at(p, next, "intersect")
         || p_kw_at(p, next, "except") || p_kw_at(p, next, "on") || p_kw_at(p, next, "returning") || p_kw_at(p, next, "window") || p_kw_at(p, next, "fetch")
     if !ends { return -1i64 }
@@ -622,6 +711,35 @@ fn parse_output_ref(mut p: Parser, cols: Vec<ColDesc>) -> i64 fails { PgError } 
             return i.to_i64()
         }
         i = i + 1u64
+    }
+    -1i64
+}
+
+fn eat_order_collate_c(mut p: Parser) -> bool fails { PgError } {
+    if !p_eat_kw(mut p, "collate") { return false }
+    let cname = ascii_lower(p_parse_qualified_name(mut p)?)
+    text_is(cname, "c") || text_is(cname, "posix") || text_is(cname, "pg_catalog.c") || text_is(cname, "pg_catalog.posix")
+}
+
+/// Do two compiled expressions compute the exact same value (ignoring `collate_c`)?
+fn same_expr_prog(a: ExprProg, b: ExprProg) -> bool {
+    if a.code.len() != b.code.len() || a.consts.len() != b.consts.len() || a.subs.len() > 0u64 || b.subs.len() > 0u64 { return false }
+    for i in 0u64..a.code.len() {
+        if a.code[i] != b.code[i] { return false }
+    }
+    for i in 0u64..a.consts.len() {
+        let an = val_is_null(a.consts[i])
+        let bn = val_is_null(b.consts[i])
+        if an != bn { return false }
+        if !an && val_cmp_c(a.consts[i], b.consts[i]) != 0i32 { return false }
+    }
+    true
+}
+
+fn find_matching_target(targets: Vec<ExprProg>, visible: u64, prog: ExprProg) -> i64 {
+    let lim = if visible < targets.len() { visible } else { targets.len() }
+    for i in 0u64..lim {
+        if same_expr_prog(targets[i], prog) { return i.to_i64() }
     }
     -1i64
 }
@@ -933,7 +1051,7 @@ fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: 
                 continue
             }
             if !p_eat_kw(mut p, "on") { fail pg_err(SqlState.SyntaxError, "expected ON after JOIN") }
-            let cond = compile_expr(mut p, mut pl, st)?
+            let cond = compile_bool_expr(mut p, mut pl, st, "JOIN/ON")?
             from[from.len() - 1u64].on = move cond
         }
     }
@@ -1038,7 +1156,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         name = ascii_lower(name)
         let is_call = p_is_sym(p, "(")
         let fn_kind = if is_call && (schema.len() == 0u64 || text_is(schema, "pg_catalog")) { from_srf_kind(name) } else { 0u8 }
-        let user_srf = is_call && fn_kind == 0u8 && (schema.len() == 0u64 || text_is(schema, "public"))
+        let user_srf = is_call && fn_kind == 0u8 && !text_is(schema, "pg_catalog")
         if is_call && fn_kind == 0u8 && !user_srf {
             fail pg_err_of(SqlState.FeatureNotSupported, "function % in FROM is not supported", name)
         }
@@ -1061,7 +1179,8 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
                 for ci in 0u64..c.cols.len() { defs.push(output_column(srf_col_name_at(fn_kind, ci), c.cols[ci])) }
                 call.push(move c)
             } else {
-                let c = compile_from_user_fn(mut p, mut pl, st, name, mut defs)?
+                let qfn = if schema.len() > 0u64 { "${schema}.${name}" } else { name.clone() }
+                let c = compile_from_user_fn(mut p, mut pl, st, qfn, mut defs)?
                 call.push(move c)
             }
             if p_kw_at(p, p.pos, "with") && p_kw_at(p, p.pos + 1u64, "ordinality") {
@@ -1086,16 +1205,13 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
                 pgdump_vrel_op(st, 0u8, p.toks, full, 0u64, mut vcols, mut vrows)
                 pl.env.vrels.push(VRel { key: full.clone(), cols: move vcols, rows: move vrows })
             } else {
-                if schema.len() > 0u64 && !text_is(schema, "public") {
-                    fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", full)
-                }
-                let tidx = find_table_idx(st, pl.env.snap, name)
+                let tidx = if schema.len() > 0u64 { find_table_in_schema(st, pl.env.snap, schema, name) } else { find_table_in_path(st, pl.env.snap, name) }
                 let is_serial_seq = false
-                if tidx < 0i64 {
+                if tidx < 0i64 && (schema.len() == 0u64 || text_is(schema, "public")) {
                     tidx = serial_sequence_table(st, pl.env.snap, name)
                     is_serial_seq = tidx >= 0i64
                 }
-                if tidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
+                if tidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", full) }
                 let ti = tidx.to_u64()
                 refuse_altered_table(mut pl, st, ti)?
                 pl.deps.push(st.tables[ti].oid)
@@ -1449,7 +1565,7 @@ pub fn compare_rows(a: Vec<Val>, b: Vec<Val>, keys: Vec<SortKey>) -> i32 {
         if an && bn { continue }
         if an { return if k.nulls_first { -1i32 } else { 1i32 } }
         if bn { return if k.nulls_first { 1i32 } else { -1i32 } }
-        let c = val_cmp(a[k.col], b[k.col])
+        let c = if k.c_collate { val_cmp_c(a[k.col], b[k.col]) } else { val_cmp(a[k.col], b[k.col]) }
         if c != 0i32 {
             return if k.desc { 0i32 - c } else { c }
         }
@@ -1557,6 +1673,14 @@ fn operand_start(prog: ExprProg, end: u64) -> Option<u64> {
         i = i - 1u64
         let .Some(pops) = op_operands(prog.code[i]) else { return .None }
         need = need - 1u64 + pops
+    }
+    // A jump from before `i` into `(i, end]` means `[i, end)` is only the tail branch of a CASE.
+    for j in 0u64..i {
+        let op = prog.code[j].op
+        if op == OP_JUMP || op == OP_JUMP_IF_NOT_TRUE {
+            let target = prog.code[j].arg.to_u64()
+            if target > i && target <= end { return .None }
+        }
     }
     .Some(i)
 }
@@ -1898,6 +2022,7 @@ fn read_table(
         if visible_part(st, env.snap, st.tables[ti].rows[ri], width, keys) is .Some(cols_v) {
             if (sys_cols & SYS_XMIN) != 0u8 { cols_v.push(Val.Int(seen_xmin(st, env.snap, st.tables[ti].rows[ri]))) }
             if (sys_cols & SYS_TABLEOID) != 0u8 { cols_v.push(Val.Int(toid)) }
+            if (sys_cols & SYS_CTID) != 0u8 { cols_v.push(row_id_to_tid(st.tables[ti].rows[ri].row_id)) }
             if eval_pred(filter, cols_v, st, env, mut cx)? {
                 row_ids.push(st.tables[ti].rows[ri].row_id)
                 out.push(move cols_v)
@@ -2090,7 +2215,7 @@ fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: Eng
         let keys: Vec<SortKey> = Vec.new()
         for j in 0u64..spec.order.len() {
             let desc = spec.order_desc[j]
-            keys.push(SortKey { col: nargs + j, desc, nulls_first: desc })
+            keys.push(SortKey { col: nargs + j, desc, nulls_first: desc, c_collate: spec.order[j].collate_c })
         }
         sort_all(st, mut cx, mut inputs, keys, std.u64.MAX)?
     }
@@ -2181,6 +2306,7 @@ pub fn exec_select_at(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token
     for oid in pl.written { in_use.push(oid) }
     let use_mark = push_tables_in_use(mut st, in_use)
     let cx = exec_cx_for(st)
+    if !needs_driver(plan.ctes) { cx.allow_sub_cache = true }
     let calls = hoist_calls(st, tx.snapshot, mut plan)
     let hoisted = std.mem.take(mut pl.hoisted)
     if plan.for_update || hoisted.len() > 0u64 || needs_driver(plan.ctes) {

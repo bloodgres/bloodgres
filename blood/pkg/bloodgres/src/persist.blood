@@ -70,6 +70,9 @@ pub const OP_TOAST_DROP: u8 = 10u8      // external TOAST chunk drop (Phase 12A)
 pub const OP_VACUUM_COMPACT: u8 = 11u8  // slotted-page vacuum/compaction (Phase 12B)
 // OP_REPL_SLOT = 12u8, OP_TOAST_INLINE = 13u8 (pitr13.blood)
 pub const OP_UPDATE32: u8 = 14u8        // compact 32-bit column-mask UPDATE (WAL v3, <= 32 cols)
+pub const OP_SCHEMAS: u8 = 17u8         // user schemas and ALTER DATABASE SET GUCs (BGNS)
+const NS_MAGIC: str = "BGNS"
+const NS_SECTION_VER: u8 = 1u8
 
 // --- CRC32C ---
 
@@ -154,6 +157,7 @@ pub fn encode_val(mut out: std.bytes.Bytes, v: Val) {
         Val.Interval(months, days, us) => { out.push_byte(15u8); put_iv(mut out, months.to_i64()); put_iv(mut out, days.to_i64()); put_iv(mut out, us) },
         Val.Range(oid, s) => { out.push_byte(16u8); out.push_u32_le(oid); put_str(mut out, s) },
         Val.Inet(is_cidr, s) => { out.push_byte(17u8); out.push_byte(if is_cidr { 1u8 } else { 0u8 }); put_str(mut out, s) },
+        Val.Tid(blk, off) => { out.push_byte(23u8); out.push_u32_le(blk); out.push_u16_le(off) },
         Val.Toast(flags, data) => {
             // A tag for each kind compressed in place, and one for all pointers.
             if (flags & TOAST_EXTERNAL) != 0u8 { out.push_byte(TAG_TOAST_PTR); out.push_byte(flags) }
@@ -293,6 +297,12 @@ priv fn decode_val_in(mut r: std.bytes.Reader, depth: u64) -> Val fails { PgErro
             let flags = get_u8(mut r)?
             if (flags & TOAST_EXTERNAL) == 0u8 { fail corrupted("a toast pointer has the wrong flags") }
             get_toast(mut r, flags, depth)?
+        },
+        23u8 => {
+            let blk = get_u32(mut r)?
+            let lo = get_u8(mut r)?.to_u16()
+            let hi = get_u8(mut r)?.to_u16()
+            Val.Tid(blk, lo | (hi << 8u16))
         },
         _ => fail corrupted("unknown kind of value"),
     }
@@ -507,7 +517,7 @@ priv fn put_table(mut out: std.bytes.Bytes, t: TableDef) {
         put_str(mut out, c.name)
         out.push_u32_le(c.oid)
         put_iv(mut out, c.typmod.to_i64())
-        out.push_byte(flag(c.not_null, 1u8) | flag(c.is_pk, 2u8) | flag(c.auto_inc, 4u8) | flag(c.default_now, 8u8) | flag(c.default_toks.len() > 0u64, 16u8) | flag(c.generated_toks.len() > 0u64, 32u8))
+        out.push_byte(flag(c.not_null, 1u8) | flag(c.is_pk, 2u8) | flag(c.auto_inc, 4u8) | flag(c.default_now, 8u8) | flag(c.default_toks.len() > 0u64, 16u8) | flag(c.generated_toks.len() > 0u64, 32u8) | flag(c.identity == 97u8, 64u8) | flag(c.identity == 100u8, 128u8))
         encode_val(mut out, c.default_val)
         put_uv(mut out, c.default_seq.to_u64())
         if c.default_toks.len() > 0u64 { put_tokens(mut out, c.default_toks) }
@@ -553,6 +563,7 @@ priv fn get_table(mut r: std.bytes.Reader) -> TableDef fails { PgError } {
             default_seq: get_uv(mut r)?.to_u32(),
             default_toks: if (flags & 16u8) != 0u8 { get_expression(mut r)? } else { Vec.new() },
             generated_toks: if (flags & 32u8) != 0u8 { get_expression(mut r)? } else { Vec.new() },
+            identity: if (flags & 64u8) != 0u8 { 97u8 } else if (flags & 128u8) != 0u8 { 100u8 } else { 0u8 },
         })
     }
     if pk_col < -1i64 || pk_col >= cols.len().to_i64() { fail corrupted("a primary key is not a column") }
@@ -654,6 +665,7 @@ fn stored_as(v: Val, oid: u32) -> bool {
     if oid == OID_VECTOR { return v is Val.Vector(_) }
     if is_range_oid(oid) { return v is Val.Range(o, _) && o == oid }
     if is_net_oid(oid) { return v is Val.Inet(c, _) && c == (oid == OID_CIDR) }
+    if oid == OID_TID { return v is Val.Tid(_, _) }
     true
 }
 
@@ -947,7 +959,8 @@ priv fn put_routines(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, f
         out.push_byte(f.lang)
         out.push_byte(f.volatility)
         let has_out_cols = !f.ret_set && f.ret_cols.len() > 0u64
-        out.push_byte(flag(f.strict, 1u8) | flag(f.ret_set, 2u8) | flag(has_out_cols, 4u8))
+        let has_schema = f.schema.len() > 0u64 && !text_is(f.schema, "public")
+        out.push_byte(flag(f.strict, 1u8) | flag(f.ret_set, 2u8) | flag(has_out_cols, 4u8) | flag(has_schema, 8u8))
         if f.ret_set || has_out_cols {
             put_uv(mut out, f.ret_cols.len())
             for c in f.ret_cols {
@@ -958,6 +971,7 @@ priv fn put_routines(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64, f
         }
         put_str(mut out, f.source)
         put_tokens(mut out, f.expr_toks)
+        if has_schema { put_str(mut out, f.schema) }
     }
 
     let mine: Vec<u64> = []
@@ -1021,10 +1035,11 @@ priv fn apply_routines(mut st: EngineState, mut r: std.bytes.Reader) fails { PgE
         f.volatility = get_u8(mut r)?
         if f.volatility != 105u8 && f.volatility != 115u8 && f.volatility != 118u8 { fail corrupted("unknown function volatility") }
         let fflags = get_u8(mut r)?
-        if (fflags & 248u8) != 0u8 { fail corrupted("unknown function flags") }
+        if (fflags & 240u8) != 0u8 { fail corrupted("unknown function flags") }
         f.strict = (fflags & 1u8) != 0u8
         f.ret_set = (fflags & 2u8) != 0u8
         let has_out_cols = (fflags & 4u8) != 0u8
+        let has_schema = (fflags & 8u8) != 0u8
         if f.ret_set && has_out_cols { fail corrupted("invalid function flags combination") }
         if f.ret_set && f.lang != LANG_SQL { fail corrupted("invalid set-returning function language") }
         if f.ret_oid == OID_TRIGGER && (f.lang != LANG_PLPGSQL || f.arg_oids.len() > 0u64) { fail corrupted("invalid trigger function signature") }
@@ -1052,6 +1067,7 @@ priv fn apply_routines(mut st: EngineState, mut r: std.bytes.Reader) fails { PgE
         }
         f.source = get_str(mut r)?
         f.expr_toks = get_optional_expression(mut r)?
+        if has_schema { f.schema = get_str(mut r)? }
         if f.expr_toks.len() > 0u64 && f.lang != LANG_SQL { fail corrupted("inline expression body requires language SQL") }
         st.functions.push(move f)
     }
@@ -1244,6 +1260,11 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
             put_cm_payload(st, mut out, xid)
             ops = ops + 1u32
         }
+        if has_ns_section(st, xid) || st.schemas.len() > 0u64 || st.db_gucs.len() > 0u64 {
+            out.push_byte(OP_SCHEMAS)
+            put_ns_payload(st, mut out, xid)
+            ops = ops + 1u32
+        }
     }
     if has_repl_slot_op(pending) {
         out.push_byte(OP_REPL_SLOT)
@@ -1393,6 +1414,12 @@ pub fn apply_frame_inner(
             if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
             ddl = true
             apply_cm_payload(mut st, mut r)?
+            continue
+        }
+        if tag == OP_SCHEMAS {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
+            ddl = true
+            apply_ns_payload(mut st, mut r)?
             continue
         }
         let oid = get_u32(mut r)?
@@ -1991,6 +2018,60 @@ priv fn wal_sync_hnsw_delete(mut st: EngineState, ti: u64, row_id: i64) {
     }
 }
 
+/// Whether the user-schema / database-GUC section has live entries to persist.
+priv fn has_ns_section(st: EngineState, self_xid: u64) -> bool {
+    if st.db_gucs.len() > 0u64 { return true }
+    for sc in st.schemas { if object_live(st, sc.created_xid, sc.dropped_xid, self_xid) { return true } }
+    false
+}
+
+priv fn put_ns_payload(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64) {
+    out.push_byte(NS_SECTION_VER)
+    let live: Vec<u64> = []
+    for i in 0u64..st.schemas.len() {
+        if object_live(st, st.schemas[i].created_xid, st.schemas[i].dropped_xid, self_xid) { live.push(i) }
+    }
+    put_uv(mut out, live.len())
+    for i in live {
+        let sc: view SchemaDef = st.schemas[i]
+        out.push_u32_le(sc.oid)
+        put_str(mut out, sc.name)
+        put_str(mut out, sc.db_name)
+    }
+    put_uv(mut out, st.db_gucs.len())
+    for g in st.db_gucs {
+        put_str(mut out, g.0)
+        put_str(mut out, g.1)
+        put_str(mut out, g.2)
+    }
+}
+
+priv fn apply_ns_payload(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let ver = get_u8(mut r)?
+    if ver != NS_SECTION_VER { fail pg_err(SqlState.FeatureNotSupported, "unsupported schema section version") }
+    let sc_count = get_uv(mut r)?
+    if sc_count > 65536u64 { fail corrupted("too many schemas in BGNS section") }
+    let scs: Vec<SchemaDef> = Vec.with_capacity(sc_count)
+    for _ in 0u64..sc_count {
+        let oid = get_u32(mut r)?
+        let name = get_str(mut r)?
+        let db_name = get_str(mut r)?
+        if oid == 0u32 || name.len() == 0u64 { fail corrupted("invalid schema in BGNS section") }
+        scs.push(SchemaDef { oid, name: move name, db_name: move db_name, created_xid: 1u64 })
+    }
+    st.schemas = move scs
+    let g_count = get_uv(mut r)?
+    if g_count > 65536u64 { fail corrupted("too many db GUCs in BGNS section") }
+    let dgs: Vec<(str, str, str)> = Vec.with_capacity(g_count)
+    for _ in 0u64..g_count {
+        let db = get_str(mut r)?
+        let name = get_str(mut r)?
+        let val = get_str(mut r)?
+        dgs.push((move db, move name, move val))
+    }
+    st.db_gucs = move dgs
+}
+
 /// The contents of db.bg for an engine whose catalog no open transaction is changing.
 /// When `to_file` is true (checkpoint), paged tables store DEF_PAGED + overlay rows only and BGTS
 /// stores TOAST_PLACES; when false (self-contained image), cold rows are materialized and BGTS
@@ -2010,9 +2091,10 @@ fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.
     let has_parts = part_state_flag(st, 0u64, true)
     let has_repl = has_repl_section(st)
     let has_cm = has_cm_section(st, 0u64)
+    let has_ns = has_ns_section(st, 0u64)
     // Files from before there were any end here, and one without any is still like them.
     let secured = has_security(st)
-    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 || secured || has_parts || has_toast || has_paged || has_repl || has_cm {
+    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 || secured || has_parts || has_toast || has_paged || has_repl || has_cm || has_ns {
         put_routines(st, mut image, 0u64, true)
     }
     // Before the graphs, which are compared with the rows.
@@ -2037,6 +2119,10 @@ fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.
     if has_cm {
         image.push_str(CM_MAGIC)
         put_cm_payload(st, mut image, 0u64)
+    }
+    if has_ns {
+        image.push_str(NS_MAGIC)
+        put_ns_payload(st, mut image, 0u64)
     }
     image.push_u32_le(crc32c(image.view_of()))
     move image
@@ -2197,6 +2283,7 @@ priv fn load_db(mut st: EngineState, data: [u8]) needs { std.sys.Fs } fails { Pg
         else if name == BGPG_MAGIC { apply_bgpg_section(mut st, mut r)? }
         else if name == REPL_MAGIC { apply_repl_section(mut st, mut r)? }
         else if name == CM_MAGIC { apply_cm_payload(mut st, mut r)? }
+        else if name == NS_MAGIC { apply_ns_payload(mut st, mut r)? }
         else { fail corrupted("db.bg has bytes left over") }
         seen.push(move name)
     }

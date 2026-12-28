@@ -905,7 +905,13 @@ impl Server {
     /// password (unless `postgres_verifier` was configured without `tcp_token`), so treat it as a
     /// secret.
     pub fn tcp_url(&self, database: &str) -> String {
-        format_tcp_url(self.tcp_port, self.tcp_token.as_deref(), database)
+        self.tcp_url_for_user("postgres", database)
+    }
+
+    /// [`Server::tcp_url`] for the role `user`. It carries the same password, so the role's
+    /// password must match it under SCRAM authentication.
+    pub fn tcp_url_for_user(&self, user: &str, database: &str) -> String {
+        format_tcp_url_for_user(self.tcp_port, user, self.tcp_token.as_deref(), database)
     }
 
     /// PostgreSQL connection URL over loopback TCP with `?sslmode=require` when TLS is configured
@@ -913,14 +919,20 @@ impl Server {
     /// password (unless `postgres_verifier` was configured without `tcp_token`), so treat it as a
     /// secret.
     pub fn tls_url(&self, database: &str) -> String {
+        self.tls_url_for_user("postgres", database)
+    }
+
+    /// [`Server::tls_url`] for the role `user`.
+    pub fn tls_url_for_user(&self, user: &str, database: &str) -> String {
         if self.has_tls() {
-            format_tls_url(self.tcp_port, self.tcp_token.as_deref(), database)
+            format_tls_url_for_user(self.tcp_port, user, self.tcp_token.as_deref(), database)
         } else {
-            self.tcp_url(database)
+            self.tcp_url_for_user(user, database)
         }
     }
 
-    pub(crate) fn tcp_token(&self) -> Option<&str> {
+    /// The TCP password carried by [`Server::tcp_url`], if any. Treat it as a secret.
+    pub fn tcp_token(&self) -> Option<&str> {
         self.tcp_token.as_deref()
     }
 
@@ -928,16 +940,21 @@ impl Server {
     /// loopback TLS/TCP on Windows. Compatible with both `url::Url` (Laravel Rust 0.5.0) and
     /// `tokio-postgres`.
     pub fn url(&self, database: &str) -> String {
+        self.url_for_user("postgres", database)
+    }
+
+    /// [`Server::url`] for the role `user`.
+    pub fn url_for_user(&self, user: &str, database: &str) -> String {
         #[cfg(unix)]
         {
-            format_unix_url(self.tcp_port, &self.socket_dir, database)
+            format_unix_url_for_user(self.tcp_port, user, &self.socket_dir, database)
         }
         #[cfg(not(unix))]
         {
             if self.require_tls() {
-                self.tls_url(database)
+                self.tls_url_for_user(user, database)
             } else {
-                self.tcp_url(database)
+                self.tcp_url_for_user(user, database)
             }
         }
     }
@@ -1062,25 +1079,34 @@ fn percent_encode_uri_component(input: &str) -> String {
 }
 
 pub(crate) fn format_tcp_url(port: u16, token: Option<&str>, database: &str) -> String {
-    let db = percent_encode_uri_component(database);
-    match token {
-        Some(tok) => {
-            let encoded = percent_encode_uri_component(tok);
-            format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{db}?sslmode=disable")
-        }
-        None => format!("postgres://postgres@127.0.0.1:{port}/{db}?sslmode=disable"),
-    }
+    format_tcp_url_for_user(port, "postgres", token, database)
 }
 
 pub(crate) fn format_tls_url(port: u16, token: Option<&str>, database: &str) -> String {
+    format_tls_url_for_user(port, "postgres", token, database)
+}
+
+fn format_tcp_url_for_user(port: u16, user: &str, token: Option<&str>, database: &str) -> String {
+    format_loopback_url(port, user, token, database, "disable")
+}
+
+fn format_tls_url_for_user(port: u16, user: &str, token: Option<&str>, database: &str) -> String {
+    format_loopback_url(port, user, token, database, "require")
+}
+
+fn format_loopback_url(
+    port: u16,
+    user: &str,
+    token: Option<&str>,
+    database: &str,
+    sslmode: &str,
+) -> String {
+    let user = percent_encode_uri_component(user);
     let db = percent_encode_uri_component(database);
-    match token {
-        Some(tok) => {
-            let encoded = percent_encode_uri_component(tok);
-            format!("postgres://postgres:{encoded}@127.0.0.1:{port}/{db}?sslmode=require")
-        }
-        None => format!("postgres://postgres@127.0.0.1:{port}/{db}?sslmode=require"),
-    }
+    let password = token
+        .map(|tok| format!(":{}", percent_encode_uri_component(tok)))
+        .unwrap_or_default();
+    format!("postgres://{user}{password}@127.0.0.1:{port}/{db}?sslmode={sslmode}")
 }
 
 /// `bytes` random bytes, as lowercase hex.
@@ -1116,9 +1142,15 @@ fn create_socket_dir() -> io::Result<PathBuf> {
 
 #[cfg(unix)]
 pub(crate) fn format_unix_url(port: u16, socket_dir: &Path, database: &str) -> String {
+    format_unix_url_for_user(port, "postgres", socket_dir, database)
+}
+
+#[cfg(unix)]
+fn format_unix_url_for_user(port: u16, user: &str, socket_dir: &Path, database: &str) -> String {
+    let user = percent_encode_uri_component(user);
     let db = percent_encode_uri_component(database);
     format!(
-        "postgres://postgres@localhost:{port}/{db}?host={}&sslmode=disable",
+        "postgres://{user}@localhost:{port}/{db}?host={}&sslmode=disable",
         socket_dir.display()
     )
 }

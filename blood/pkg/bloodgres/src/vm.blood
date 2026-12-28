@@ -127,6 +127,7 @@ pub const FN_PG_GET_EXPR: u32 = 120u32
 pub const FN_CURRENT_USER: u32 = 122u32
 pub const FN_CONCAT_WS: u32 = 123u32
 pub const FN_STRPOS: u32 = 124u32
+pub const FN_PG_TYPEOF: u32 = 125u32
 
 // Phase 1 integration (200..): full-text search and JSONB
 pub const FN_TO_TSVECTOR: u32 = 200u32
@@ -155,6 +156,7 @@ pub struct ExprProg {
     pub consts: Vec<Val>
     pub result_oid: u32
     pub subs: Vec<QueryPlan>   // subquery plans referenced by OP_*_SUB / OP_EXISTS
+    pub collate_c: bool = false
 }
 
 pub fn empty_prog() -> ExprProg {
@@ -183,10 +185,22 @@ pub struct QueryEnv {
     pub clock_pg_us: i64 = 0i64     // live wall clock at statement start (0 = fall back to now_pg_us)
 }
 
+/// Per-statement hash index on one column of a materialized virtual catalog relation (`VRel`).
+pub struct VRelIndex {
+    pub vrel: u64
+    pub col: u64
+    pub usable: bool = true
+    pub key_tag: u8 = 0u8
+    pub buckets: Vec<Vec<u64>> = []
+}
+
 /// Mutable execution state: outer rows of correlated subqueries and materialized CTEs.
 pub struct ExecCx {
     pub outer: Vec<Vec<Val>>
     pub ctes: Vec<Vec<Vec<Val>>>
+    pub vrel_idx: Vec<VRelIndex> = []
+    pub allow_sub_cache: bool = false
+    pub sub_cache: Vec<(u64, u64, Vec<Vec<Val>>)> = []  // (cache_id, max_rows, rows) for InitPlans
     pub steps: u64
     pub gucs: Vec<TxnGuc> = []      // set_config calls of the running statement
     pub seqs: Vec<SeqMove> = []     // its nextval and setval calls (plpgsql.blood)
@@ -377,7 +391,7 @@ pub fn builtin_arity(fn_id: u32) -> (u64, u64) {
     if fn_id == FN_CURRENT_SCHEMAS || fn_id == FN_IDENTITY_ARGS || fn_id == FN_TO_REGCLASS || fn_id == FN_REGCLASS { return (1u64, 1u64) }
     if fn_id == FN_ABS || fn_id == FN_CEIL || fn_id == FN_FLOOR { return (1u64, 1u64) }
     if fn_id == FN_ROUND || fn_id == FN_BTRIM || fn_id == FN_LTRIM || fn_id == FN_RTRIM { return (1u64, 2u64) }
-    if fn_id == FN_FORMAT_TYPE || fn_id == FN_NULLIF || fn_id == FN_LEFT || fn_id == FN_RIGHT || fn_id == FN_STRPOS { return (2u64, 2u64) }
+    if fn_id == FN_FORMAT_TYPE || fn_id == FN_NULLIF || fn_id == FN_LEFT || fn_id == FN_RIGHT || fn_id == FN_STRPOS || fn_id == FN_PG_TYPEOF { return (2u64, 2u64) }
     if fn_id == FN_PG_GET_EXPR || fn_id == FN_SUBSTRING { return (2u64, 3u64) }
     if fn_id == FN_REPLACE { return (3u64, 3u64) }
     if fn_id >= FN_TO_TSVECTOR && fn_id <= FN_WEBSEARCH_TO_TSQUERY { return (1u64, 2u64) }
@@ -593,35 +607,65 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
             stack.push(Val.Array(0u32, move items))
         } else if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB || ins.op == OP_ARRAY_SUB {
             let lhs = if ins.op == OP_ANY_SUB { pop_val(mut stack)? } else { Val.Null }
-            cx.outer.push(row.clone())
+            let sub_idx = ins.arg.to_u64()
             let max_rows = if ins.op == OP_EXISTS { 1u64 } else { 0u64 }
-            let sub_res = try run_subquery(prog.subs[ins.arg.to_u64()], st, env, mut cx, max_rows)
-            let _ = try cx.outer.pop()
-            let rows = match move sub_res {
-                .Ok(rs) => move rs,
-                .Err(PgError { state, message }) => fail PgError { state, message: move message },
-            }
-            if ins.op == OP_EXISTS {
-                stack.push(Val.Bool(rows.len() > 0u64))
-            } else if ins.op == OP_SCALAR_SUB {
-                if rows.len() > 1u64 {
-                    fail pg_err(SqlState.CardinalityViolation, "more than one row returned by a subquery used as an expression")
+            let sid = if cx.allow_sub_cache && cx.call_depth == 0u64 && st.call_depth == 0u64 { prog.subs[sub_idx].cache_id } else { 0u64 }
+            let cached_at: i64 = -1i64
+            if sid != 0u64 {
+                for ci in 0u64..cx.sub_cache.len() {
+                    if cx.sub_cache[ci].0 == sid && cx.sub_cache[ci].1 == max_rows { cached_at = ci.to_i64(); break }
                 }
-                if rows.len() == 1u64 && rows[0u64].len() > 0u64 {
-                    stack.push(rows[0u64][0u64].clone())
+            }
+            if cached_at >= 0i64 {
+                let crows: view Vec<Vec<Val>> = cx.sub_cache[cached_at.to_u64()].2
+                if ins.op == OP_EXISTS {
+                    stack.push(Val.Bool(crows.len() > 0u64))
+                } else if ins.op == OP_SCALAR_SUB {
+                    if crows.len() > 1u64 {
+                        fail pg_err(SqlState.CardinalityViolation, "more than one row returned by a subquery used as an expression")
+                    }
+                    if crows.len() == 1u64 && crows[0u64].len() > 0u64 { stack.push(crows[0u64][0u64].clone()) } else { stack.push(Val.Null) }
                 } else {
-                    stack.push(Val.Null)
+                    let items: Vec<Val> = Vec.with_capacity(crows.len())
+                    for ri in 0u64..crows.len() { if crows[ri].len() > 0u64 { items.push(crows[ri][0u64].clone()) } }
+                    if ins.op == OP_ARRAY_SUB {
+                        let elem = if prog.subs[sub_idx].cols.len() > 0u64 { prog.subs[sub_idx].cols[0u64].type_oid } else { OID_TEXT }
+                        stack.push(Val.Array(elem, move items))
+                    } else {
+                        stack.push(eval_any(ins.aux, lhs, items))
+                    }
                 }
             } else {
-                let items: Vec<Val> = Vec.with_capacity(rows.len())
-                for r in rows {
-                    if r.len() > 0u64 { items.push(r[0u64].clone()) }
+                cx.outer.push(row.clone())
+                let sub_res = try run_subquery(prog.subs[sub_idx], st, env, mut cx, max_rows)
+                let _ = try cx.outer.pop()
+                let rows = match move sub_res {
+                    .Ok(rs) => move rs,
+                    .Err(PgError { state, message }) => fail PgError { state, message: move message },
                 }
-                if ins.op == OP_ARRAY_SUB {
-                    let elem = if prog.subs[ins.arg.to_u64()].cols.len() > 0u64 { prog.subs[ins.arg.to_u64()].cols[0u64].type_oid } else { OID_TEXT }
-                    stack.push(Val.Array(elem, move items))
+                if sid != 0u64 { cx.sub_cache.push((sid, max_rows, rows.clone())) }
+                if ins.op == OP_EXISTS {
+                    stack.push(Val.Bool(rows.len() > 0u64))
+                } else if ins.op == OP_SCALAR_SUB {
+                    if rows.len() > 1u64 {
+                        fail pg_err(SqlState.CardinalityViolation, "more than one row returned by a subquery used as an expression")
+                    }
+                    if rows.len() == 1u64 && rows[0u64].len() > 0u64 {
+                        stack.push(rows[0u64][0u64].clone())
+                    } else {
+                        stack.push(Val.Null)
+                    }
                 } else {
-                    stack.push(eval_any(ins.aux, lhs, items))
+                    let items: Vec<Val> = Vec.with_capacity(rows.len())
+                    for r in rows {
+                        if r.len() > 0u64 { items.push(r[0u64].clone()) }
+                    }
+                    if ins.op == OP_ARRAY_SUB {
+                        let elem = if prog.subs[sub_idx].cols.len() > 0u64 { prog.subs[sub_idx].cols[0u64].type_oid } else { OID_TEXT }
+                        stack.push(Val.Array(elem, move items))
+                    } else {
+                        stack.push(eval_any(ins.aux, lhs, items))
+                    }
                 }
             }
         } else if ins.op == OP_CALL_FN {
@@ -1454,6 +1498,7 @@ pub fn pg_type_display_name(oid: u32) -> str {
     if oid == OID_CHAR { return "character" }
     if oid == OID_NAME { return "name" }
     if oid == OID_OID { return "oid" }
+    if oid == OID_TID { return "tid" }
     if oid == OID_TIMESTAMP { return "timestamp without time zone" }
     if oid == OID_TIMESTAMPTZ { return "timestamp with time zone" }
     if oid == OID_DATE { return "date" }
@@ -1489,12 +1534,15 @@ pub fn pg_type_display_name(oid: u32) -> str {
 pub fn regclass_of(st: EngineState, snap: Snapshot, raw: str) -> u32 {
     let parts = split_qualified_text(raw)
     if parts.len() == 0u64 { return 0u32 }
-    let name = parts[parts.len() - 1u64].clone()
     if parts.len() > 1u64 {
         let schema = parts[parts.len() - 2u64].clone()
-        if !text_is(schema, "public") && !text_is(schema, "pg_catalog") { return 0u32 }
+        let name = parts[parts.len() - 1u64].clone()
+        if text_is(schema, "pg_catalog") { return pgdump_catalog_oid(ascii_lower(name)) }
+        let oid = catalog_rel_oid_in_schema(st, snap, schema, name)
+        if oid != 0u32 { return oid }
+        return 0u32
     }
-    catalog_rel_oid(st, snap, name)
+    catalog_rel_oid(st, snap, parts[0u64].clone())
 }
 
 /// Split `"public"."Users"` / `public.users` into unquoted (and case-folded) parts.
@@ -1530,7 +1578,13 @@ fn split_qualified_text(s: str) -> Vec<str> {
 fn eval_builtin_ok(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, gucs: Vec<TxnGuc>) -> Val {
     if fn_id == FN_VERSION { return Val.Text("PostgreSQL 16.0 (Bloodgres 0.5.0)") }
     if fn_id == FN_CURRENT_DB { return Val.Text(env.snap.db_name.clone()) }
-    if fn_id == FN_CURRENT_SCHEMA { return Val.Text("public") }
+    if fn_id == FN_CURRENT_SCHEMA {
+        let path = active_search_path(st, env.snap, gucs)
+        for sp in path {
+            if schema_oid_in(st, env.snap, sp) != 0i64 { return Val.Text(sp.clone()) }
+        }
+        return Val.Null
+    }
     if fn_id == FN_CURRENT_USER { return Val.Text(role_name(st, env.snap.self_xid, env.snap.role)) }
     if fn_id == FN_NOW { return Val.Timestamp(env.now_pg_us) }
     if fn_id == FN_CONCAT || fn_id == FN_CONCAT_WS {
@@ -1573,6 +1627,7 @@ fn eval_builtin_ok(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, g
         return args[0u64].clone()
     }
     if fn_id == FN_PG_GET_EXPR { return args[0u64].clone() }
+    if fn_id == FN_PG_TYPEOF { return if args.len() > 1u64 { args[1u64].clone() } else { Val.Text("unknown") } }
     if fn_id == FN_FORMAT_TYPE {
         if val_is_null(args[0u64]) { return Val.Null }
         let oid = val_as_i64(args[0u64])
@@ -1599,7 +1654,29 @@ fn eval_builtin_ok(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, g
         return Val.Text(bs(b))
     }
     for a in args { if val_is_null(a) { return Val.Null } }
-    if fn_id == FN_CURRENT_SCHEMAS { return Val.Text(if val_is_true(args[0u64]) { "{pg_catalog,public}" } else { "{public}" }) }
+    if fn_id == FN_CURRENT_SCHEMAS {
+        let inc = val_is_true(args[0u64])
+        let path = active_search_path(st, env.snap, gucs)
+        let out: Vec<str> = []
+        let has_pgcat = false
+        for sp in path { if text_is(sp, "pg_catalog") { has_pgcat = true } }
+        if inc && !has_pgcat { out.push("pg_catalog") }
+        for sp in path {
+            if text_is(sp, "pg_catalog") {
+                if inc && !out.contains("pg_catalog") { out.push("pg_catalog") }
+            } else if schema_oid_in(st, env.snap, sp) != 0i64 && !out.contains(sp) {
+                out.push(sp.clone())
+            }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_byte(123u8)
+        for i in 0u64..out.len() {
+            if i > 0u64 { b.push_byte(44u8) }
+            b.push_str(out[i])
+        }
+        b.push_byte(125u8)
+        return Val.Text(bs(b))
+    }
     if fn_id == FN_IDENTITY_ARGS {
         if catalog_proc_args(st, env.snap, val_as_i64(args[0u64]), false) is .Some(list) { return Val.Text(move list) }
         return Val.Null

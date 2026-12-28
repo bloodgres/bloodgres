@@ -674,6 +674,7 @@ pub fn execute_sql_in_db(
 
 fn new_txn(mut st: EngineState, iso: IsolationLevel, db_name: str) -> TxnState {
     let xid = engine_begin_xid(mut st)
+    st.xid_dbs.push((xid, db_name.clone()))
     let snap = engine_take_snapshot_in(st, xid, db_name)
     TxnState {
         xid,
@@ -696,16 +697,30 @@ fn session_isolation(st: EngineState, session_id: u32) -> IsolationLevel {
     IsolationLevel.ReadCommitted
 }
 
-/// Transaction modes as in `BEGIN ISOLATION LEVEL ..., READ WRITE`. Returns the isolation level if
-/// one is given. The access modes are accepted and change nothing.
-fn parse_transaction_modes(mut p: Parser) -> Option<IsolationLevel> fails { PgError } {
+/// Default read-only mode of new transactions of a session.
+fn session_read_only(st: EngineState, session_id: u32) -> bool {
+    for e in st.session_ro { if e.0 == session_id { return e.1 } }
+    false
+}
+
+fn set_session_read_only(mut st: EngineState, session_id: u32, ro: bool) {
+    let kept: Vec<(u32, bool)> = []
+    for e in st.session_ro { if e.0 != session_id { kept.push(e) } }
+    if ro { kept.push((session_id, true)) }
+    st.session_ro = move kept
+}
+
+/// Transaction modes as in `BEGIN ISOLATION LEVEL ..., READ ONLY`.
+fn parse_transaction_modes(mut p: Parser) -> (Option<IsolationLevel>, Option<bool>) fails { PgError } {
     let iso: Option<IsolationLevel> = .None
+    let ro: Option<bool> = .None
     while !p_at_end(p) && !p_is_sym(p, ";") {
         if p_eat_kw(mut p, "isolation") {
             p_require_kw(mut p, "level")?
             iso = .Some(parse_isolation_level(mut p)?)
         } else if p_eat_kw(mut p, "read") {
-            if !p_eat_kw(mut p, "only") { p_require_kw(mut p, "write")? }
+            if p_eat_kw(mut p, "only") { ro = .Some(true) }
+            else { p_require_kw(mut p, "write")?; ro = .Some(false) }
         } else {
             let _ = p_eat_kw(mut p, "not")
             p_require_kw(mut p, "deferrable")?
@@ -713,7 +728,7 @@ fn parse_transaction_modes(mut p: Parser) -> Option<IsolationLevel> fails { PgEr
         let _ = p_eat_sym(mut p, ",")
     }
     expect_statement_end(p)?
-    iso
+    (iso, ro)
 }
 
 fn parse_isolation_level(mut p: Parser) -> IsolationLevel fails { PgError } {
@@ -728,11 +743,29 @@ fn parse_isolation_level(mut p: Parser) -> IsolationLevel fails { PgError } {
     IsolationLevel.ReadCommitted
 }
 
-/// Change the level of an open transaction, which is only possible before its first statement.
-fn set_isolation(mut tx: TxnState, iso: Option<IsolationLevel>) fails { PgError } {
-    let .Some(level) = iso else { return }
-    if tx.queried { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
-    tx.iso = level
+fn in_user_savepoint(tx: TxnState) -> bool {
+    for sp in tx.savepoints {
+        if sp.name != GUARD_SAVEPOINT { return true }
+    }
+    false
+}
+
+/// Change the level and access mode of an open transaction.
+fn set_txn_modes(st: EngineState, mut tx: TxnState, iso: Option<IsolationLevel>, ro: Option<bool>) fails { PgError } {
+    let sub = in_user_savepoint(tx)
+    if iso is .Some(level) {
+        if sub { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction") }
+        if tx.queried { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+        tx.iso = level
+    }
+    if ro is .Some(want_ro) {
+        if !want_ro && st.standby { fail pg_err(SqlState.FeatureNotSupported, "cannot set transaction read-write mode during recovery") }
+        if !want_ro && tx.read_only {
+            if sub { fail pg_err(SqlState.ActiveSqlTransaction, "cannot set transaction read-write mode inside a read-only transaction") }
+            if tx.queried { fail pg_err(SqlState.ActiveSqlTransaction, "transaction read-write mode must be set before any query") }
+        }
+        tx.read_only = want_ro
+    }
 }
 
 /// The value of `SET name = ...`: .None for DEFAULT.
@@ -778,13 +811,19 @@ fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token
     let p = Parser { toks: move toks, pos: 1u64 }
     let for_session: Option<IsolationLevel> = .None
     let for_txn: Option<IsolationLevel> = .None
+    let for_session_ro: Option<bool> = .None
+    let for_txn_ro: Option<bool> = .None
     if !reset && p_eat_kw(mut p, "transaction") {
-        for_txn = parse_transaction_modes(mut p)?
+        let m = parse_transaction_modes(mut p)?
+        for_txn = m.0
+        for_txn_ro = m.1
     } else if p_kw_at(p, p.pos, "session") && p_kw_at(p, p.pos + 1u64, "characteristics") {
         p.pos = p.pos + 2u64
         p_require_kw(mut p, "as")?
         p_require_kw(mut p, "transaction")?
-        for_session = parse_transaction_modes(mut p)?
+        let m = parse_transaction_modes(mut p)?
+        for_session = m.0
+        for_session_ro = m.1
     } else {
         let local = p_eat_kw(mut p, "local")
         if !local { let _ = p_eat_kw(mut p, "session") }
@@ -794,6 +833,7 @@ fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token
             let none: Vec<TxnGuc> = []
             let names = if txn is .Some(tx) { set_setting_names(st, tx.local_gucs) } else { set_setting_names(st, none) }
             for name in names { if !is_cluster_guc(name) { change_setting(mut st, mut txn, name.clone(), .None, false) } }
+            for_session_ro = .Some(false)
         } else if !reset && p_kw_at(p, p.pos, "time") && p_kw_at(p, p.pos + 1u64, "zone") {
             p.pos = p.pos + 2u64
             let value: Option<str> = if p_eat_kw(mut p, "local") { .None } else { parse_setting_value(mut p)? }
@@ -803,15 +843,25 @@ fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token
             let name = parse_guc_name(mut q)?
             if reset {
                 expect_statement_end(q)?
+                check_known_guc(name)?
                 let snap = acting_snapshot(mut st, txn)
                 check_cluster_guc(st, snap, name, false)?
-                change_setting(mut st, mut txn, move name, .None, false)
+                if text_is(name, "transaction_read_only") { for_txn_ro = .Some(session_read_only(st, session_id)) }
+                else if text_is(name, "default_transaction_read_only") { for_session_ro = .Some(false) }
+                else { change_setting(mut st, mut txn, move name, .None, false) }
             } else if p_eat_sym(mut q, "=") || p_eat_kw(mut q, "to") {
                 let raw_val = parse_setting_value(mut q)?
+                check_known_guc(name)?
                 let snap = acting_snapshot(mut st, txn)
                 check_cluster_guc(st, snap, name, local)?
                 let value = normalize_guc_value(name, move raw_val)?
-                change_setting(mut st, mut txn, move name, move value, local)
+                if text_is(name, "transaction_read_only") {
+                    for_txn_ro = .Some(match value { .Some(v) => text_is(v, "on"), .None => session_read_only(st, session_id) })
+                } else if text_is(name, "default_transaction_read_only") {
+                    for_session_ro = .Some(match value { .Some(v) => text_is(v, "on"), .None => false })
+                } else {
+                    change_setting(mut st, mut txn, move name, move value, local)
+                }
             }
         }
         let this = p_is_kw(p, "transaction_isolation")
@@ -841,10 +891,13 @@ fn exec_set(mut st: EngineState, mut txn: Option<TxnState>, move toks: Vec<Token
         kept.push((session_id, level))
         st.session_iso = move kept
     }
+    if for_session_ro is .Some(ro) {
+        set_session_read_only(mut st, session_id, ro)
+    }
     // Outside a transaction SET TRANSACTION has nothing to change.
     match std.mem.take(mut txn) {
         .Some(tx) => {
-            let done: Result<(), PgError> = try { set_isolation(mut tx, for_txn)?; Result.Ok(()) } catch {
+            let done: Result<(), PgError> = try { set_txn_modes(st, mut tx, for_txn, for_txn_ro)?; Result.Ok(()) } catch {
                 PgError { state, message } => Result.Err(PgError { state, message: move message }),
             }
             if done is .Err(_) { tx.aborted = true }
@@ -948,8 +1001,13 @@ pub fn execute_tokens_watched(
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let iso = tx.iso
+                let ro = tx.read_only
                 engine_rollback_txn_watched(mut st, move tx)
-                if chain { txn = .Some(new_txn(mut st, iso, db_name)) }
+                if chain {
+                    let next = new_txn(mut st, iso, db_name)
+                    next.read_only = ro
+                    txn = .Some(move next)
+                }
             },
             .None => { if chain { fail pg_err(SqlState.NoActiveSqlTransaction, "ROLLBACK AND CHAIN can only be used in transaction blocks") } },
         }
@@ -964,6 +1022,7 @@ pub fn execute_tokens_watched(
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let iso = tx.iso
+                let ro = tx.read_only
                 let tag = if tx.aborted { "ROLLBACK" } else { "COMMIT" }
                 if tx.aborted {
                     engine_rollback_txn_watched(mut st, move tx)
@@ -1006,7 +1065,11 @@ pub fn execute_tokens_watched(
                         },
                     }
                 }
-                if chain { txn = .Some(new_txn(mut st, iso, db_name)) }
+                if chain {
+                    let next = new_txn(mut st, iso, db_name)
+                    next.read_only = ro
+                    txn = .Some(move next)
+                }
                 return exec_tag_only(tag)
             },
             .None => { if chain { fail pg_err(SqlState.NoActiveSqlTransaction, "COMMIT AND CHAIN can only be used in transaction blocks") } },
@@ -1024,11 +1087,14 @@ pub fn execute_tokens_watched(
     if text_is(first, "begin") || text_is(first, "start") {
         let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
         let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
-        let given = parse_transaction_modes(mut p)?
+        let modes = parse_transaction_modes(mut p)?
         if txn is .Some(_) { return exec_tag_only("BEGIN") }
         if !has_database(st, db_name) { fail pg_err_of(SqlState.InvalidCatalogName, "database \"%\" does not exist", db_name) }
-        let iso = given ?? session_isolation(st, session_id)
-        txn = .Some(new_txn(mut st, iso, db_name))
+        if modes.1 is .Some(false) && st.standby { fail pg_err(SqlState.FeatureNotSupported, "cannot set transaction read-write mode during recovery") }
+        let iso = modes.0 ?? session_isolation(st, session_id)
+        let next = new_txn(mut st, iso, db_name)
+        next.read_only = modes.1 ?? session_read_only(st, session_id)
+        txn = .Some(move next)
         return exec_tag_only("BEGIN")
     }
 
@@ -1149,7 +1215,11 @@ pub fn execute_tokens_watched(
             existing.snapshot.session_role = st.running_session_role
             move existing
         },
-        .None => new_txn(mut st, session_isolation(st, session_id), db_name),
+        .None => {
+            let next = new_txn(mut st, session_isolation(st, session_id), db_name)
+            next.read_only = session_read_only(st, session_id)
+            move next
+        },
     }
     tx.queried = true
 
@@ -1157,7 +1227,9 @@ pub fn execute_tokens_watched(
     let stmt_clock = if wall >= tx.now_us { wall } else { tx.now_us }
     st.running_xid = tx.xid
     st.running_session = session_id
+    st.running_db = db_name.clone()
     st.running_iso = tx.iso
+    st.running_ro = tx.read_only
     if session_id != 0u32 && !st.xid_sessions.contains((tx.xid, session_id)) { st.xid_sessions.push((tx.xid, session_id)) }
     st.seq_marks.truncate(0u64)
     st.seq_restarts.truncate(0u64)
@@ -1174,6 +1246,7 @@ pub fn execute_tokens_watched(
     let wal_mark = tx.pending_wal.len()
     let logical_mark = tx.logical_ops.len()
     let checks_mark = tx.pending_checks.len()
+    let sp_undo_mark = tx.sp_undo.len()
     let prev_deadline = arm_stmt_deadline(mut st)
     st.running_reads = []
     if tx.iso == IsolationLevel.Serializable { ssi_begin(mut st, tx.xid) }
@@ -1189,7 +1262,7 @@ pub fn execute_tokens_watched(
             let wait = finish_deferred(mut st, mut tx, true)?
             if wait != 0u64 { out = exec_would_block(wait) }
         }
-        if out.would_block && out.wait_xid != EXCLUSIVE_WAIT_XID && st.lock_timeout_fired {
+        if out.would_block && out.wait_xid != EXCLUSIVE_WAIT_XID && !is_sleep_wait(out.wait_xid) && st.lock_timeout_fired {
             st.lock_timeout_fired = false
             end_guard(mut st, mut tx, true)?
             undo_sequence_moves(mut st)
@@ -1199,6 +1272,7 @@ pub fn execute_tokens_watched(
             st.pending_repl_ops.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
+            tx.sp_undo.truncate(sp_undo_mark)
             fail pg_err(SqlState.LockNotAvailable, "canceling statement due to lock timeout")
         }
         end_guard(mut st, mut tx, out.would_block)?
@@ -1211,8 +1285,12 @@ pub fn execute_tokens_watched(
             st.pending_repl_ops.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
+            tx.sp_undo.truncate(sp_undo_mark)
             if out.wait_xid == EXCLUSIVE_WAIT_XID {
                 st.wants_exclusive = true
+            } else if is_sleep_wait(out.wait_xid) {
+                let dur_ns = out.wait_xid - SLEEP_WAIT_BASE
+                st.requested_sleep_ns = if QueryWatch.has_clock() { sat_add_u64(QueryWatch.now_ns(), dur_ns) } else { 0u64 }
             } else if !begin_wait(mut st, tx.xid, session_id, out.wait_xid) {
                 count_in_database(mut st, db_name, COUNT_DEADLOCK)
                 fail deadlock_error()
@@ -1237,6 +1315,9 @@ pub fn execute_tokens_watched(
     st.now_pg_us = wall
     st.running_xid = 0u64
     st.running_session = 0u32
+    st.running_db = ""
+    st.running_ro = false
+    st.running_sleep_done = false
     tx.local_gucs = std.mem.take(mut st.running_gucs)
 
     match move res {
@@ -1363,12 +1444,16 @@ fn push_savepoint(mut st: EngineState, mut tx: TxnState, move name: str) fails {
     let db = tx.snapshot.db_name.clone()
     let is_guard = name == GUARD_SAVEPOINT
     let prev_sub = tx.sub_xid
+    let has_ddl = tx.ddl_backup is .Some(_)
     tx.savepoints.push(SavepointState {
         name: move name,
-        tables_snap: db_tables_copy(st, tx),
-        types_snap: db_types_copy(st, db),
-        indexes_snap: db_indexes_copy(st, db),
-        exts_snap: db_extensions_copy(st, db),
+        has_catalog_snap: has_ddl,
+        sp_undo_len: tx.sp_undo.len(),
+        tables_snap: if has_ddl { db_tables_copy(st, tx) } else { [] },
+        types_snap: if has_ddl { db_types_copy(st, db) } else { [] },
+        indexes_snap: if has_ddl { db_indexes_copy(st, db) } else { [] },
+        exts_snap: if has_ddl { db_extensions_copy(st, db) } else { [] },
+        schemas_snap: if has_ddl { db_schemas_copy(st, db) } else { [] },
         wal_len: tx.pending_wal.len(),
         lock_mark: st.lock_seq,
         guc_len: tx.local_gucs.len(),
@@ -1379,6 +1464,7 @@ fn push_savepoint(mut st: EngineState, mut tx: TxnState, move name: str) fails {
         sub_xid: prev_sub,
         logical_len: tx.logical_ops.len(),
         pending_repl_len: st.pending_repl_ops.len(),
+        read_only: tx.read_only,
     })
     if !is_guard {
         let fresh = st.next_xid
@@ -1419,6 +1505,7 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
     tx.constraint_modes.truncate(tx.savepoints[idx].modes_len)
     tx.deferred_triggers.truncate(tx.savepoints[idx].deferred_len)
     tx.fired_triggers.truncate(tx.savepoints[idx].fired_len)
+    tx.read_only = tx.savepoints[idx].read_only
     undo_repl_slots(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     undo_routines(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     undo_stats(mut st, tx.xid, tx.savepoints[idx].lock_mark)
@@ -1434,7 +1521,11 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
 
 fn release_savepoint(mut tx: TxnState, name: str) fails { PgError } {
     let idx = find_savepoint(tx, name)?
+    if name != GUARD_SAVEPOINT {
+        tx.read_only = tx.savepoints[idx].read_only
+    }
     drop_savepoints_from(mut tx, idx)
+    if tx.savepoints.len() == 0u64 { tx.sp_undo.truncate(0u64) }
 }
 
 fn dispatch_statement(
@@ -1478,7 +1569,7 @@ fn dispatch_statement_at(
     if text_is(first, "grant") || text_is(first, "revoke") { check_not_standby(st, "GRANT/REVOKE")?; return exec_grant(mut st, mut tx, std.mem.take(mut toks))? }
     if text_is(first, "truncate") { check_not_standby(st, "TRUNCATE")?; return exec_truncate(mut st, mut tx, std.mem.take(mut toks))? }
     if text_is(first, "refresh") { check_not_standby(st, "REFRESH MATERIALIZED VIEW")?; return exec_refresh_matview(mut st, mut tx, std.mem.take(mut toks))? }
-    if text_is(first, "do") { check_not_standby(st, "DO")?; return exec_do(mut st, mut tx, toks)? }
+    if text_is(first, "do") { if st.standby { fail readonly_err("DO") }; return exec_do(mut st, mut tx, toks)? }
     if text_is(first, "listen") || text_is(first, "unlisten") || text_is(first, "notify") { return exec_notify(mut st, toks, session_id)? }
     if text_is(first, "copy") { return exec_copy(mut st, mut tx, toks, params, stmt_clock)? }
     if text_is(first, "comment") { check_not_standby(st, "COMMENT")?; return exec_comment(mut st, mut tx, std.mem.take(mut toks))? }
@@ -1530,11 +1621,15 @@ fn exec_show(st: EngineState, toks: Vec<Token>, txn_iso: IsolationLevel, default
     }
     let value: str = ""
     let none: Vec<TxnGuc> = []
-    match read_setting(st, none, name, iso) {
-        .Some(v) => value = move v,
-        .None => {
-            if !(describe && name.contains(".")) { fail pg_err_of(SqlState.UndefinedObject, "unrecognized configuration parameter \"%\"", name) }
-        },
+    if text_is(name, "default_transaction_read_only") {
+        value = if session_read_only(st, st.running_session) { "on" } else { "off" }
+    } else {
+        match read_setting(st, none, name, iso) {
+            .Some(v) => value = move v,
+            .None => {
+                if !(describe && name.contains(".")) { fail pg_err_of(SqlState.UndefinedObject, "unrecognized configuration parameter \"%\"", name) }
+            },
+        }
     }
     let out = select_output([col_desc_new(move label, OID_TEXT)], [[Val.Text(move value)]])
     out.tag = "SHOW"
@@ -1869,6 +1964,7 @@ fn parse_assignments(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, m
             assigns.push(SetAssign { col_idx: ci.to_u64(), prog: empty_prog() })
         } else {
             if st.tables[ti].cols[ci.to_u64()].generated_toks.len() > 0u64 { fail pg_err_of(SqlState.SyntaxError, "column \"%\" can only be updated to DEFAULT", cname) }
+            if st.tables[ti].cols[ci.to_u64()].identity == 97u8 { fail pg_err_of(custom_state("428C9"), "column \"%\" can only be updated to DEFAULT", cname) }
             let prog = compile_expr(mut p, mut pl, st)?
             infer_param(mut pl, mut prog, 0u64, prog.code.len(), st.tables[ti].cols[ci.to_u64()].oid)
             assigns.push(SetAssign { col_idx: ci.to_u64(), prog: move prog })
@@ -1900,8 +1996,10 @@ fn plan_insert(mut p: Parser, mut pl: Planner, st: EngineState) -> InsertPlan fa
     } else {
         for ci in 0u64..st.tables[ti].cols.len() { targets.push(ci) }
     }
+    let overriding_system = false
     if p_eat_kw(mut p, "overriding") {
-        let _ = p_eat_kw(mut p, "system") || p_eat_kw(mut p, "user")
+        overriding_system = p_eat_kw(mut p, "system")
+        if !overriding_system { p_require_kw(mut p, "user")? }
         p_require_kw(mut p, "value")?
     }
 
@@ -1941,7 +2039,7 @@ fn plan_insert(mut p: Parser, mut pl: Planner, st: EngineState) -> InsertPlan fa
         query.push(move sub)
     }
 
-    refuse_generated_values(st, ti, targets, values, query)?
+    refuse_generated_values(st, ti, targets, values, query, overriding_system)?
 
     // Everything from here on can see the target table's columns.
     pl.scopes.push(scope_of_columns(alias, st.tables[ti].cols))
@@ -2024,7 +2122,7 @@ fn plan_conflict(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64) -> Co
         let base = pl.scopes[level].cols.len()
         for c in st.tables[ti].cols { scope_push_col(mut pl.scopes[level], "excluded", c.name, c.oid, true) }
         parse_assignments(mut p, mut pl, st, ti, mut assigns)?
-        if p_eat_kw(mut p, "where") { where_prog = compile_expr(mut p, mut pl, st)? }
+        if p_eat_kw(mut p, "where") { where_prog = compile_bool_expr(mut p, mut pl, st, "WHERE")? }
         pl.scopes[level].cols.truncate(base)
     }
     ConflictPlan { arbiter: move arbiter, has_target, do_update, assigns: move assigns, where_prog: move where_prog }
@@ -2058,7 +2156,7 @@ fn plan_update(mut p: Parser, mut pl: Planner, st: EngineState) -> UpdatePlan fa
         p.pos = after_from
     }
     let where_prog = empty_prog()
-    if p_eat_kw(mut p, "where") { where_prog = compile_expr(mut p, mut pl, st)? }
+    if p_eat_kw(mut p, "where") { where_prog = compile_bool_expr(mut p, mut pl, st, "WHERE")? }
     let returning: Vec<ExprProg> = Vec.new()
     let ret_cols: Vec<ColDesc> = Vec.new()
     parse_returning(mut p, mut pl, st, mut returning, mut ret_cols)?
@@ -2079,7 +2177,7 @@ fn plan_delete(mut p: Parser, mut pl: Planner, st: EngineState) -> DeletePlan fa
     let from: Vec<FromItem> = Vec.new()
     if p_eat_kw(mut p, "using") { parse_dml_from(mut p, mut pl, st, target_width, mut from)? }
     let where_prog = empty_prog()
-    if p_eat_kw(mut p, "where") { where_prog = compile_expr(mut p, mut pl, st)? }
+    if p_eat_kw(mut p, "where") { where_prog = compile_bool_expr(mut p, mut pl, st, "WHERE")? }
     let returning: Vec<ExprProg> = Vec.new()
     let ret_cols: Vec<ColDesc> = Vec.new()
     parse_returning(mut p, mut pl, st, mut returning, mut ret_cols)?
@@ -2118,11 +2216,40 @@ fn has_for_update(toks: Vec<Token>, from: u64, to: u64) -> bool {
     false
 }
 
-fn push_literal(mut toks: Vec<Token>, v: Val) {
+fn push_type_cast(st: EngineState, mut toks: Vec<Token>, type_oid: u32) fails { PgError } {
+    let tname = pg_type_display_name(type_oid)
+    if tname == "-" && is_user_type(type_oid) {
+        for ty in st.types {
+            if ty.oid == type_oid {
+                tname = ddl_ident(ty.typname)
+                break
+            }
+        }
+    }
+    if tname == "-" || tname == "text" { return }
+    let cast_toks = lex_sql(tname)?
+    push_tok(mut toks, TOK_SYM, "::", 0i64)
+    for ct in cast_toks {
+        if ct.kind != TOK_EOF { toks.push(ct.clone()) }
+    }
+}
+
+fn push_literal(st: EngineState, mut toks: Vec<Token>, v: Val, type_oid: u32) fails { PgError } {
     match v {
-        Val.Null => push_tok(mut toks, TOK_IDENT, "null", 0i64),
-        Val.Int(n) => push_tok(mut toks, TOK_INT, val_to_str(v), n),
-        _ => push_tok(mut toks, TOK_STRING, val_to_str(v), 0i64),
+        Val.Null => {
+            push_tok(mut toks, TOK_IDENT, "null", 0i64)
+            push_type_cast(st, mut toks, type_oid)?
+        },
+        Val.Int(n) => {
+            push_tok(mut toks, TOK_INT, val_to_str(v), n)
+            if type_oid != OID_INT2 && type_oid != OID_INT4 && type_oid != OID_INT8 && type_oid != OID_UNSPECIFIED {
+                push_type_cast(st, mut toks, type_oid)?
+            }
+        },
+        _ => {
+            push_tok(mut toks, TOK_STRING, val_to_str(v), 0i64)
+            push_type_cast(st, mut toks, type_oid)?
+        },
     }
 }
 
@@ -2164,15 +2291,17 @@ fn resolve_locking_subqueries(mut st: EngineState, mut tx: TxnState, mut origina
                     rebuilt.push(toks[k].clone())
                     k = k + 1u64
                 }
+                let col_oid = out.cols[0u64].type_oid
                 if out.rows.len() == 0u64 {
                     push_tok(mut rebuilt, TOK_IDENT, "select", 0i64)
                     push_tok(mut rebuilt, TOK_IDENT, "null", 0i64)
+                    push_type_cast(st, mut rebuilt, col_oid)?
                     push_tok(mut rebuilt, TOK_IDENT, "where", 0i64)
                     push_tok(mut rebuilt, TOK_IDENT, "false", 0i64)
                 } else {
                     for r in 0u64..out.rows.len() {
                         if r > 0u64 { push_tok(mut rebuilt, TOK_SYM, ",", 0i64) }
-                        push_literal(mut rebuilt, out.rows[r][0u64])
+                        push_literal(st, mut rebuilt, out.rows[r][0u64], col_oid)?
                     }
                 }
                 let t = close
@@ -2460,6 +2589,9 @@ fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>)
     note_unique_checks(st, mut tx, ti, row)?
     note_exclude_checks(st, mut tx, ti, row_id)
     let row_bytes = bp_row_est_bytes(row)
+    if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
+        tx.sp_undo.push(SpRowUndo { table_oid: st.tables[ti].oid, created_xid: st.tables[ti].created_xid, row_id, prior: .None })
+    }
     insert_clustered_row(mut st.tables[ti].rows, RowRecord {
         row_id,
         xmin: tx.xid,
@@ -2481,6 +2613,9 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
     let rid = st.tables[ti].rows[ri].row_id
     let table_oid = st.tables[ti].oid
     if pk >= 0i32 && val_as_i64(new_cols[pk.to_u64()]) != rid {
+        if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
+            tx.sp_undo.push(SpRowUndo { table_oid, created_xid: st.tables[ti].created_xid, row_id: rid, prior: .Some(st.tables[ti].rows[ri].clone()) })
+        }
         repl_record_dml(st, mut tx, ti, 68u8, st.tables[ti].rows[ri].cols)
         wal_delete(mut tx, table_oid, rid)
         st.tables[ti].rows[ri].xmax = tx.xid
@@ -2489,6 +2624,9 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
         return
     }
     index_insert_row(mut st, ti, rid, new_cols)?
+    if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
+        tx.sp_undo.push(SpRowUndo { table_oid, created_xid: st.tables[ti].created_xid, row_id: rid, prior: .Some(st.tables[ti].rows[ri].clone()) })
+    }
     repl_record_dml(st, mut tx, ti, 85u8, new_cols)
     if holds_external(st.tables[ti].rows[ri].cols) { toast_keep_same(st, st.tables[ti].rows[ri].cols, column_oids(st.tables[ti].cols), mut new_cols)? }
     toast_table_row(mut st, mut tx, ti, mut new_cols)
@@ -2836,6 +2974,9 @@ fn journaled_rewrite(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, mo
 
 /// Delete record `ri`, noting how to undo it.
 fn journaled_delete(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, mut done: Vec<RowUndo>) needs { std.sys.Fs } {
+    if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
+        tx.sp_undo.push(SpRowUndo { table_oid: st.tables[ti].oid, created_xid: st.tables[ti].created_xid, row_id: st.tables[ti].rows[ri].row_id, prior: .Some(st.tables[ti].rows[ri].clone()) })
+    }
     repl_record_dml(st, mut tx, ti, 68u8, st.tables[ti].rows[ri].cols)
     done.push(RowUndo { ti, at: ri, prior: .Some(st.tables[ti].rows[ri].clone()) })
     wal_delete(mut tx, st.tables[ti].oid, st.tables[ti].rows[ri].row_id)
