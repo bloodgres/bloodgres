@@ -6,6 +6,7 @@ namespace bloodgres
 // OP_LOAD_SLOT, which relocate_slots turns into ordinary column loads once the number of
 // aggregates, whose columns come first, is known.
 
+pub const POST_WINDOW_DEF: u8 = 0u8  // a definition of the WINDOW clause, checked like a window but never run
 pub const POST_WINDOW: u8 = 1u8
 pub const POST_SRF: u8 = 2u8
 pub const POST_RECORD: u8 = 3u8
@@ -18,6 +19,23 @@ pub const WIN_LEAD: u8 = 5u8
 pub const WIN_FIRST_VALUE: u8 = 6u8
 pub const WIN_LAST_VALUE: u8 = 7u8
 pub const WIN_AGG: u8 = 8u8
+pub const WIN_NTH_VALUE: u8 = 9u8
+
+pub const FRAME_RANGE: u8 = 0u8
+pub const FRAME_ROWS: u8 = 1u8
+pub const FRAME_GROUPS: u8 = 2u8
+
+// Frame bounds, in the order of the rows they name.
+pub const BOUND_FIRST: u8 = 0u8         // UNBOUNDED PRECEDING
+pub const BOUND_PRECEDING: u8 = 1u8     // offset PRECEDING
+pub const BOUND_CURRENT: u8 = 2u8       // CURRENT ROW
+pub const BOUND_FOLLOWING: u8 = 3u8     // offset FOLLOWING
+pub const BOUND_LAST: u8 = 4u8          // UNBOUNDED FOLLOWING
+
+pub const EXCLUDE_NONE: u8 = 0u8
+pub const EXCLUDE_CURRENT: u8 = 1u8
+pub const EXCLUDE_GROUP: u8 = 2u8
+pub const EXCLUDE_TIES: u8 = 3u8
 
 pub struct PostOp {
     pub kind: u8
@@ -31,10 +49,16 @@ pub struct PostOp {
     pub nulls_first: Vec<bool> = []
     pub agg: Vec<AggSpec> = []       // WIN_AGG
     pub srf: Vec<SrfCall> = []       // POST_SRF
-    pub doc: Vec<ExprProg> = []      // POST_RECORD: the jsonb document
+    pub doc: Vec<ExprProg> = []      // POST_RECORD: the jsonb document; POST_WINDOW: the frame offsets
     pub names: Vec<str> = []         // and the columns it fills
     pub oids: Vec<u32> = []
     pub defs: Vec<ColumnDef> = []    // of the table named by NULL::table, for their type modifiers
+    pub framed: bool = false         // has a frame clause; the others are its parts, by default those of no clause
+    pub mode: u8 = FRAME_RANGE
+    pub from: u8 = BOUND_FIRST
+    pub to: u8 = BOUND_CURRENT
+    pub exclude: u8 = EXCLUDE_NONE
+    pub offset_oid: u32 = OID_INT8   // the type of the frame offsets
 }
 
 fn next_slot(pl: Planner) -> u64 {
@@ -85,8 +109,196 @@ fn window_kind(name: str) -> u8 {
     if text_is(name, "lead") { return WIN_LEAD }
     if text_is(name, "first_value") { return WIN_FIRST_VALUE }
     if text_is(name, "last_value") { return WIN_LAST_VALUE }
+    if text_is(name, "nth_value") { return WIN_NTH_VALUE }
     if agg_kind(name) != 0u8 { return WIN_AGG }
     0u8
+}
+
+/// Where the definition of window `name` in the WINDOW clause of the SELECT being planned starts,
+/// after its '(', if it is before token `limit`.
+@overflow(wrap)
+fn find_window(p: Parser, pl: Planner, name: str, limit: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let inside = false
+    for i in pl.window_from..p.toks.len() {
+        if i >= limit || p.toks[i].kind == TOK_EOF { break }
+        if p_sym_at(p, i, "(") {
+            if inside && depth == 0u64 && i >= 2u64 && p_kw_at(p, i - 1u64, "as") && p.toks[i - 2u64].kind == TOK_IDENT && ascii_lower(p.toks[i - 2u64].text) == name { return .Some(i + 1u64) }
+            depth = depth + 1u64
+        } else if p_sym_at(p, i, ")") {
+            if depth == 0u64 { break }
+            depth = depth - 1u64
+        } else if depth == 0u64 {
+            if p_sym_at(p, i, ";") || p_kw_at(p, i, "union") || p_kw_at(p, i, "intersect") || p_kw_at(p, i, "except") { break }
+            if p_kw_at(p, i, "window") { inside = true }
+        }
+    }
+    .None
+}
+
+/// Compile the definition of window `name` into `op`.
+fn compile_named_window(mut p: Parser, mut pl: Planner, st: EngineState, mut op: PostOp, name: str, limit: u64) fails { PgError } {
+    let .Some(at) = find_window(p, pl, name, limit) else { fail pg_err_of(SqlState.UndefinedObject, "window \"%\" does not exist", name) }
+    let back = std.mem.replace(mut p.pos, at)
+    enter_nesting(mut pl)?
+    compile_window_spec(mut p, mut pl, st, mut op, at)?
+    pl.nesting = pl.nesting - 1u64
+    p.pos = back
+}
+
+/// The WINDOW clause: every definition is checked, whether it is used or not.
+pub fn compile_window_clause(mut p: Parser, mut pl: Planner, st: EngineState) fails { PgError } {
+    p_require_kw(mut p, "window")?
+    while true {
+        let name = ascii_lower(p_expect_ident(mut p)?)
+        p_require_kw(mut p, "as")?
+        if find_window(p, pl, name, p.pos) is .Some(_) { fail pg_err_of(SqlState.WindowingError, "window \"%\" is already defined", name) }
+        p_require_sym(mut p, "(")?
+        let op = PostOp { kind: POST_WINDOW_DEF, slot: next_slot(pl), width: 0u64 }
+        let at = p.pos
+        compile_window_spec(mut p, mut pl, st, mut op, at)?
+        pl.post.push(move op)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+}
+
+/// `[name] [PARTITION BY ...] [ORDER BY ...] [frame])`, after the '('. A name is that of a window
+/// defined before token `limit`.
+fn compile_window_spec(mut p: Parser, mut pl: Planner, st: EngineState, mut op: PostOp, limit: u64) fails { PgError } {
+    let base = ""
+    if p_peek(p).kind == TOK_IDENT && !p_is_kw(p, "partition") && !p_is_kw(p, "order") && frame_mode(p) is .None {
+        base = ascii_lower(p_expect_ident(mut p)?)
+        compile_named_window(mut p, mut pl, st, mut op, base, limit)?
+    }
+    if p_eat_kw(mut p, "partition") {
+        if base.len() > 0u64 { fail pg_err_of(SqlState.WindowingError, "cannot override PARTITION BY clause of window \"%\"", base) }
+        p_require_kw(mut p, "by")?
+        while true {
+            op.partition.push(compile_expr(mut p, mut pl, st)?)
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    if p_eat_kw(mut p, "order") {
+        if op.order.len() > 0u64 { fail pg_err_of(SqlState.WindowingError, "cannot override ORDER BY clause of window \"%\"", base) }
+        p_require_kw(mut p, "by")?
+        while true {
+            let prog = compile_expr(mut p, mut pl, st)?
+            let key = parse_sort_direction(mut p, 0u64)
+            // A repeated key sorts nothing, and RANGE does not count it.
+            if find_matching_target(op.order, op.order.len(), prog) < 0i64 {
+                op.order.push(move prog)
+                op.desc.push(key.desc)
+                op.nulls_first.push(key.nulls_first)
+            }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+    }
+    if op.framed { fail pg_err_of(SqlState.WindowingError, "cannot copy window \"%\" because it has a frame clause", base) }
+    if frame_mode(p) is .Some(mode) {
+        p.pos = p.pos + 1u64
+        op.framed = true
+        op.mode = mode
+        compile_frame(mut p, mut pl, st, mut op)?
+    }
+    if !p_eat_sym(mut p, ")") {
+        fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text)
+    }
+}
+
+fn frame_mode(p: Parser) -> Option<u8> {
+    if p_is_kw(p, "range") { return .Some(FRAME_RANGE) }
+    if p_is_kw(p, "rows") { return .Some(FRAME_ROWS) }
+    if p_is_kw(p, "groups") { return .Some(FRAME_GROUPS) }
+    .None
+}
+
+fn frame_mode_name(mode: u8) -> str {
+    if mode == FRAME_RANGE { "RANGE" } else if mode == FRAME_ROWS { "ROWS" } else { "GROUPS" }
+}
+
+/// The rest of a frame clause, after its mode.
+fn compile_frame(mut p: Parser, mut pl: Planner, st: EngineState, mut op: PostOp) fails { PgError } {
+    let between = p_eat_kw(mut p, "between")
+    let outer_allowed = std.mem.replace(mut pl.agg_allowed, false)
+    op.from = compile_bound(mut p, mut pl, st, mut op.doc)?
+    if between {
+        p_require_kw(mut p, "and")?
+        op.to = compile_bound(mut p, mut pl, st, mut op.doc)?
+    }
+    pl.agg_allowed = outer_allowed
+    let wrong = if op.from == BOUND_LAST { "frame start cannot be UNBOUNDED FOLLOWING" }
+        else if op.to == BOUND_FIRST { "frame end cannot be UNBOUNDED PRECEDING" }
+        else if op.from == BOUND_FOLLOWING && !between { "frame starting from following row cannot end with current row" }
+        else if op.from == BOUND_FOLLOWING && op.to < BOUND_FOLLOWING { "frame starting from following row cannot have preceding rows" }
+        else if op.from == BOUND_CURRENT && op.to < BOUND_CURRENT { "frame starting from current row cannot have preceding rows" }
+        else { "" }
+    if wrong.len() > 0u64 { fail pg_err(SqlState.WindowingError, move wrong) }
+    if p_eat_kw(mut p, "exclude") {
+        if p_eat_kw(mut p, "current") { p_require_kw(mut p, "row")?; op.exclude = EXCLUDE_CURRENT }
+        else if p_eat_kw(mut p, "group") { op.exclude = EXCLUDE_GROUP }
+        else if p_eat_kw(mut p, "ties") { op.exclude = EXCLUDE_TIES }
+        else {
+            if !p_eat_kw(mut p, "no") { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text) }
+            p_require_kw(mut p, "others")?
+        }
+    }
+    if op.mode == FRAME_GROUPS && op.order.len() == 0u64 { fail pg_err(SqlState.WindowingError, "GROUPS mode requires an ORDER BY clause") }
+    if op.doc.len() == 0u64 { return }
+    if op.mode == FRAME_RANGE {
+        if op.order.len() != 1u64 { fail pg_err(SqlState.WindowingError, "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column") }
+        op.offset_oid = range_offset_oid(op.order[0u64].result_oid)?
+    }
+    let column = if op.mode == FRAME_RANGE { op.order[0u64].result_oid } else { OID_UNSPECIFIED }
+    for k in 0u64..op.doc.len() { type_offset(mut pl, mut op.doc[k], op.mode, op.offset_oid, column)? }
+}
+
+/// One frame bound; the offset it may have is added to `offsets`.
+fn compile_bound(mut p: Parser, mut pl: Planner, st: EngineState, mut offsets: Vec<ExprProg>) -> u8 fails { PgError } {
+    let back = p.pos
+    if p_eat_kw(mut p, "current") && p_eat_kw(mut p, "row") { return BOUND_CURRENT }
+    p.pos = back
+    if p_eat_kw(mut p, "unbounded") {
+        if p_eat_kw(mut p, "preceding") { return BOUND_FIRST }
+        if p_eat_kw(mut p, "following") { return BOUND_LAST }
+    }
+    p.pos = back
+    offsets.push(compile_expr(mut p, mut pl, st)?)
+    if p_eat_kw(mut p, "preceding") { return BOUND_PRECEDING }
+    if p_eat_kw(mut p, "following") { return BOUND_FOLLOWING }
+    fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text)
+}
+
+/// The type of a RANGE offset from an ORDER BY column of type `column`, which an untyped one takes.
+fn range_offset_oid(column: u32) -> u32 fails { PgError } {
+    if column == OID_INT2 || column == OID_INT4 || column == OID_INT8 || column == OID_NUMERIC || column == OID_FLOAT8 { return column }
+    if column == OID_FLOAT4 { return OID_FLOAT8 }
+    if column == OID_DATE || column == OID_TIMESTAMP || column == OID_TIMESTAMPTZ || column == OID_TIME || column == OID_INTERVAL { return OID_INTERVAL }
+    let name = pg_type_display_name(if column == OID_VARCHAR || column == OID_UNSPECIFIED { OID_TEXT } else { column })
+    fail pg_err_of(SqlState.FeatureNotSupported, "RANGE with offset PRECEDING/FOLLOWING is not supported for column type %", name)
+}
+
+/// Check a frame offset and give it the type `want` if it has none. Rows and groups are counted
+/// with whatever number can be made a bigint; a RANGE offset must convert without loss.
+fn type_offset(mut pl: Planner, mut prog: ExprProg, mode: u8, want: u32, column: u32) fails { PgError } {
+    let end = prog.code.len()
+    let have = prog.result_oid
+    if operand_untyped(prog, 0u64, end, have) {
+        infer_param(mut pl, mut prog, 0u64, end, want)
+        coerce_literal(mut prog, 0u64, end, want)?
+        prog.result_oid = want
+    } else if have != OID_UNSPECIFIED {
+        let fits = if mode != FRAME_RANGE || want == OID_FLOAT8 { is_num_family_oid(have) }
+            else if want == OID_INTERVAL { have == want }
+            else { is_int_oid(have) || have == want }
+        if !fits {
+            // An integer literal is a bigint here, but an integer in PostgreSQL.
+            let small = end == 1u64 && prog.code[0u64].op == OP_PUSH_CONST && have == OID_INT8
+            let name = pg_type_display_name(if small { OID_INT4 } else { have })
+            if mode != FRAME_RANGE { fail pg_err(SqlState.DatatypeMismatch, "argument of ${frame_mode_name(mode)} must be type bigint, not type ${name}") }
+            fail pg_err(SqlState.FeatureNotSupported, "RANGE with offset PRECEDING/FOLLOWING is not supported for column type ${pg_type_display_name(column)} and offset type ${name}")
+        }
+    }
+    if prog_loads_below(prog, 0u64, std.u64.MAX) { fail pg_err_of(SqlState.InvalidColumnReference, "argument of % must not contain variables", frame_mode_name(mode)) }
 }
 
 /// `name(args) [FILTER (WHERE ...)] OVER (...)`, after the '(' of the arguments.
@@ -112,6 +324,7 @@ fn compile_window(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Exp
                 spec.args.push(move arg)
                 if !p_eat_sym(mut p, ",") { break }
             }
+            if p_is_kw(p, "order") { fail pg_err(SqlState.FeatureNotSupported, "aggregate ORDER BY is not implemented for window functions") }
             let want = if spec.kind == AGG_STRING { 2u64 } else { 1u64 }
             if spec.args.len() != want { fail pg_err(SqlState.UndefinedFunction, "wrong number of arguments to aggregate function") }
         }
@@ -153,30 +366,25 @@ fn compile_window(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Exp
         }
         p_require_sym(mut p, ")")?
         let n = op.args.len()
-        let ok = if win <= WIN_DENSE_RANK { n == 0u64 } else if win == WIN_LAG || win == WIN_LEAD { n >= 1u64 && n <= 3u64 } else { n == 1u64 }
+        let ok = if win <= WIN_DENSE_RANK { n == 0u64 } else if win == WIN_LAG || win == WIN_LEAD { n >= 1u64 && n <= 3u64 } else { n == (if win == WIN_NTH_VALUE { 2u64 } else { 1u64 }) }
         if !ok { fail pg_err(SqlState.UndefinedFunction, "function ${name} does not accept ${n} arguments") }
         if win > WIN_DENSE_RANK { out = arg_oid }
+        if p_is_kw(p, "filter") { fail pg_err(SqlState.FeatureNotSupported, "FILTER is not implemented for non-aggregate window functions") }
     }
     p_require_kw(mut p, "over")?
-    if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.FeatureNotSupported, "named windows are not supported") }
-    if p_eat_kw(mut p, "partition") {
-        p_require_kw(mut p, "by")?
-        while true {
-            op.partition.push(compile_expr(mut p, mut pl, st)?)
-            if !p_eat_sym(mut p, ",") { break }
-        }
+    if p_eat_sym(mut p, "(") {
+        compile_window_spec(mut p, mut pl, st, mut op, std.u64.MAX)?
+    } else {
+        let name = ascii_lower(p_expect_ident(mut p)?)
+        compile_named_window(mut p, mut pl, st, mut op, name, std.u64.MAX)?
     }
-    if p_eat_kw(mut p, "order") {
-        p_require_kw(mut p, "by")?
-        while true {
-            op.order.push(compile_expr(mut p, mut pl, st)?)
-            let key = parse_sort_direction(mut p, 0u64)
-            op.desc.push(key.desc)
-            op.nulls_first.push(key.nulls_first)
-            if !p_eat_sym(mut p, ",") { break }
-        }
+    // The ranks do not look at the frame: PostgreSQL drops it, and what its offsets are with it.
+    if win <= WIN_DENSE_RANK {
+        op.mode = FRAME_RANGE
+        op.from = BOUND_FIRST
+        op.to = BOUND_CURRENT
+        op.doc.truncate(0u64)
     }
-    if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.FeatureNotSupported, "window frame clauses are not supported") }
     op.slot = next_slot(pl)
     emit_op(mut prog, OP_LOAD_SLOT, 0u8, op.slot.to_u32())
     prog.result_oid = out
@@ -351,61 +559,369 @@ fn fill_populated_record(op: PostOp, row: Vec<Val>, at: u64, mut out: Vec<Val>, 
 
 // --- Execution ---
 
-/// The frames of an aggregate over one partition, growing as rows are added.
+/// What the rows `lo..hi` of a partition add up to, for an aggregate whose value can follow a
+/// moving frame. Rows leave it in the order they came, except those that EXCLUDE hides for a while.
 struct Running {
-    n: u64
-    int_sum: i64
-    float_sum: f64
-    exact: str
-    best: Val
+    lo: u64 = 0u64
+    hi: u64 = 0u64
+    n: u64 = 0u64
+    int_sum: i64 = 0i64          // of the true booleans, or of the numbers in units of 10^-scale
+    scale: u64 = 0u64
+    exact: str = "0"             // of the numbers for which int_sum has no room
+    float_sum: f64 = 0.0f64
+    classes: Vec<u64> = []       // how many numerics are NaN, Infinity, -Infinity, or have scale 0, 1, ...
+    best: Vec<u64> = []          // MIN and MAX: from `front` on, the rows no later one makes useless
+    front: u64 = 0u64
 }
 
-fn running_new() -> Running {
-    Running { n: 0u64, int_sum: 0i64, float_sum: 0.0f64, exact: "0", best: Val.Null }
-}
-
-fn running_add(mut acc: Running, spec: AggSpec, v: Val) fails { PgError } {
-    acc.n = acc.n + 1u64
-    if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 {
-        acc.int_sum = checked_i64_add(acc.int_sum, val_as_i64(v))?
-    } else if spec.kind == AGG_SUM || spec.kind == AGG_AVG {
-        if spec.result_oid == OID_NUMERIC { acc.exact = add_numeric_str(acc.exact, val_to_numeric(v)?)? }
-        else { acc.float_sum = acc.float_sum + val_as_f64(v) }
-    } else if spec.kind == AGG_MIN || spec.kind == AGG_MAX {
-        if val_is_null(acc.best) {
-            acc.best = v.clone()
-        } else {
-            let c = val_cmp(v, acc.best)
-            if (spec.kind == AGG_MIN && c < 0i32) || (spec.kind == AGG_MAX && c > 0i32) { acc.best = v.clone() }
-        }
+/// eval_prog, without the machine for a plain column.
+fn eval_quick(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if prog.code.len() == 1u64 && prog.code[0u64].op == OP_LOAD_COL {
+        let i = prog.code[0u64].arg.to_u64()
+        if i < row.len() && !is_toast(row[i]) { return row[i].clone() }
     }
+    eval_prog(prog, row, st, env, mut cx)?
 }
 
-fn running_value(acc: Running, spec: AggSpec) -> Val fails { PgError } {
+/// The aggregate's input at each position of the sorted rows, evaluated when a frame first has it.
+struct WindowInput {
+    vals: Vec<Val>
+    seen: Vec<u8>                // 0 not evaluated, 1 counts, 2 is NULL or filtered out
+}
+
+fn agg_runs(kind: u8) -> bool { kind <= AGG_BOOL_OR }
+
+/// Only forward: float sums would keep the rounding of what left, and MIN and MAX forget.
+fn agg_inverts(spec: AggSpec) -> bool {
+    spec.kind != AGG_MIN && spec.kind != AGG_MAX && spec.result_oid != OID_FLOAT8
+}
+
+@overflow(wrap)
+fn numeric_class(s: str) -> u64 {
+    if s == "NaN" { return 0u64 }
+    if s == "Infinity" { return 1u64 }
+    if s == "-Infinity" { return 2u64 }
+    for i in 0u64..s.len() { if s.byte(i) == '.' { return 2u64 + s.len() - i } }
+    3u64
+}
+
+fn load_input(mut input: WindowInput, spec: AggSpec, j: u64, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    charge_steps(mut cx, 1u64)?
+    input.seen[j] = 2u8
+    if !eval_pred(spec.filter, row, st, env, mut cx)? { return }
+    if spec.args.len() > 0u64 {
+        let v = eval_quick(spec.args[0u64], row, st, env, mut cx)?
+        if val_is_null(v) { return }
+        if spec.result_oid == OID_NUMERIC && (spec.kind == AGG_SUM || spec.kind == AGG_AVG) {
+            if v is Val.Int(_) {} else { v = Val.Numeric(val_to_numeric(v)?) }
+        }
+        input.vals[j] = move v
+    }
+    input.seen[j] = 1u8
+}
+
+/// Take the row at `j` in, or out again.
+@overflow(wrap)
+fn running_step(mut acc: Running, spec: AggSpec, input: WindowInput, j: u64, add: bool) fails { PgError } {
+    if input.seen[j] != 1u8 { return }
+    acc.n = if add { acc.n + 1u64 } else { acc.n - 1u64 }
+    if spec.kind == AGG_COUNT || spec.kind == AGG_COUNT_STAR { return }
+    let v: view Val = input.vals[j]
+    if spec.kind == AGG_MIN || spec.kind == AGG_MAX {
+        if !add {
+            if acc.front < acc.best.len() && acc.best[acc.front] == j { acc.front = acc.front + 1u64 }
+            return
+        }
+        // Of equal values PostgreSQL keeps the last.
+        while acc.best.len() > acc.front {
+            let c = val_cmp(v, input.vals[acc.best[acc.best.len() - 1u64]])
+            if (spec.kind == AGG_MIN && c > 0i32) || (spec.kind == AGG_MAX && c < 0i32) { break }
+            acc.best.truncate(acc.best.len() - 1u64)
+        }
+        acc.best.push(j)
+        return
+    }
+    if spec.result_oid == OID_FLOAT8 {
+        acc.float_sum = acc.float_sum + val_as_f64(v)
+        return
+    }
+    let of: u64 = 0u64
+    if v is Val.Numeric(s) {
+        let class = numeric_class(s)
+        while acc.classes.len() <= class || acc.classes.len() < 4u64 { acc.classes.push(0u64) }
+        acc.classes[class] = if add { acc.classes[class] + 1u64 } else { acc.classes[class] - 1u64 }
+        if class < 3u64 { return }
+        of = class - 3u64
+        while acc.classes.len() > 4u64 && acc.classes[acc.classes.len() - 1u64] == 0u64 { acc.classes.truncate(acc.classes.len() - 1u64) }
+    }
+    if of > acc.scale && of <= 18u64 {
+        if scaled(acc.int_sum, of - acc.scale) is .Some(sum) { acc.int_sum = sum } else { flush_int_sum(mut acc)? }
+        acc.scale = of
+    }
+    let x = match v { Val.Numeric(s) => numeric_units(s), _ => Option.Some(val_as_i64(v)) }
+    if x is .Some(whole) { x = if of <= acc.scale { scaled(whole, acc.scale - of) } else { .None } }
+    let .Some(term) = x else {
+        let text = val_to_str(v)
+        acc.exact = if add { add_numeric_str(acc.exact, text)? } else { sub_numeric_str(acc.exact, text)? }
+        return
+    }
+    // A term is within 10^18, so it fits an empty sum either way round.
+    let r = if add { acc.int_sum + term } else { acc.int_sum - term }
+    if term != 0i64 && (r < acc.int_sum) != ((term < 0i64) == add) {
+        flush_int_sum(mut acc)?
+        r = if add { term } else { 0i64 - term }
+    }
+    acc.int_sum = r
+}
+
+/// `n * 10^by`, unless that is beyond 10^18.
+fn scaled(n: i64, by: u64) -> Option<i64> {
+    let out = n
+    for _ in 0u64..by {
+        if out > 100000000000000000i64 || out < -100000000000000000i64 { return .None }
+        out = out * 10i64
+    }
+    if out > 1000000000000000000i64 || out < -1000000000000000000i64 { .None } else { .Some(out) }
+}
+
+/// The digits of the numeric `s` as one integer, if there are at most 18.
+@overflow(wrap)
+fn numeric_units(s: str) -> Option<i64> {
+    let out: i64 = 0i64
+    let digits: u64 = 0u64
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { continue }
+        out = out * 10i64 + (b - '0').to_i64()
+        if out != 0i64 { digits = digits + 1u64 }
+    }
+    if digits > 18u64 { return .None }
+    .Some(if s.starts_with("-") { 0i64 - out } else { out })
+}
+
+/// `n` in units of 10^-scale, as NUMERIC text.
+fn units_text(n: i64, scale: u64) -> str {
+    let digits = std.text.show(n)
+    if scale == 0u64 { return move digits }
+    let from: u64 = if n < 0i64 { 1u64 } else { 0u64 }
+    let len = digits.len() - from
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if n < 0i64 { out.push_byte('-') }
+    let at = if len > scale { from + len - scale } else { from }
+    if len > scale { out.push_str(digits[from..at]) } else { out.push_byte('0') }
+    out.push_byte('.')
+    for _ in len..scale { out.push_byte('0') }
+    out.push_str(digits[at..digits.len()])
+    bs(out)
+}
+
+fn flush_int_sum(mut acc: Running) fails { PgError } {
+    acc.exact = add_numeric_str(acc.exact, units_text(acc.int_sum, acc.scale))?
+    acc.int_sum = 0i64
+}
+
+fn running_value(acc: Running, spec: AggSpec, input: WindowInput) -> Val fails { PgError } {
     if spec.kind == AGG_COUNT || spec.kind == AGG_COUNT_STAR { return Val.Int(acc.n.to_i64()) }
     if acc.n == 0u64 { return Val.Null }
-    if spec.kind == AGG_MIN || spec.kind == AGG_MAX { return acc.best.clone() }
-    if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 { return Val.Int(acc.int_sum) }
-    if spec.result_oid == OID_NUMERIC {
-        return Val.Numeric(if spec.kind == AGG_SUM { acc.exact.clone() } else { div_numeric_str(acc.exact, std.text.show(acc.n))? })
+    if spec.kind == AGG_MIN || spec.kind == AGG_MAX { return input.vals[acc.best[acc.front]].clone() }
+    if spec.kind == AGG_BOOL_AND { return Val.Bool(acc.int_sum == acc.n.to_i64()) }
+    if spec.kind == AGG_BOOL_OR { return Val.Bool(acc.int_sum > 0i64) }
+    if spec.result_oid == OID_INT8 { return Val.Int(acc.int_sum) }
+    if spec.result_oid != OID_NUMERIC { return Val.Float(if spec.kind == AGG_SUM { acc.float_sum } else { acc.float_sum / acc.n.to_f64() }) }
+    if acc.classes.len() > 0u64 {
+        let up = acc.classes[1u64] > 0u64
+        let down = acc.classes[2u64] > 0u64
+        if acc.classes[0u64] > 0u64 || (up && down) { return Val.Numeric("NaN") }
+        if up || down { return Val.Numeric(if up { "Infinity" } else { "-Infinity" }) }
     }
-    Val.Float(if spec.kind == AGG_SUM { acc.float_sum } else { acc.float_sum / acc.n.to_f64() })
+    let total = units_text(acc.int_sum, acc.scale)
+    let small = acc.exact == "0"
+    if !small { total = add_numeric_str(acc.exact, total)? }
+    // The scale of a sum is the largest among its terms: drop the zeros of those that left.
+    let scale = if acc.classes.len() > 4u64 { acc.classes.len() - 4u64 } else { 0u64 }
+    if !small || acc.scale != scale { total = round_numeric_str(total, scale.to_i64())? }
+    Val.Numeric(if spec.kind == AGG_SUM { move total } else { div_numeric_str(total, std.text.show(acc.n))? })
 }
 
-fn agg_runs(kind: u8) -> bool {
-    kind == AGG_COUNT || kind == AGG_COUNT_STAR || kind == AGG_SUM || kind == AGG_AVG || kind == AGG_MIN || kind == AGG_MAX
+/// One end of the frame of a moving row.
+struct FrameEdge {
+    side: u64                    // 0 the first row of the frame, 1 the row after its last
+    kind: u8
+    count: i64 = 0i64            // ROWS and GROUPS: how far the bound is, positive for FOLLOWING
+    offset: Val = Val.Null       // RANGE
+    negative: bool = false
+    group: u64 = std.u64.MAX     // the peer group `at` was found for
+    at: u64 = 0u64               // RANGE: a peer group, which only moves forward
+}
+
+/// The frame bound at `side`, with its offset evaluated: once for all the rows.
+fn frame_edge(op: PostOp, side: u64, mut used: u64, rows: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> FrameEdge needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let kind = if side == 0u64 { op.from } else { op.to }
+    let edge = FrameEdge { side, kind }
+    if kind != BOUND_PRECEDING && kind != BOUND_FOLLOWING { return move edge }
+    let none: Vec<Val> = []
+    let v = eval_cast(eval_prog(op.doc[used], none, st, env, mut cx)?, if is_int_oid(op.offset_oid) { OID_INT8 } else { op.offset_oid })?
+    used = used + 1u64
+    let which = if side == 0u64 { "starting" } else { "ending" }
+    if val_is_null(v) { fail pg_err_of(custom_state("22004"), "frame % offset must not be null", which) }
+    if op.mode == FRAME_RANGE {
+        // A time of day has only the time part of an interval added to it.
+        if op.order[0u64].result_oid == OID_TIME { if v is Val.Interval(_, _, us) { v = Val.Int(us) } }
+        let zero = if v is Val.Interval(_, _, _) { Val.Interval(0i32, 0i32, 0i64) } else { Val.Int(0i64) }
+        edge.negative = is_nan_val(v) || val_cmp(v, zero) < 0i32
+        edge.offset = move v
+        return move edge
+    }
+    let n = val_as_i64(v)
+    if n < 0i64 { fail pg_err_of(custom_state("22013"), "frame % offset must not be negative", which) }
+    if n > rows.to_i64() { n = rows.to_i64() }
+    edge.count = if kind == BOUND_PRECEDING { -n } else { n }
+    move edge
+}
+
+fn is_nan_val(v: Val) -> bool {
+    match v {
+        Val.Float(f) => f != f,
+        Val.Numeric(s) => s == "NaN",
+        _ => false,
+    }
+}
+
+/// The value a RANGE offset leads to from the ORDER BY value `v`.
+fn range_limit(v: Val, edge: FrameEdge, desc: bool) -> Val fails { PgError } {
+    if val_is_null(v) { return Val.Null }
+    if edge.negative { fail pg_err(custom_state("22013"), "invalid preceding or following size in window function") }
+    let code = if (edge.kind == BOUND_PRECEDING) != desc { OP_SUB } else { OP_ADD }
+    if v is Val.Int(x) && edge.offset is Val.Int(y) {
+        // Beyond bigint the limit is still a number to compare with.
+        return eval_arith(code, v, edge.offset, 0u8) catch { PgError { .. } => eval_arith(code, v, edge.offset, ARITH_NUMERIC)? }
+    }
+    let limit = eval_arith(code, v, edge.offset, 0u8)?
+    if is_nan_val(limit) && !is_nan_val(v) {
+        // Infinity less Infinity: PostgreSQL has every number in range.
+        let high = (edge.side == 1u64) != desc
+        return Val.Numeric(if high { "Infinity" } else { "-Infinity" })
+    }
+    move limit
+}
+
+/// Where the frame of row `i`, of peer group `g`, starts or ends. `starts` has the first row of
+/// each peer group of the partition and the row after the last.
+fn edge_at(mut edge: FrameEdge, op: PostOp, i: u64, g: u64, starts: Vec<u64>, order: Vec<u64>, keys: Vec<Vec<Val>>, by_order: Vec<SortKey>, mut cx: ExecCx) -> u64 needs { QueryWatch } fails { PgError } {
+    let groups = starts.len() - 1u64
+    if edge.kind == BOUND_FIRST { return starts[0u64] }
+    if edge.kind == BOUND_LAST { return starts[groups] }
+    if op.mode == FRAME_ROWS {
+        let at = i.to_i64() + edge.count + edge.side.to_i64()
+        let last = starts[groups]
+        return if at < starts[0u64].to_i64() { starts[0u64] } else if at > last.to_i64() { last } else { at.to_u64() }
+    }
+    if op.mode == FRAME_GROUPS || edge.kind == BOUND_CURRENT {
+        let at = g.to_i64() + edge.count + edge.side.to_i64()
+        return starts[if at < 0i64 { 0u64 } else if at > groups.to_i64() { groups } else { at.to_u64() }]
+    }
+    if edge.group != g {
+        edge.group = g
+        let col = by_order[0u64].col
+        let probe = null_row(col)
+        probe.push(range_limit(keys[order[starts[g]]][col], edge, op.desc[0u64])?)
+        while edge.at < groups {
+            tick_cx(mut cx)?
+            let c = compare_rows(keys[order[starts[edge.at]]], probe, by_order)
+            if c > 0i32 || (c == 0i32 && edge.side == 0u64) { break }
+            edge.at = edge.at + 1u64
+        }
+    }
+    starts[edge.at]
+}
+
+/// The rows of a frame: `lo..hi` without `gap..rest`, but with `keep` if that is a row.
+@derive(std.Eq)
+struct WindowFrame {
+    lo: u64
+    hi: u64
+    gap: u64
+    rest: u64
+    keep: u64
+}
+
+@overflow(wrap)
+fn frame_len(f: WindowFrame) -> u64 {
+    f.gap - f.lo + (if f.keep != std.u64.MAX { 1u64 } else { 0u64 }) + f.hi - f.rest
+}
+
+/// The position of row `k` of the frame, counted from 0.
+@overflow(wrap)
+fn frame_row(f: WindowFrame, k: u64) -> u64 {
+    let left = f.gap - f.lo
+    if k < left { return f.lo + k }
+    if f.keep == std.u64.MAX { return f.rest + k - left }
+    if k == left { f.keep } else { f.rest + k - left - 1u64 }
+}
+
+fn exclude_rows(exclude: u8, i: u64, peer: u64, next: u64, lo: u64, hi: u64) -> WindowFrame {
+    if exclude == EXCLUDE_NONE { return WindowFrame { lo, hi, gap: hi, rest: hi, keep: std.u64.MAX } }
+    let gap = if exclude == EXCLUDE_CURRENT { i } else { peer }
+    let rest = if exclude == EXCLUDE_CURRENT { i + 1u64 } else { next }
+    gap = if gap < lo { lo } else if gap > hi { hi } else { gap }
+    rest = if rest < lo { lo } else if rest > hi { hi } else { rest }
+    WindowFrame { lo, hi, gap, rest, keep: if exclude == EXCLUDE_TIES && i >= lo && i < hi { i } else { std.u64.MAX } }
+}
+
+/// The aggregate `spec` over the frame `f`, whose ends never move back within a partition.
+fn frame_aggregate(mut acc: Running, mut input: WindowInput, spec: AggSpec, f: WindowFrame, rows: Vec<Vec<Val>>, order: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let hidden = f.gap < f.rest
+    if !agg_runs(spec.kind) {
+        let members: Vec<u64> = Vec.with_capacity(frame_len(f))
+        for k in 0u64..frame_len(f) { members.push(order[frame_row(f, k)]) }
+        return eval_aggregate(spec, rows, members, st, env, mut cx)?
+    }
+    let inverts = agg_inverts(spec)
+    if hidden && !inverts {
+        let part = Running {}
+        for k in 0u64..frame_len(f) {
+            tick_cx(mut cx)?
+            let j = frame_row(f, k)
+            if input.seen[j] == 0u8 { load_input(mut input, spec, j, rows[order[j]], st, env, mut cx)? }
+            running_step(mut part, spec, input, j, true)?
+        }
+        return running_value(part, spec, input)?
+    }
+    // A float sum starts again when rows leave it, as in PostgreSQL.
+    if f.lo >= acc.hi || (f.lo != acc.lo && !inverts && spec.kind != AGG_MIN && spec.kind != AGG_MAX) {
+        acc = Running { lo: f.lo, hi: f.lo }
+    }
+    for j in acc.lo..f.lo { running_step(mut acc, spec, input, j, false)? }
+    for j in acc.hi..f.hi {
+        tick_cx(mut cx)?
+        if input.seen[j] == 0u8 { load_input(mut input, spec, j, rows[order[j]], st, env, mut cx)? }
+        running_step(mut acc, spec, input, j, true)?
+    }
+    acc.lo = f.lo
+    acc.hi = f.hi
+    if !hidden { return running_value(acc, spec, input)? }
+    for j in f.gap..f.rest { if j != f.keep { tick_cx(mut cx)?; running_step(mut acc, spec, input, j, false)? } }
+    let v = running_value(acc, spec, input)?
+    for j in f.gap..f.rest { if j != f.keep { running_step(mut acc, spec, input, j, true)? } }
+    move v
 }
 
 /// Compute window `op` over `rows`, storing each row's value in its column `at`.
 fn apply_window(op: PostOp, mut rows: Vec<Vec<Val>>, at: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let np = op.partition.len()
     let no = op.order.len()
-    let keys: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
-    for i in 0u64..rows.len() {
+    let n = rows.len()
+    let used: u64 = 0u64
+    let first = frame_edge(op, 0u64, mut used, n, st, env, mut cx)?
+    let last = frame_edge(op, 1u64, mut used, n, st, env, mut cx)?
+    let times = op.mode == FRAME_RANGE && op.doc.len() > 0u64 && op.order[0u64].result_oid == OID_TIME
+    let keys: Vec<Vec<Val>> = Vec.with_capacity(n)
+    for i in 0u64..n {
         charge_steps(mut cx, 1u64)?
         let key: Vec<Val> = Vec.with_capacity(np + no)
-        for e in op.partition { key.push(eval_prog(e, rows[i], st, env, mut cx)?) }
-        for e in op.order { key.push(eval_prog(e, rows[i], st, env, mut cx)?) }
+        for e in op.partition { key.push(eval_quick(e, rows[i], st, env, mut cx)?) }
+        for e in op.order { key.push(eval_quick(e, rows[i], st, env, mut cx)?) }
+        if times { if key[np] is Val.Text(s) { key[np] = Val.Int(time_micros(s)?) } }
         keys.push(move key)
     }
     let by_partition = all_columns_keys(np)
@@ -415,60 +931,59 @@ fn apply_window(op: PostOp, mut rows: Vec<Vec<Val>>, at: u64, st: EngineState, e
     for k in by_order { both.push(k) }
     let order = sort_indices(keys, both)
 
-    let n = order.len()
-    let out: Vec<Val> = Vec.with_capacity(n)
-    for _ in 0u64..n { out.push(Val.Null) }
+    let out = null_row(n)
+    let input = WindowInput { vals: null_row(if op.win == WIN_AGG { n } else { 0u64 }), seen: Vec.filled(if op.win == WIN_AGG { n } else { 0u64 }, 0u8) }
     let start: u64 = 0u64
     while start < n {
+        // Rows equal in ORDER BY are peers; without one the whole partition is.
+        let starts: Vec<u64> = [start]
         let end = start + 1u64
-        while end < n && compare_rows(keys[order[start]], keys[order[end]], by_partition) == 0i32 { end = end + 1u64 }
-        let acc = running_new()
-        let dense: i64 = 0i64
-        let peer = start
-        while peer < end {
-            // Rows equal in ORDER BY are peers; without one the whole partition is.
-            let next = peer + 1u64
-            while next < end && compare_rows(keys[order[peer]], keys[order[next]], by_order) == 0i32 { next = next + 1u64 }
-            dense = dense + 1i64
-            if op.win == WIN_AGG && agg_runs(op.agg[0u64].kind) {
-                for i in peer..next {
-                    let row: view Vec<Val> = rows[order[i]]
-                    charge_steps(mut cx, 1u64)?
-                    if !eval_pred(op.agg[0u64].filter, row, st, env, mut cx)? { continue }
-                    let v = if op.agg[0u64].args.len() > 0u64 { eval_prog(op.agg[0u64].args[0u64], row, st, env, mut cx)? } else { Val.Int(1i64) }
-                    if !val_is_null(v) { running_add(mut acc, op.agg[0u64], v)? }
-                }
-            }
-            let frame: Vec<u64> = Vec.new()
-            let agg_val = Val.Null
-            if op.win == WIN_AGG {
-                if agg_runs(op.agg[0u64].kind) {
-                    agg_val = running_value(acc, op.agg[0u64])?
-                } else {
-                    for i in start..next { frame.push(order[i]) }
-                    agg_val = eval_aggregate(op.agg[0u64], rows, frame, st, env, mut cx)?
-                }
-            }
-            for i in peer..next {
+        while end < n && compare_rows(keys[order[start]], keys[order[end]], by_partition) == 0i32 {
+            if compare_rows(keys[order[end - 1u64]], keys[order[end]], by_order) != 0i32 { starts.push(end) }
+            end = end + 1u64
+        }
+        starts.push(end)
+        let acc = Running { lo: start, hi: start }
+        first.group = std.u64.MAX
+        first.at = 0u64
+        last.group = std.u64.MAX
+        last.at = 0u64
+        let shown = WindowFrame { lo: 0u64, hi: 0u64, gap: 0u64, rest: 0u64, keep: 0u64 }
+        let agg_val = Val.Null
+        for g in 0u64..starts.len() - 1u64 {
+            let peer = starts[g]
+            for i in peer..starts[g + 1u64] {
                 tick_cx(mut cx)?
-                let value = if op.win == WIN_ROW_NUMBER {
-                    Val.Int((i - start + 1u64).to_i64())
-                } else if op.win == WIN_RANK {
-                    Val.Int((peer - start + 1u64).to_i64())
-                } else if op.win == WIN_DENSE_RANK {
-                    Val.Int(dense)
-                } else if op.win == WIN_FIRST_VALUE {
-                    eval_prog(op.args[0u64], rows[order[start]], st, env, mut cx)?
-                } else if op.win == WIN_LAST_VALUE {
-                    eval_prog(op.args[0u64], rows[order[next - 1u64]], st, env, mut cx)?
-                } else if op.win == WIN_AGG {
-                    agg_val.clone()
-                } else {
-                    lag_value(op, rows, order, i, start, end, st, env, mut cx)?
+                if op.win <= WIN_DENSE_RANK {
+                    out[order[i]] = Val.Int((if op.win == WIN_ROW_NUMBER { i - start } else if op.win == WIN_RANK { peer - start } else { g }).to_i64() + 1i64)
+                    continue
                 }
-                out[order[i]] = move value
+                let lo = edge_at(mut first, op, i, g, starts, order, keys, by_order, mut cx)?
+                let hi = edge_at(mut last, op, i, g, starts, order, keys, by_order, mut cx)?
+                if op.win == WIN_LAG || op.win == WIN_LEAD {
+                    out[order[i]] = lag_value(op, rows, order, i, start, end, st, env, mut cx)?
+                    continue
+                }
+                let f = exclude_rows(op.exclude, i, peer, starts[g + 1u64], lo, if hi < lo { lo } else { hi })
+                if op.win == WIN_AGG {
+                    if f != shown {
+                        agg_val = frame_aggregate(mut acc, mut input, op.agg[0u64], f, rows, order, st, env, mut cx)?
+                        shown = f
+                    }
+                    out[order[i]] = agg_val.clone()
+                    continue
+                }
+                let size = frame_len(f)
+                let k: u64 = if op.win == WIN_LAST_VALUE { if size > 0u64 { size - 1u64 } else { 0u64 } } else { 0u64 }
+                if op.win == WIN_NTH_VALUE {
+                    let v = eval_prog(op.args[1u64], rows[order[i]], st, env, mut cx)?
+                    if val_is_null(v) { continue }
+                    let nth = val_as_i64(v)
+                    if nth < 1i64 { fail pg_err(custom_state("22016"), "argument of nth_value must be greater than zero") }
+                    k = nth.to_u64() - 1u64
+                }
+                if k < size { out[order[i]] = eval_quick(op.args[0u64], rows[order[frame_row(f, k)]], st, env, mut cx)? }
             }
-            peer = next
         }
         start = end
     }
