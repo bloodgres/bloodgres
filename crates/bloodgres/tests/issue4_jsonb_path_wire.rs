@@ -25,10 +25,7 @@ async fn connect(server: &Server) -> Client {
 struct Raw(Vec<u8>);
 
 impl<'a> FromSql<'a> for Raw {
-    fn from_sql(
-        _: &Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
         Ok(Raw(raw.to_vec()))
     }
 
@@ -141,10 +138,7 @@ async fn issue4_extended_protocol_types_and_binary_values() {
     }
 
     // The document is a parameter: jsonb by inference for #-, declared for the others.
-    let stmt = client
-        .prepare("SELECT $1 #- $2")
-        .await
-        .expect("prepare #-");
+    let stmt = client.prepare("SELECT $1 #- $2").await.expect("prepare #-");
     assert_eq!(stmt.params(), [Type::JSONB, Type::TEXT_ARRAY]);
     let row = client
         .query_one(&stmt, &[&json!({"b": 1, "a": [1, 2]}), &vec!["a", "-1"]])
