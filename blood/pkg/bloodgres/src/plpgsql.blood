@@ -397,6 +397,10 @@ pub struct PlOp {
     pub state: str = ""             // an SQLSTATE
     pub names: Vec<str> = []
     pub handlers: Vec<PlHandler> = []
+    pub line: u64 = 0u64            // of the source
+    pub what: str = ""              // the kind of statement it is a part of, as CONTEXT calls it
+    pub sql: str = ""               // the line of CONTEXT that shows the text of `toks`
+    pub shown: bool = false         // is that line there for every error, or only for a few?
 }
 
 pub struct VarUse {
@@ -465,15 +469,21 @@ const PL_NEXT_ROW: u8 = 8u8     // of cursor a, or go to b
 const PL_RANGE_LOOP: u8 = 9u8   // open cursor a from the values low, high, step
 const PL_NEXT_INT: u8 = 10u8
 const PL_RETURN: u8 = 11u8      // the expression, else the record in slot a - 1, else NULL
-const PL_RAISE: u8 = 12u8       // a: number of format arguments, b: 1 if only a message
+const PL_RAISE: u8 = 12u8       // a: number of format arguments, b: a RAISE_* level, strict: it is an error
 const PL_RERAISE: u8 = 13u8
-const PL_TRY: u8 = 14u8         // a: depth of the block
+const PL_TRY: u8 = 14u8         // a: depth of the block, b: a number for it, higher than that of a block around it
 const PL_END_TRY: u8 = 15u8     // leave the blocks deeper than b, go to a
 const PL_DIAG: u8 = 16u8
 const PL_CLEAR: u8 = 17u8       // variable a to NULL
 const PL_COPY: u8 = 18u8        // record a to into
 const PL_FAIL: u8 = 19u8        // SQLSTATE state, message text
 const PL_NOP: u8 = 20u8
+const RAISE_LEVELS: str = "exception debug log info notice warning"
+const RAISE_LOG: u64 = 2u64
+const RAISE_INFO: u64 = 3u64
+const RAISE_NOTICE: u64 = 4u64
+const RAISE_WARNING: u64 = 5u64
+const RAISE_ASSERT: u64 = 6u64
 const PL_END_LOOP: u8 = 21u8    // of cursor a: FOUND tells whether it had any row
 const PL_SET: u8 = 22u8         // setting text to names[0], or its default; strict: LOCAL
 const PL_FOREACH_LOOP: u8 = 23u8 // open cursor a from array expr; b = slice (0 or 1)
@@ -1046,8 +1056,9 @@ pub fn compile_routine(f: FunctionDef, st: EngineState, snap: Snapshot) -> PlPro
         pl_query_op(mut c, PL_RETURN, f.expr_toks.clone())?
         return std.mem.take(mut c.prog)
     }
-    let toks = lex_sql(f.source)?
+    let toks = lex_sql_at(f.source, f.lang == LANG_PLPGSQL, mut c.starts)?
     if f.lang == LANG_PLPGSQL {
+        c.src = f.source.clone()
         c.p.toks = move toks
         pl_body(mut c, st, snap)?
         return std.mem.take(mut c.prog)
@@ -1790,7 +1801,10 @@ fn function_result(st: EngineState, f: FunctionDef, fr: PlFrame) -> Val fails { 
     if f.lang == LANG_PLPGSQL && f.prog.out_slots.len() == 1u64 {
         return coerce_to_column(st, fr.slots[f.prog.out_slots[0u64]].val, output_column("", f.ret_oid))?
     }
-    coerce_to_column(st, fr.result, output_column("", f.ret_oid))?
+    coerce_to_column(st, fr.result, output_column("", f.ret_oid)) catch { PgError { state, message } => {
+        if f.lang == LANG_PLPGSQL { message = with_context(move message, "PL/pgSQL function ${function_signature(st, fr.env.snap, f)} while casting return value to function's return type") }
+        fail PgError { state, message: move message }
+    } }
 }
 
 // ---------------------------------------------------------------------------
@@ -1821,6 +1835,16 @@ struct PlCompiler {
     tries: u64                  // blocks around the statement
     handling: u64               // the block whose exception handler it is in, 0 = none
     nesting: u64
+    src: str = ""
+    starts: Vec<u64> = []       // where in `src` each token starts
+    line: u64 = 0u64            // of the statement, and what kind it is
+    what: str = ""
+    from: u64 = 0u64            // the tokens that pl_until took last
+    to: u64 = 0u64
+    into_at: u64 = 0u64         // those of them that pl_into took out
+    into_end: u64 = 0u64
+    seen: u64 = 0u64            // a place in `src`, and the newlines before it
+    seen_lines: u64 = 0u64
 }
 
 fn scalar_var(move name: str, oid: u32) -> PlVar { PlVar { name: move name, kind: VAR_SCALAR, col: output_column("", oid), of: "" } }
@@ -1873,6 +1897,8 @@ fn pl_find(c: PlCompiler, name: str) -> Option<u64> {
 }
 
 fn pl_emit(mut c: PlCompiler, move op: PlOp) -> u64 {
+    op.line = c.line
+    op.what = c.what.clone()
     c.prog.ops.push(move op)
     c.prog.ops.len() - 1u64
 }
@@ -1965,6 +1991,37 @@ fn pl_query_op(mut c: PlCompiler, kind: u8, move toks: Vec<Token>) -> u64 fails 
     pl_emit(mut c, move op)
 }
 
+/// The line of token `at`.
+@overflow(wrap)
+fn pl_line(mut c: PlCompiler, at: u64) -> u64 {
+    if at >= c.starts.len() { return 0u64 }
+    let to = c.starts[at]
+    if to < c.seen { c.seen = 0u64; c.seen_lines = 0u64 }
+    while c.seen < to {
+        if c.src.byte(c.seen) == 10u8 { c.seen_lines = c.seen_lines + 1u64 }
+        c.seen = c.seen + 1u64
+    }
+    c.seen_lines + 1u64
+}
+
+/// Note for CONTEXT the text of step `at`, which pl_until took last. `kind` stands before it.
+@overflow(wrap)
+fn pl_note(mut c: PlCompiler, at: u64, kind: str, lead: str) {
+    if c.to >= c.starts.len() { return }
+    let text = c.src[c.starts[c.from]..c.starts[c.to]].trim_end().clone()
+    let shown = lead.len() > 0u64 || text_is(kind, "SQL statement")
+    // An expression goes without one, unless it has a query or is worked out while it is planned.
+    if !shown {
+        shown = c.prog.ops[at].uses.len() + c.prog.ops[at].calls.len() == 0u64
+        for i in 1u64..c.prog.ops[at].toks.len() {
+            let t: view Token = c.prog.ops[at].toks[i]
+            if t.kind == TOK_IDENT && t.num == 0i64 && text_is(t.text, "select") { shown = true }
+        }
+    }
+    c.prog.ops[at].shown = shown
+    c.prog.ops[at].sql = "${kind} \"${lead}${text}\""
+}
+
 /// The tokens up to one of the words `stops` or a `;`, outside parentheses and CASE. They must be
 /// there, and the parser is left at the end.
 @overflow(wrap)
@@ -1972,6 +2029,7 @@ fn pl_until(mut c: PlCompiler, stops: [str]) -> Vec<Token> fails { PgError } {
     let out: Vec<Token> = []
     let depth: u64 = 0u64
     let cases: u64 = 0u64
+    c.from = c.p.pos
     while !p_at_end(c.p) {
         let t = p_peek(c.p)
         let word = t.kind == TOK_IDENT && t.num == 0i64
@@ -1989,6 +2047,7 @@ fn pl_until(mut c: PlCompiler, stops: [str]) -> Vec<Token> fails { PgError } {
         c.p.pos = c.p.pos + 1u64
     }
     if out.len() == 0u64 || p_at_end(c.p) { fail pl_near(c) }
+    c.to = c.p.pos
     move out
 }
 
@@ -2003,6 +2062,7 @@ fn pl_body(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError }
     pl_block(mut c, st, snap, move label)?
     let _ = p_eat_sym(mut c.p, ";")
     if !p_at_end(c.p) { fail pl_near(c) }
+    c.what = ""
     if c.ret_oid == OID_VOID || c.prog.out_slots.len() > 0u64 { let _ = pl_emit(mut c, PlOp { kind: PL_RETURN }) }
     else { let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "2F005", text: "control reached end of ${if c.ret_oid == OID_TRIGGER { "trigger procedure" } else { "function" }} without RETURN" }) }
 }
@@ -2032,7 +2092,7 @@ fn pl_block(mut c: PlCompiler, st: EngineState, snap: Snapshot, move label: str)
     if p_eat_kw(mut c.p, "exception") {
         let ends: Vec<u64> = [pl_emit(mut c, PlOp { kind: PL_END_TRY, b: depth - 1u64 })]
         let handlers: Vec<PlHandler> = []
-        let outer = std.mem.replace(mut c.handling, depth)
+        let outer = std.mem.replace(mut c.handling, start + 1u64)
         c.tries = depth - 1u64
         while p_eat_kw(mut c.p, "when") {
             let conds: Vec<str> = []
@@ -2049,7 +2109,9 @@ fn pl_block(mut c: PlCompiler, st: EngineState, snap: Snapshot, move label: str)
         c.handling = outer
         let end = pl_here(c)
         for e in ends { c.prog.ops[e].a = end }
-        c.prog.ops[start] = PlOp { kind: PL_TRY, a: depth, handlers: move handlers }
+        c.prog.ops[start] = PlOp { kind: PL_TRY, a: depth, b: start + 1u64, handlers: move handlers }
+        // After a block in a handler, SQLSTATE and SQLERRM are again those of the handler.
+        if outer > 0u64 { let _ = pl_emit(mut c, PlOp { kind: PL_DIAG, a: outer, into: [PlTarget { slot: SLOT_SQLSTATE, field: "" }, PlTarget { slot: SLOT_SQLERRM, field: "" }], names: ["returned_sqlstate", "message_text"] }) }
     }
     c.tries = depth - 1u64
     pl_word(mut c, "end")?
@@ -2128,7 +2190,8 @@ fn pl_declare_cursor(mut c: PlCompiler, st: EngineState, snap: Snapshot, move na
     }
     let scope_mark = c.names.len()
     for k in 0u64..def.arg_names.len() { c.names.push((def.arg_names[k].clone(), def.arg_slots[k])) }
-    def.query_op = PlOp { kind: PL_QUERY_LOOP, toks: move qtoks }
+    def.query_op = PlOp { kind: PL_QUERY_LOOP, toks: move qtoks, shown: true }
+    if c.to < c.starts.len() { def.query_op.sql = "SQL statement \"${c.src[c.starts[c.from]..c.starts[c.to]].trim_end()}\"" }
     def.query_op.writes = advisory_call_name(def.query_op.toks).len() > 0u64
     pl_scan(c, mut def.query_op)?
     c.names.truncate(scope_mark)
@@ -2139,6 +2202,8 @@ fn pl_declare_cursor(mut c: PlCompiler, st: EngineState, snap: Snapshot, move na
 /// name [CONSTANT] type [NOT NULL] [{ DEFAULT | := | = } expression];
 @overflow(wrap)
 fn pl_declare(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError } {
+    c.line = pl_line(mut c, c.p.pos)
+    c.what = "during statement block local variable initialization"
     let name = ascii_lower(p_expect_ident(mut c.p)?)
     if p_eat_kw(mut c.p, "alias") {
         pl_word(mut c, "for")?
@@ -2204,6 +2269,7 @@ fn pl_declare(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgErro
         // Its own name still means whatever it did outside.
         let toks = select_of(pl_until(mut c, [])?)
         let at = pl_query_op(mut c, PL_ASSIGN, move toks)?
+        pl_note(mut c, at, "PL/pgSQL expression", "")
         c.prog.ops[at].into.push(PlTarget { slot, field: "" })
     } else {
         if not_null { fail pg_err_of(custom_state("22004"), "variable \"%\" must have a default value, since it's declared NOT NULL", name) }
@@ -2253,6 +2319,7 @@ fn pl_target(mut c: PlCompiler) -> PlTarget fails { PgError } {
 }
 
 /// Take `INTO [STRICT] target, ...` out of a statement's tokens.
+@overflow(wrap)
 fn pl_into(mut c: PlCompiler, toks: Vec<Token>, mut op: PlOp) -> Vec<Token> fails { PgError } {
     let depth: u64 = 0u64
     let at = toks.len()
@@ -2262,6 +2329,7 @@ fn pl_into(mut c: PlCompiler, toks: Vec<Token>, mut op: PlOp) -> Vec<Token> fail
         if depth == 0u64 && at == toks.len() && toks[i].kind == TOK_IDENT && toks[i].num == 0i64 && text_is(toks[i].text, "into")
             && !(i > 0u64 && toks[i - 1u64].kind == TOK_IDENT && (text_is(toks[i - 1u64].text, "insert") || text_is(toks[i - 1u64].text, "merge"))) { at = i }
     }
+    c.into_end = 0u64
     if at == toks.len() { return toks.clone() }
     let rest: Vec<Token> = []
     for i in at + 1u64..toks.len() { rest.push(toks[i].clone()) }
@@ -2270,6 +2338,8 @@ fn pl_into(mut c: PlCompiler, toks: Vec<Token>, mut op: PlOp) -> Vec<Token> fail
     let res = try pl_targets(mut c, mut op)
     let inner = std.mem.replace(mut c.p, move outer)
     if move res is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
+    c.into_at = at
+    c.into_end = at + 1u64 + inner.pos
     let out: Vec<Token> = []
     for i in 0u64..at { out.push(toks[i].clone()) }
     for i in inner.pos..inner.toks.len() - 1u64 { out.push(inner.toks[i].clone()) }
@@ -2292,6 +2362,20 @@ fn with_eof(move toks: Vec<Token>) -> Vec<Token> {
 fn pl_statement(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError } {
     if p_eat_sym(mut c.p, ";") { return }
     let label = pl_label(mut c)?
+    let line = std.mem.replace(mut c.line, pl_line(mut c, c.p.pos))
+    let what = std.mem.replace(mut c.what, pl_kind(c))
+    pl_statement_of(mut c, st, snap, move label)?
+    c.line = line
+    c.what = move what
+}
+
+/// What CONTEXT calls the statement ahead, if its first word tells.
+fn pl_kind(c: PlCompiler) -> str {
+    for w in ["if", "case", "loop", "while", "return", "raise", "assert", "perform", "execute", "open", "fetch", "move", "close", "exit", "continue", "commit", "rollback"] { if p_is_kw(c.p, std.bytes.of_str(w)) { return ascii_upper(w) } }
+    "SQL statement"
+}
+
+fn pl_statement_of(mut c: PlCompiler, st: EngineState, snap: Snapshot, move label: str) fails { PgError } {
     let at = c.p.pos
     // Assignments first: a variable may be called like a statement.
     if c.p.toks[at].kind == TOK_IDENT && (pl_assign_at(c.p, at + 1u64) || (p_sym_at(c.p, at + 1u64, ".") && pl_assign_at(c.p, at + 3u64)) || (p_sym_at(c.p, at + 1u64, "[") && pl_find(c, ascii_lower(c.p.toks[at].text)) is .Some(_))) {
@@ -2299,6 +2383,8 @@ fn pl_statement(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgEr
         let _ = pl_eat_assign(mut c)
         let toks = pl_until(mut c, [])?
         pl_semicolon(mut c)?
+        c.from = at
+        c.what = "assignment"
         pl_assign(mut c, move target, move toks)?
         return
     }
@@ -2317,7 +2403,8 @@ fn pl_statement(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgEr
     if p_eat_kw(mut c.p, "perform") {
         let toks = select_of(pl_until(mut c, [])?)
         pl_semicolon(mut c)?
-        let _ = pl_query_op(mut c, PL_PERFORM, move toks)?
+        let run = pl_query_op(mut c, PL_PERFORM, move toks)?
+        pl_note(mut c, run, "SQL statement", "SELECT ")
         return
     }
     if p_eat_kw(mut c.p, "execute") {
@@ -2330,11 +2417,18 @@ fn pl_statement(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgEr
     }
     if p_eat_kw(mut c.p, "get") { pl_diagnostics(mut c)?; pl_semicolon(mut c)?; return }
     if p_eat_kw(mut c.p, "assert") {
-        let toks = select_of(pl_until(mut c, [])?)
+        let cond: Vec<Token> = []
+        pl_list_item(mut c, mut cond)?
+        let said = PlOp { kind: PL_RAISE, b: RAISE_ASSERT, strict: true, state: "P0004", text: "assertion failed" }
+        if p_eat_sym(mut c.p, ",") {
+            said.toks = select_of(pl_until(mut c, [])?)
+            said.names.push("message")
+            pl_scan(c, mut said)?
+        }
         pl_semicolon(mut c)?
-        let probe = pl_query_op(mut c, PL_JFALSE, move toks)?
+        let probe = pl_query_op(mut c, PL_JFALSE, select_of(cond))?
         let over = pl_emit(mut c, PlOp { kind: PL_JUMP })
-        c.prog.ops[probe].a = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "P0004", text: "assertion failed" })
+        c.prog.ops[probe].a = pl_emit(mut c, move said)
         c.prog.ops[over].a = pl_here(c)
         return
     }
@@ -2355,6 +2449,7 @@ fn pl_assign(mut c: PlCompiler, move target: PlTarget, move toks: Vec<Token>) fa
         return
     }
     let op = pl_query_op(mut c, PL_ASSIGN, select_of(toks))?
+    pl_note(mut c, op, "PL/pgSQL assignment", "")
     c.prog.ops[op].into.push(move target)
 }
 
@@ -2372,6 +2467,7 @@ fn pl_if(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError } {
         let toks = select_of(pl_until(mut c, ["then"])?)
         pl_word(mut c, "then")?
         let probe = pl_query_op(mut c, PL_JFALSE, move toks)?
+        pl_note(mut c, probe, "PL/pgSQL expression", "")
         pl_statements(mut c, st, snap)?
         ends.push(pl_emit(mut c, PlOp { kind: PL_JUMP }))
         c.prog.ops[probe].a = pl_here(c)
@@ -2412,7 +2508,7 @@ fn pl_case(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError }
     }
     if ends.len() == 0u64 { fail pl_near(c) }
     if p_eat_kw(mut c.p, "else") { pl_statements(mut c, st, snap)? }
-    else { let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "20000", text: "case not found" }) }
+    else { let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "20000", text: with_field("case not found", F_HINT, "CASE statement is missing ELSE part.") }) }
     pl_word(mut c, "end")?
     pl_word(mut c, "case")?
     pl_semicolon(mut c)?
@@ -2431,7 +2527,9 @@ fn pl_loop(mut c: PlCompiler, st: EngineState, snap: Snapshot, move label: str) 
     let start = pl_here(c)
     if p_eat_kw(mut c.p, "while") {
         let toks = select_of(pl_until(mut c, ["loop"])?)
-        probe = .Some(pl_query_op(mut c, PL_JFALSE, move toks)?)
+        let cond = pl_query_op(mut c, PL_JFALSE, move toks)?
+        pl_note(mut c, cond, "PL/pgSQL expression", "")
+        probe = .Some(cond)
     } else if p_eat_kw(mut c.p, "foreach") {
         let n = c.prog.cursors
         c.prog.cursors = n + 1u64
@@ -2492,7 +2590,9 @@ fn pl_foreach(mut c: PlCompiler, n: u64) -> PlOp fails { PgError } {
     pl_word(mut c, "in")?
     pl_word(mut c, "array")?
     let toks = select_of(pl_until(mut c, ["loop"])?)
+    c.what = "FOREACH over array"
     let at = pl_query_op(mut c, PL_FOREACH_LOOP, move toks)?
+    pl_note(mut c, at, "PL/pgSQL expression", "")
     c.prog.ops[at].a = n
     c.prog.ops[at].b = slice_dim
     move next
@@ -2617,6 +2717,7 @@ fn pl_open(mut c: PlCompiler) fails { PgError } {
         fail pg_err(SqlState.FeatureNotSupported, "cursor query cannot contain data-modifying statements in WITH")
     }
     let at = pl_query_op(mut c, PL_CUR_OPEN, move qtoks)?
+    pl_note(mut c, at, "SQL statement", "")
     c.prog.ops[at].a = def_idx
     c.prog.ops[at].b = 1u64 | scroll_bits
 }
@@ -2704,6 +2805,7 @@ fn pl_for_cursor(mut c: PlCompiler, head: str, toks: Vec<Token>, vars_at: u64, v
     if !c.prog.cursor_defs[def_idx].bound {
         fail pg_err_of(SqlState.SyntaxError, "cursor \"%\" must be a bound cursor in a FOR loop", head)
     }
+    c.what = "FOR over cursor"
     let arg_toks: Vec<Token> = []
     if toks.len() > 1u64 {
         if !is_sym_token(toks[1u64], "(") || !is_sym_token(toks[toks.len() - 1u64], ")") { fail pl_near(c) }
@@ -2728,6 +2830,7 @@ fn pl_for(mut c: PlCompiler, n: u64) -> PlOp fails { PgError } {
     pl_word(mut c, "in")?
     let reverse = p_eat_kw(mut c.p, "reverse")
     if p_eat_kw(mut c.p, "execute") {
+        c.what = "FOR over EXECUTE statement"
         let op = PlOp { kind: PL_QUERY_LOOP, a: n, b: 1u64, writes: true }
         op.toks = pl_dynamic(mut c, mut op, ["loop"])?
         pl_scan(c, mut op)?
@@ -2751,6 +2854,7 @@ fn pl_for(mut c: PlCompiler, n: u64) -> PlOp fails { PgError } {
                 else if i != dots + 1u64 { list.push(toks[i].clone()) }
             }
             if by == toks.len() { push_tok(mut list, TOK_SYM, ",", 0i64); push_tok(mut list, TOK_INT, "1", 1i64) }
+            c.what = "FOR with integer loop variable"
             let at = pl_query_op(mut c, PL_RANGE_LOOP, select_of(list))?
             c.prog.ops[at].a = n
             c.prog.ops[at].b = if reverse { 1u64 } else { 0u64 }
@@ -2767,7 +2871,9 @@ fn pl_for(mut c: PlCompiler, n: u64) -> PlOp fails { PgError } {
             return pl_for_cursor(mut c, head, toks, vars_at, vars_end, reverse)?
         }
         if !is_query_head(head) && !text_is(head, "insert") && !text_is(head, "update") && !text_is(head, "delete") && !text_is(head, "merge") { fail pg_err_of(SqlState.FeatureNotSupported, "a FOR loop over \"%\" is not supported", toks[0u64].text) }
+        c.what = "FOR over SELECT rows"
         let at = pl_query_op(mut c, PL_QUERY_LOOP, with_eof(move toks))?
+        pl_note(mut c, at, "SQL statement", "")
         c.prog.ops[at].a = n
     }
     let next = PlOp { kind: PL_NEXT_ROW, a: n }
@@ -2811,7 +2917,9 @@ fn pl_exit(mut c: PlCompiler) fails { PgError } {
     let probe: Option<u64> = .None
     if p_eat_kw(mut c.p, "when") {
         let toks = select_of(pl_until(mut c, [])?)
-        probe = .Some(pl_query_op(mut c, PL_JFALSE, move toks)?)
+        let cond = pl_query_op(mut c, PL_JFALSE, move toks)?
+        pl_note(mut c, cond, "PL/pgSQL expression", "")
+        probe = .Some(cond)
     }
     pl_semicolon(mut c)?
     let k = c.loops.len()
@@ -2846,7 +2954,8 @@ fn pl_return(mut c: PlCompiler) fails { PgError } {
         let _ = pl_emit(mut c, PlOp { kind: PL_RETURN, a: slot + 1u64 })
         return
     }
-    let _ = pl_query_op(mut c, PL_RETURN, select_of(toks))?
+    let at = pl_query_op(mut c, PL_RETURN, select_of(toks))?
+    pl_note(mut c, at, "PL/pgSQL expression", "")
 }
 
 /// After RAISE.
@@ -2858,8 +2967,12 @@ fn pl_raise(mut c: PlCompiler) fails { PgError } {
         return
     }
     let op = PlOp { kind: PL_RAISE, strict: true }
-    if p_eat_kw(mut c.p, "debug") || p_eat_kw(mut c.p, "log") || p_eat_kw(mut c.p, "info") || p_eat_kw(mut c.p, "notice") || p_eat_kw(mut c.p, "warning") { op.strict = false }
-    else { let _ = p_eat_kw(mut c.p, "exception") }
+    let level: u64 = 0u64
+    for w in RAISE_LEVELS.split(" ") {
+        if p_eat_kw(mut c.p, std.bytes.of_str(w)) { op.b = level; break }
+        level = level + 1u64
+    }
+    op.strict = op.b == 0u64
     let list: Vec<Token> = []
     if p_peek(c.p).kind == TOK_STRING {
         op.text = p_peek(c.p).text.clone()
@@ -2879,8 +2992,9 @@ fn pl_raise(mut c: PlCompiler) fails { PgError } {
         }
         if marks != op.a { fail pg_err(SqlState.SyntaxError, if marks > op.a { "too few parameters specified for RAISE" } else { "too many parameters specified for RAISE" }) }
     } else if !p_is_kw(c.p, "using") {
+        op.text = ascii_lower(p_peek(c.p).text)
         op.state = pl_condition(mut c)?
-        op.text = op.state.clone()
+        if text_is(op.text, "sqlstate") { op.text = op.state.clone() }
     }
     if p_eat_kw(mut c.p, "using") {
         while true {
@@ -2894,11 +3008,18 @@ fn pl_raise(mut c: PlCompiler) fails { PgError } {
             if !p_eat_sym(mut c.p, ",") { break }
         }
     }
+    let from = c.p.pos
     if list.len() > 0u64 {
         op.toks = select_of(list)
         pl_scan(c, mut op)?
     }
-    let _ = pl_emit(mut c, move op)
+    let one = op.a + op.names.len() == 1u64
+    let at = pl_emit(mut c, move op)
+    if one {
+        c.from = from - list.len()
+        c.to = from
+        pl_note(mut c, at, "PL/pgSQL expression", "")
+    }
 }
 
 /// One expression of a list, up to the next comma outside parentheses, `;` or USING.
@@ -2921,7 +3042,8 @@ fn pl_diagnostics(mut c: PlCompiler) fails { PgError } {
     let stacked = p_eat_kw(mut c.p, "stacked")
     if !stacked { let _ = p_eat_kw(mut c.p, "current") }
     pl_word(mut c, "diagnostics")?
-    let op = PlOp { kind: PL_DIAG }
+    c.what = if stacked { "GET STACKED DIAGNOSTICS" } else { "GET DIAGNOSTICS" }
+    let op = PlOp { kind: PL_DIAG, a: c.handling }
     while true {
         op.into.push(pl_target(mut c)?)
         if !pl_eat_assign(mut c) { fail pl_near(c) }
@@ -2937,6 +3059,7 @@ fn pl_diagnostics(mut c: PlCompiler) fails { PgError } {
 /// SET [SESSION | LOCAL] name { = | TO } { value | DEFAULT }
 @overflow(wrap)
 fn pl_set_statement(mut c: PlCompiler) fails { PgError } {
+    let from = c.p.pos
     pl_word(mut c, "set")?
     let op = PlOp { kind: PL_SET }
     let p = Parser { toks: with_eof(pl_until(mut c, [])?), pos: 0u64 }
@@ -2947,7 +3070,9 @@ fn pl_set_statement(mut c: PlCompiler) fails { PgError } {
     if text_is(op.text, "authorization") { op.text = "session_authorization" }
     if !p_eat_sym(mut p, "=") && !p_eat_kw(mut p, "to") && !is_role_setting(op.text) { p_require_kw(mut p, "to")? }
     if parse_setting_value(mut p)? is .Some(value) { op.names.push(value.clone()) }
-    let _ = pl_emit(mut c, move op)
+    let at = pl_emit(mut c, move op)
+    c.from = from
+    pl_note(mut c, at, "SQL statement", "")
 }
 
 /// Whether `word` is one of `words`, which are separated by spaces.
@@ -2957,6 +3082,7 @@ fn one_of(word: str, words: str) -> bool {
 }
 
 /// Any other SQL statement.
+@overflow(wrap)
 fn pl_sql(mut c: PlCompiler) fails { PgError } {
     let head = ascii_lower(p_peek(c.p).text)
     let dml = is_query_head(head) || text_is(head, "insert") || text_is(head, "update") || text_is(head, "delete") || text_is(head, "merge")
@@ -2970,10 +3096,17 @@ fn pl_sql(mut c: PlCompiler) fails { PgError } {
     if dml { toks = pl_into(mut c, toks, mut found)? }
     let with_eof_toks = with_eof(move toks)
     if is_query_head(main_head(with_eof_toks)) && found.into.len() == 0u64 {
-        let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "42601", text: "query has no destination for result data" })
+        let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "42601", text: with_field("query has no destination for result data", F_HINT, "If you want to discard the results of a SELECT, use PERFORM instead.") })
         return
     }
     let at = pl_query_op(mut c, PL_SQL, move with_eof_toks)?
+    pl_note(mut c, at, "SQL statement", "")
+    if found.into.len() > 0u64 && c.to < c.starts.len() {
+        // The INTO clause shows as spaces.
+        let base = c.starts[c.from]
+        let (a, b) = (c.starts[c.from + c.into_at], c.starts[c.from + c.into_end])
+        c.prog.ops[at].sql = "SQL statement \"${"${c.src[base..a]}${" ".repeat(b - a)}${c.src[b..c.starts[c.to]]}".trim_end()}\""
+    }
     c.prog.ops[at].strict = found.strict
     c.prog.ops[at].into = std.mem.take(mut found.into)
 }
@@ -3073,6 +3206,7 @@ pub struct PlFrame {
     result_cols_len: u64 = 0u64             // column count of the final query (even if 0 rows)
     has_result_cols: bool = false
     cursor_gen: u64 = 0u64
+    here: str = ""                          // PG_CONTEXT
 }
 
 /// Another name for a parameter of a statement that a function runs.
@@ -3290,20 +3424,91 @@ fn pl_tokens(op: PlOp, fr: PlFrame) -> Vec<Token> {
     move out
 }
 
+fn not_assigned(name: str) -> PgError {
+    pg_err_detail(custom_state("55000"), "record \"${name}\" is not assigned yet", "The tuple structure of a not-yet-assigned record is indeterminate.")
+}
+
 /// Of an error that a name is unknown, say so if the name is one of a record.
 fn pl_name_error(prog: PlProg, fr: PlFrame, op: PlOp, move message: str, state: SqlState) -> PgError {
     if state == SqlState.UndefinedTable || state == SqlState.UndefinedColumn {
         for u in op.uses {
             if u.field.len() == 0u64 || text_is(u.field, "*") || fr.slots[u.slot].rec.names.contains(u.field) || !message.contains("'${u.rel}'") { continue }
-            if !fr.slots[u.slot].assigned { return pg_err_of(custom_state("55000"), "record \"%\" is not assigned yet", prog.vars[u.slot].name) }
+            if !fr.slots[u.slot].assigned { return not_assigned(prog.vars[u.slot].name) }
             return pg_err(SqlState.UndefinedColumn, "record \"${prog.vars[u.slot].name}\" has no field \"${u.field}\"")
         }
     }
     pg_err(state, move message)
 }
 
+// --- CONTEXT ---
+//
+// Where an error or a notice came from is added on its way out: by each step that runs a statement, then
+// by each function. Notices wait in ExecCx and EngineState, and get their lines there.
+
+/// Add a line of CONTEXT to the notices from `from` on.
+fn note_context(mut notices: Vec<str>, from: u64, line: str) {
+    if line.len() > 0u64 { for i in from..notices.len() { notices[i] = with_context(std.mem.take(mut notices[i]), line) } }
+}
+
+/// An error of the statement or expression that `line` shows. PostgreSQL knows where in the text the
+/// errors of its parser are, and then does not repeat the text.
+fn sql_error(line: str, shown: bool, state: SqlState, move message: str) -> PgError {
+    let code = sqlstate_code(state)
+    if state is SqlState.WouldBlock(_) || line.len() == 0u64 || !(shown || text_is(code, "55000")) || one_of(code, "42601 42P01 42P02 42P10 42P18 42P20 42701 42702 42703 42704 42725 42803 42804 42809 42846 42883") { return PgError { state, message: move message } }
+    if one_of(code, "22P02 22007 22008") {
+        let text = err_text(message)
+        if (try text.find(": \"")) is .Ok(i) && line.contains("'${text[i + 3u64..text.len() - 1u64]}'") { return PgError { state, message: move message } }
+    }
+    PgError { state, message: with_context(move message, line) }
+}
+
+/// What CONTEXT says of function `f` at step `pc`: "" if PostgreSQL would have made the call a part of the
+/// query around it.
+@overflow(wrap)
+fn function_context(st: EngineState, snap: Snapshot, f: FunctionDef, pc: u64) -> str {
+    let op: view PlOp = f.prog.ops[pc]
+    if f.lang == LANG_SQL {
+        if f.expr_toks.len() > 0u64 || f.prog.ops.len() == 1u64 && !op.writes {
+            let whole = f.ret_set && f.volatility != 118u8
+            for t in op.toks { if t.kind == TOK_IDENT && t.num == 0i64 && one_of(t.text, "from where group having order limit offset union with") { whole = f.ret_set && whole; if !f.ret_set { return "SQL function \"${f.name}\" statement 1" } } }
+            if whole || !f.ret_set { return "" }
+        }
+        return "SQL function \"${f.name}\" statement ${pc + 1u64}"
+    }
+    let name = if f.name.len() == 0u64 { "inline_code_block" } else { function_signature(st, snap, f) }
+    if op.what.len() == 0u64 { return "PL/pgSQL function ${name}" }
+    "PL/pgSQL function ${name} line ${op.line} ${if op.what.starts_with("during") { "" } else { "at " }}${op.what}"
+}
+
+/// `name(type,...)`, as regprocedure shows it.
+@overflow(wrap)
+fn function_signature(st: EngineState, snap: Snapshot, f: FunctionDef) -> str {
+    let out = ddl_ident(f.name)
+    if !active_search_path(st, snap, st.running_gucs).contains(fn_schema(f)) { out = "${ddl_ident(fn_schema(f))}.${out}" }
+    out.push("(")
+    let first = true
+    for a in 0u64..f.arg_oids.len() {
+        if !fn_is_input_mode(fn_arg_mode(f, a)) { continue }
+        if !first { out.push(",") }
+        out.push(routine_type_name(st, snap, f.arg_oids[a], f.arg_rows[a]))
+        first = false
+    }
+    out.push(")")
+    move out
+}
+
 /// Run the query of `op`, which changes nothing.
 fn pl_eval(st: EngineState, prog: PlProg, fr: PlFrame, op: PlOp, mut cx: ExecCx, mut cols: Vec<ColDesc>) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let said = cx.notices.len()
+    let res = try pl_eval_query(st, prog, fr, op, mut cx, mut cols)
+    if op.shown { note_context(mut cx.notices, said, op.sql) }
+    match move res {
+        .Ok(rows) => move rows,
+        .Err(PgError { state, message }) => fail sql_error(op.sql, op.shown, state, move message),
+    }
+}
+
+fn pl_eval_query(st: EngineState, prog: PlProg, fr: PlFrame, op: PlOp, mut cx: ExecCx, mut cols: Vec<ColDesc>) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let PlBinds { vars, vals, oids } = pl_bindings(prog, fr, op)?
     let pl = planner_new(st, fr.env.snap, vals, false)
     pl.env.now_pg_us = fr.env.now_pg_us
@@ -3565,6 +3770,24 @@ fn pl_cursor_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx
     pl_cursor_advance(st, prog, mut fr, fr.pc, count)?
 }
 
+/// The fields of an error by what RAISE and GET STACKED DIAGNOSTICS call them.
+const ERROR_PARTS: [(str, u8); 15] = [
+    ("detail", F_DETAIL), ("hint", F_HINT), ("column", F_COLUMN), ("constraint", F_CONSTRAINT), ("datatype", F_DATATYPE), ("table", F_TABLE), ("schema", F_SCHEMA),
+    ("pg_exception_detail", F_DETAIL), ("pg_exception_hint", F_HINT), ("pg_exception_context", F_CONTEXT), ("constraint_name", F_CONSTRAINT),
+    ("table_name", F_TABLE), ("column_name", F_COLUMN), ("schema_name", F_SCHEMA), ("pg_datatype_name", F_DATATYPE),
+]
+
+fn error_part(name: str) -> Option<u8> {
+    for p in ERROR_PARTS { if name == p.0 { return .Some(p.1) } }
+    .None
+}
+
+/// Which of `fr.caught` the handler of block `id` handles.
+fn pl_caught(fr: PlFrame, id: u64) -> Option<u64> {
+    for i in 0u64..fr.caught.len() { if fr.caught[i].0 == id { return .Some(i) } }
+    .None
+}
+
 /// Do the step at `fr.pc`, reading the engine only.
 @overflow(wrap)
 fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8 needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -3577,7 +3800,7 @@ fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8
     if op.toks.len() > 0u64 {
         let rows = pl_eval(st, prog, fr, op, mut cx, mut cols)?
         let n = rows.len().to_i64()
-        return pl_finish(st, prog, mut fr, move rows, cols, n)?
+        return pl_finish(st, prog, mut fr, move rows, cols, n, mut cx)?
     }
     let next = fr.pc + 1u64
     if op.kind == PL_JUMP { next = op.a }
@@ -3623,12 +3846,9 @@ fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8
         }
         fr.slots[to].assigned = fr.slots[op.a].assigned
     } else if op.kind == PL_RAISE {
-        pl_raise_now(st, op, [], [])?
+        pl_raise_now(st, op, [], [], mut cx)?
     } else if op.kind == PL_RERAISE {
-        for i in 0u64..fr.caught.len() {
-            let k = fr.caught.len() - 1u64 - i
-            if fr.caught[k].0 == op.a { fail pg_err(fr.caught[k].1, fr.caught[k].2.clone()) }
-        }
+        if pl_caught(fr, op.a) is .Some(k) { fail pg_err(fr.caught[k].1, fr.caught[k].2.clone()) }
         fail pg_err(custom_state("0Z002"), "RAISE without parameters cannot be used outside an exception handler")
     } else if op.kind == PL_FAIL {
         fail pg_err(state_from_code(op.state), op.text.clone())
@@ -3636,13 +3856,19 @@ fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8
         for i in 0u64..op.into.len() {
             let item: view str = op.names[i]
             let v = if text_is(item, "row_count") { Val.Int(fr.rows) }
-                else if text_is(item, "returned_sqlstate") { fr.slots[SLOT_SQLSTATE].val.clone() }
-                else if text_is(item, "message_text") { fr.slots[SLOT_SQLERRM].val.clone() }
-                else { Val.Text("") }
+                else if text_is(item, "pg_context") { Val.Text(fr.here.clone()) }
+                else {
+                    let .Some(k) = pl_caught(fr, op.a) else { fail pg_err(custom_state("0Z002"), "GET STACKED DIAGNOSTICS cannot be used outside an exception handler") }
+                    let (_, state, message) = fr.caught[k]
+                    Val.Text(if text_is(item, "returned_sqlstate") { sqlstate_code(state) }
+                        else if text_is(item, "message_text") { err_text(message) }
+                        else if error_part(item) is .Some(tag) { err_field(message, tag) ?? "" }
+                        else { "" })
+                }
             pl_set_target(st, prog, mut fr, op.into[i], v)?
         }
     } else if op.kind == PL_SET {
-        cx.gucs.push(pl_setting(st, fr.env.snap, op)?)
+        cx.gucs.push(pl_setting(st, fr.env.snap, op) catch { PgError { state, message } => fail sql_error(op.sql, true, state, move message) })
     } else {
         fail pg_err(SqlState.InternalError, "plpgsql: unknown step")
     }
@@ -3674,7 +3900,7 @@ fn pl_set_target(st: EngineState, prog: PlProg, mut fr: PlFrame, t: PlTarget, v:
                 return
             }
         }
-        if !fr.slots[t.slot].assigned { fail pg_err_of(custom_state("55000"), "record \"%\" is not assigned yet", prog.vars[t.slot].name) }
+        if !fr.slots[t.slot].assigned { fail not_assigned(prog.vars[t.slot].name) }
         fail pg_err(SqlState.UndefinedColumn, "record \"${prog.vars[t.slot].name}\" has no field \"${t.field}\"")
     }
     if prog.vars[t.slot].not_null && val_is_null(v) { fail pg_err_of(custom_state("22004"), "null value cannot be assigned to variable \"%\" declared NOT NULL", prog.vars[t.slot].name) }
@@ -3755,7 +3981,7 @@ fn pl_finish_foreach(mut fr: PlFrame, op: PlOp, rows: Vec<Vec<Val>>, cols: Vec<C
 
 /// Do what the step at `fr.pc` does with the result of its statement, and go on to the next one.
 @overflow(wrap)
-fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<Val>>, cols: Vec<ColDesc>, count: i64) -> u8 fails { PgError } {
+fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<Val>>, cols: Vec<ColDesc>, count: i64, mut cx: ExecCx) -> u8 fails { PgError } {
     let op: view PlOp = prog.ops[fr.pc]
     let next = fr.pc + 1u64
     if op.kind == PL_SQL || op.kind == PL_PERFORM || op.kind == PL_EXECUTE {
@@ -3763,7 +3989,7 @@ fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<
         if op.kind != PL_EXECUTE && fr.slots.len() > SLOT_FOUND { fr.slots[SLOT_FOUND].val = Val.Bool(count > 0i64) }
         if op.into.len() > 0u64 {
             if rows.len() == 0u64 && op.strict { fail pg_err(custom_state("P0002"), "query returned no rows") }
-            if rows.len() > 1u64 && (op.strict || op.writes && op.kind == PL_SQL) { fail pg_err(custom_state("P0003"), "query returned more than one row") }
+            if rows.len() > 1u64 && (op.strict || op.writes && op.kind == PL_SQL) { fail pg_err(custom_state("P0003"), with_field("query returned more than one row", F_HINT, "Make sure the query returns a single row, or use LIMIT 1.")) }
             if fr.rows > 1i64 { fr.rows = 1i64 }
             let none: Vec<Val> = []
             pl_store(st, prog, mut fr, op.into, if rows.len() > 0u64 { rows[0u64].clone() } else { move none }, cols)?
@@ -3781,7 +4007,7 @@ fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<
         if rows.len() != 1u64 || rows[0u64].len() != want || cols.len() != want {
             fail pg_err(if rows.len() > 1u64 { SqlState.CardinalityViolation } else { SqlState.SyntaxError }, "RAISE expression must return one row")
         }
-        pl_raise_now(st, op, rows[0u64], cols)?
+        pl_raise_now(st, op, rows[0u64], cols, mut cx)?
     } else {
         if op.kind == PL_RETURN && (prog.ret_set || prog.out_cols > 1u64) {
             fr.result_rows = move rows
@@ -3802,9 +4028,20 @@ fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<
     PL_NEXT
 }
 
-/// RAISE: an error for EXCEPTION. There is nobody to hear anything less.
-fn pl_raise_now(st: EngineState, op: PlOp, vals: Vec<Val>, cols: Vec<ColDesc>) fails { PgError } {
-    if !op.strict { return }
+/// Will the client hear of a RAISE of `level`? An unknown setting counts as the default.
+fn raise_heard(st: EngineState, level: u64, cx: ExecCx) -> bool {
+    if level == RAISE_INFO { return true }
+    let want = ascii_lower(read_setting(st, cx.gucs, "client_min_messages", st.running_iso) ?? "notice")
+    if want.starts_with("debug") { return true }
+    if text_is(want, "log") { return level >= RAISE_LOG }
+    if text_is(want, "warning") { return level == RAISE_WARNING }
+    if text_is(want, "error") { return false }
+    level >= RAISE_NOTICE
+}
+
+/// RAISE and a failed ASSERT.
+@overflow(wrap)
+fn pl_raise_now(st: EngineState, op: PlOp, vals: Vec<Val>, cols: Vec<ColDesc>, mut cx: ExecCx) fails { PgError } {
     let out = std.bytes.Bytes.new()
     let arg: u64 = 0u64
     let i: u64 = 0u64
@@ -3817,19 +4054,40 @@ fn pl_raise_now(st: EngineState, op: PlOp, vals: Vec<Val>, cols: Vec<ColDesc>) f
         arg = arg + 1u64
     }
     let message = try { out.to_str()? } catch { std.Malformed { .. } => "" }
-    let state = if op.state.len() > 0u64 { op.state.clone() } else { "P0001" }
+    let given = op.state.len() == 0u64 && message.len() > 0u64
+    let state = op.state.clone()
+    let fields = ""
     for k in 0u64..op.names.len() {
         let v: view Val = vals[op.a + k]
-        if val_is_null(v) { fail pg_err(custom_state("22004"), "RAISE statement option cannot be null") }
-        if text_is(op.names[k], "message") { message = text_of(v) }
-        if text_is(op.names[k], "errcode") {
+        let name: view str = op.names[k]
+        if val_is_null(v) {
+            if op.b == RAISE_ASSERT { break }
+            fail pg_err(custom_state("22004"), "RAISE statement option cannot be null")
+        }
+        if text_is(name, "message") {
+            if given { fail pg_err(SqlState.SyntaxError, "RAISE option already specified: MESSAGE") }
+            message = text_of(v)
+            given = true
+        } else if text_is(name, "errcode") {
+            if op.state.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "RAISE option already specified: ERRCODE") }
             state = text_of(v)
+            if !given && message.len() == 0u64 { message = state.clone() }
             if condition_state(ascii_lower(state)) is .Some(code) { state = move code }
             else if !pl_is_code(state) { fail pg_err_of(SqlState.UndefinedObject, "unrecognized exception condition \"%\"", state) }
+        } else if error_part(name) is .Some(tag) {
+            fields = with_field(move fields, tag, text_of(v))
         }
     }
-    if message.len() == 0u64 { message = state.clone() }
-    fail pg_err(state_from_code(state), move message)
+    if state.len() == 0u64 || (op.strict && text_is(state, "00000")) { state = if op.strict { "P0001" } else if op.b == RAISE_WARNING { "01000" } else { "00000" } }
+    if message.len() == 0u64 && !given { message = state.clone() }
+    message.push(fields)
+    if op.strict { fail pg_err(state_from_code(state), move message) }
+    if !raise_heard(st, op.b, cx) { return }
+    let level: u64 = 0u64
+    for w in RAISE_LEVELS.split(" ") {
+        if level == op.b { cx.notices.push(report_fields(ascii_upper(w), custom_state(state), message)) }
+        level = level + 1u64
+    }
 }
 
 fn pl_is_code(s: str) -> bool {
@@ -3850,12 +4108,12 @@ fn pl_handler(prog: PlProg, at: u64, state: SqlState) -> Option<u64> {
     .None
 }
 
-/// Go on in the handler at `to` of block `depth`.
-fn pl_enter_handler(mut fr: PlFrame, to: u64, depth: u64, state: SqlState, move message: str) {
+/// Go on in the handler at `to` of block `id`.
+fn pl_enter_handler(mut fr: PlFrame, to: u64, id: u64, state: SqlState, move message: str) {
     fr.slots[SLOT_SQLSTATE].val = Val.Text(sqlstate_code(state))
-    fr.slots[SLOT_SQLERRM].val = Val.Text(message.clone())
-    fr.caught.retain { c => c.0 < depth }
-    fr.caught.push((depth, state, move message))
+    fr.slots[SLOT_SQLERRM].val = Val.Text(err_text(message))
+    fr.caught.retain { c => c.0 < id }
+    fr.caught.push((id, state, move message))
     fr.pc = to
 }
 
@@ -3871,7 +4129,10 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
         cx.nest = nest
         cx.pl_steps = cx.pl_steps + 1u64
         if st.pl_steps + cx.pl_steps > MAX_PL_STEPS { fail too_many_steps() }
-        let kind = f.prog.ops[fr.pc].kind
+        let pc = fr.pc
+        let said = cx.notices.len()
+        let kind = f.prog.ops[pc].kind
+        if kind == PL_DIAG { fr.here = function_context(st, fr.env.snap, f, pc) }
         if kind == PL_TRY {
             fr.tries.push(PlTry { op: fr.pc, gucs: cx.gucs.len(), locks: cx.locks.len(), repl_ops: cx.repl_ops.len(), open_gens: pl_snapshot_cursors(fr) })
             fr.pc = fr.pc + 1u64
@@ -3887,6 +4148,7 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
             tick_interrupt(mut step_ticks, cx.deadline_ns)?
             Result.Ok(pl_step(st, f.prog, mut fr, mut cx)?)
         } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
+        if cx.notices.len() > said { note_context(mut cx.notices, said, function_context(st, fr.env.snap, f, pc)) }
         match move res {
             .Ok(r) => {
                 if r == PL_DONE { return }
@@ -3898,6 +4160,7 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
                     state = SqlState.LockNotAvailable
                     message = "canceling statement due to lock timeout"
                 }
+                if !(state is SqlState.WouldBlock(_)) && kind != PL_RERAISE { message = with_context(move message, function_context(st, fr.env.snap, f, pc)) }
                 let to: Option<u64> = .None
                 while to is .None && fr.tries.len() > 0u64 && !(state is SqlState.WouldBlock(_)) {
                     let t = fr.tries.pop() catch { NotFound => break }
@@ -3908,7 +4171,7 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
                         cx.locks.truncate(t.locks)
                         cx.repl_ops.truncate(t.repl_ops)
                         pl_rollback_cursors(mut fr, t.open_gens)
-                        pl_enter_handler(mut fr, to ?? 0u64, f.prog.ops[t.op].a, state, message.clone())
+                        pl_enter_handler(mut fr, to ?? 0u64, f.prog.ops[t.op].b, state, message.clone())
                     }
                 }
                 if to is .None { fail PgError { state, message: move message } }
@@ -3990,6 +4253,9 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
             continue
         }
         cx.steps = 0u64
+        let pc = fr.pc
+        let said = st.notices.len()
+        if kind == PL_DIAG { fr.here = function_context(st, fr.env.snap, st.functions[at], pc) }
         let res: Result<u8, PgError> = try {
             tick_interrupt(mut step_ticks, st.stmt_deadline_ns)?
             let r = pl_step(st, st.functions[at].prog, mut fr, mut cx)?
@@ -3997,6 +4263,12 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
             if r == PL_NEEDS_WRITE { r = pl_write(mut st, mut tx, at, mut fr, mut cx)? }
             Result.Ok(r)
         } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
+        keep_notices(mut st, mut cx)
+        at = function_version(st, at, oid, seq)?
+        if st.notices.len() > said {
+            let line = function_context(st, fr.env.snap, st.functions[at], pc)
+            note_context(mut st.notices, said, line)
+        }
         match move res {
             .Ok(r) => { if r == PL_DONE { return } },
             .Err(PgError { state, message }) => {
@@ -4012,7 +4284,7 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
                     }
                 }
                 cx = exec_cx_for(st)
-                at = function_version(st, at, oid, seq)?
+                if kind != PL_RERAISE { message = with_context(move message, function_context(st, fr.env.snap, st.functions[at], pc)) }
                 let to: Option<u64> = .None
                 while to is .None && fr.tries.len() > 0u64 {
                     let t = fr.tries.pop() catch { NotFound => break }
@@ -4022,13 +4294,13 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
                             st.stmt_deadline_ns = 0u64
                             cx.deadline_ns = 0u64
                         }
-                        let depth = st.functions[at].prog.ops[t.op].a
+                        let id = st.functions[at].prog.ops[t.op].b
                         drop_savepoints_from(mut tx, t.locks + 1u64)
                         rollback_to_savepoint(mut st, mut tx, PL_SAVEPOINT)?
                         at = function_version(st, at, oid, seq)?
                         st.running_gucs.truncate(t.gucs)
                         pl_rollback_cursors(mut fr, t.open_gens)
-                        pl_enter_handler(mut fr, h, depth, state, message.clone())
+                        pl_enter_handler(mut fr, h, id, state, message.clone())
                     }
                     drop_savepoints_from(mut tx, t.locks)
                 }
@@ -4072,7 +4344,9 @@ fn pl_run_dynamic(mut st: EngineState, mut tx: TxnState, at: u64, fr: PlFrame, p
     for k in 1u64..given[0u64].len() { vals.push(given[0u64][k].clone()); oids.push(cols[k].type_oid) }
     let stmts: Vec<Vec<Token>> = []
     let part: Vec<Token> = []
-    for t in lex_sql(text_of(given[0u64][0u64]))? {
+    let text = text_of(given[0u64][0u64])
+    let line = "SQL statement \"${text}\""
+    for t in lex_sql(text)? {
         if t.kind != TOK_EOF && !is_sym_token(t, ";") { part.push(t.clone()); continue }
         if part.len() == 0u64 { continue }
         push_tok(mut part, TOK_EOF, "", 0i64)
@@ -4087,16 +4361,29 @@ fn pl_run_dynamic(mut st: EngineState, mut tx: TxnState, at: u64, fr: PlFrame, p
     }
     let last: Option<ExecOutput> = .None
     for s in move stmts {
-        last = .Some(pl_execute(mut st, mut tx, mut s, oids, vals)?)
+        last = .Some(pl_execute(mut st, mut tx, mut s, oids, vals, line)?)
     }
     move last
 }
 
 fn pl_dispatch_op(mut st: EngineState, mut tx: TxnState, at: u64, fr: PlFrame, pc: u64, cur_def: i64) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let op: view PlOp = if cur_def >= 0i64 { st.functions[at].prog.cursor_defs[cur_def.to_u64()].query_op } else { st.functions[at].prog.ops[pc] }
+    let shown = op.shown
+    let line = op.sql.clone()
     let PlBinds { vars, vals, oids } = pl_bindings(st.functions[at].prog, fr, op)?
     let toks = pl_tokens(op, fr)
-    pl_dispatch(mut st, mut tx, mut toks, move vars, move oids, vals)?
+    pl_shown(mut st, mut tx, mut toks, move vars, move oids, vals, line, shown)?
+}
+
+/// Run a statement that `line` shows in CONTEXT.
+fn pl_shown(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, move vars: Vec<VarBind>, move oids: Vec<u32>, vals: Vec<Val>, line: str, shown: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let said = st.notices.len()
+    let res = try pl_dispatch(mut st, mut tx, mut toks, move vars, move oids, vals)
+    if shown { note_context(mut st.notices, said, line) }
+    match move res {
+        .Ok(out) => move out,
+        .Err(PgError { state, message }) => fail sql_error(line, shown, state, move message),
+    }
 }
 
 @overflow(wrap)
@@ -4165,7 +4452,7 @@ fn pl_write(mut st: EngineState, mut tx: TxnState, at: u64, mut fr: PlFrame, mut
     let here = function_version(st, at, oid, seq)?
     let .Some(out) = move last else { fr.pc = pc + 1u64; return PL_NEXT }
     let ExecOutput { tag, cols, rows, .. } = move out
-    pl_finish(st, st.functions[here].prog, mut fr, move rows, cols, tag_count(tag))?
+    pl_finish(st, st.functions[here].prog, mut fr, move rows, cols, tag_count(tag), mut cx)?
 }
 
 /// What a SET of a function changes. It can't change whose rights the rest of the function has.
@@ -4178,7 +4465,7 @@ fn pl_setting(st: EngineState, snap: Snapshot, op: PlOp) -> TxnGuc fails { PgErr
 
 /// One statement of EXECUTE.
 @overflow(wrap)
-fn pl_execute(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, oids: Vec<u32>, vals: Vec<Val>) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+fn pl_execute(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, oids: Vec<u32>, vals: Vec<Val>, line: str) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let head = statement_head(toks)
     if text_is(head, "commit") || text_is(head, "rollback") || text_is(head, "begin") || text_is(head, "savepoint") || text_is(head, "release") { fail pg_err(custom_state("0A000"), "EXECUTE of transaction commands is not implemented") }
     if text_is(head, "set") {
@@ -4187,10 +4474,10 @@ fn pl_execute(mut st: EngineState, mut tx: TxnState, mut toks: Vec<Token>, oids:
         toks.insert(last, Token { kind: TOK_SYM, text: ";", num: 0i64 }) catch { NotFound => {} }
         c.p.toks = std.mem.take(mut toks)
         pl_set_statement(mut c)?
-        st.running_gucs.push(pl_setting(st, tx.snapshot, c.prog.ops[0u64])?)
+        st.running_gucs.push(pl_setting(st, tx.snapshot, c.prog.ops[0u64]) catch { PgError { state, message } => fail sql_error(line, true, state, move message) })
         return exec_tag_only("SET")
     }
-    pl_dispatch(mut st, mut tx, mut toks, [], oids.clone(), vals)?
+    pl_shown(mut st, mut tx, mut toks, [], oids.clone(), vals, line, true)?
 }
 
 /// The number of rows a command tag ends in.
