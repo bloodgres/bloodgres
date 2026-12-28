@@ -355,3 +355,91 @@ test "PG18 parity: subtransaction READ ONLY scope and empty locking subquery cas
     p18_eq(mut st, mut t, "SELECT id FROM or_idx WHERE firm_id = 1 AND (k1 = 'a' OR k2 = 'y') ORDER BY id", "1;2;4")?
     p18_eq(mut st, mut t, "SELECT id FROM or_idx WHERE firm_id = 1 AND (k1 = 'none' OR k2 = NULL) ORDER BY id", "")?
 } }
+
+test "PG18 parity: review fixes (savepoint undo, recursive CTE InitPlan, ALTER DATABASE/SCHEMA rollback & WAL, ANY/ALL strictness)" { provide { std.sys.MemFs } {
+    let dir = "/p18_review_fixes"
+    let st = engine_state_open(dir.clone())?
+    let t: Option<TxnState> = .None
+
+    // 1. Savepoint undo: INSERT -> DELETE -> re-INSERT same PK -> SAVEPOINT -> UPDATE -> ROLLBACK TO SAVEPOINT
+    p18_ok(mut st, mut t, "CREATE TABLE sp_reins (id INT PRIMARY KEY, v TEXT NOT NULL)")?
+    p18_ok(mut st, mut t, "CREATE INDEX sp_reins_v_idx ON sp_reins (v)")?
+    p18_ok(mut st, mut t, "BEGIN")?
+    p18_ok(mut st, mut t, "INSERT INTO sp_reins VALUES (1, 'a')")?
+    p18_ok(mut st, mut t, "DELETE FROM sp_reins WHERE id = 1")?
+    p18_ok(mut st, mut t, "INSERT INTO sp_reins VALUES (1, 'b')")?
+    p18_ok(mut st, mut t, "SAVEPOINT s1")?
+    p18_ok(mut st, mut t, "UPDATE sp_reins SET v = 'c' WHERE id = 1")?
+    p18_eq(mut st, mut t, "SELECT id, v FROM sp_reins ORDER BY id", "1|c")?
+    p18_ok(mut st, mut t, "ROLLBACK TO SAVEPOINT s1")?
+    p18_eq(mut st, mut t, "SELECT id, v FROM sp_reins ORDER BY id", "1|b")?
+    p18_eq(mut st, mut t, "SELECT count(*) FROM sp_reins", "1")?
+    // Verify stale index entries from rolled-back UPDATE are accounted for
+    assert st.indexes.len() > 0u64 && st.indexes[0u64].sec_index.stale >= 1u64
+    // Also test DELETE after savepoint then ROLLBACK TO SAVEPOINT (LIFO restore of deleted re-inserted row)
+    p18_ok(mut st, mut t, "DELETE FROM sp_reins WHERE id = 1")?
+    p18_eq(mut st, mut t, "SELECT count(*) FROM sp_reins", "0")?
+    p18_ok(mut st, mut t, "ROLLBACK TO SAVEPOINT s1")?
+    p18_eq(mut st, mut t, "SELECT id, v FROM sp_reins ORDER BY id", "1|b")?
+    p18_ok(mut st, mut t, "COMMIT")?
+
+    // 2. Recursive CTE referencing itself inside scalar subquery must NOT reuse stale InitPlan cache
+    p18_eq(mut st, mut t, "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 4 AND n = (SELECT max(n) FROM r)) SELECT n FROM r ORDER BY n", "1;2;3;4")?
+
+    // 3. InitPlan must NOT cache current_schema() / current_schemas() across set_config() rows
+    p18_ok(mut st, mut t, "CREATE SCHEMA cs1")?
+    p18_ok(mut st, mut t, "CREATE SCHEMA cs2")?
+    p18_eq(mut st, mut t, "SELECT set_config('search_path', sc, true), (SELECT current_schema()) FROM (VALUES ('cs1'), ('cs2')) AS v(sc)", "cs1|cs1;cs2|cs2")?
+    p18_ok(mut st, mut t, "DROP SCHEMA cs1")?
+    p18_ok(mut st, mut t, "DROP SCHEMA cs2")?
+
+    // 4. = ANY / = ALL enforce strict type comparison (42883 on int = text)
+    p18_err(mut st, mut t, "SELECT 1 = ANY(ARRAY['1']::text[])", "42883")?
+    p18_err(mut st, mut t, "SELECT 1 = ANY(SELECT '1'::text)", "42883")?
+    p18_err(mut st, mut t, "SELECT 1 = ALL(ARRAY['1']::text[])", "42883")?
+    p18_eq(mut st, mut t, "SELECT 1 = ANY(ARRAY[1, 2])", "t")?
+
+    // 5. ALTER DATABASE ... SET/RESET is transactional (ROLLBACK & SAVEPOINT) and durable on RESET to empty
+    p18_ok(mut st, mut t, "BEGIN")?
+    p18_ok(mut st, mut t, "ALTER DATABASE postgres SET search_path TO phantom_sc, public")?
+    p18_ok(mut st, mut t, "ROLLBACK")?
+    assert st.db_gucs.len() == 0u64
+
+    p18_ok(mut st, mut t, "BEGIN")?
+    p18_ok(mut st, mut t, "SAVEPOINT sp_db")?
+    p18_ok(mut st, mut t, "ALTER DATABASE postgres SET search_path TO phantom_sc, public")?
+    assert st.db_gucs.len() == 1u64
+    p18_ok(mut st, mut t, "ROLLBACK TO SAVEPOINT sp_db")?
+    assert st.db_gucs.len() == 0u64
+    p18_ok(mut st, mut t, "COMMIT")?
+
+    // Durable WAL replay of ALTER DATABASE RESET to empty when st.schemas is empty
+    p18_ok(mut st, mut t, "ALTER DATABASE postgres SET search_path TO phantom_sc, public")?
+    p18_ok(mut st, mut t, "ALTER DATABASE postgres RESET search_path")?
+    let st_reopened = engine_state_open(dir.clone())?
+    assert st_reopened.db_gucs.len() == 0u64
+
+    // 6. ALTER SCHEMA ... RENAME TO MVCC-versions functions (clean ROLLBACK, SAVEPOINT rollback, and durable WAL replay)
+    let t2: Option<TxnState> = .None
+    p18_ok(mut st_reopened, mut t2, "CREATE SCHEMA s1")?
+    p18_ok(mut st_reopened, mut t2, "CREATE FUNCTION s1.f() RETURNS INT LANGUAGE SQL AS 'SELECT 42'")?
+    p18_ok(mut st_reopened, mut t2, "BEGIN")?
+    p18_ok(mut st_reopened, mut t2, "ALTER SCHEMA s1 RENAME TO s2")?
+    p18_eq(mut st_reopened, mut t2, "SELECT s2.f()", "42")?
+    p18_ok(mut st_reopened, mut t2, "ROLLBACK")?
+    p18_eq(mut st_reopened, mut t2, "SELECT s1.f()", "42")?
+
+    p18_ok(mut st_reopened, mut t2, "BEGIN")?
+    p18_ok(mut st_reopened, mut t2, "ALTER SCHEMA s1 RENAME TO s2")?
+    p18_ok(mut st_reopened, mut t2, "SAVEPOINT sp_ren")?
+    p18_ok(mut st_reopened, mut t2, "ALTER SCHEMA s2 RENAME TO s3")?
+    p18_eq(mut st_reopened, mut t2, "SELECT s3.f()", "42")?
+    p18_ok(mut st_reopened, mut t2, "ROLLBACK TO SAVEPOINT sp_ren")?
+    p18_eq(mut st_reopened, mut t2, "SELECT s2.f()", "42")?
+    p18_ok(mut st_reopened, mut t2, "COMMIT")?
+
+    // Verify committed schema rename + function schema survives WAL replay
+    let st_reopened2 = engine_state_open(dir.clone())?
+    let t3: Option<TxnState> = .None
+    p18_eq(mut st_reopened2, mut t3, "SELECT s2.f()", "42")?
+} }

@@ -417,6 +417,7 @@ pub struct TxnState {
     pub ddl_indexes_backup: Option<Vec<IndexDef>>
     pub ddl_ext_backup: Option<Vec<ExtensionEntry>>
     pub ddl_schemas_backup: Option<Vec<SchemaDef>> = .None
+    pub ddl_db_gucs_backup: Option<Vec<(str, str, str)>> = .None
     pub pending_wal: Vec<PendingWalOp>
     pub savepoints: Vec<SavepointState>
     pub database_undo: Option<DatabaseUndo> = .None     // of CREATE / DROP DATABASE
@@ -439,6 +440,7 @@ pub struct SpRowUndo {
     pub table_oid: u32
     pub created_xid: u64
     pub row_id: i64
+    pub is_delete: bool = false    // true for DELETE / PK-move delete half; false for INSERT / in-place UPDATE
     pub prior: Option<RowRecord>   // .None = inserted row to remove; .Some(r) = previous RowRecord
 }
 
@@ -487,6 +489,7 @@ pub struct SavepointState {
     pub indexes_snap: Vec<IndexDef> = []
     pub exts_snap: Vec<ExtensionEntry> = []
     pub schemas_snap: Vec<SchemaDef> = []
+    pub db_gucs_snap: Vec<(str, str, str)> = []
     pub wal_len: u64
     pub lock_mark: u64 = 0u64       // EngineState.lock_seq when it was made
     pub guc_len: u64 = 0u64         // TxnState.local_gucs.len() then
@@ -1297,7 +1300,7 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) needs { std.
 }
 
 pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) needs { std.sys.Fs, QueryWatch } {
-    let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, ddl_schemas_backup, database_undo, touched_tables, .. } = move txn
+    let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, ddl_schemas_backup, ddl_db_gucs_backup, database_undo, touched_tables, .. } = move txn
     count_in_database(mut st, snapshot.db_name, COUNT_ROLLBACK)
     if move database_undo is .Some(undo) { undo_database_change(mut st, move undo) }
     // Scoped to the transaction's own database so other databases are never rewound.
@@ -1305,6 +1308,7 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
     if move ddl_backup is .Some(tables) {
         restore_db_catalog_watched(mut st, snapshot.db_name, xid, touched_tables, tables, ddl_types_backup ?? [], ddl_indexes_backup ?? [], ddl_ext_backup ?? [])
         restore_schemas(mut st, snapshot.db_name, xid, ddl_schemas_backup ?? [])
+        if move ddl_db_gucs_backup is .Some(gucs) { st.db_gucs = move gucs }
         st.catalog_epoch = st.catalog_epoch + 1u64
     }
     let undone: Vec<(u32, u64)> = []
@@ -1479,12 +1483,17 @@ fn apply_sp_undo_to_rows(mut rows: Vec<RowRecord>, move entry: SpRowUndo, xid: u
         },
         .Some(old) => {
             // Restore the modified/deleted version matching `old` at `entry.row_id`.
+            // Updates only touch the currently live row (xmin == xid && xmax == 0);
+            // deletes match the last (LIFO) version deleted by `xid` matching `old`'s xmin/display_xmin.
             let hit: i64 = -1i64
             let j = at
             while j < rows.len() && rows[j].row_id == entry.row_id {
-                if (rows[j].xmin == xid || rows[j].xmax == xid) && (old.xmax == 0u64 || rows[j].xmax == old.xmax) {
-                    hit = j.to_i64()
-                    if rows[j].xmin == old.xmin { break }
+                if !entry.is_delete {
+                    if rows[j].xmin == xid && rows[j].xmax == 0u64 { hit = j.to_i64() }
+                } else {
+                    if rows[j].xmax == xid && rows[j].xmin == old.xmin && rows[j].display_xmin == old.display_xmin {
+                        hit = j.to_i64()
+                    }
                 }
                 j = j + 1u64
             }
@@ -1504,6 +1513,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
         let sp: view SavepointState = tx.savepoints[idx]
         restore_db_catalog_watched(mut st, tx.snapshot.db_name, tx.xid, tx.touched_tables, sp.tables_snap, sp.types_snap, sp.indexes_snap, sp.exts_snap)
         restore_schemas(mut st, tx.snapshot.db_name, tx.xid, sp.schemas_snap)
+        st.db_gucs = sp.db_gucs_snap.clone()
         for t in mut st.tables { t.est_bytes = bp_est_table_bytes(t) }
         st.catalog_epoch = st.catalog_epoch + 1u64
         return
@@ -1514,7 +1524,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
         let entry = tx.sp_undo.pop() catch { NotFound => break }
         let oid = entry.table_oid
         let cxid = entry.created_xid
-        let is_ins = entry.prior is .None
+        let mark_stale = (entry.prior is .None) || !entry.is_delete
         for t in mut st.tables {
             if t.oid == oid && t.created_xid == cxid {
                 apply_sp_undo_to_rows(mut t.rows, move entry, tx.xid)
@@ -1522,7 +1532,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
                 break
             }
         }
-        if is_ins { index_mark_stale_table(mut st, oid, 1u64) }
+        if mark_stale { index_mark_stale_table(mut st, oid, 1u64) }
     }
     for oid in changed_oids {
         for t in mut st.tables {
@@ -1787,6 +1797,7 @@ fn materialize_savepoints_for_ddl(st: EngineState, mut txn: TxnState) {
     let indexes = db_indexes_copy(st, db)
     let exts = db_extensions_copy(st, db)
     let schemas = db_schemas_copy(st, db)
+    let db_gucs = db_gucs_copy(st)
     let u_pos = txn.sp_undo.len()
     let i = txn.savepoints.len()
     while i > 0u64 {
@@ -1810,6 +1821,7 @@ fn materialize_savepoints_for_ddl(st: EngineState, mut txn: TxnState) {
         txn.savepoints[i].indexes_snap = indexes.clone()
         txn.savepoints[i].exts_snap = exts.clone()
         txn.savepoints[i].schemas_snap = schemas.clone()
+        txn.savepoints[i].db_gucs_snap = db_gucs.clone()
         txn.savepoints[i].has_catalog_snap = true
     }
     txn.sp_undo.truncate(0u64)
@@ -1860,6 +1872,12 @@ pub fn db_schemas_copy(st: EngineState, db: str) -> Vec<SchemaDef> {
     move out
 }
 
+pub fn db_gucs_copy(st: EngineState) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for g in st.db_gucs { out.push((g.0.clone(), g.1.clone(), g.2.clone())) }
+    move out
+}
+
 fn restore_schemas(mut st: EngineState, db: str, xid: u64, back: Vec<SchemaDef>) {
     let kept: Vec<SchemaDef> = []
     for sc in move std.mem.take(mut st.schemas) {
@@ -1900,6 +1918,9 @@ pub fn ensure_ddl_backup(mut st: EngineState, mut txn: TxnState) {
     }
     if txn.ddl_schemas_backup is .None {
         txn.ddl_schemas_backup = .Some(db_schemas_copy(st, db))
+    }
+    if txn.ddl_db_gucs_backup is .None {
+        txn.ddl_db_gucs_backup = .Some(db_gucs_copy(st))
     }
 }
 
