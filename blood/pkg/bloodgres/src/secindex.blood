@@ -55,6 +55,11 @@ pub struct IndexConflict {
 priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
     let i: u64 = 0u64
     while i < key.len() {
+        if entry[i] is Val.Int(x) && key[i] is Val.Int(y) {
+            if x != y { return if x < y { -1i32 } else { 1i32 } }
+            i += 1u64
+            continue
+        }
         let na = val_is_null(entry[i])
         let nb = val_is_null(key[i])
         let c: i32 = if na && nb { 0i32 } else if na { 1i32 } else if nb { -1i32 } else { val_cmp(entry[i], key[i]) }
@@ -613,6 +618,28 @@ pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: 
     }
 }
 
+/// index_insert_row for several rows of a table, `ids` their row ids.
+fn index_insert_rows(mut st: EngineState, table_idx: u64, ids: Vec<i64>, rows: Vec<Vec<Val>>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built { continue }
+        // The others, few and slow, judge each row before any index has it.
+        if !sidx_is_tree(st.indexes[i].method) { for n in 0u64..rows.len() { index_insert_row(mut st, table_idx, ids[n], rows[n])? }; return }
+    }
+    let ticks: u64 = 0u64
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built || st.indexes[i].dropped_xid != 0u64 { continue }
+        let .Some(plan) = sidx_plan(st, st.indexes[i], st.tables[table_idx]) else {
+            st.indexes[i].sec_index = SecondaryIndex {}
+            continue
+        }
+        for n in 0u64..rows.len() {
+            if !st.suppress_interrupt { tick_interrupt(mut ticks, st.stmt_deadline_ns)? }
+            let key = sidx_key(st, plan, rows[n])?
+            sidx_insert(mut st.indexes[i].sec_index, move key, ids[n])
+        }
+    }
+}
+
 priv fn sidx_bad_dim(ix: IndexDef, got: u64) -> PgError {
     pg_err(SqlState.InvalidTextRep, "expected ${ix.sec_index.hnsw.dim} dimensions, not ${got}")
 }
@@ -673,6 +700,21 @@ pub struct IndexWalk {
     pub end_slot: u64
 }
 
+const WALK_AHEAD: u64 = 4u64        // entries tried one by one for the end of a walk
+
+/// Where a walk from (leaf, slot) to `to` ends. Most are short, so that the end is close by.
+priv fn sidx_end(si: SecondaryIndex, leaf: u64, slot: u64, to: Vec<Val>, after: bool) -> (u64, u64) {
+    if leaf < si.leaves.len() {
+        let n = si.leaves[leaf].entries.len()
+        let at = slot
+        while at < n && at < slot + WALK_AHEAD {
+            if !sidx_entry_less(si.leaves[leaf].entries[at], to, std.i64.MIN, after) { return (leaf, at) }
+            at += 1u64
+        }
+    }
+    sidx_seek(si, to, std.i64.MIN, after)
+}
+
 /// The entries in `range`, or .None when the index cannot answer. Bounds leave out the NULLs, which
 /// sort last; without bounds they are part of the run.
 pub fn index_walk(ix: IndexDef, range: KeyRange) -> Option<IndexWalk> {
@@ -706,7 +748,7 @@ pub fn index_walk(ix: IndexDef, range: KeyRange) -> Option<IndexWalk> {
         to_after = false
     }
     let (leaf, slot) = sidx_seek(si, from, std.i64.MIN, from_after)
-    let (end_leaf, end_slot) = sidx_seek(si, to, std.i64.MIN, to_after)
+    let (end_leaf, end_slot) = sidx_end(si, leaf, slot, to, to_after)
     if end_leaf < leaf || (end_leaf == leaf && end_slot < slot) { return .Some(nothing) }
     .Some(IndexWalk { leaf, slot, end_leaf, end_slot })
 }
@@ -825,6 +867,24 @@ pub fn index_search_knn_watched(ix: IndexDef, query: Vec<f32>, metric_l2: bool, 
     .Some(hnsw_search_checked(ix.sec_index.hnsw, query, k, ef, deadline_ns)?)
 }
 
+/// The different values of the first column of a btree index, or .None if there are more than `most` or
+/// some are NULL.
+@overflow(wrap)
+pub fn index_leading_values(ix: IndexDef, most: u64) -> Option<Vec<Val>> {
+    let si: view SecondaryIndex = ix.sec_index
+    let out: Vec<Val> = []
+    let (leaf, slot) = (0u64, 0u64)
+    while leaf < si.leaves.len() {
+        let v = si.leaves[leaf].entries[slot].key[0u64].clone()
+        if val_is_null(v) || out.len() == most { return .None }
+        let (next_leaf, next_slot) = sidx_seek(si, [v.clone()], std.i64.MIN, true)
+        out.push(move v)
+        leaf = next_leaf
+        slot = next_slot
+    }
+    .Some(move out)
+}
+
 /// Position in `st.indexes` of a built index on the table with this method and leading column,
 /// or -1.
 pub fn index_find(st: EngineState, table_oid: u32, col_name: str, method: str) -> i64 {
@@ -855,6 +915,24 @@ pub fn index_row_key(st: EngineState, index_idx: u64, vals: Vec<Val>) -> Option<
 
 pub fn index_keys_equal(a: Vec<Val>, b: Vec<Val>) -> bool {
     a.len() == b.len() && sidx_prefix_cmp(a, b) == 0i32
+}
+
+fn index_key_before(a: Vec<Val>, b: Vec<Val>) -> bool { sidx_prefix_cmp(a, b) < 0i32 }
+
+/// Do no two of `rows` have the same key in unique index `index_idx`? False too if that cannot be told.
+fn index_rows_differ(st: EngineState, index_idx: u64, rows: Vec<Vec<Val>>, mut cx: ExecCx) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
+    if ti < 0i64 { return false }
+    let .Some(plan) = sidx_plan(st, st.indexes[index_idx], st.tables[ti.to_u64()]) else { return false }
+    let keys: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for row in rows {
+        tick_cx(mut cx)?
+        if sidx_passes(st, plan, row)? { keys.push(sidx_key(st, plan, row)?) }
+    }
+    // Keys with a NULL are taken to be alike, which at worst has them looked up again.
+    let order = merge_order(keys.len()) { a, b => sidx_prefix_cmp(keys[a], keys[b]) < 0i32 }
+    for i in 1u64..order.len() { if sidx_prefix_cmp(keys[order[i - 1u64]], keys[order[i]]) == 0i32 { return false } }
+    true
 }
 
 /// Positions of the rows that may hold `key` in any version.
@@ -1154,6 +1232,7 @@ pub fn index_vacuum_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch 
     if st.active_xids.len() > st.committing.len() { return }
     let prev = std.mem.replace(mut st.suppress_interrupt, true)
     let i: u64 = 0u64
+    let freed: u64 = 0u64
     while i < st.indexes.len() {
         let held = st.indexes[i].sec_index.entries + st.indexes[i].sec_index.hnsw.nodes.len() + st.indexes[i].sec_index.gin.row_versions
         // Cheap bound first: small indexes are never worth rebuilding.
@@ -1163,11 +1242,14 @@ pub fn index_vacuum_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch 
             if held > rows * 2u64 + 64u64 || st.indexes[i].sec_index.stale > held / 2u64 || (sidx_is_gin(st.indexes[i].method) && st.indexes[i].sec_index.stale >= held) {
                 // A row that no longer coerces leaves the index unbuilt, which only costs scans.
                 sidx_fill(mut st, i, true) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {} } }
+                let left = st.indexes[i].sec_index.entries
+                if held > left { freed += held - left }
             }
         }
         i += 1u64
     }
     st.suppress_interrupt = prev
+    give_back_memory(freed)
 }
 
 // --- Tests ------------------------------------------------------------------------------------

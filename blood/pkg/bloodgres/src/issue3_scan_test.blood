@@ -1,0 +1,284 @@
+namespace bloodgres
+
+// Issue #3: scans that judge rows in place, aggregates taken row by row, lookups by many keys, skip
+// scans and joins by key. Each query is paired with one that means the same but that none of these
+// can serve; both must answer alike, whether the table is in memory, has old versions that a snapshot
+// still reads, or lies in pages.
+
+/// Two tables whose columns have NULLs, negative numbers, several scales and long texts.
+priv fn i3s_setup(mut st: EngineState, mut tx: Option<TxnState>) needs { std.sys.Fs } fails { PgError } {
+    p1_ok(mut st, mut tx, [
+        "create table t (id int primary key, a int, b bigint, n numeric, m numeric(12, 2), s text, f float8, ok bool)",
+        "insert into t select g, case when g % 11 = 0 then null else g % 9 end, g * 7 % 1000 - 500, case g % 5 when 0 then null when 1 then g * 1.5 when 2 then -g * 0.001 when 3 then g else 12345678901234567890.123 end, g * 0.01 - 9, case when g % 13 = 0 then null else 'v' || g % 40 end, g * 0.5, case when g % 7 = 0 then null else g % 2 = 0 end from generate_series(1, 1200) g",
+        "create index t_ab on t (a, b)",
+        "create index t_s on t (s)",
+        "create table u (k int, tid bigint, note text)",
+        "insert into u select g, case when g % 6 = 0 then null else g * 37 % 1320 end, 'n' || g % 4 from generate_series(1, 60) g",
+        "create table w (id int primary key, body text)",
+        "insert into w select g, repeat('x', g * 400) || g from generate_series(1, 30) g",
+        "create table none (x int, y numeric)",
+        "create table p (id int, grp int not null, b int)",
+        "insert into p select g, g % 6, case when g % 10 = 0 then null else g % 700 end from generate_series(1, 3000) g",
+        "create index p_gb on p (grp, b)",
+        "analyze",
+    ])?
+}
+
+/// (a query the new paths serve, the same question asked so that they do not).
+priv fn i3s_pairs() -> Vec<(str, str)> { [
+    // Conditions judged in place.
+    ("select id, s from t where a = 3 and b > 100 order by id", "select id, s from t where a + 0 = 3 and b + 0 > 100 order by id"),
+    ("select id from t where s = 'v7' and m < 10 order by id", "select id from t where s || '' = 'v7' and m + 0 < 10 order by id"),
+    ("select id from t where n >= 3 and f < 700 order by id", "select id from t where n + 0 >= 3 and f + 0 < 700 order by id"),
+    ("select id from t where a = 3 and (b > 100 or s is null) order by id", "select id from t where a + 0 = 3 and (b + 0 > 100 or s is null) order by id"),
+    ("select id from t where a is null and b < 0 order by id", "select id from t where a + 0 is null and b + 0 < 0 order by id"),
+    ("select id, body from w where body > 'x' and id > 3 order by id", "select id, body from w where body || '' > 'x' and id + 0 > 3 order by id"),
+    ("select distinct a from t where b > 0 order by a", "select distinct a + 0 from t where b + 0 > 0 order by 1"),
+    // Lists and subqueries, with NULLs and with nothing in them.
+    ("select id from t where id in (select tid from u) order by id", "select id from t where exists (select 1 from u where u.tid - t.id = 0) order by id"),
+    ("select id from t where id in (select tid from u where k > 1000) order by id", "select id from t where false"),
+    ("select id from t where a in (1, 2, null) and b in (select tid - 500 from u) order by id", "select id from t where (a + 0 = 1 or a + 0 = 2) and exists (select 1 from u where u.tid - 500 = t.b + 0) order by id"),
+    ("select id from t where id = any(array(select g * 2 from generate_series(1, 1400) g)) order by id", "select id from t where id % 2 = 0 and id + 0 <= 2800 order by id"),
+    ("select count(*) from t where id not in (select tid from u where tid is not null)", "select count(id order by id) from t where not exists (select 1 from u where u.tid - t.id = 0)"),
+    ("select id from t where s = 'v' || (3 + 4) order by id", "select id from t where s || '' = 'v7' order by id"),
+    // The second column of an index alone; the first has NULLs.
+    ("select id, a from t where b = 200 order by id", "select id, a from t where b + 0 = 200 order by id"),
+    ("select id, a from t where b in (200, -500, 9999) order by id", "select id, a from t where b + 0 = 200 or b + 0 = -500 order by id"),
+    ("select id, grp from p where b = 33 order by id", "select id, grp from p where b + 0 = 33 order by id"),
+    ("select id, grp from p where b in (33, 34, null, 5000) order by id", "select id, grp from p where b + 0 = 33 or b + 0 = 34 order by id"),
+    ("select id, grp from p where b = 33 and id < 1000 order by grp desc, id", "select id, grp from p where b + 0 = 33 and id < 1000 order by grp desc, id"),
+    // Aggregates.
+    ("select count(*), count(a), count(n), sum(a), sum(b), sum(n), sum(m), sum(f) from t", "select count(id order by id), count(a order by id), count(n order by id), sum(a order by id), sum(b order by id), sum(n order by id), sum(m order by id), sum(f order by id) from t"),
+    ("select avg(a), avg(b), avg(n), avg(m), avg(f) from t where id < 2000", "select avg(a order by id), avg(b order by id), avg(n order by id), avg(m order by id), avg(f order by id) from t where id + 0 < 2000"),
+    ("select min(a), max(b), min(n), max(m), min(s), max(s), bool_and(ok), bool_or(ok) from t", "select min(a order by id), max(b order by id), min(n order by id), max(m order by id), min(s order by id), max(s order by id), bool_and(ok order by id), bool_or(ok order by id) from t"),
+    ("select a, count(*), sum(m), avg(n) from t group by a order by a", "select a, count(id order by id), sum(m order by id), avg(n order by id) from t group by a order by a"),
+    ("select s, a, sum(n), min(b) from t group by s, a order by s, a", "select s, a, sum(n order by id), min(b order by id) from t group by s, a order by s, a"),
+    ("select a, sum(m) from t group by a", "select a, sum(m order by id) from t group by a"),
+    ("select n, count(*) from t where id < 400 group by n order by n", "select n, count(id order by id) from t where id + 0 < 400 group by n order by n"),
+    ("select ok, count(*) from t group by ok order by ok", "select ok, count(id order by id) from t group by ok order by ok"),
+    ("select a % 3, count(*) from t group by a % 3 having sum(b) > -5000 order by 1", "select a % 3, count(id order by id) from t group by a % 3 having sum(b order by id) > -5000 order by 1"),
+    ("select sum(m) filter (where a = 1), count(*) filter (where s is null) from t", "select sum(m order by id) filter (where a = 1), count(id order by id) filter (where s is null) from t"),
+    ("select id, s, count(*) from t where id < 60 group by id order by id", "select id, s, count(id order by id) from t where id + 0 < 60 group by id order by id"),
+    ("select count(*), sum(x), avg(y), min(x) from none", "select 0, null, null, null"),
+    ("select x, count(*) from none group by x", "select 1 where false"),
+    ("select a from t where b > 0 group by a having count(*) > 100 order by a", "select a from t where b + 0 > 0 group by a having count(id order by id) > 100 order by a"),
+    ("select length(body), count(*) from w group by body order by 1", "select length(body), count(id order by id) from w group by body order by 1"),
+    ("select count(*) from t where a = 3", "select count(id order by id) from t where a + 0 = 3"),
+    ("select count(*), min(id) from t", "select count(id order by id), min(id order by id) from t"),
+    ("select count(*) from t having count(*) > 5", "select count(id order by id) from t having count(id order by id) > 5"),
+    // The same without repetition; `n` and `f` have no hash that tells equal values.
+    ("select count(distinct a), count(distinct s), count(distinct ok), sum(distinct b), avg(distinct a), min(distinct s), max(distinct b) from t", "select count(distinct a order by a), count(distinct s order by s), count(distinct ok order by ok), sum(distinct b order by b), avg(distinct a order by a), min(s order by id), max(b order by id) from t"),
+    ("select count(distinct n), sum(distinct n), count(distinct f), count(distinct m) from t", "select count(distinct n order by n), sum(distinct n order by n), count(distinct f order by f), count(distinct m order by m) from t"),
+    ("select a, count(distinct s), count(distinct b % 5), count(s) from t group by a order by a", "select a, count(distinct s order by s), count(distinct b % 5 order by b % 5), count(s order by id) from t group by a order by a"),
+    ("select ok, sum(distinct a) filter (where b > 0) from t group by ok order by ok", "select ok, sum(distinct a order by a) filter (where b > 0) from t group by ok order by ok"),
+    ("select count(distinct x), sum(distinct y) from none", "select 0, null"),
+] }
+
+/// The same for joins.
+priv fn i3s_joins() -> Vec<(str, str)> { [
+    // Joins by key, from either side.
+    ("select u.k, t.s, t.n from u left join t on t.id = u.tid and u.k > 40 and t.b < u.k * 3 order by u.k", "select u.k, t.s, t.n from u left join t on t.id - u.tid = 0 and u.k > 40 and t.b + 0 < u.k * 3 order by u.k"),
+    ("select u.*, t.* from u join t on t.id = u.tid order by u.k", "select u.*, t.* from u join t on t.id - u.tid = 0 order by u.k"),
+    ("select count(*), count(t.s) from u left join t on t.id = u.tid where u.k <> 7", "select count(u.k order by u.k), count(t.s order by u.k) from u left join t on t.id - u.tid = 0 where u.k <> 7"),
+    ("select w.id, length(w.body), t.a from w join t on t.id = w.id and t.ok order by 1", "select w.id, length(w.body), t.a from w join t on t.id - w.id = 0 and t.ok order by 1"),
+    ("select u.k, t.s from u join t on t.id = u.tid order by u.k", "select u.k, t.s from u join t on t.id - u.tid = 0 order by u.k"),
+    // Joins by what an expression yields, by index and by hash, with one that fails for some rows.
+    ("select u.k, t.id, t.s from u join t on t.id = u.k * 7 + 1 order by u.k", "select u.k, t.id, t.s from u join t on t.id - u.k * 7 = 1 order by u.k"),
+    ("select u.k, t.id from u left join t on u.tid - 5 = t.id and t.a > 2 order by u.k", "select u.k, t.id from u left join t on u.tid - t.id = 5 and t.a + 0 > 2 order by u.k"),
+    ("select u.k, t.id from t join u on t.id = u.tid + 1 order by u.k", "select u.k, t.id from t join u on t.id - u.tid = 1 order by u.k"),
+    ("select u.k, t.id from u join t on t.s = 'v' || u.k where u.k < 20 order by 1, 2", "select u.k, t.id from u join t on t.s is not distinct from 'v' || u.k where u.k < 20 order by 1, 2"),
+    ("select u.k, t.id from u join t on t.id % 100 = u.k + 90 order by 1, 2", "select u.k, t.id from u join t on t.id % 100 - u.k = 90 order by 1, 2"),
+    ("select u.k, t.id from u right join t on t.a * 2 = u.k + 1 where t.id < 300 order by 2, 1", "select u.k, t.id from u right join t on t.a * 2 - u.k = 1 where t.id < 300 order by 2, 1"),
+    ("select u.k, t.id from u full join t on t.id + 1 = u.tid + 2 order by 2, 1", "select u.k, t.id from u full join t on t.id - u.tid = 1 order by 2, 1"),
+    ("select u.k, t.id from u join (select *, id % 90 k7 from t) t on t.k7 = u.k * 1.5 order by 1, 2", "select u.k, t.id from u join (select *, id % 90 k7 from t) t on t.k7 - u.k * 1.5 = 0 order by 1, 2"),
+    ("select u.k, t.id from u join t on u.k <> 10 and t.id = 100 / (u.k - 10) order by 1, 2", "select u.k, t.id from u join t on u.k <> 10 and t.id - (case when u.k <> 10 then 100 / (u.k - 10) end) = 0 order by 1, 2"),
+    // A function in FROM that asks nothing of the rows to its left, and one that does.
+    ("select t.id, g from t join generate_series(1, 40) g on t.id = g * 70 order by 1", "select t.id, t.id / 70 from t where t.id % 70 = 0 and t.id + 0 <= 2800 order by 1"),
+    ("select u.k, g from u left join generate_series(1, 20) g on g = u.k and g > 3 order by 1", "select u.k, case when u.k between 4 and 20 then u.k end from u order by 1"),
+    ("select u.k, g, o from u, generate_series(1, u.k) with ordinality g(g, o) where u.k < 6 order by 1, 2", "select u.k, g, g from u, (select g from generate_series(1, 5) g) g where u.k < 6 and g <= u.k order by 1, 2"),
+    ("select count(*) from u, generate_series(1, (select min(u.k))) g", "select sum(k order by k) from u"),
+    ("select u.k, t.s from t join u on t.id = u.tid order by u.k", "select u.k, t.s from t join u on t.id - u.tid = 0 order by u.k"),
+    ("select u.k, t.id, t.m from u left join t on t.id = u.tid order by u.k", "select u.k, t.id, t.m from u left join t on t.id - u.tid = 0 order by u.k"),
+    ("select u.k, t.id from u left join t on t.id = u.tid and t.a > 4 order by u.k", "select u.k, t.id from u left join t on t.id - u.tid = 0 and t.a + 0 > 4 order by u.k"),
+    ("select u.k, t.id from u left join t on t.id = u.tid where t.id is null order by u.k", "select u.k, t.id from u left join t on t.id - u.tid = 0 where t.id is null order by u.k"),
+    ("select u.k, t.id from u join t on t.a = u.k and t.b > 300 where u.note = 'n1' order by 1, 2", "select u.k, t.id from u join t on t.a - u.k = 0 and t.b + 0 > 300 where u.note = 'n1' order by 1, 2"),
+    ("select u.k, t.id from u right join t on t.id = u.tid where t.id < 200 order by 2, 1", "select u.k, t.id from u right join t on t.id - u.tid = 0 where t.id < 200 order by 2, 1"),
+    ("select u.k, t.id from u full join t on t.id = u.tid order by 2, 1", "select u.k, t.id from u full join t on t.id - u.tid = 0 order by 2, 1"),
+    ("select u.note, sum(t.m), count(*) from u join t on t.id = u.tid group by u.note order by 1", "select u.note, sum(t.m order by t.id), count(t.id order by t.id) from u join t on t.id - u.tid = 0 group by u.note order by 1"),
+    ("select x.k, y.k from u x join t on t.id = x.tid join u y on y.tid = t.id order by 1, 2", "select x.k, y.k from u x join t on t.id - x.tid = 0 join u y on y.tid - t.id = 0 order by 1, 2"),
+] }
+
+/// The rows of `sql`, or why there are none.
+priv fn i3s_ask(mut st: EngineState, mut tx: Option<TxnState>, sql: str) -> str needs { std.sys.Fs } {
+    try { t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows) } catch { PgError { state, message } => "${sqlstate_code(state)} ${message}" }
+}
+
+priv fn i3s_agree(mut st: EngineState, mut tx: Option<TxnState>, pairs: Vec<(str, str)>, when: str) needs { std.sys.Fs } {
+    let bad: u64 = 0u64
+    for q in pairs {
+        let got = i3s_ask(mut st, mut tx, q.0)
+        let want = i3s_ask(mut st, mut tx, q.1)
+        if got != want { dbg("${when}: ${q.0}\n got ${got}\nwant ${want}"); bad = bad + 1u64 }
+    }
+    assert bad == 0u64
+}
+
+priv fn i3s_answers(mut st: EngineState, mut tx: Option<TxnState>, pairs: Vec<(str, str)>) -> str needs { std.sys.Fs } fails { PgError } {
+    let out = ""
+    for q in pairs { out = "${out}${t_dump(t_run(mut st, mut tx, P1_DB, q.0)?.rows)}\n" }
+    move out
+}
+
+const I3S_CHANGES: Vec<str> = [
+    "update t set a = 3, n = 0.5, s = 'v7' where id % 17 = 0",
+    "update t set id = id + 10000 where id between 100 and 140",
+    "delete from t where id % 19 = 0",
+    "insert into t select g, 200, 200, 1.25, 3, 'v7', 1, true from generate_series(5000, 5040) g",
+    "delete from u where k % 5 = 0",
+    "update p set b = 33, grp = grp + 1 where id % 50 = 1",
+    "update w set body = body || 'more' where id > 20",
+]
+
+priv fn i3s_in_memory(pairs: Vec<(str, str)>) needs { std.sys.Fs } fails { PgError } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    i3s_setup(mut st, mut tx)?
+    i3s_agree(mut st, mut tx, pairs, "as inserted")
+    // A snapshot from before the changes, one that made them itself, and one from after.
+    let old: Option<TxnState> = .None
+    p1_ok(mut st, mut old, ["begin isolation level repeatable read", "select count(*) from t"])?
+    let before = i3s_answers(mut st, mut old, pairs)?
+    p1_ok(mut st, mut tx, ["begin"])?
+    for sql in I3S_CHANGES { p1_ok(mut st, mut tx, [sql.clone()])? }
+    i3s_agree(mut st, mut tx, pairs, "own changes")
+    let other: Option<TxnState> = .None
+    assert i3s_answers(mut st, mut other, pairs)? == before
+    p1_ok(mut st, mut tx, ["commit"])?
+    assert i3s_answers(mut st, mut old, pairs)? == before
+    i3s_agree(mut st, mut old, pairs, "old versions")
+    assert i3s_answers(mut st, mut other, pairs)? != before
+    i3s_agree(mut st, mut other, pairs, "after commit")
+    p1_ok(mut st, mut old, ["commit"])?
+    p1_ok(mut st, mut tx, ["begin", "delete from t where a = 3", "update u set tid = tid + 1", "rollback"])?
+    i3s_agree(mut st, mut tx, pairs, "after rollback")
+}
+
+test "issue 3: queries read in place answer like the ones that are not" { provide { std.sys.MemFs } { i3s_in_memory(i3s_pairs())? } }
+
+test "issue 3: joins by key answer like nested loops" { provide { std.sys.MemFs } { i3s_in_memory(i3s_joins())? } }
+
+priv fn i3s_paged(pairs: Vec<(str, str)>) needs { std.sys.Fs } fails { PgError } {
+    let st = engine_state_open("/data/i3scan")?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["set shared_buffers = '128kB'"])?
+    i3s_setup(mut st, mut tx)?
+    assert table_is_paged(st, 0u64)
+    i3s_agree(mut st, mut tx, pairs, "paged")
+    let old: Option<TxnState> = .None
+    p1_ok(mut st, mut old, ["begin isolation level repeatable read", "select count(*) from t"])?
+    let before = i3s_answers(mut st, mut old, pairs)?
+    for sql in I3S_CHANGES { p1_ok(mut st, mut tx, [sql.clone()])? }
+    assert i3s_answers(mut st, mut old, pairs)? == before
+    p1_ok(mut st, mut old, ["commit"])?
+    i3s_agree(mut st, mut tx, pairs, "paged, changed")
+    let after = i3s_answers(mut st, mut tx, pairs)?
+    let back = engine_state_open("/data/i3scan")?
+    let btx: Option<TxnState> = .None
+    assert i3s_answers(mut back, mut btx, pairs)? == after
+}
+
+test "issue 3: queries read in place answer alike from pages and after a restart" { provide { std.sys.MemFs } { i3s_paged(i3s_pairs())? } }
+
+test "issue 3: joins by key answer alike from pages and after a restart" { provide { std.sys.MemFs } { i3s_paged(i3s_joins())? } }
+
+test "issue 3: sums of NUMERIC are exact at every size and scale" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["create table q (id int, v numeric)"])?
+    let sets: Vec<(str, str)> = [
+        ("(0.1), (0.20), (0.300)", "0.600|0.20000000000000000000"),
+        ("(-1.5), (1.50)", "0.00|0.00000000000000000000"),
+        ("(999999999999999999), (999999999999999999), (999999999999999999), (999999999999999999), (999999999999999999)", "4999999999999999995|999999999999999999"),
+        ("(1000000000000000000000), (0.000000000000000000001)", "1000000000000000000000.000000000000000000001|500000000000000000000.000000000000000000001"),
+        ("(999999999999999999), (0.5)", "999999999999999999.5|500000000000000000"),
+        ("(-0.001), (null)", "-0.001|-0.00100000000000000000"),
+    ]
+    for s in sets {
+        p1_ok(mut st, mut tx, ["delete from q", "insert into q (v) values ${s.0}"])?
+        let got = t_dump(t_run(mut st, mut tx, P1_DB, "select sum(v), avg(v) from q")?.rows)
+        assert got.starts_with(s.1.split("|")[0u64])
+        assert got == t_dump(t_run(mut st, mut tx, P1_DB, "select sum(v order by id), avg(v order by id) from q")?.rows)
+    }
+    p1_ok(mut st, mut tx, ["delete from q", "insert into q values (1, 'NaN'), (2, 1)"])?
+    p1_eq(mut st, mut tx, "select sum(v) from q", "NaN")?
+    // A sum that leaves bigint is an error, as before.
+    p1_ok(mut st, mut tx, ["create table big (v int)", "insert into big values (2147483647), (2147483647)"])?
+    p1_eq(mut st, mut tx, "select sum(v) from big", "4294967294")?
+} }
+
+test "issue 3: errors and effects stay what they were" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    i3s_setup(mut st, mut tx)?
+    p1_ok(mut st, mut tx, ["create sequence sq"])?
+    assert p1_outcome(mut st, mut tx, "select 1 / (a - a) from t where id = 5") == "22012"
+    assert p1_outcome(mut st, mut tx, "select sum(1 / (id - 7)) from t") == "22012"
+    assert p1_outcome(mut st, mut tx, "select id from t where id in (select 1 / (k - k) from u)") == "22012"
+    // Nothing asks for the subquery's rows here.
+    p1_eq(mut st, mut tx, "select count(*) from none where x in (select 1 / (k - k) from u)", "0")?
+    // Each row draws one number, however the query is read.
+    p1_ok(mut st, mut tx, ["select nextval('sq') from t where id <= 10"])?
+    p1_eq(mut st, mut tx, "select nextval('sq')", "11")?
+    // Nor do groups by such a number start over: ten draws make two groups of five.
+    p1_eq(mut st, mut tx, "select count(*) from (select nextval('sq') % 2 k, count(*) c from t where id <= 10 group by 1) g where c = 5", "2")?
+    // The limit stops the scan, so the row that would fail is never reached.
+    p1_eq(mut st, mut tx, "select 10 / (5 - id) from t where id < 9 limit 2", "2;3")?
+} }
+
+test "issue 3: many keys, a skipped first column and joins by key read few rows" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    i3s_setup(mut st, mut tx)?
+    let few: Vec<(str, u64)> = [
+        ("select id from p where b = 33", 60u64),
+        ("select id from t where id in (select tid from u where k < 20)", 300u64),
+        ("select t.s from u join t on t.id = u.tid", 600u64),
+        ("select t.s from t join u on t.id = u.tid", 600u64),
+        ("select t.s from u join t on t.id = u.k * 7", 800u64),
+        ("select t.s from t join u on u.k * 7 = t.id", 800u64),
+        ("select id from t where s = 'v' || 7", 200u64),
+    ]
+    for q in few {
+        let steps = p1_steps(st, q.0)?
+        if steps > q.1 { dbg("${q.0}: ${steps} steps") }
+        assert steps <= q.1
+    }
+} }
+
+test "issue 3: serializable transactions still see what the others read" { provide { std.sys.MemFs } {
+    // Write skew through each way of reading: one of the two must fail.
+    let reads: Vec<str> = ["select count(*) from t where v = 1", "select sum(v) from t", "select id from t where v = 1", "select v, count(*) from t group by v", "select count(*) from t where id in (select id from k)", "select t.v from k join t on t.id = k.id"]
+    for r in reads {
+        let st = engine_state_new(":memory:")
+        let a: Option<TxnState> = .None
+        let b: Option<TxnState> = .None
+        p1_ok(mut st, mut a, ["create table t (id int primary key, v int)", "create table k (id int)", "insert into t select g, 1 from generate_series(1, 400) g", "insert into k values (1), (2)", "begin isolation level serializable"])?
+        p1_ok(mut st, mut b, ["begin isolation level serializable"])?
+        p1_ok(mut st, mut a, [r.clone()])?
+        p1_ok(mut st, mut b, [r.clone()])?
+        let got: Vec<str> = []
+        got.push(p1_outcome(mut st, mut a, "update t set v = 0 where id = 1"))
+        got.push(p1_outcome(mut st, mut b, "update t set v = 0 where id = 2"))
+        got.push(p1_outcome(mut st, mut a, "commit"))
+        got.push(p1_outcome(mut st, mut b, "commit"))
+        if !got.contains("40001") { dbg("${r}: no serialization failure") }
+        assert got.contains("40001")
+    }
+} }
+
+test "issue 3: updates and deletes that find rows in place wait and look again" { provide { std.sys.MemFs } {
+    assert p1_play(["a: create table t (id int primary key, v int)", "a: insert into t select g, g % 4 from generate_series(1, 100) g",
+        "a: begin", "a: update t set v = 9 where id = 5", "b: begin", "b: update t set v = v + 10 where v = 1 => wait", "a: commit",
+        "b: update t set v = v + 10 where v = 1", "b: commit", "c: select count(*) from t where v = 11 => 24", "c: select v from t where id = 5 => 9",
+        "a: begin", "a: update t set v = 3 where id = 4", "b: delete from t where v = 0 => wait", "a: rollback", "b: delete from t where v = 0", "c: select count(*) from t => 75"])
+} }

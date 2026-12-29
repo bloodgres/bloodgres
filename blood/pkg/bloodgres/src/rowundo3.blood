@@ -1,0 +1,227 @@
+namespace bloodgres
+
+// Undoing row changes at a cost that follows what was written, not the size of the tables (#3).
+//
+// The redo operations of a transaction name every row it wrote, so its rollback needs no journal of
+// its own: it visits those rows and leaves the others alone. A transaction with DDL is still undone by
+// restore_db_catalog_watched, which looks at whole tables.
+
+const UNDO_REMOVE_ONE_BY_ONE: u64 = 4u64    // more rows than this are taken out in one pass
+const SHRINK_MIN_SPARE: u64 = 1024u64       // spare places a row store may keep whatever its size
+
+/// Forget the redo operations from `mark` on, of a statement that will run again. Its row changes have
+/// been undone, except where a deferred constraint made an autocommit statement wait: then the
+/// transaction ends, and `retired_rows` still tells its rollback which rows it wrote.
+pub fn retire_ops(mut tx: TxnState, mark: u64) {
+    for i in mark..tx.pending_wal.len() {
+        if row_op_key(tx.pending_wal[i]) is .Some(k) { tx.retired_rows.push(k) }
+    }
+    tx.pending_wal.truncate(mark)
+}
+
+/// Table and row id of an operation on a row.
+priv fn row_op_key(op: PendingWalOp) -> Option<(u32, i64)> {
+    if op.op_tag != OP_INSERT && op.op_tag != OP_UPDATE && op.op_tag != OP_UPDATE32 && op.op_tag != OP_DELETE { return .None }
+    .Some((op.table_oid, std.bytes.load_u64_le(op.body.view_of(), 0u64).to_i64()))
+}
+
+/// The rows named by `ops` and `retired`, ascending by table and id, each once.
+priv fn written_rows(ops: Vec<PendingWalOp>, move retired: Vec<(u32, i64)>) -> Vec<(u32, i64)> {
+    let out = move retired
+    let sorted = out.len() == 0u64
+    for op in ops {
+        let .Some(k) = row_op_key(op) else { continue }
+        let n = out.len()
+        if n > 0u64 {
+            let last = out[n - 1u64]
+            if last == k { continue }
+            if last.0 > k.0 || (last.0 == k.0 && last.1 > k.1) { sorted = false }
+        }
+        out.push(k)
+    }
+    if sorted { return move out }
+    let once: Vec<(u32, i64)> = Vec.with_capacity(out.len())
+    for i in (merge_order(out.len()) { a, b => out[a].0 < out[b].0 || (out[a].0 == out[b].0 && out[a].1 < out[b].1) }) {
+        if once.len() == 0u64 || once[once.len() - 1u64] != out[i] { once.push(out[i]) }
+    }
+    move once
+}
+
+/// Take the changes of transaction `xid`, which has done no DDL, out of every table it wrote to.
+pub fn undo_written_rows(mut st: EngineState, xid: u64, move ops: Vec<PendingWalOp>, move retired: Vec<(u32, i64)>) {
+    let rows = written_rows(ops, move retired)
+    let from: u64 = 0u64
+    while from < rows.len() {
+        let oid = rows[from].0
+        let to = from + 1u64
+        while to < rows.len() && rows[to].0 == oid { to = to + 1u64 }
+        let changed: u64 = 0u64
+        for t in mut st.tables { if t.oid == oid { changed = changed + undo_ids_in_table(mut t, xid, rows, from, to) } }
+        if changed > 0u64 { index_mark_stale_table(mut st, oid, changed) }
+        from = to
+    }
+}
+
+/// Undo in `t` what `xid` did to the rows `ids[from..to]`. Returns how many it had changed.
+priv fn undo_ids_in_table(mut t: TableDef, xid: u64, ids: Vec<(u32, i64)>, from: u64, to: u64) -> u64 {
+    let changed: u64 = 0u64
+    let revived: u64 = 0u64
+    let less: u64 = 0u64
+    let more: u64 = 0u64
+    let gone: Vec<u64> = []
+    for n in from..to {
+        let id = ids[n].1
+        let at = lower_bound_row_id(t.rows, id)
+        while at < t.rows.len() && t.rows[at].row_id == id {
+            if row_written_by(t.rows[at], xid) {
+                changed = changed + 1u64
+                if t.rows[at].xmax == xid { revived = revived + 1u64 }
+                let undo_len = t.rows[at].undo.len()
+                less = less + bp_row_est_bytes(t.rows[at].cols)
+                let r = std.mem.replace(mut t.rows[at], RowRecord { row_id: id, xmin: 0u64, xmax: 0u64, cols: [], undo: [] })
+                match row_without_xid(move r, xid) {
+                    .Some(old) => {
+                        more = more + bp_row_est_bytes(old.cols)
+                        revived = revived + (undo_len - old.undo.len())
+                        t.rows[at] = move old
+                    },
+                    .None => gone.push(at),
+                }
+            }
+            at = at + 1u64
+        }
+    }
+    remove_rows_at(mut t.rows, gone)
+    let bytes = sat_add_u64(t.est_bytes, more)
+    t.est_bytes = if bytes > less { bytes - less } else { 0u64 }
+    fewer_dead_tuples(mut t, revived)
+    changed
+}
+
+priv fn row_written_by(r: RowRecord, xid: u64) -> bool {
+    if r.xmin == xid || r.xmax == xid { return true }
+    for u in r.undo { if u.xmin == xid || u.xmax == xid { return true } }
+    false
+}
+
+/// `n` versions that counted as dead are the current ones again.
+fn fewer_dead_tuples(mut t: TableDef, n: u64) {
+    let dead = t.dead_tuples & AUTOVAC_COUNT_MASK
+    t.dead_tuples = t.dead_tuples - (if n < dead { n } else { dead })
+}
+
+/// Remove the rows at the positions `gone`, which ascend.
+pub fn remove_rows_at(mut rows: Vec<RowRecord>, gone: Vec<u64>) {
+    let n = gone.len()
+    if n == 0u64 { return }
+    let len = rows.len()
+    if gone[0u64] + n == len {
+        rows.truncate(gone[0u64])
+    } else if n <= UNDO_REMOVE_ONE_BY_ONE {
+        let i = n
+        while i > 0u64 {
+            i = i - 1u64
+            let _ = try rows.remove(gone[i])
+        }
+    } else {
+        let to = gone[0u64]
+        let next: u64 = 0u64
+        for from in to..len {
+            if next < n && gone[next] == from { next = next + 1u64; continue }
+            rows.swap(to, from)
+            to = to + 1u64
+        }
+        rows.truncate(to)
+    }
+    shrink_rows(mut rows)
+}
+
+/// Give back the space of a row store that has become much smaller.
+pub fn shrink_rows(mut rows: Vec<RowRecord>) {
+    let len = rows.len()
+    if rows.cap() <= len * 2u64 + SHRINK_MIN_SPARE { return }
+    let kept: Vec<RowRecord> = Vec.with_capacity(len + len / 8u64)
+    for r in move std.mem.take(mut rows) { kept.push(move r) }
+    rows = move kept
+}
+
+/// Undo what `tx` did to rows since `sp_undo` had `keep` entries, newest first.
+pub fn undo_savepoint_rows(mut st: EngineState, mut tx: TxnState, keep: u64) {
+    let ti: u64 = 0u64
+    let stale: u64 = 0u64
+    while tx.sp_undo.len() > keep {
+        let entry = tx.sp_undo.pop() catch { NotFound => break }
+        let oid = entry.table_oid
+        if ti >= st.tables.len() || st.tables[ti].oid != oid || st.tables[ti].created_xid != entry.created_xid {
+            if ti < st.tables.len() { shrink_rows(mut st.tables[ti].rows) }
+            if stale > 0u64 { index_mark_stale_table(mut st, st.tables[ti].oid, std.mem.take(mut stale)) }
+            ti = 0u64
+            while ti < st.tables.len() && (st.tables[ti].oid != oid || st.tables[ti].created_xid != entry.created_xid) { ti = ti + 1u64 }
+        }
+        if ti >= st.tables.len() { continue }
+        if (entry.prior is .None) || !entry.is_delete { stale = stale + 1u64 }
+        apply_sp_undo(mut st.tables[ti], move entry, tx.xid)
+    }
+    if ti < st.tables.len() { shrink_rows(mut st.tables[ti].rows) }
+    if stale > 0u64 { index_mark_stale_table(mut st, st.tables[ti].oid, stale) }
+}
+
+/// Undo one `SpRowUndo` entry in its table, whose rows are clustered ascending by `row_id`.
+pub fn apply_sp_undo(mut t: TableDef, move entry: SpRowUndo, xid: u64) {
+    let hit = t.rows.len()
+    let j = lower_bound_row_id(t.rows, entry.row_id)
+    match move entry.prior {
+        .None => {
+            // Remove the version `xid` inserted; it deleted all others of this `row_id`.
+            while j < t.rows.len() && t.rows[j].row_id == entry.row_id {
+                if t.rows[j].xmin == xid && t.rows[j].xmax == 0u64 { hit = j }
+                j = j + 1u64
+            }
+            if hit == t.rows.len() { return }
+            let bytes = bp_row_est_bytes(t.rows[hit].cols)
+            t.est_bytes = if t.est_bytes > bytes { t.est_bytes - bytes } else { 0u64 }
+            let _ = try t.rows.remove(hit)
+        },
+        .Some(old) => {
+            // An update changed the current version. A delete is matched by the version it deleted:
+            // insert_clustered_row puts newer versions first, so the first match is the most recent.
+            while j < t.rows.len() && t.rows[j].row_id == entry.row_id {
+                let same = if entry.is_delete { t.rows[j].xmax == xid && t.rows[j].xmin == old.xmin && t.rows[j].display_xmin == old.display_xmin }
+                    else { t.rows[j].xmin == xid && t.rows[j].xmax == 0u64 }
+                if same { hit = j; break }
+                j = j + 1u64
+            }
+            t.est_bytes = sat_add_u64(t.est_bytes, bp_row_est_bytes(old.cols))
+            if hit == t.rows.len() { insert_clustered_row(mut t.rows, move old); return }
+            let bytes = bp_row_est_bytes(t.rows[hit].cols)
+            t.est_bytes = if t.est_bytes > bytes { t.est_bytes - bytes } else { 0u64 }
+            if entry.is_delete || t.rows[hit].undo.len() > old.undo.len() { fewer_dead_tuples(mut t, 1u64) }
+            t.rows[hit] = move old
+        },
+    }
+}
+
+/// Take the newest entries of the lock table that belong to `xid` and come after lock number `mark`.
+/// Returns whether that was all there is after `mark`.
+pub fn pop_newest_locks(mut st: EngineState, xid: u64, mark: u64) -> bool {
+    while st.locks.len() > 0u64 {
+        let n = st.locks.len()
+        let lk = st.locks[n - 1u64]
+        if lk.seq <= mark { return true }
+        if lk.owner_xid != xid || st.lock_next.len() != n { return false }
+        // The newest entry is the first of its chain (see acquire_row_lock_as).
+        let b = row_lock_hash(st.wal_seed, lk.table_oid, lk.row_id) & (st.lock_heads.len() - 1u64)
+        if st.lock_heads[b] != n { return false }
+        st.lock_heads[b] = st.lock_next[n - 1u64]
+        let _ = try st.lock_next.pop()
+        let _ = try st.locks.pop()
+    }
+    true
+}
+
+const GIVE_BACK_FROM: u64 = 20000u64    // operations of a transaction worth asking the allocator about
+
+/// Return to the operating system what the undoing of `ops` operations has freed.
+pub fn give_back_memory(ops: u64) {
+    if ops >= GIVE_BACK_FROM { let _ = std.mem.trim_heap() }
+}
