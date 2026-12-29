@@ -116,7 +116,7 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 | Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.5.1) |
 |---|---|---|---|
-| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 10,435,642 bytes (9.95 MiB, compacted) |
+| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 9,299,226 bytes (8.87 MiB, compacted) |
 | Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | ~2.9 MB |
 | `bloodgres.oz.wasm`, gzipped | ≤ 1.25 MiB (`1310720` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,236.0 KiB (1,265,690 B; `bloodgres.oz.wasm` 2,970,621 B, zero imports) |
 

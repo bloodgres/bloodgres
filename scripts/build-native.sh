@@ -57,11 +57,12 @@ text_bytes() {
     fi
 }
 
-# Compact Linux/ELF static archives by merging non-COMDAT `.rodata..*` / `.rodata.qconst_*` and
-# `.data.rel.ro.*` micro-sections with `ld -r`, then stripping unneeded local symbols. Preserves
-# every `.text.*` section (for `--gc-sections`), `.blood_blame`, COMDAT `.rodata.__blood_*` groups,
-# and mergeable `.rodata.str*` / `.rodata.cst*` sections. Skips Mach-O and degrades gracefully on
-# cross-targets whose arch the host linker cannot process.
+# Compact Linux/ELF static archives by merging `.text.*`, non-COMDAT `.rodata..*` /
+# `.rodata.qconst_*`, and `.data.rel.ro.*` micro-sections with `ld -r`, then stripping unneeded
+# local symbols. Eliminates ~7,500 redundant ELF section headers and `.shstrtab`/`.rela.text.*`
+# overhead while preserving `.blood_blame`, COMDAT `.rodata.__blood_*` groups, and mergeable
+# `.rodata.str*` / `.rodata.cst*` sections. Skips Mach-O and degrades gracefully on cross-targets
+# whose arch the host linker cannot process.
 compact_archive() {
     local archive=$1 abs_archive before after saved tmp_dir members member
     [ -f "$archive" ] || return 0
@@ -116,6 +117,7 @@ EOF
         cat >"$tmp_dir/merge_rodata.lds" <<'EOF'
 SECTIONS
 {
+  .text 0 : { *(.text .text.*) }
   .rodata 0 : { *(.rodata .rodata..* .rodata.qconst_*) }
   .data.rel.ro 0 : { *(.data.rel.ro .data.rel.ro.*) }
 }
