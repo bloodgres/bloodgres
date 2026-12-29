@@ -1,0 +1,146 @@
+namespace bloodgres
+
+// v0.5.1 Step 2 regression tests: Issue #8 Pillar A+B (MVCC horizons, per-DB vacuum, lazy prior_rows,
+// per-txn truncate_dead, unified TxnState.index_undo for B-tree/HNSW/GIN, leaf merge, container shrinks).
+
+test "v051_step2: RR execute_point pins xid_horizons while ReadCommitted does not chain" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE h_t (id BIGINT PRIMARY KEY, v TEXT NOT NULL)",
+            "INSERT INTO h_t VALUES (1, 'orig')",
+        ])?
+
+        // 1. ReadCommitted BEGIN + query must NOT push into st.xid_horizons.
+        let s_rc = session_new(11u32)
+        let _ = w_exchange(mut s_rc, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s_rc, mut st, w_query("BEGIN; SELECT v FROM h_t WHERE id = 1"))
+        assert st.xid_horizons.len() == 0u64
+
+        // 2. RepeatableRead BEGIN whose FIRST query hits wire execute_point MUST pin xid_horizons.
+        let s_rr = session_new(12u32)
+        let _ = w_exchange(mut s_rr, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s_rr, mut st, i10_wire_parse("pk_q", "SELECT v FROM h_t WHERE id = $1"))
+        let _ = w_exchange(mut s_rr, mut st, w_query("BEGIN ISOLATION LEVEL REPEATABLE READ"))
+        assert st.xid_horizons.len() == 0u64
+        let r1 = w_exchange(mut s_rr, mut st, i10_wire_bind_exec("pk_q", [.Some("1")]))
+        assert r1.rows.len() == 1u64 && r1.rows[0u64] == "orig"
+        assert st.xid_horizons.len() == 1u64
+
+        // Concurrent writer commits update and runs VACUUM; RR snapshot must still read 'orig'!
+        let _ = w_exchange(mut s_rc, mut st, w_query("UPDATE h_t SET v = 'new' WHERE id = 1; COMMIT"))
+        p1_ok(mut st, mut tx, ["VACUUM h_t"])?
+        let r2 = w_exchange(mut s_rr, mut st, i10_wire_bind_exec("pk_q", [.Some("1")]))
+        assert r2.rows.len() == 1u64 && r2.rows[0u64] == "orig"
+
+        let _ = w_exchange(mut s_rr, mut st, w_query("ROLLBACK"))
+        assert st.xid_horizons.len() == 0u64
+    }
+}
+
+test "v051_step2: per-DB horizon prevents db2 open txn from blocking db1 vacuum" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, ["CREATE DATABASE db_a", "CREATE DATABASE db_b"])?
+        let txa: Option<TxnState> = .None
+        let txb: Option<TxnState> = .None
+        i8_exec_db(mut st, mut txa, "db_a", "CREATE TABLE ta (id BIGINT PRIMARY KEY, v INT)")?
+        i8_exec_db(mut st, mut txa, "db_a", "INSERT INTO ta SELECT g, g::int FROM generate_series(1, 50) g")?
+        i8_exec_db(mut st, mut txb, "db_b", "CREATE TABLE tb (id BIGINT PRIMARY KEY, v INT)")?
+
+        // Open a long-lived transaction in db_b BEFORE deleting rows in db_a.
+        i8_exec_db(mut st, mut txb, "db_b", "BEGIN ISOLATION LEVEL REPEATABLE READ")?
+        i8_exec_db(mut st, mut txb, "db_b", "SELECT count(*) FROM tb")?
+
+        i8_exec_db(mut st, mut txa, "db_a", "DELETE FROM ta WHERE id <= 40")?
+        i8_exec_db(mut st, mut txa, "db_a", "VACUUM ta")?
+
+        // db_a must have pruned all 40 dead rows despite db_b's open RR transaction!
+        let ta_rows: u64 = 0u64
+        for t in st.tables { if t.db_name == "db_a" && t.name == "ta" { ta_rows = t.rows.len() } }
+        assert ta_rows == 10u64
+        i8_exec_db(mut st, mut txb, "db_b", "ROLLBACK")?
+    }
+}
+
+test "v051_step2: unified index_undo cleans batch B-tree, partial, expr, GIN, and HNSW rollbacks safely" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE u_all (id BIGINT PRIMARY KEY, k INT NOT NULL, label TEXT NOT NULL, active BOOL NOT NULL, tags TEXT[], emb vector(3))",
+            "CREATE INDEX u_k ON u_all (k)",
+            "CREATE INDEX u_part ON u_all (k) WHERE active",
+            "CREATE INDEX u_expr ON u_all (lower(label))",
+            "CREATE INDEX u_gin ON u_all USING gin (tags)",
+            "CREATE INDEX u_hnsw ON u_all USING hnsw (emb vector_cosine_ops)",
+            "INSERT INTO u_all VALUES (1, 10, 'Alpha', true, ARRAY['rust', 'db'], '[1,0,0]')",
+        ])?
+
+        let ix_k: u64 = 0u64; let ix_part: u64 = 0u64; let ix_expr: u64 = 0u64; let ix_gin: u64 = 0u64; let ix_hnsw: u64 = 0u64
+        for i in 0u64..st.indexes.len() {
+            if st.indexes[i].name == "u_k" { ix_k = i }
+            if st.indexes[i].name == "u_part" { ix_part = i }
+            if st.indexes[i].name == "u_expr" { ix_expr = i }
+            if st.indexes[i].name == "u_gin" { ix_gin = i }
+            if st.indexes[i].name == "u_hnsw" { ix_hnsw = i }
+        }
+        let gin_before = st.indexes[ix_gin].sec_index.gin.entry_count
+        assert gin_before == 2u64
+
+        // Hold an open concurrent reader so index_vacuum cannot rebuild; rely purely on TxnState.index_undo!
+        let rtx: Option<TxnState> = .None
+        p1_ok(mut st, mut rtx, ["BEGIN", "SELECT count(*) FROM u_all"])?
+
+        // Batch insert 200 rows (> 32 old cap!) + UPDATE row 1 (shared GIN term 'rust', new HNSW vector) -> ROLLBACK.
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "INSERT INTO u_all SELECT g, g::int, 'Item' || g, true, ARRAY['tmp' || g], '[0,1,0]' FROM generate_series(2, 201) g",
+            "UPDATE u_all SET k = 999, label = 'Beta', tags = ARRAY['rust', 'ai'], emb = '[0,0,1]' WHERE id = 1",
+            "SAVEPOINT sp_ddl",
+            "CREATE TABLE u_tmp (id INT PRIMARY KEY)",
+            "INSERT INTO u_all VALUES (500, 500, 'Gamma', true, ARRAY['ephemeral'], '[0,1,0]')",
+            "ROLLBACK TO SAVEPOINT sp_ddl",
+            "ROLLBACK",
+        ])?
+
+        // B-tree plain, partial, and expression indexes must all be back to 1 entry with leaves merged!
+        assert st.indexes[ix_k].sec_index.entries == 1u64 && st.indexes[ix_k].sec_index.leaves.len() == 1u64
+        assert st.indexes[ix_part].sec_index.entries == 1u64
+        assert st.indexes[ix_expr].sec_index.entries == 1u64
+        // GIN must have removed temp terms AND preserved committed shared term 'rust' for row 1!
+        assert st.indexes[ix_gin].sec_index.gin.entry_count == gin_before
+        assert i10_order_rows_str(mut st, mut tx, "SELECT id FROM u_all WHERE tags @> ARRAY['rust']", [])? == "1\n"
+        // HNSW must have tombstoned ONLY the rolled-back nodes and preserved row 1's committed '[1,0,0]' node!
+        assert st.indexes[ix_hnsw].sec_index.hnsw.refs.len() == 1u64
+        assert i10_order_rows_str(mut st, mut tx, "SELECT id FROM u_all ORDER BY emb <=> '[1,0,0]' LIMIT 1", [])? == "1\n"
+
+        p1_ok(mut st, mut rtx, ["ROLLBACK"])?
+    }
+}
+
+test "v051_step2: lazy prior_rows skips metadata ALTER clone and committed_copy keeps all rows" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE lp_t (id BIGINT PRIMARY KEY, v TEXT NOT NULL DEFAULT 'a')",
+            "INSERT INTO lp_t SELECT g, 'v' || g FROM generate_series(1, 50) g",
+        ])?
+        let est_before = st.tables[0u64].est_bytes
+        assert est_before > 0u64
+
+        // Metadata-only ALTER must NOT clone rows into prior_rows, and committed_copy must still keep all 50 rows.
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "ALTER TABLE lp_t ALTER COLUMN v SET DEFAULT 'b'",
+        ])?
+        assert st.tables[0u64].prior_rows.len() == 0u64
+        let snap = committed_copy(st)?
+        assert snap.tables[0u64].rows.len() == 50u64
+        p1_ok(mut st, mut tx, ["ROLLBACK"])?
+        assert st.tables[0u64].est_bytes == est_before
+    }
+}

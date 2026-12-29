@@ -20,6 +20,9 @@ namespace bloodgres
 //                 a dropped column
 
 const SIDX_LEAF_MAX: u64 = 128u64
+const SIDX_MERGE_THRESH: u64 = 32u64
+const SIDX_MERGE_CAP: u64 = 96u64
+const I8_INDEX_UNDO_CAP: u64 = 50000u64
 
 pub struct SecIndexEntry {
     pub key: Vec<Val>
@@ -39,7 +42,6 @@ pub struct SecondaryIndex {
     pub i10_all_live: bool = false      // true while every entry is a current live row (no stale/old versions)
     pub i10_col_idxs: Vec<i64> = []     // cached plain-column positions (valid while table.alters == i10_table_alters)
     pub i10_table_alters: u64 = 0u64
-    pub i10_added: Vec<(u64, Vec<Val>, i64)> = [] // (xid, key, row_id) newly inserted by open txns for O(log N) rollback removal
     pub hnsw: HnswIndex = HnswIndex {}
     pub gin: GinIndex = GinIndex {}
 }
@@ -132,15 +134,46 @@ priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) -> 
     true
 }
 
-/// Remove the exact `(key, row_id)` entry from `si`, returning true if found and removed.
+/// Merge an underfull leaf (`<= 32` entries) with a neighbor when combined size `<= 96` (3B/4 hysteresis).
 @overflow(wrap)
-priv fn i10_sidx_remove(mut si: SecondaryIndex, key: Vec<Val>, row_id: i64) -> bool {
+priv fn sidx_maybe_merge(mut si: SecondaryIndex, leaf: u64) {
+    if leaf >= si.leaves.len() || si.leaves[leaf].entries.len() > SIDX_MERGE_THRESH { return }
+    let len = si.leaves[leaf].entries.len()
+    if leaf + 1u64 < si.leaves.len() && len + si.leaves[leaf + 1u64].entries.len() <= SIDX_MERGE_CAP {
+        let right = si.leaves.remove(leaf + 1u64) catch { NotFound => return }
+        for e in move right.entries { si.leaves[leaf].entries.push(move e) }
+        return
+    }
+    if leaf > 0u64 && si.leaves[leaf - 1u64].entries.len() + len <= SIDX_MERGE_CAP {
+        let cur = si.leaves.remove(leaf) catch { NotFound => return }
+        for e in move cur.entries { si.leaves[leaf - 1u64].entries.push(move e) }
+    }
+}
+
+/// Shrink `si.leaves` capacity with 4x hysteresis after removals/merges.
+priv fn sidx_shrink_leaves(mut si: SecondaryIndex) {
+    let len = si.leaves.len()
+    if len == 0u64 {
+        if si.leaves.cap() > 16u64 { si.leaves = Vec.new() }
+        return
+    }
+    if si.leaves.cap() <= len * 4u64 + 16u64 { return }
+    let kept: Vec<SecIndexLeaf> = Vec.with_capacity(len + len / 4u64)
+    for l in move std.mem.take(mut si.leaves) { kept.push(move l) }
+    si.leaves = move kept
+}
+
+/// Remove the exact `(key, row_id)` entry from `si`, merging underfull leaves cleanly.
+@overflow(wrap)
+priv fn sidx_remove(mut si: SecondaryIndex, key: Vec<Val>, row_id: i64) -> bool {
     let (leaf, slot) = sidx_seek(si, key, row_id, false)
     if leaf >= si.leaves.len() || slot >= si.leaves[leaf].entries.len() { return false }
     if si.leaves[leaf].entries[slot].row_id != row_id || sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) != 0i32 { return false }
     let _ = try si.leaves[leaf].entries.remove(slot)
     if si.leaves[leaf].entries.len() == 0u64 {
         let _ = try si.leaves.remove(leaf)
+    } else {
+        sidx_maybe_merge(mut si, leaf)
     }
     if si.entries > 0u64 { si.entries -= 1u64 }
     true
@@ -160,24 +193,9 @@ priv fn i10_fast_key(st: EngineState, t: TableDef, si: SecondaryIndex, vals: Vec
     .Some(move key)
 }
 
+/// Fail-closed plain-column check: returns true if `cols` matches `key` or cannot safely be checked.
 @overflow(wrap)
-priv fn i10_record_added(mut st: EngineState, idx_i: u64, move key: Vec<Val>, row_id: i64) {
-    let xid = st.running_xid
-    if xid == 0u64 { return }
-    if st.indexes[idx_i].sec_index.i10_added.len() >= 64u64 {
-        let kept: Vec<(u64, Vec<Val>, i64)> = []
-        for e in move std.mem.take(mut st.indexes[idx_i].sec_index.i10_added) {
-            if is_xid_active(st, e.0) { kept.push(move e) }
-        }
-        st.indexes[idx_i].sec_index.i10_added = move kept
-    }
-    if st.indexes[idx_i].sec_index.i10_added.len() < 512u64 {
-        st.indexes[idx_i].sec_index.i10_added.push((xid, move key, row_id))
-    }
-}
-
-@overflow(wrap)
-priv fn i10_cols_match_key(st: EngineState, si: SecondaryIndex, key: Vec<Val>, cols: Vec<Val>) -> bool needs { std.sys.Fs } {
+priv fn sidx_fast_cols_hold(st: EngineState, si: SecondaryIndex, key: Vec<Val>, cols: Vec<Val>) -> bool needs { std.sys.Fs } {
     for i in 0u64..si.i10_col_idxs.len() {
         let c = si.i10_col_idxs[i].to_u64()
         if c >= cols.len() || val_is_null(cols[c]) {
@@ -188,54 +206,110 @@ priv fn i10_cols_match_key(st: EngineState, si: SecondaryIndex, key: Vec<Val>, c
         let held = if is_toast(cols[c]) { detoast_val(st, cols[c]) catch { PgError { .. } => return true } } else { Val.Null }
         let v: view Val = if is_toast(cols[c]) { held } else { cols[c] }
         if val_cmp(v, key[i]) == 0i32 { continue }
-        let cv = val_coerce(v, si.key_oids[i]) catch { PgError { .. } => return false }
+        let cv = val_coerce(v, si.key_oids[i]) catch { PgError { .. } => return true }
         if val_cmp(cv, key[i]) != 0i32 { return false }
     }
     true
 }
 
-/// Remove rolled-back `(key, row_id)` entries in O(log N) and discard committed entries from `i10_added`.
-/// MVCC-safe even while other transactions are active: an entry is removed only when its writer xid
-/// is no longer active AND zero current or undo versions of `row_id` in `t.rows` have that key.
-@overflow(wrap)
-priv fn i10_prune_added_entries(mut st: EngineState, idx_i: u64) needs { std.sys.Fs } {
-    if st.indexes[idx_i].sec_index.i10_added.len() == 0u64 { return }
-    let ti = sidx_table_of(st, st.indexes[idx_i].table_oid)
-    if ti < 0i64 || table_is_paged(st, ti.to_u64()) {
-        st.indexes[idx_i].sec_index.i10_added.truncate(0u64)
-        return
+/// Record one newly added index entry on `tx` (bounded by `I8_INDEX_UNDO_CAP` with stale fallback).
+priv fn push_index_undo(mut tx: TxnState, move rec: IndexUndoRec) {
+    if tx.index_undo.len() < I8_INDEX_UNDO_CAP {
+        tx.index_undo.push(move rec)
+    } else {
+        tx.index_undo_overflow = true
     }
-    let t_idx = ti.to_u64()
-    let has_cols = st.indexes[idx_i].sec_index.i10_col_idxs.len() > 0u64 && st.tables[t_idx].alters == st.indexes[idx_i].sec_index.i10_table_alters
-    let pending = std.mem.take(mut st.indexes[idx_i].sec_index.i10_added)
-    let kept: Vec<(u64, Vec<Val>, i64)> = []
-    for e in move pending {
-        let (exid, key, row_id) = move e
-        if is_xid_active(st, exid) {
-            kept.push((exid, move key, row_id))
+}
+
+/// Replay `entries` in reverse to remove newly added B-tree, HNSW, and GIN entries on rollback/savepoint.
+/// MVCC-safe: checks `(index_oid, build_id)` and verifies remaining row versions (fail-closed) before removal.
+@overflow(wrap)
+pub fn undo_index_entries(mut st: EngineState, move entries: Vec<IndexUndoRec>) needs { std.sys.Fs, QueryWatch } {
+    if entries.len() == 0u64 { return }
+    let prev = std.mem.replace(mut st.suppress_interrupt, true)
+    let touched_trees: Vec<u64> = []
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        let rec = std.mem.replace(mut entries[i], IndexUndoRec { index_oid: 0u32, build_id: 0u64, kind: 0u8, row_id: 0i64 })
+        let idx_at: i64 = -1i64
+        for j in 0u64..st.indexes.len() {
+            if st.indexes[j].oid == rec.index_oid && st.indexes[j].build_id == rec.build_id { idx_at = j.to_i64(); break }
+        }
+        if idx_at < 0i64 { continue }
+        let idx_i = idx_at.to_u64()
+        if !st.indexes[idx_i].sec_index.built { continue }
+        if rec.kind == 1u8 {
+            if hnsw_mark_node_deleted(mut st.indexes[idx_i].sec_index.hnsw, rec.row_id, rec.node_id) {
+                if st.indexes[idx_i].sec_index.stale > 0u64 { st.indexes[idx_i].sec_index.stale -= 1u64 }
+            }
             continue
         }
-        let pos = sidx_row_start(st.tables[t_idx].rows, row_id)
-        let row_exists = pos < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[pos].row_id == row_id
-        let can_remove = !row_exists
-        if row_exists && has_cols {
-            let any_match = false
-            let r = pos
-            while r < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[r].row_id == row_id {
-                if i10_cols_match_key(st, st.indexes[idx_i].sec_index, key, st.tables[t_idx].rows[r].cols) { any_match = true; break }
-                for u in st.tables[t_idx].rows[r].undo {
-                    if i10_cols_match_key(st, st.indexes[idx_i].sec_index, key, u.cols) { any_match = true; break }
+        if rec.kind == 2u8 {
+            if rec.key.len() > 0u64 && rec.key[0u64] is Val.Text(term) {
+                if gin_remove_posting(mut st.indexes[idx_i].sec_index.gin, term, rec.row_id) {
+                    if st.indexes[idx_i].sec_index.stale > 0u64 { st.indexes[idx_i].sec_index.stale -= 1u64 }
                 }
-                if any_match { break }
-                r += 1u64
             }
-            can_remove = !any_match
+            continue
         }
-        if can_remove && i10_sidx_remove(mut st.indexes[idx_i].sec_index, key, row_id) {
+        // kind == 0: B-tree/hash entry. Skip paged tables (leave stale for vacuum).
+        let ti = sidx_table_of(st, st.indexes[idx_i].table_oid)
+        if ti < 0i64 || table_is_paged(st, ti.to_u64()) { continue }
+        let t_idx = ti.to_u64()
+        let pos = sidx_row_start(st.tables[t_idx].rows, rec.row_id)
+        let row_exists = pos < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[pos].row_id == rec.row_id
+        let can_remove = !row_exists
+        if row_exists {
+            let fast = st.indexes[idx_i].sec_index.i10_col_idxs.len() > 0u64 && st.tables[t_idx].alters == st.indexes[idx_i].sec_index.i10_table_alters
+            if fast {
+                let any_match = false
+                let r = pos
+                while r < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[r].row_id == rec.row_id {
+                    if sidx_fast_cols_hold(st, st.indexes[idx_i].sec_index, rec.key, st.tables[t_idx].rows[r].cols) { any_match = true; break }
+                    for u in st.tables[t_idx].rows[r].undo {
+                        if sidx_fast_cols_hold(st, st.indexes[idx_i].sec_index, rec.key, u.cols) { any_match = true; break }
+                    }
+                    if any_match { break }
+                    r += 1u64
+                }
+                can_remove = !any_match
+            } else if sidx_plan(st, st.indexes[idx_i], st.tables[t_idx]) is .Some(plan) {
+                let any_match = false
+                let r = pos
+                while r < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[r].row_id == rec.row_id {
+                    let cur_holds = sidx_holds(st, plan, st.tables[t_idx].rows[r].cols, rec.key) catch { PgError { .. } => true }
+                    if cur_holds { any_match = true; break }
+                    for u in st.tables[t_idx].rows[r].undo {
+                        let u_holds = sidx_holds(st, plan, u.cols, rec.key) catch { PgError { .. } => true }
+                        if u_holds { any_match = true; break }
+                    }
+                    if any_match { break }
+                    r += 1u64
+                }
+                can_remove = !any_match
+            }
+        }
+        if can_remove && sidx_remove(mut st.indexes[idx_i].sec_index, rec.key, rec.row_id) {
             if st.indexes[idx_i].sec_index.stale > 0u64 { st.indexes[idx_i].sec_index.stale -= 1u64 }
+            if !touched_trees.contains(idx_i) { touched_trees.push(idx_i) }
         }
     }
-    st.indexes[idx_i].sec_index.i10_added = move kept
+    for idx_i in touched_trees { sidx_shrink_leaves(mut st.indexes[idx_i].sec_index) }
+    st.suppress_interrupt = prev
+}
+
+/// Drain and undo `tx.index_undo[keep_len..]` (used by savepoint rollback and statement retries).
+pub fn undo_index_entries_from(mut st: EngineState, mut tx: TxnState, keep_len: u64, prev_overflow: bool) needs { std.sys.Fs, QueryWatch } {
+    tx.index_undo_overflow = prev_overflow
+    if tx.index_undo.len() <= keep_len { return }
+    let drained: Vec<IndexUndoRec> = Vec.with_capacity(tx.index_undo.len() - keep_len)
+    while tx.index_undo.len() > keep_len {
+        let rec = tx.index_undo.pop() catch { NotFound => break }
+        drained.push(move rec)
+    }
+    drained.reverse()
+    undo_index_entries(mut st, move drained)
 }
 
 /// Row ids of entries whose leading columns equal `key`, ascending and unique.
@@ -444,7 +518,7 @@ priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64, deadline_ns:
                 fail sidx_bad_dim(ix, vs.len())
             }
             // An UPDATE that leaves the vector alone needs no second node.
-            if !hnsw_has(ix.sec_index.hnsw, row_id, vs) { hnsw_add_version_checked(mut ix.sec_index.hnsw, row_id, vs, deadline_ns, suppress)? }
+            if !hnsw_has(ix.sec_index.hnsw, row_id, vs) { let _ = hnsw_add_version_checked(mut ix.sec_index.hnsw, row_id, vs, deadline_ns, suppress)? }
         },
         _ => {},    // NULL vectors are not indexed
     }
@@ -720,19 +794,29 @@ pub fn index_refill_watched(mut st: EngineState, index_idx: u64) needs { std.sys
     st.suppress_interrupt = prev
 }
 
-/// Add a new row version (INSERT) to every built index of the table. Fails 22P02 on a vector whose
-/// dimension differs from the index, before any index changes.
+/// Add a new row version (INSERT) to every built index of the table (non-transactional / replay wrapper).
 pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    index_insert_row_inner(mut st, table_idx, row_id, vals, false)?
+    let dummy = TxnState { xid: 0u64, iso: IsolationLevel.ReadCommitted, aborted: false, snapshot: engine_take_snapshot(st, 0u64), ddl_backup: .None, ddl_types_backup: .None, ddl_indexes_backup: .None, ddl_ext_backup: .None, pending_wal: [], savepoints: [] }
+    index_insert_row_inner(mut st, mut dummy, table_idx, row_id, vals, false, false)?
 }
 
-/// Add the new values of an UPDATE to every built index of the table, marking updated indexes stale
-/// and no longer `i10_all_live` whenever a new entry is added or the index is partial.
+/// Add the new values of an UPDATE (non-transactional / replay wrapper).
 pub fn index_update_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    index_insert_row_inner(mut st, table_idx, row_id, vals, true)?
+    let dummy = TxnState { xid: 0u64, iso: IsolationLevel.ReadCommitted, aborted: false, snapshot: engine_take_snapshot(st, 0u64), ddl_backup: .None, ddl_types_backup: .None, ddl_indexes_backup: .None, ddl_ext_backup: .None, pending_wal: [], savepoints: [] }
+    index_insert_row_inner(mut st, mut dummy, table_idx, row_id, vals, true, false)?
 }
 
-priv fn index_insert_row_inner(mut st: EngineState, table_idx: u64, row_id: i64, vals: Vec<Val>, is_update: bool) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+/// Transactional INSERT into every built index of `table_idx`, recording newly added entries on `tx`.
+pub fn index_insert_row_tx(mut st: EngineState, mut tx: TxnState, table_idx: u64, row_id: i64, vals: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    index_insert_row_inner(mut st, mut tx, table_idx, row_id, vals, false, true)?
+}
+
+/// Transactional UPDATE into every built index of `table_idx`, recording newly added entries on `tx`.
+pub fn index_update_row_tx(mut st: EngineState, mut tx: TxnState, table_idx: u64, row_id: i64, vals: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    index_insert_row_inner(mut st, mut tx, table_idx, row_id, vals, true, true)?
+}
+
+priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx: u64, row_id: i64, vals: Vec<Val>, is_update: bool, record_undo: bool) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let keys: Vec<(u64, Vec<Val>)> = []
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built { continue }
@@ -758,20 +842,45 @@ priv fn index_insert_row_inner(mut st: EngineState, table_idx: u64, row_id: i64,
     }
     let suppress = st.suppress_interrupt
     let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
+    let track = record_undo && tx.xid != 0u64
     for k in move keys {
         let (i, key) = move k
+        let ix_oid = st.indexes[i].oid
+        let b_id = st.indexes[i].build_id
         if sidx_is_tree(st.indexes[i].method) {
-            let track_key = if st.running_xid != 0u64 { key.clone() } else { [] }
+            let track_key = if track && tx.index_undo.len() < I8_INDEX_UNDO_CAP { key.clone() } else { [] }
             let added = sidx_insert(mut st.indexes[i].sec_index, move key, row_id)
-            if added && st.running_xid != 0u64 {
-                i10_record_added(mut st, i, move track_key, row_id)
+            if added && track {
+                push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 0u8, row_id, key: move track_key })
             }
             if is_update && (added || st.indexes[i].where_toks.len() > 0u64) {
                 st.indexes[i].sec_index.stale += 1u64
                 st.indexes[i].sec_index.i10_all_live = false
             }
+        } else if sidx_is_gin(st.indexes[i].method) {
+            if track {
+                let added_terms = gin_add_row_tracked(mut st.indexes[i].sec_index.gin, key[0u64], row_id)
+                for term in move added_terms {
+                    push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 2u8, row_id, key: [Val.Text(move term)] })
+                }
+            } else {
+                gin_add_row(mut st.indexes[i].sec_index.gin, key[0u64], row_id)
+            }
+            if is_update {
+                st.indexes[i].sec_index.stale += 1u64
+                st.indexes[i].sec_index.i10_all_live = false
+            }
         } else {
-            sidx_add(mut st.indexes[i], move key, row_id, deadline, suppress)?
+            if key[0u64] is Val.Vector(vs) {
+                if !hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) { fail sidx_bad_dim(st.indexes[i], vs.len()) }
+                if !hnsw_has(st.indexes[i].sec_index.hnsw, row_id, vs) {
+                    if hnsw_add_version_checked(mut st.indexes[i].sec_index.hnsw, row_id, vs, deadline, suppress)? is .Some(nid) {
+                        if track {
+                            push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 1u8, row_id, node_id: nid })
+                        }
+                    }
+                }
+            }
             if is_update {
                 st.indexes[i].sec_index.stale += 1u64
                 st.indexes[i].sec_index.i10_all_live = false
@@ -780,25 +889,27 @@ priv fn index_insert_row_inner(mut st: EngineState, table_idx: u64, row_id: i64,
     }
 }
 
-/// index_insert_row for several rows of a table, `ids` their row ids.
-fn index_insert_rows(mut st: EngineState, table_idx: u64, ids: Vec<i64>, rows: Vec<Vec<Val>>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+/// index_insert_row_tx for several rows of a table, `ids` their row ids.
+fn index_insert_rows_tx(mut st: EngineState, mut tx: TxnState, table_idx: u64, ids: Vec<i64>, rows: Vec<Vec<Val>>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built { continue }
         // The others, few and slow, judge each row before any index has it.
-        if !sidx_is_tree(st.indexes[i].method) { for n in 0u64..rows.len() { index_insert_row(mut st, table_idx, ids[n], rows[n])? }; return }
+        if !sidx_is_tree(st.indexes[i].method) { for n in 0u64..rows.len() { index_insert_row_tx(mut st, mut tx, table_idx, ids[n], rows[n])? }; return }
     }
     let ticks: u64 = 0u64
-    let track = st.running_xid != 0u64 && rows.len() <= 32u64
+    let track = tx.xid != 0u64
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built || st.indexes[i].dropped_xid != 0u64 { continue }
+        let ix_oid = st.indexes[i].oid
+        let b_id = st.indexes[i].build_id
         let fast = st.indexes[i].sec_index.i10_col_idxs.len() > 0u64 && st.tables[table_idx].alters == st.indexes[i].sec_index.i10_table_alters && st.indexes[i].sec_index.i10_col_idxs.len() == st.indexes[i].sec_index.key_oids.len()
         if fast {
             for n in 0u64..rows.len() {
                 if !st.suppress_interrupt { tick_interrupt(mut ticks, st.stmt_deadline_ns)? }
                 let .Some(key) = i10_fast_key(st, st.tables[table_idx], st.indexes[i].sec_index, rows[n])? else { break }
-                let track_key = if track { key.clone() } else { [] }
+                let track_key = if track && tx.index_undo.len() < I8_INDEX_UNDO_CAP { key.clone() } else { [] }
                 if sidx_insert(mut st.indexes[i].sec_index, move key, ids[n]) && track {
-                    i10_record_added(mut st, i, move track_key, ids[n])
+                    push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 0u8, row_id: ids[n], key: move track_key })
                 }
             }
             continue
@@ -810,9 +921,9 @@ fn index_insert_rows(mut st: EngineState, table_idx: u64, ids: Vec<i64>, rows: V
         for n in 0u64..rows.len() {
             if !st.suppress_interrupt { tick_interrupt(mut ticks, st.stmt_deadline_ns)? }
             let key = sidx_key(st, plan, rows[n])?
-            let track_key = if track { key.clone() } else { [] }
+            let track_key = if track && tx.index_undo.len() < I8_INDEX_UNDO_CAP { key.clone() } else { [] }
             if sidx_insert(mut st.indexes[i].sec_index, move key, ids[n]) && track {
-                i10_record_added(mut st, i, move track_key, ids[n])
+                push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 0u8, row_id: ids[n], key: move track_key })
             }
         }
     }
@@ -1457,17 +1568,13 @@ pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_
     wait
 }
 
+priv fn sidx_held_count(si: SecondaryIndex) -> u64 {
+    si.entries + si.hnsw.nodes.len() + si.gin.entry_count
+}
+
 /// Vacuum bloated indexes on `touched` tables in `db_name` when `db_name` has no other active
 /// transactions, so concurrent activity in other databases never starves index cleanup.
 pub fn index_vacuum_db_watched(mut st: EngineState, db_name: str, touched: Vec<u32>) needs { std.sys.Fs, QueryWatch } {
-    // O(log N) removal of rolled-back entries is MVCC-safe even while other transactions are active.
-    let pi: u64 = 0u64
-    while pi < st.indexes.len() {
-        if touched.contains(st.indexes[pi].table_oid) && st.indexes[pi].sec_index.built && st.indexes[pi].sec_index.i10_added.len() > 0u64 {
-            i10_prune_added_entries(mut st, pi)
-        }
-        pi += 1u64
-    }
     for x in st.active_xids {
         if st.committing.contains(x) { continue }
         let known = false
@@ -1485,13 +1592,17 @@ pub fn index_vacuum_db_watched(mut st: EngineState, db_name: str, touched: Vec<u
     let freed: u64 = 0u64
     while i < st.indexes.len() {
         if touched.contains(st.indexes[i].table_oid) && st.indexes[i].sec_index.built {
-            let held = st.indexes[i].sec_index.entries + st.indexes[i].sec_index.hnsw.nodes.len() + st.indexes[i].sec_index.gin.row_versions
-            if held > 64u64 || (sidx_is_gin(st.indexes[i].method) && held > 0u64 && st.indexes[i].sec_index.stale >= held) {
+            let held = sidx_held_count(st.indexes[i].sec_index)
+            if text_is(st.indexes[i].method, "hnsw") && hnsw_maybe_compact_dead(mut st.indexes[i].sec_index.hnsw) {
+                let left = sidx_held_count(st.indexes[i].sec_index)
+                if held > left { freed += held - left }
+                st.indexes[i].sec_index.stale = 0u64
+            } else if held > 64u64 || (sidx_is_gin(st.indexes[i].method) && held > 0u64 && st.indexes[i].sec_index.stale >= held) {
                 let ti = sidx_table_of(st, st.indexes[i].table_oid)
                 let rows: u64 = if ti < 0i64 { 0u64 } else { table_row_count_est(st, ti.to_u64()) }
                 if held > rows * 2u64 + 64u64 || st.indexes[i].sec_index.stale > held / 2u64 || (sidx_is_gin(st.indexes[i].method) && st.indexes[i].sec_index.stale >= held) {
                     sidx_fill(mut st, i, true) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {} } }
-                    let left = st.indexes[i].sec_index.entries
+                    let left = sidx_held_count(st.indexes[i].sec_index)
                     if held > left { freed += held - left }
                 }
             }
@@ -1515,15 +1626,18 @@ pub fn index_vacuum_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch 
     let i: u64 = 0u64
     let freed: u64 = 0u64
     while i < st.indexes.len() {
-        let held = st.indexes[i].sec_index.entries + st.indexes[i].sec_index.hnsw.nodes.len() + st.indexes[i].sec_index.gin.row_versions
-        // Cheap bound first: small indexes are never worth rebuilding.
-        if st.indexes[i].sec_index.built && (held > 64u64 || (sidx_is_gin(st.indexes[i].method) && held > 0u64 && st.indexes[i].sec_index.stale >= held)) {
+        let held = sidx_held_count(st.indexes[i].sec_index)
+        if st.indexes[i].sec_index.built && text_is(st.indexes[i].method, "hnsw") && hnsw_maybe_compact_dead(mut st.indexes[i].sec_index.hnsw) {
+            let left = sidx_held_count(st.indexes[i].sec_index)
+            if held > left { freed += held - left }
+            st.indexes[i].sec_index.stale = 0u64
+        } else if st.indexes[i].sec_index.built && (held > 64u64 || (sidx_is_gin(st.indexes[i].method) && held > 0u64 && st.indexes[i].sec_index.stale >= held)) {
             let ti = sidx_table_of(st, st.indexes[i].table_oid)
             let rows: u64 = if ti < 0i64 { 0u64 } else { table_row_count_est(st, ti.to_u64()) }
             if held > rows * 2u64 + 64u64 || st.indexes[i].sec_index.stale > held / 2u64 || (sidx_is_gin(st.indexes[i].method) && st.indexes[i].sec_index.stale >= held) {
                 // A row that no longer coerces leaves the index unbuilt, which only costs scans.
                 sidx_fill(mut st, i, true) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {} } }
-                let left = st.indexes[i].sec_index.entries
+                let left = sidx_held_count(st.indexes[i].sec_index)
                 if held > left { freed += held - left }
             }
         }
