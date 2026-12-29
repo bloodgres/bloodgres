@@ -1,0 +1,170 @@
+namespace bloodgres
+
+// Issue #8: autovacuum table starvation, budget scaling, and early stop in prune_table.
+//
+// On v0.5.1-dev (08a38dd), autovacuum_step always started at table index 0 with a fixed
+// 128-row budget and exited as soon as the first dirty table spent that budget. When many
+// tables were truncated or deleted together, later tables were never visited and grew
+// without bound. Meanwhile, prune_table kept scanning every remaining row of a table even
+// after its row budget was spent.
+
+priv fn i8_table_records(st: EngineState, name: str) -> u64 {
+    for t in st.tables { if t.name == name && t.dropped_xid == 0u64 { return t.rows.len() } }
+    0u64
+}
+
+priv fn i8_table_cap(st: EngineState, name: str) -> u64 {
+    for t in st.tables { if t.name == name && t.dropped_xid == 0u64 { return t.rows.cap() } }
+    0u64
+}
+
+test "issue8_autovacuum: multi-table TRUNCATE and reseed bounds the last tables" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE i8_t1 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t2 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t3 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t4 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t5 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t6 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t7 (id bigserial PRIMARY KEY, body text NOT NULL)",
+            "CREATE TABLE i8_t8 (id bigserial PRIMARY KEY, body text NOT NULL)",
+        ])?
+
+        let cycle: u64 = 0u64
+        while cycle < 30u64 {
+            p1_ok(mut st, mut tx, [
+                "TRUNCATE i8_t1, i8_t2, i8_t3, i8_t4, i8_t5, i8_t6, i8_t7, i8_t8 RESTART IDENTITY",
+                "INSERT INTO i8_t1 (body) SELECT 'a' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t2 (body) SELECT 'b' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t3 (body) SELECT 'c' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t4 (body) SELECT 'd' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t5 (body) SELECT 'e' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t6 (body) SELECT 'f' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t7 (body) SELECT 'g' || g FROM generate_series(1, 300) g",
+                "INSERT INTO i8_t8 (body) SELECT 'h' || g FROM generate_series(1, 300) g",
+            ])?
+            cycle = cycle + 1u64
+        }
+
+        // 30 cycles wrote 9,000 rows per table; only 300 are live. Every table, including the last ones,
+        // must stay bounded instead of starving behind i8_t1.
+        assert i8_table_records(st, "i8_t1") <= 900u64
+        assert i8_table_records(st, "i8_t5") <= 900u64
+        assert i8_table_records(st, "i8_t7") <= 900u64
+        assert i8_table_records(st, "i8_t8") <= 900u64
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM i8_t1), (SELECT count(*) FROM i8_t8)", "300|300")?
+    }
+}
+
+test "issue8_autovacuum: multi-table bulk DELETE drains fairly while open RR snapshot stays visible" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE i8_d1 (id bigint PRIMARY KEY, v int)",
+            "CREATE TABLE i8_d2 (id bigint PRIMARY KEY, v int)",
+            "CREATE TABLE i8_d3 (id bigint PRIMARY KEY, v int)",
+            "CREATE TABLE i8_d4 (id bigint PRIMARY KEY, v int)",
+            "CREATE TABLE i8_d5 (id bigint PRIMARY KEY, v int)",
+            "CREATE TABLE i8_d6 (id bigint PRIMARY KEY, v int)",
+            "CREATE TABLE i8_tick (v int)",
+            "INSERT INTO i8_d1 SELECT g, g::int FROM generate_series(1, 400) g",
+            "INSERT INTO i8_d2 SELECT g, g::int FROM generate_series(1, 400) g",
+            "INSERT INTO i8_d3 SELECT g, g::int FROM generate_series(1, 400) g",
+            "INSERT INTO i8_d4 SELECT g, g::int FROM generate_series(1, 400) g",
+            "INSERT INTO i8_d5 SELECT g, g::int FROM generate_series(1, 400) g",
+            "INSERT INTO i8_d6 SELECT g, g::int FROM generate_series(1, 400) g",
+        ])?
+
+        // Open a REPEATABLE READ snapshot before deleting across all 6 tables.
+        let snap: Option<TxnState> = .None
+        p1_ok(mut st, mut snap, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+        p1_eq(mut st, mut snap, "SELECT (SELECT count(*) FROM i8_d1), (SELECT count(*) FROM i8_d6)", "400|400")?
+
+        p1_ok(mut st, mut tx, [
+            "DELETE FROM i8_d1",
+            "DELETE FROM i8_d2",
+            "DELETE FROM i8_d3",
+            "DELETE FROM i8_d4",
+            "DELETE FROM i8_d5",
+            "DELETE FROM i8_d6",
+        ])?
+
+        // While the snapshot is open, MVCC must keep all 400 rows in every table.
+        let k: u64 = 0u64
+        while k < 10u64 {
+            p1_ok(mut st, mut tx, ["INSERT INTO i8_tick VALUES (1)"])?
+            k = k + 1u64
+        }
+        p1_eq(mut st, mut snap, "SELECT (SELECT count(*) FROM i8_d1), (SELECT count(*) FROM i8_d6)", "400|400")?
+        assert i8_table_records(st, "i8_d1") == 400u64
+        assert i8_table_records(st, "i8_d6") == 400u64
+
+        // Close the snapshot and run 6 small commits: round-robin autovacuum must reach i8_d6 within 6 steps
+        // (1 commit on snap COMMIT + 5 tick inserts visits all 6 tables once, rather than starving i8_d6).
+        p1_ok(mut st, mut snap, ["COMMIT"])?
+        k = 0u64
+        while k < 5u64 {
+            p1_ok(mut st, mut tx, ["INSERT INTO i8_tick VALUES (2)"])?
+            k = k + 1u64
+        }
+        assert i8_table_records(st, "i8_d1") < 400u64
+        assert i8_table_records(st, "i8_d6") < 400u64
+
+        // Remaining small commits finish draining every table to 0.
+        k = 0u64
+        while k < 20u64 {
+            p1_ok(mut st, mut tx, ["INSERT INTO i8_tick VALUES (3)"])?
+            k = k + 1u64
+        }
+        assert i8_table_records(st, "i8_d1") == 0u64
+        assert i8_table_records(st, "i8_d6") == 0u64
+    }
+}
+
+test "issue8_autovacuum: prune_table stops at budget and preserves remaining dead rows" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "SET autovacuum = off",
+            "CREATE TABLE i8_p (id bigint PRIMARY KEY, v int)",
+            "INSERT INTO i8_p SELECT g, g::int FROM generate_series(1, 500) g",
+            "DELETE FROM i8_p WHERE id <= 450",
+        ])?
+        let oldest = bp_oldest_active_xid(st)
+        let (pruned, remain, ended) = prune_table(mut st, 0u64, oldest, 100u64)
+        assert pruned == 100u64
+        assert ended
+        assert st.tables[0u64].rows.len() == 400u64
+        // Without scanning past the budget, `remain` counts only unprunable dead rows seen before the stop.
+        assert remain == 0u64
+
+        // A second pass with enough budget drains the remaining 350 dead rows completely.
+        let (pruned2, remain2, ended2) = prune_table(mut st, 0u64, oldest, 500u64)
+        assert pruned2 == 350u64
+        assert remain2 == 0u64
+        assert !ended2
+        assert st.tables[0u64].rows.len() == 50u64
+        p1_eq(mut st, mut tx, "SELECT count(*), min(id), max(id) FROM i8_p", "50|451|500")?
+    }
+}
+
+test "issue8_autovacuum: VACUUM shrinks row vector capacity after bulk DELETE" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "SET autovacuum = off",
+            "CREATE TABLE i8_v (id bigint PRIMARY KEY, body text)",
+            "INSERT INTO i8_v SELECT g, 'x' FROM generate_series(1, 5000) g",
+            "DELETE FROM i8_v",
+            "VACUUM i8_v",
+        ])?
+        assert i8_table_records(st, "i8_v") == 0u64
+        assert i8_table_cap(st, "i8_v") <= 1024u64
+    }
+}

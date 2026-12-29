@@ -1,0 +1,239 @@
+namespace bloodgres
+
+// Issue #8: catalog/metadata leaks (counters, stats, io_stats, cl.kicked), DDL-rollback stale index
+// tracking, vector capacity retention (st.locks, undo_rows_of), and comprehensive session/horizon cleanup.
+
+priv fn i8_exec_db(mut st: EngineState, mut tx: Option<TxnState>, db: str, sql: str) needs { std.sys.Fs } fails { PgError } {
+    let _ = execute_sql_for_session(mut st, mut tx, sql, Vec.new(), db, 1u32)?
+}
+
+test "issue8_cleanup: DROP TABLE and DROP INDEX reclaim counters, stats, and io_stats" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        let round: u64 = 0u64
+        while round < 25u64 {
+            p1_ok(mut st, mut tx, [
+                "CREATE TABLE i8_ct (id bigserial PRIMARY KEY, k int NOT NULL, body text NOT NULL)",
+                "CREATE INDEX i8_ct_k ON i8_ct (k)",
+                "INSERT INTO i8_ct (k, body) SELECT g, 'v' || g FROM generate_series(1, 20) g",
+                "SELECT * FROM i8_ct WHERE id = 5",
+                "SELECT * FROM i8_ct WHERE k = 5",
+                "ANALYZE i8_ct",
+            ])?
+            let toid = st.tables[0u64].oid
+            st.bufpool.io_stats.push(IoStat { oid: toid, heap_hit: 1u64 })
+            p1_ok(mut st, mut tx, ["DROP TABLE i8_ct"])?
+            round = round + 1u64
+        }
+        assert st.tables.len() == 0u64
+        assert st.indexes.len() == 0u64
+        assert st.stats.len() == 0u64
+        assert st.bufpool.io_stats.len() == 0u64
+        // Only the database-level oid=0 counter entry may remain; no dropped table or index OIDs.
+        assert st.counters.len() <= 2u64
+        for c in st.counters { assert c.oid == 0u32 }
+    }
+}
+
+test "issue8_cleanup: DROP DATABASE reclaims table/index counters, stats, and io_stats" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        let round: u64 = 0u64
+        while round < 15u64 {
+            p1_ok(mut st, mut tx, ["CREATE DATABASE i8_tmpdb"])?
+            let dtx: Option<TxnState> = .None
+            i8_exec_db(mut st, mut dtx, "i8_tmpdb", "CREATE TABLE i8_dbt (id bigserial PRIMARY KEY, k int NOT NULL)")?
+            i8_exec_db(mut st, mut dtx, "i8_tmpdb", "CREATE INDEX i8_dbt_k ON i8_dbt (k)")?
+            i8_exec_db(mut st, mut dtx, "i8_tmpdb", "INSERT INTO i8_dbt (k) SELECT g FROM generate_series(1, 10) g")?
+            i8_exec_db(mut st, mut dtx, "i8_tmpdb", "SELECT * FROM i8_dbt WHERE id = 1")?
+            i8_exec_db(mut st, mut dtx, "i8_tmpdb", "SELECT * FROM i8_dbt WHERE k = 1")?
+            i8_exec_db(mut st, mut dtx, "i8_tmpdb", "ANALYZE i8_dbt")?
+            for t in st.tables {
+                if t.db_name == "i8_tmpdb" {
+                    st.bufpool.io_stats.push(IoStat { oid: t.oid, heap_hit: 1u64 })
+                }
+            }
+            p1_ok(mut st, mut tx, ["DROP DATABASE i8_tmpdb"])?
+            round = round + 1u64
+        }
+        assert st.tables.len() == 0u64
+        assert st.indexes.len() == 0u64
+        assert st.stats.len() == 0u64
+        assert st.bufpool.io_stats.len() == 0u64
+        assert st.counters.len() <= 2u64
+        for c in st.counters { assert c.oid == 0u32 }
+    }
+}
+
+test "issue8_cleanup: rolled-back INSERT plus ALTER TABLE marks secondary indexes stale" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE i8_ddl_t (id bigserial PRIMARY KEY, k int NOT NULL, status text NOT NULL DEFAULT 'a')",
+            "CREATE INDEX i8_ddl_k ON i8_ddl_t (k)",
+            "INSERT INTO i8_ddl_t (k) SELECT g FROM generate_series(1, 200) g",
+        ])?
+        let k_idx: u64 = 0u64
+        for i in 0u64..st.indexes.len() {
+            if st.indexes[i].name == "i8_ddl_k" { k_idx = i; break }
+        }
+        assert st.indexes[k_idx].sec_index.built
+        assert st.indexes[k_idx].sec_index.entries == 200u64
+
+        // Insert 30 rows, run metadata ALTER TABLE, then ROLLBACK.
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "INSERT INTO i8_ddl_t (k) SELECT 1000 + g FROM generate_series(1, 30) g",
+            "ALTER TABLE i8_ddl_t ALTER COLUMN status SET DEFAULT 'b'",
+            "ROLLBACK",
+        ])?
+        assert st.tables[0u64].rows.len() == 200u64
+        // Either index_vacuum already rebuilt the index back to 200 entries, or stale was bumped >= 30.
+        assert st.indexes[k_idx].sec_index.entries == 200u64 || st.indexes[k_idx].sec_index.stale >= 30u64
+    }
+}
+
+test "issue8_cleanup: bulk lock release shrinks st.locks and end_session clears kicked" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE i8_lk (id bigint PRIMARY KEY, v int)",
+            "INSERT INTO i8_lk SELECT g, g::int FROM generate_series(1, 3000) g",
+            "BEGIN",
+            "UPDATE i8_lk SET v = v + 1",
+            "ROLLBACK",
+        ])?
+        assert st.locks.len() == 0u64
+        assert st.locks.cap() <= 1024u64
+
+        st.cl.kicked.push(777u32)
+        end_session(mut st, 777u32)
+        assert !st.cl.kicked.contains(777u32)
+    }
+}
+
+test "issue8_cleanup: abrupt close, errors, savepoints, COPY, SSI, LISTEN, and PREPARE leave zero horizon leaks" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE i8_h (id bigserial PRIMARY KEY, k int UNIQUE, v text)",
+            "INSERT INTO i8_h (k, v) VALUES (1, 'seed'), (2, 'seed2')",
+        ])?
+
+        // 1. Wire Terminate inside active transaction with LISTEN, advisory lock, PREPARE, savepoint.
+        let s1 = session_new(101u32)
+        let _ = w_exchange(mut s1, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s1, mut st, w_query("LISTEN i8_ch; SELECT pg_advisory_lock(42); PREPARE i8_p(int) AS SELECT $1::int; BEGIN; SELECT pg_advisory_xact_lock(43); SAVEPOINT sp1; INSERT INTO i8_h (k, v) VALUES (10, 'x')"))
+        let term = std.bytes.Bytes.new()
+        term.push_byte(88u8); term.push_u32_be(4u32)
+        let _ = session_step(mut s1, mut st, term.view_of())
+
+        // 2. Abrupt disconnect (drop_session_box equivalent) inside failed txn (25P02) + error inside DO block.
+        let s2 = session_new(102u32)
+        let _ = w_exchange(mut s2, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s2, mut st, w_query("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN; INSERT INTO i8_h (k, v) VALUES (11, 'y')"))
+        let _ = w_exchange(mut s2, mut st, w_query("DO $$ BEGIN PERFORM 1 / 0; END $$"))
+        end_session(mut st, s2.id)
+        if move std.mem.take(mut s2.active_txn) is .Some(atx) { engine_rollback_txn(mut st, move atx) }
+
+        // 3. Abrupt disconnect during COPY FROM STDIN inside a transaction.
+        let s3 = session_new(103u32)
+        let _ = w_exchange(mut s3, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s3, mut st, w_query("BEGIN; COPY i8_h (k, v) FROM STDIN"))
+        end_session(mut st, s3.id)
+        if move std.mem.take(mut s3.active_txn) is .Some(atx) { engine_rollback_txn(mut st, move atx) }
+
+        // 4. Two concurrent SERIALIZABLE transactions producing a 40001 failure, then both close.
+        let s4 = session_new(104u32)
+        let s5 = session_new(105u32)
+        let _ = w_exchange(mut s4, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s5, mut st, w_startup("postgres"))
+        let _ = w_exchange(mut s4, mut st, w_query("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM i8_h WHERE k = 1"))
+        let _ = w_exchange(mut s5, mut st, w_query("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM i8_h WHERE k = 2"))
+        let _ = w_exchange(mut s4, mut st, w_query("UPDATE i8_h SET v = 's4' WHERE k = 2"))
+        let _ = w_exchange(mut s5, mut st, w_query("UPDATE i8_h SET v = 's5' WHERE k = 1"))
+        let _ = w_exchange(mut s4, mut st, w_query("COMMIT"))
+        let _ = w_exchange(mut s5, mut st, w_query("COMMIT"))
+        let _ = w_exchange(mut s5, mut st, w_query("ROLLBACK"))
+        for sid in [s4.id, s5.id] { end_session(mut st, sid) }
+        if move std.mem.take(mut s4.active_txn) is .Some(atx) { engine_rollback_txn(mut st, move atx) }
+        if move std.mem.take(mut s5.active_txn) is .Some(atx) { engine_rollback_txn(mut st, move atx) }
+
+        // Every horizon and session-owned table must now be completely empty.
+        assert st.active_xids.len() == 0u64
+        assert st.xid_horizons.len() == 0u64
+        assert st.aborted_xids.len() == 0u64
+        assert st.committing.len() == 0u64
+        assert st.locks.len() == 0u64
+        assert st.advisory.len() == 0u64
+        assert st.listeners.len() == 0u64
+        assert st.wait_edges.len() == 0u64
+        assert st.xid_sessions.len() == 0u64
+        assert st.xid_dbs.len() == 0u64
+        assert st.ddl_xids.len() == 0u64
+        assert st.sql_prepared.len() == 0u64
+        assert st.ssi.len() == 0u64
+        assert st.activity.len() == 0u64
+        assert st.session_iso.len() == 0u64
+        assert st.session_ro.len() == 0u64
+        assert st.toast_spots.len() == 0u64
+        assert st.toast_held.len() == 0u64
+    }
+}
+
+test "issue8_cleanup: DDL rollback preserves other tables dead_tuples so autovacuum still prunes them" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE i8_u (id bigserial PRIMARY KEY, name text NOT NULL)",
+            "CREATE TABLE i8_p (id bigserial PRIMARY KEY, status text NOT NULL DEFAULT 'draft')",
+            "INSERT INTO i8_u (name) SELECT 'u' || g FROM generate_series(1, 200) g",
+            "INSERT INTO i8_p (status) SELECT 'draft' FROM generate_series(1, 50) g",
+        ])?
+
+        // Repeat 10 cycles of: TRUNCATE i8_u (200 dead < 256 threshold), reseed 200, then run a
+        // rolled-back DDL transaction (ALTER TABLE i8_p / CREATE TABLE tmp). If DDL rollback wipes
+        // i8_u.dead_tuples to 0, autovacuum never sees the 200 dead rows and i8_u grows to 2,000+ rows.
+        let cycle: u64 = 0u64
+        while cycle < 10u64 {
+            p1_ok(mut st, mut tx, [
+                "TRUNCATE i8_u RESTART IDENTITY",
+                "INSERT INTO i8_u (name) SELECT 'u' || g FROM generate_series(1, 200) g",
+                "BEGIN",
+                "ALTER TABLE i8_p ALTER COLUMN status SET DEFAULT 'pending'",
+                "CREATE TABLE i8_ephemeral (id serial PRIMARY KEY, v text)",
+                "INSERT INTO i8_ephemeral (v) VALUES ('a'), ('b')",
+                "ROLLBACK",
+            ])?
+            cycle = cycle + 1u64
+        }
+
+        // i8_u has 200 live rows; dead_tuples must survive DDL rollback so autovacuum keeps it bounded.
+        assert st.tables[0u64].rows.len() <= 650u64
+        // Rolled-back CREATE TABLE i8_ephemeral must not leak counters in st.counters.
+        let live_oids: Vec<u32> = []
+        for t in st.tables { live_oids.push(t.oid) }
+        for ix in st.indexes { live_oids.push(ix.oid) }
+        for c in st.counters {
+            assert c.oid == 0u32 || live_oids.contains(c.oid)
+        }
+    }
+}
+
+test "issue8_cleanup: cluster_leave reports true only when last session closes" {
+    let reg = std.sync.Shared.new_mutex(cluster_reg_new())
+    std.sync.Shared.with_mutex(reg) { mut r =>
+        r.on = true
+        r.sessions.push(ClusterSession { pid: 10u32, shard: 1u64, db: "d1", login: 1u32 })
+        r.sessions.push(ClusterSession { pid: 11u32, shard: 1u64, db: "d1", login: 1u32 })
+    }
+    assert !cluster_leave(reg, 10u32)
+    assert cluster_leave(reg, 11u32)
+    release_cluster(move reg)
+}
