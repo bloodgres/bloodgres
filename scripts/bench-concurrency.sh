@@ -54,6 +54,28 @@ url() {
     if [ -f "$TMP/$1.each" ]; then echo "$(cat "$TMP/$1.$2.url")/bench$2"; else echo "$(cat "$TMP/$1.0.url")/bench$2"; fi
 }
 
+# PostgreSQL gets the host's network, not a published port: docker's port proxy costs about 75 us a
+# round trip (`select 1`: 10,000 a second instead of 25,000), which makes it look two to four times
+# slower than it is on small statements. Elsewhere than Linux, where docker has no host network, the
+# port is published and the numbers of small statements flatter Bloodgres.
+pg_start() { # container name, tmpfs size, image -> the server's URL without a database
+    local port
+    if [ "$(uname -s)" = Linux ]; then
+        for port in $(shuf -i 20000-60000 -n 50); do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break; done
+        docker run -d --name "$1" --network host -e POSTGRES_HOST_AUTH_METHOD=trust \
+            --tmpfs "/var/lib/postgresql:rw,size=$2" "$3" \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+            -c "port=$port" -c listen_addresses=127.0.0.1 >/dev/null
+        echo "postgres://postgres@127.0.0.1:$port"
+    else
+        echo "warning: PostgreSQL is behind docker's port proxy here; small statements look slower than they are" >&2
+        docker run -d --name "$1" -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 \
+            --tmpfs "/var/lib/postgresql:rw,size=$2" "$3" \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
+        echo "postgres://postgres@$(docker port "$1" 5432/tcp | head -1)"
+    fi
+}
+
 NAMES=()
 for spec in $SERVERS; do
     name=${spec%%=*}
@@ -62,10 +84,7 @@ for spec in $SERVERS; do
     case $what in
         docker)
             CONTAINER=bench-concurrency-$$
-            docker run -d --name "$CONTAINER" -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1::5432 \
-                --tmpfs /var/lib/postgresql:rw,size=2g "$IMAGE" \
-                -c fsync=off -c synchronous_commit=off -c full_page_writes=off >/dev/null
-            echo "postgres://postgres@$(docker port "$CONTAINER" 5432/tcp | head -1)" >"$TMP/$name.0.url"
+            pg_start "$CONTAINER" 2g "$IMAGE" >"$TMP/$name.0.url"
             for _ in $(seq 100); do psql -qtc 'select 1' "$(cat "$TMP/$name.0.url")/postgres" >/dev/null 2>&1 && break; sleep 0.2; done
             sleep 1 # the image restarts the server once
             for _ in $(seq 100); do psql -qtc 'select 1' "$(cat "$TMP/$name.0.url")/postgres" >/dev/null 2>&1 && break; sleep 0.2; done
