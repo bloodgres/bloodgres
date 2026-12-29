@@ -324,7 +324,7 @@ priv fn bp_encode_tuple(row: RowRecord) -> Option<Vec<u8>> {
     .Some(std.bytes.Bytes.into_vec(move out))
 }
 
-priv fn bp_decode_tuple(st: EngineState, data: [u8], defs: Vec<ColumnDef>) -> RowRecord fails { PgError } {
+priv fn bp_decode_tuple_part(st: EngineState, data: [u8], defs: Vec<ColumnDef>, keys: Vec<u64>) -> (i64, u64, u64, Vec<Val>) fails { PgError } {
     if data.len() < PAGE_TUPLE_HDR_BYTES { fail corrupted("pages.bg bad tuple") }
     let row_id = std.bytes.load_u64_le(data, 0u64).to_i64()
     let xmin = std.bytes.load_u64_le(data, 8u64)
@@ -332,16 +332,40 @@ priv fn bp_decode_tuple(st: EngineState, data: [u8], defs: Vec<ColumnDef>) -> Ro
     let ncols = std.bytes.load_u16_le(data, 24u64).to_u64()
     if ncols != defs.len() { fail corrupted("pages.bg bad tuple") }
     let r = std.bytes.Reader.new(data[PAGE_TUPLE_HDR_BYTES..data.len()])
-    let cols: Vec<Val> = Vec.with_capacity(ncols)
+    if keys.len() == 0u64 {
+        let cols: Vec<Val> = Vec.with_capacity(ncols)
+        let i: u64 = 0u64
+        while i < ncols {
+            let v = decode_val(mut r)?
+            if !stored_as(v, defs[i].oid) { fail corrupted("pages.bg bad tuple") }
+            toast_check_one(st, v)?
+            cols.push(move v)
+            i = i + 1u64
+        }
+        if !r.is_empty() { fail corrupted("pages.bg bad tuple") }
+        return (row_id, xmin, display_xmin, move cols)
+    }
+    let max_col: u64 = 0u64
+    for k in keys { if k < ncols && k > max_col { max_col = k } }
+    let cols = Vec.filled(ncols, Val.Null)
+    let limit = if ncols == 0u64 { 0u64 } else { max_col + 1u64 }
     let i: u64 = 0u64
-    while i < ncols {
-        let v = decode_val(mut r)?
-        if !stored_as(v, defs[i].oid) { fail corrupted("pages.bg bad tuple") }
-        cols.push(move v)
+    while i < limit {
+        if keys.contains(i) {
+            let v = decode_val(mut r)?
+            if !stored_as(v, defs[i].oid) { fail corrupted("pages.bg bad tuple") }
+            toast_check_one(st, v)?
+            cols[i] = move v
+        } else {
+            skip_val(mut r, 0u64)?
+        }
         i = i + 1u64
     }
-    if !r.is_empty() { fail corrupted("pages.bg bad tuple") }
-    toast_check_vals(st, cols)?
+    (row_id, xmin, display_xmin, move cols)
+}
+
+priv fn bp_decode_tuple(st: EngineState, data: [u8], defs: Vec<ColumnDef>) -> RowRecord fails { PgError } {
+    let (row_id, xmin, display_xmin, cols) = bp_decode_tuple_part(st, data, defs, [])?
     RowRecord { row_id, xmin, xmax: 0u64, cols: move cols, undo: [], display_xmin }
 }
 
@@ -1575,6 +1599,40 @@ priv fn bp_emit_row(
     }
 }
 
+/// Helper: decode only `keys` of one cold leaf slot (skipping unneeded columns with zero alloc),
+/// evaluate visibility + `filter`, and append to `out`/`row_ids`.
+@overflow(wrap)
+priv fn bp_emit_cold_slot(
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    page: [u8],
+    slot: u64,
+    ti: u64,
+    settled: u64,
+    keys: Vec<u64>,
+    filter: ExprProg,
+    sys_cols: u8,
+    keep_id: bool,
+    mut row_ids: Vec<i64>,
+    mut out: Vec<Vec<Val>>,
+) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    charge_steps(mut cx, 1u64)?
+    let soff = PAGE_HEADER_BYTES + slot * PAGE_SLOT_BYTES
+    let toff = std.bytes.load_u16_le(page, soff).to_u64()
+    let tlen = std.bytes.load_u16_le(page, soff + 2u64).to_u64()
+    let xmin = std.bytes.load_u64_le(page, toff + 8u64)
+    if !(xmin != 0u64 && xmin < settled) && !xid_visible(st, env.snap, xmin) { return }
+    let (rid, _, dxmin, cols_v) = bp_decode_tuple_part(st, page[toff..toff + tlen], st.tables[ti].cols, keys)?
+    if (sys_cols & SYS_XMIN) != 0u8 { cols_v.push(Val.Int((if dxmin != 0u64 { dxmin } else { xmin }).to_i64())) }
+    if (sys_cols & SYS_TABLEOID) != 0u8 { cols_v.push(Val.Int(st.tables[ti].oid.to_i64())) }
+    if (sys_cols & SYS_CTID) != 0u8 { cols_v.push(row_id_to_tid(rid)) }
+    if eval_pred(filter, cols_v, st, env, mut cx)? {
+        if keep_id { row_ids.push(rid) }
+        out.push(move cols_v)
+    }
+}
+
 /// Streaming dual-tier `read_table` for paged tables (merges cold `pages.bg` B-tree + delta overlay).
 @overflow(wrap)
 pub fn bp_read_table(
@@ -1594,6 +1652,7 @@ pub fn bp_read_table(
     if path.kind == ACCESS_NONE { return move out }
     let oid = st.tables[ti].oid
     let ov: view Vec<RowRecord> = st.tables[ti].rows
+    let settled = settled_before(st, env.snap)
     let use_gin = (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) == 0u8
     let (has_lo, lo_id, has_hi, hi_id) = if path.kind == ACCESS_PK { bp_pk_bounds(path.range) } else { (false, std.i64.MIN, false, std.i64.MAX) }
 
@@ -1700,8 +1759,10 @@ pub fn bp_read_table(
                 }
                 if cur_valid {
                     let lview: view Vec<u8> = if cur_src == 0u8 { st.bufpool.data[cur_slot] } else { cur_owned }
-                    if bp_leaf_find_row(st, lview.view_of(), id, st.tables[ti].cols)? is .Some(cold) {
-                        bp_emit_row(st, env, mut cx, cold, ti, keys, filter, sys_cols, true, mut row_ids, mut out)?
+                    let lslots = std.bytes.load_u16_le(lview.view_of(), 30u64).to_u64()
+                    let lpos = bp_leaf_lower_bound(lview.view_of(), id)
+                    if lpos < lslots && bp_slot_row_id(lview.view_of(), lpos) == id {
+                        bp_emit_cold_slot(st, env, mut cx, lview.view_of(), lpos, ti, settled, keys, filter, sys_cols, true, mut row_ids, mut out)?
                         if max_rows > 0u64 && out.len() >= max_rows { return move out }
                     }
                 }
@@ -1754,9 +1815,8 @@ pub fn bp_read_table(
             }
             if done { break }
             if !shadowed {
-                let cold = bp_leaf_decode_slot(st, lpage.view_of(), s, st.tables[ti].cols)?
                 scanned = scanned + 1u64
-                bp_emit_row(st, env, mut cx, cold, ti, keys, filter, sys_cols, true, mut row_ids, mut out)?
+                bp_emit_cold_slot(st, env, mut cx, lpage.view_of(), s, ti, settled, keys, filter, sys_cols, true, mut row_ids, mut out)?
                 if max_rows > 0u64 && out.len() >= max_rows { done = true; break }
             }
         }
@@ -1774,6 +1834,217 @@ pub fn bp_read_table(
         note_scan(mut cx, oid, COUNT_SEQ_SCAN, scanned)
     }
     move out
+}
+
+/// Helper for `bp_scan_groups`: evaluate `cond`/`where_prog` on one visible row and feed it to `cnt`/`t`.
+@overflow(wrap)
+priv fn bp_group_take(
+    core: CorePlan,
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut cond: RowTests,
+    cols: Vec<Val>,
+    count_only: bool,
+    mut cnt: i64,
+    mut t: GroupTable,
+    mut first_rows: Vec<Vec<Val>>,
+) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if core.where_prog.code.len() > 0u64 && !row_passes(st, env, mut cx, mut cond, core.where_prog, cols)? { return true }
+    if count_only { cnt = cnt + 1i64; return true }
+    let bg = t.groups.len()
+    let e0 = core.group.len() == 0u64 && t.groups[0u64].at == std.u64.MAX
+    if !group_table_add(core, mut t, cols, first_rows.len(), 0u64, st, env, mut cx)? { return false }
+    if t.groups.len() > bg || e0 { first_rows.push(cols.clone()) }
+    true
+}
+
+/// Streaming single-table `COUNT(*)` / `WHERE` / `GROUP BY` over a paged table, bypassing full
+/// row-batch materialization and decoding only referenced columns.
+@overflow(wrap)
+pub fn bp_scan_groups(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let .Some(t) = group_table_new(core, st, env, cx) else { return .None }
+    let ti = core.from[0u64].index
+    let path = choose_access(st, env, mut cx, ti, core.where_prog)?
+    if path.kind == ACCESS_NONE {
+        ssi_note_read(st, env, mut cx, ti, core.where_prog)?
+        let out: Vec<Vec<Val>> = []
+        for g in t.groups {
+            if group_table_row(core, g, null_row(core.input_width), st, env, mut cx)? is .Some(r) { out.push(move r) }
+        }
+        return .Some(move out)
+    }
+    if path.kind != ACCESS_SCAN && !(path.kind == ACCESS_PK && path.vals.len() == 0u64) { return .None }
+    if path.kind == ACCESS_SCAN && core.where_prog.code.len() > 0u64 && (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) == 0u8 {
+        if gin_candidate_ids(st, env, mut cx, ti, core.where_prog)? is .Some(_) { return .None }
+    }
+    let oid = st.tables[ti].oid
+    let bp_idx = bp_table_idx(st.bufpool, oid)
+    if bp_idx < 0i64 { return .None }
+    let meta = st.bufpool.tables[bp_idx.to_u64()]
+    let ov: view Vec<RowRecord> = st.tables[ti].rows
+    let settled = settled_before(st, env.snap)
+    let count_only = counts_rows(core, t)
+    let (has_lo, lo_id, has_hi, hi_id) = if path.kind == ACCESS_PK { bp_pk_bounds(path.range) } else { (false, std.i64.MIN, false, std.i64.MAX) }
+    ssi_note_read(st, env, mut cx, ti, core.where_prog)?
+    if has_lo && has_hi && lo_id > hi_id {
+        let out: Vec<Vec<Val>> = []
+        for g in t.groups {
+            if group_table_row(core, g, null_row(core.input_width), st, env, mut cx)? is .Some(r) { out.push(move r) }
+        }
+        return .Some(move out)
+    }
+    let leaves: Vec<u64> = []
+    let visited: u64 = 0u64
+    bp_btree_collect_leaves_cx(st, mut cx, meta, has_lo, lo_id, has_hi, hi_id, meta.root_page, 0u8, mut visited, mut leaves)?
+    let (ov_from, ov_to) = if path.kind == ACCESS_PK { pk_span(ov, path.range) } else { (0u64, ov.len()) }
+    let oi = ov_from
+    let bulk = leaves.len() > 2u64
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
+    let scanned: u64 = 0u64
+
+    // Fast path: unfiltered `SELECT count(*)` counts cold leaf slots in O(leaf pages) with zero tuple decoding.
+    if count_only && core.where_prog.code.len() == 0u64 && path.kind == ACCESS_SCAN {
+        let cnt: i64 = 0i64
+        for lpid in leaves {
+            let (src, slot) = bp_fetch_page_cx_ex(st, mut cx, oid, lpid, false, bulk, mut open_fd)?
+            let lpage: view Vec<u8> = if src == 0u8 { st.bufpool.data[slot] } else { cx.bp_miss_data[slot] }
+            let slots = std.bytes.load_u16_le(lpage.view_of(), 30u64).to_u64()
+            if slots == 0u64 { continue }
+            let pmin = bp_slot_row_id(lpage.view_of(), 0u64)
+            let pmax = bp_slot_row_id(lpage.view_of(), slots - 1u64)
+            while oi < ov_to && ov[oi].row_id < pmin {
+                scanned = scanned + 1u64
+                if (ov[oi].xmax == 0u64 && ov[oi].xmin != 0u64 && ov[oi].xmin < settled) || visible_version(st, env.snap, ov[oi]) != NOT_VISIBLE { cnt = cnt + 1i64 }
+                oi = oi + 1u64
+            }
+            if oi >= ov_to || ov[oi].row_id > pmax {
+                let lsn = std.bytes.load_u64_le(lpage.view_of(), 8u64)
+                charge_steps(mut cx, slots)?
+                scanned = scanned + slots
+                if lsn != 0u64 && lsn < settled {
+                    cnt = cnt + slots.to_i64()
+                } else {
+                    let s: u64 = 0u64
+                    while s < slots {
+                        let toff = std.bytes.load_u16_le(lpage.view_of(), PAGE_HEADER_BYTES + s * PAGE_SLOT_BYTES).to_u64()
+                        let xmin = std.bytes.load_u64_le(lpage.view_of(), toff + 8u64)
+                        if (xmin != 0u64 && xmin < settled) || xid_visible(st, env.snap, xmin) { cnt = cnt + 1i64 }
+                        s = s + 1u64
+                    }
+                }
+                continue
+            }
+            let s: u64 = 0u64
+            while s < slots {
+                let rid = bp_slot_row_id(lpage.view_of(), s)
+                let shadowed = false
+                while oi < ov_to && ov[oi].row_id <= rid {
+                    if ov[oi].row_id == rid { shadowed = true }
+                    scanned = scanned + 1u64
+                    if (ov[oi].xmax == 0u64 && ov[oi].xmin != 0u64 && ov[oi].xmin < settled) || visible_version(st, env.snap, ov[oi]) != NOT_VISIBLE { cnt = cnt + 1i64 }
+                    oi = oi + 1u64
+                }
+                if !shadowed {
+                    scanned = scanned + 1u64
+                    let toff = std.bytes.load_u16_le(lpage.view_of(), PAGE_HEADER_BYTES + s * PAGE_SLOT_BYTES).to_u64()
+                    let xmin = std.bytes.load_u64_le(lpage.view_of(), toff + 8u64)
+                    if (xmin != 0u64 && xmin < settled) || xid_visible(st, env.snap, xmin) { cnt = cnt + 1i64 }
+                }
+                s = s + 1u64
+            }
+            charge_steps(mut cx, slots)?
+        }
+        while oi < ov_to {
+            scanned = scanned + 1u64
+            if (ov[oi].xmax == 0u64 && ov[oi].xmin != 0u64 && ov[oi].xmin < settled) || visible_version(st, env.snap, ov[oi]) != NOT_VISIBLE { cnt = cnt + 1i64 }
+            oi = oi + 1u64
+        }
+        note_scan(mut cx, oid, COUNT_SEQ_SCAN, scanned)
+        for i in 0u64..core.aggs.len() { t.groups[0u64].aggs[i].n = cnt }
+        let out: Vec<Vec<Val>> = []
+        for g in t.groups {
+            if group_table_row(core, g, null_row(core.input_width), st, env, mut cx)? is .Some(r) { out.push(move r) }
+        }
+        return .Some(move out)
+    }
+
+    // Streaming `WHERE` / `GROUP BY` / `PK range`: partial-decode only needed columns straight into GroupTable.
+    let keys = needed_columns(core, st, 0u64)
+    let cond = row_tests(st, env, mut cx, ti, path, core.where_prog, table_row_count_est(st, ti))?
+    let first_rows: Vec<Vec<Val>> = []
+    let cnt: i64 = 0i64
+    let done = false
+    for lpid in leaves {
+        if done { break }
+        let (src, slot) = bp_fetch_page_cx_ex(st, mut cx, oid, lpid, false, bulk, mut open_fd)?
+        let owned_miss: Vec<u8> = if src == 1u8 { cx.bp_miss_data[slot].clone() } else { [] }
+        let lpage: view Vec<u8> = if src == 0u8 { st.bufpool.data[slot] } else { owned_miss }
+        let slots = std.bytes.load_u16_le(lpage.view_of(), 30u64).to_u64()
+        let s_lo: u64 = if has_lo { bp_leaf_lower_bound(lpage.view_of(), lo_id) } else { 0u64 }
+        for s in s_lo..slots {
+            let rid = bp_slot_row_id(lpage.view_of(), s)
+            if has_hi && rid > hi_id { done = true; break }
+            let shadowed = false
+            while oi < ov_to && ov[oi].row_id <= rid {
+                if ov[oi].row_id == rid { shadowed = true }
+                scanned = scanned + 1u64
+                charge_steps(mut cx, 1u64)?
+                let rec: view RowRecord = ov[oi]
+                let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+                if ver != NOT_VISIBLE {
+                    let cols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+                    if !bp_group_take(core, st, env, mut cx, mut cond, cols, count_only, mut cnt, mut t, mut first_rows)? { return .None }
+                }
+                oi = oi + 1u64
+            }
+            if !shadowed {
+                scanned = scanned + 1u64
+                charge_steps(mut cx, 1u64)?
+                let soff = PAGE_HEADER_BYTES + s * PAGE_SLOT_BYTES
+                let toff = std.bytes.load_u16_le(lpage.view_of(), soff).to_u64()
+                let tlen = std.bytes.load_u16_le(lpage.view_of(), soff + 2u64).to_u64()
+                let xmin = std.bytes.load_u64_le(lpage.view_of(), toff + 8u64)
+                if (xmin != 0u64 && xmin < settled) || xid_visible(st, env.snap, xmin) {
+                    let (_, _, _, cols) = bp_decode_tuple_part(st, lpage.view_of()[toff..toff + tlen], st.tables[ti].cols, keys)?
+                    if !bp_group_take(core, st, env, mut cx, mut cond, cols, count_only, mut cnt, mut t, mut first_rows)? { return .None }
+                }
+            }
+        }
+    }
+    while !done && oi < ov_to {
+        scanned = scanned + 1u64
+        charge_steps(mut cx, 1u64)?
+        let rec: view RowRecord = ov[oi]
+        let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+        if ver != NOT_VISIBLE {
+            let cols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+            if !bp_group_take(core, st, env, mut cx, mut cond, cols, count_only, mut cnt, mut t, mut first_rows)? { return .None }
+        }
+        oi = oi + 1u64
+    }
+    if path.kind == ACCESS_PK {
+        note_scan(mut cx, oid, COUNT_IDX_SCAN, scanned)
+        note_scan(mut cx, primary_index(st, oid), COUNT_IDX_SCAN, scanned)
+    } else {
+        note_scan(mut cx, oid, COUNT_SEQ_SCAN, scanned)
+    }
+    if count_only {
+        for i in 0u64..core.aggs.len() { t.groups[0u64].aggs[i].n = cnt }
+    }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(t.groups.len())
+    for g in t.groups {
+        tick_cx(mut cx)?
+        let first = if g.at == std.u64.MAX { null_row(core.input_width) } else {
+            let f = null_row(core.input_width)
+            let src_row: view Vec<Val> = first_rows[g.at]
+            for c in 0u64..src_row.len() { if keys.len() == 0u64 || keys.contains(c) { f[c] = src_row[c].clone() } }
+            move f
+        }
+        if group_table_row(core, g, move first, st, env, mut cx)? is .Some(row) { out.push(move row) }
+    }
+    .Some(move out)
 }
 
 /// Ordered scan (ASC or DESC, PK or secondary index) over a paged table.

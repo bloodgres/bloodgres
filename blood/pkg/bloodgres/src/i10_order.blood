@@ -22,6 +22,7 @@ struct i10_JoinOrderPlan {
     probe_ocol: u64
     probe_ix: u64
     other_is_left_pad: bool
+    preserves: bool = false
     expected_probes: f64
     stream_cost: f64
 }
@@ -379,6 +380,7 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
                     probe_ocol,
                     probe_ix,
                     other_is_left_pad,
+                    preserves,
                     expected_probes: expected,
                     stream_cost,
                 })
@@ -424,6 +426,7 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
                     probe_ocol,
                     probe_ix,
                     other_is_left_pad,
+                    preserves,
                     expected_probes: expected,
                     stream_cost,
                 })
@@ -451,6 +454,7 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
                     probe_ocol,
                     probe_ix,
                     other_is_left_pad,
+                    preserves: true,
                     expected_probes: want.to_f64(),
                     stream_cost: dpath.cost + sort_cost(want.to_f64()),
                 })
@@ -652,10 +656,47 @@ fn i10_detoast_sort_keys(st: EngineState, cols: Vec<Val>, keys: Vec<SortKey>, mu
     idx
 }
 
-/// Execute Strategy 1 (index-order streaming join) or Strategy 2 (top-N pushdown before join).
-/// Returns raw joined rows (written column order), already sorted and capped at `want = skip + limit`.
+/// Push `(ri, ver, dt)` into bounded max-heap `heap` of capacity `want`.
 @overflow(wrap)
-pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, bounds: LimitBounds) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+priv fn i10_heap_push(
+    rows: Vec<RowRecord>,
+    detoasted: Vec<Vec<Val>>,
+    keys: Vec<SortKey>,
+    mut heap: Vec<(u64, u64, u64)>,
+    item: (u64, u64, u64),
+    want: u64,
+) {
+    let at = heap.len()
+    if at < want {
+        heap.push(item)
+        while at > 0u64 {
+            let parent = (at - 1u64) / 2u64
+            if !i10_rec_after(rows, detoasted, heap[at], heap[parent], keys) { break }
+            heap.swap(at, parent)
+            at = parent
+        }
+        return
+    }
+    if !i10_rec_after(rows, detoasted, heap[0u64], item, keys) { return }
+    heap[0u64] = item
+    at = 0u64
+    while true {
+        let worst = at
+        let left = 2u64 * at + 1u64
+        if left < want && i10_rec_after(rows, detoasted, heap[left], heap[worst], keys) { worst = left }
+        let right = left + 1u64
+        if right < want && i10_rec_after(rows, detoasted, heap[right], heap[worst], keys) { worst = right }
+        if worst == at { break }
+        heap.swap(at, worst)
+        at = worst
+    }
+}
+
+/// Execute Strategy 1 (index-order streaming join) or Strategy 2 (top-N pushdown before join).
+/// Returns raw joined rows (written column order), already sorted and capped at `want = skip + limit`
+/// (or `limit` with `already_skipped = true` when OFFSET was skipped before probing `other`).
+@overflow(wrap)
+pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, bounds: LimitBounds, mut already_skipped: bool) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if !bounds.has_limit || bounds.limit == 0u64 { return .None }
     let want = sat_add_u64(bounds.skip, bounds.limit)
     if want == 0u64 || want > MAX_EXEC_STEPS { return .None }
@@ -670,7 +711,10 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
     let settled = settled_before(st, env.snap)
     let other_cond = row_tests(st, env, mut cx, ti_other, AccessPath {}, jp.other_filter, want)?
     let other_ix_cols: Vec<u64> = if jp.probe_kind == I10_PROBE_IDX { searchable_columns(st, ti_other, jp.probe_ix) ?? [] } else { [] }
-    let out: Vec<Vec<Val>> = Vec.with_capacity(if want < 256u64 { want } else { 256u64 })
+    let skip_early = jp.preserves && bounds.skip > 0u64 && core.where_prog.subs.len() == 0u64
+    let target = if skip_early { bounds.limit } else { want }
+    let skipped: u64 = 0u64
+    let out: Vec<Vec<Val>> = Vec.with_capacity(if target < 256u64 { target } else { 256u64 })
     let drive_hits: u64 = 0u64
     let other_hits: u64 = 0u64
 
@@ -688,8 +732,9 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
                 let dcols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
                 if jp.drive_filter.code.len() > 0u64 && !row_passes(st, env, mut cx, mut drive_cond, jp.drive_filter, dcols)? { continue }
                 drive_hits = drive_hits + 1u64
-                i10_probe_one_drive(jp, core, dcols, mut other_cond, other_ix_cols, settled, st, env, mut cx, want, mut other_hits, mut out)?
-                if out.len() >= want { break }
+                if skip_early && skipped < bounds.skip { skipped = skipped + 1u64; continue }
+                i10_probe_one_drive(jp, core, dcols, mut other_cond, other_ix_cols, settled, st, env, mut cx, target, mut other_hits, mut out)?
+                if out.len() >= target { break }
             }
         } else {
             let ix: view IndexDef = st.indexes[jp.drive_path.at]
@@ -724,8 +769,11 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
                                 let dcols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
                                 if (clean_idx || entry_is_current(st, si, d_ix_cols, si.leaves[at.0].keys[at.1], dcols)?) && (jp.drive_filter.code.len() == 0u64 || row_passes(st, env, mut cx, mut drive_cond, jp.drive_filter, dcols)?) {
                                     drive_hits = drive_hits + 1u64
-                                    i10_probe_one_drive(jp, core, dcols, mut other_cond, other_ix_cols, settled, st, env, mut cx, want, mut other_hits, mut out)?
-                                    if out.len() >= want { done = true; break }
+                                    if skip_early && skipped < bounds.skip { skipped = skipped + 1u64 }
+                                    else {
+                                        i10_probe_one_drive(jp, core, dcols, mut other_cond, other_ix_cols, settled, st, env, mut cx, target, mut other_hits, mut out)?
+                                        if out.len() >= target { done = true; break }
+                                    }
                                 }
                             }
                             ri = ri + 1u64
@@ -748,40 +796,20 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
             drive_hits = drive_hits + 1u64
             let dcols: view Vec<Val> = if ver == 0u64 { drows[ri].cols } else { drows[ri].undo[ver - 1u64].cols }
             let dt = i10_detoast_sort_keys(st, dcols, jp.drive_order, mut detoasted)?
-            let item = (ri, ver, dt)
-            let at = heap.len()
-            if at < want {
-                heap.push(item)
-                while at > 0u64 {
-                    let parent = (at - 1u64) / 2u64
-                    if !i10_rec_after(drows, detoasted, heap[at], heap[parent], jp.drive_order) { break }
-                    heap.swap(at, parent)
-                    at = parent
-                }
-                continue
-            }
-            if !i10_rec_after(drows, detoasted, heap[0u64], item, jp.drive_order) { continue }
-            heap[0u64] = item
-            at = 0u64
-            while true {
-                let worst = at
-                let left = 2u64 * at + 1u64
-                if left < want && i10_rec_after(drows, detoasted, heap[left], heap[worst], jp.drive_order) { worst = left }
-                let right = left + 1u64
-                if right < want && i10_rec_after(drows, detoasted, heap[right], heap[worst], jp.drive_order) { worst = right }
-                if worst == at { break }
-                heap.swap(at, worst)
-                at = worst
-            }
+            i10_heap_push(drows, detoasted, jp.drive_order, mut heap, (ri, ver, dt), want)
         }
         let order = merge_order(heap.len()) { a, b => i10_rec_after(drows, detoasted, heap[b], heap[a], jp.drive_order) }
-        for idx in order {
-            let (ri, ver, _) = heap[idx]
+        let start_o = if skip_early { bounds.skip } else { 0u64 }
+        let oi = start_o
+        while oi < order.len() {
+            let (ri, ver, _) = heap[order[oi]]
             let dcols: view Vec<Val> = if ver == 0u64 { drows[ri].cols } else { drows[ri].undo[ver - 1u64].cols }
-            i10_probe_one_drive(jp, core, dcols, mut other_cond, other_ix_cols, settled, st, env, mut cx, want, mut other_hits, mut out)?
-            if out.len() >= want { break }
+            i10_probe_one_drive(jp, core, dcols, mut other_cond, other_ix_cols, settled, st, env, mut cx, target, mut other_hits, mut out)?
+            if out.len() >= target { break }
+            oi = oi + 1u64
         }
     }
+    if skip_early { already_skipped = true }
 
     let o_oid = st.tables[ti_other].oid
     if jp.probe_kind == I10_PROBE_PK {
@@ -796,6 +824,41 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
     trace_node(mut cx, TRACE_ITEM + jp.drive, drive_hits, began, 0u8)
     trace_node(mut cx, TRACE_ITEM + jp.other, other_hits, began, 0u8)
     trace_node(mut cx, TRACE_JOIN + 1u64, out.len(), began, HOW_LOOP)
+    .Some(move out)
+}
+
+/// Streaming single-table Top-K sink (`ORDER BY col ... LIMIT K [OFFSET S]`): keeps only `(ri, ver, dt)`
+/// in a bounded max-heap and projects only the `<= limit` surviving rows after `skip`.
+@overflow(wrap)
+pub fn i10_single_topk_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, bounds: LimitBounds) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if !bounds.has_limit || bounds.limit == 0u64 { return .None }
+    let want = sat_add_u64(bounds.skip, bounds.limit)
+    if want == 0u64 || want > 4096u64 { return .None }
+    let .Some(raw_keys) = order_columns(plan, st) else { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    if core.const_rows.len() > 0u64 || !reads_in_place(core, st, cx) { return .None }
+    let ti = core.from[0u64].index
+    let rows: view Vec<RowRecord> = st.tables[ti].rows
+    if rows.len() <= want * 2u64 { return .None }
+    let path = choose_access(st, env, mut cx, ti, core.where_prog)?
+    let scan = row_scan_start(st, env, mut cx, ti, path, core.where_prog)?
+    let heap: Vec<(u64, u64, u64)> = Vec.with_capacity(if want < 256u64 { want } else { 256u64 })
+    let detoasted: Vec<Vec<Val>> = []
+    while row_scan_next(st, env, mut cx, mut scan, core.where_prog)? is .Some((ri, ver)) {
+        let cols: view Vec<Val> = if ver == 0u64 { rows[ri].cols } else { rows[ri].undo[ver - 1u64].cols }
+        let dt = i10_detoast_sort_keys(st, cols, raw_keys, mut detoasted)?
+        i10_heap_push(rows, detoasted, raw_keys, mut heap, (ri, ver, dt), want)
+    }
+    let order = merge_order(heap.len()) { a, b => i10_rec_after(rows, detoasted, heap[b], heap[a], raw_keys) }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(if bounds.limit < 256u64 { bounds.limit } else { 256u64 })
+    let i = bounds.skip
+    while i < order.len() && out.len() < bounds.limit {
+        let (ri, ver, _) = heap[order[i]]
+        let cols: view Vec<Val> = if ver == 0u64 { rows[ri].cols } else { rows[ri].undo[ver - 1u64].cols }
+        charge_steps(mut cx, 1u64)?
+        out.push(project_row(core.targets, cols, st, env, mut cx)?)
+        i = i + 1u64
+    }
     .Some(move out)
 }
 

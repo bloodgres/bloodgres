@@ -1,0 +1,100 @@
+namespace bloodgres
+
+// v0.5.1 Step 4 regression tests: durable partial decoding & streaming bp_scan_groups/count(*),
+// fast int predicate + col+0 identity fold, streaming Top-K & OFFSET double-skip guard,
+// DML Option B (BEFORE UPDATE trigger FK guard, setval 23505 guard, 3-row batch + FK dedup),
+// and zero-copy wire dispatch.
+
+test "v051_step4: durable stream bp_scan_groups, O(leaves) count(*), and partial decode" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_open("/data/v051_s4_bp")?
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "SET shared_buffers = '128kB'",
+            "CREATE TABLE wide_p (id INT PRIMARY KEY, grp INT, price NUMERIC(10,2), pad TEXT)",
+            "INSERT INTO wide_p SELECT g, g % 5, (g % 10)::numeric + 0.50, repeat('w', 600) FROM generate_series(1, 500) g",
+            "CHECKPOINT",
+        ])?
+        assert table_is_paged(st, 0u64)
+
+        // Unfiltered count(*) O(leaf pages) fast path
+        assert i10_order_rows_str(mut st, mut tx, "SELECT count(*) FROM wide_p", [])? == "500\n"
+
+        // Overlay mutations shadowing cold rows + head/tail inserts outside cold leaf bounds
+        p1_ok(mut st, mut tx, [
+            "DELETE FROM wide_p WHERE id = 10",
+            "UPDATE wide_p SET grp = 9, price = 100.00 WHERE id = 250",
+            "INSERT INTO wide_p VALUES (0, 0, 1.00, 'head'), (501, 1, 2.00, 'tail')",
+        ])?
+        assert i10_order_rows_str(mut st, mut tx, "SELECT count(*) FROM wide_p", [])? == "501\n"
+
+        // Streaming bp_scan_groups + partial decode + STEP_NUM_SUM
+        assert i10_order_rows_str(mut st, mut tx, "SELECT grp, count(*), sum(price) FROM wide_p WHERE id > 0 AND id <= 500 GROUP BY grp ORDER BY grp", [])?
+            == "0|98|299.00\n1|100|400.00\n2|100|500.00\n3|100|600.00\n4|100|700.00\n9|1|100.00\n"
+
+        // Partial decode in bp_read_table Case 1 (PK IN)
+        assert i10_order_rows_str(mut st, mut tx, "SELECT id, grp FROM wide_p WHERE id IN (0, 10, 250, 501) ORDER BY id", [])?
+            == "0|0\n250|9\n501|1\n"
+    }
+}
+
+test "v051_step4: int pred, col+0 fold, streaming single-table Top-K, and join OFFSET no double-skip" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE authors (id INT PRIMARY KEY, name TEXT NOT NULL)",
+            "CREATE TABLE articles (id INT PRIMARY KEY, author_id INT NOT NULL REFERENCES authors(id), score INT, title TEXT)",
+            "INSERT INTO authors SELECT g, 'a' || g::text FROM generate_series(1, 20) g",
+            "INSERT INTO articles SELECT g, ((g - 1) % 20) + 1, g - 1, 't' || lpad(g::text, 3, '0') FROM generate_series(1, 60) g",
+        ])?
+
+        // Fast integer predicate, col + 0 identity fold, and short-circuiting `score != 0 AND 100 / score = 2`
+        assert i10_order_rows_str(mut st, mut tx, "SELECT count(*) FROM articles WHERE score > 49", [])? == "10\n"
+        assert i10_order_rows_str(mut st, mut tx, "SELECT id FROM articles WHERE score + 0 = 42", [])? == "43\n"
+        assert i10_order_rows_str(mut st, mut tx, "SELECT id FROM articles WHERE score != 0 AND 100 / score = 50", [])? == "3\n"
+
+        // Single-table streaming Top-K with OFFSET (must NOT double-skip!)
+        assert i10_order_rows_str(mut st, mut tx, "SELECT id FROM articles ORDER BY title DESC LIMIT 3 OFFSET 5", [])? == "55\n54\n53\n"
+
+        // Join + ORDER BY ... LIMIT ... OFFSET (Strategy 2 Top-N & Strategy 1 Stream — zero double-skip!)
+        assert i10_order_rows_str(mut st, mut tx, "SELECT ar.id FROM articles ar JOIN authors au ON au.id = ar.author_id ORDER BY ar.score DESC LIMIT 3 OFFSET 4", [])? == "56\n55\n54\n"
+        p1_ok(mut st, mut tx, ["CREATE INDEX idx_articles_score ON articles (score)"])?
+        assert i10_order_rows_str(mut st, mut tx, "SELECT ar.id FROM articles ar JOIN authors au ON au.id = ar.author_id ORDER BY ar.score DESC LIMIT 3 OFFSET 4", [])? == "56\n55\n54\n"
+    }
+}
+
+test "v051_step4: DML Option B trigger/setval safety and zero-copy wire pipeline" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE p_dml (id SERIAL PRIMARY KEY, label TEXT)",
+            "CREATE TABLE c_dml (id SERIAL PRIMARY KEY, pid INT REFERENCES p_dml(id), note TEXT)",
+            "INSERT INTO p_dml (label) VALUES ('one'), ('two')",
+            // 3-row batch insert (STORE_BATCH_MIN = 2) with shared FK (inline small_fk dedup 2..=8)
+            "INSERT INTO c_dml (pid, note) VALUES (1, 'a'), (1, 'b'), (1, 'c')",
+        ])?
+        assert i10_order_rows_str(mut st, mut tx, "SELECT count(*) FROM c_dml", [])? == "3\n"
+
+        // BEFORE UPDATE trigger changing FK column while SQL SET only touches `note` MUST still fail 23503!
+        p1_ok(mut st, mut tx, [
+            "CREATE FUNCTION bad_fk_trig() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.pid := 999; RETURN NEW; END;'",
+            "CREATE TRIGGER tr_bad_fk BEFORE UPDATE ON c_dml FOR EACH ROW EXECUTE FUNCTION bad_fk_trig()",
+        ])?
+        let fk_failed = match (try execute_sql_in_db(mut st, mut tx, "UPDATE c_dml SET note = 'x' WHERE id = 1", [], "postgres")) { .Err(PgError { state, .. }) => state == SqlState.ForeignKeyViolation, .Ok(_) => false }
+        assert fk_failed
+
+        // setval backward below existing PK MUST still raise 23505 (O(1) PK fast path safety!)
+        p1_ok(mut st, mut tx, ["SELECT setval('p_dml_id_seq', 1, false)"])?
+        let dup_failed = match (try execute_sql_in_db(mut st, mut tx, "INSERT INTO p_dml (label) VALUES ('dup')", [], "postgres")) { .Err(PgError { state, .. }) => state == SqlState.UniqueViolation, .Ok(_) => false }
+        assert dup_failed
+
+        // Zero-copy wire dispatch with Parse+Bind+Execute+Sync pipeline + match_rows point_row UPDATE
+        let s = session_new(1u32)
+        w_connect(mut s, mut st, "postgres")
+        let rep = w_exchange(mut s, mut st, w_extended("UPDATE p_dml SET label = 'updated' WHERE id = 2", .None))
+        assert rep.errors.len() == 0u64
+        assert i10_order_rows_str(mut st, mut tx, "SELECT label FROM p_dml WHERE id = 2", [])? == "updated\n"
+    }
+}
