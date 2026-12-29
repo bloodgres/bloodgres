@@ -62,6 +62,98 @@ fn equijoin_pairs(prog: ExprProg, left_width: u64, right_width: u64) -> Vec<(u64
     move pairs
 }
 
+/// The two sides of an equality, as programs over a left row and over a right row.
+struct JoinKey {
+    left: ExprProg
+    right: ExprProg
+}
+
+/// Instructions `[start, end)` over the columns `[low, high)`, now counted from `low`, or .None if they
+/// read none of these, read others, or must not be evaluated for other rows than written.
+@overflow(wrap)
+fn join_side(prog: ExprProg, start: u64, end: u64, low: u64, high: u64) -> Option<ExprProg> {
+    let out = empty_prog()
+    let reads = false
+    for i in start..end {
+        let ins = prog.code[i]
+        if ins.op == OP_LOAD_COL {
+            let c = ins.arg.to_u64()
+            if c < low || c >= high { return .None }
+            emit_op(mut out, ins.op, ins.aux, (c - low).to_u32())
+            reads = true
+        } else if ins.op == OP_PUSH_CONST {
+            emit_const(mut out, prog.consts[ins.arg.to_u64()].clone())
+        } else if is_steady_op(ins) {
+            out.code.push(ins)
+        } else {
+            return .None
+        }
+    }
+    if reads { .Some(move out) } else { .None }
+}
+
+/// The AND-joined equalities of `on` between something of the left row and something of the right one.
+@overflow(wrap)
+fn join_keys(on: ExprProg, left_width: u64, right_width: u64) -> Vec<JoinKey> {
+    let out: Vec<JoinKey> = []
+    let width = left_width + right_width
+    for (start, end) in and_conjuncts(on) {
+        if end - start < 3u64 || on.code[end - 1u64].op != OP_EQ { continue }
+        let .Some(mid) = operand_start(on, end - 1u64) else { continue }
+        if mid <= start { continue }
+        let first = join_side(on, start, mid, 0u64, left_width)
+        let second = join_side(on, mid, end - 1u64, left_width, width)
+        if first is .None {
+            first = join_side(on, mid, end - 1u64, 0u64, left_width)
+            second = join_side(on, start, mid, left_width, width)
+        }
+        if move first is .Some(left) { if move second is .Some(right) { out.push(JoinKey { left: move left, right: move right }) } }
+    }
+    move out
+}
+
+/// Is `[start, end)` an equality to hash by, one side of the columns `[low, high)` and one of others?
+/// Then the column that each side is, or std.u64.MAX for an expression.
+@overflow(wrap)
+fn side_columns(prog: ExprProg, start: u64, end: u64, low: u64, high: u64) -> Option<(u64, u64)> {
+    if end - start < 3u64 || prog.code[end - 1u64].op != OP_EQ { return .None }
+    let .Some(mid) = operand_start(prog, end - 1u64) else { return .None }
+    if mid <= start { return .None }
+    let cols: Vec<u64> = []
+    let inside: Vec<bool> = []
+    for (s, e) in [(start, mid), (mid, end - 1u64)] {
+        let seen = (false, false)
+        for i in s..e {
+            let ins = prog.code[i]
+            if ins.op == OP_LOAD_COL {
+                if ins.arg.to_u64() >= low && ins.arg.to_u64() < high { seen.0 = true } else { seen.1 = true }
+            } else if ins.op != OP_PUSH_CONST && !is_steady_op(ins) { return .None }
+        }
+        if seen.0 == seen.1 { return .None }
+        inside.push(seen.0)
+        cols.push(if e - s == 1u64 { prog.code[s].arg.to_u64() } else { std.u64.MAX })
+    }
+    if inside[0u64] == inside[1u64] { return .None }
+    .Some((cols[0u64], cols[1u64]))
+}
+
+/// What `prog` yields for each of `rows`, or .None if it fails for one: maybe nobody asks for that one.
+fn side_values(prog: ExprProg, rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let out: Vec<Val> = Vec.with_capacity(rows.len())
+    for r in rows {
+        tick_cx(mut cx)?
+        let res = try eval_prog(prog, r, st, env, mut cx)
+        match move res {
+            .Ok(v) => out.push(move v),
+            .Err(PgError { state, message }) => {
+                if state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
+                return .None
+            },
+        }
+    }
+    .Some(move out)
+}
+
 @overflow(wrap)
 fn fnv_mix_u32(h: u64, w: u64) -> u64 {
     ((h ^ (w & 4294967295u64)) * 16777619u64) & 4294967295u64
@@ -166,7 +258,17 @@ fn items_read(from: Vec<FromItem>, prog: ExprProg, start: u64, end: u64) -> u64 
 
 fn is_inner(join: u8) -> bool { join != JOIN_LEFT && join != JOIN_RIGHT && join != JOIN_FULL }
 
-fn reads_left(item: FromItem) -> bool { item.src == SRC_FUNC || item.lateral }
+/// Must the rows of `item` be made anew for each row to its left? A function of constants is asked once.
+fn reads_left(item: FromItem) -> bool {
+    if item.src != SRC_FUNC { return item.lateral }
+    let call: view SrfCall = item.call[0u64]
+    if call.kind == SRF_USER || (call.kind >= SRF_LOGICAL_PEEK && call.kind <= SRF_SWITCH_WAL) { return true }
+    for a in call.args {
+        if !is_movable(a, 0u64, a.code.len()) { return true }
+        for ins in a.code { if ins.op == OP_LOAD_COL { return true } }
+    }
+    false
+}
 
 /// About how many values column `col` of the joined row has among the rows its relation yields.
 fn join_distinct(from: Vec<FromItem>, st: EngineState, xid: u64, rows: Vec<f64>, col: u64) -> f64 {
@@ -189,9 +291,11 @@ fn join_estimate(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>
     for t in terms {
         if (t.items & bit) == 0u64 || (t.items & ~(placed | bit)) != 0u64 || t.items == bit || t.items == 0u64 { continue }
         let prog: view ExprProg = if t.on < 0i64 { core.where_prog } else { core.from[t.on.to_u64()].on }
-        if prog.code[t.end - 1u64].op == OP_EQ && t.end - t.start == 3u64 && prog.code[t.start].op == OP_LOAD_COL && prog.code[t.start + 1u64].op == OP_LOAD_COL {
-            let a = join_distinct(core.from, st, xid, rows, prog.code[t.start].arg.to_u64())
-            let b = join_distinct(core.from, st, xid, rows, prog.code[t.start + 1u64].arg.to_u64())
+        let own = core.from[next].offset
+        let sides = side_columns(prog, t.start, t.end, own, own + core.from[next].width)
+        if sides is .Some((x, y)) {
+            let a = if x == std.u64.MAX { 200.0f64 } else { join_distinct(core.from, st, xid, rows, x) }
+            let b = if y == std.u64.MAX { 200.0f64 } else { join_distinct(core.from, st, xid, rows, y) }
             out = out / (if a > b { a } else { b })
             hashed = true
         } else {
@@ -256,7 +360,7 @@ fn reads_by_key(core: CorePlan, on: ExprProg, st: EngineState) -> bool {
     let from: view Vec<FromItem> = core.from
     if from[0u64].src != SRC_TABLE || from[1u64].src != SRC_TABLE || st.tables[from[0u64].index].relkind == REL_PARTITIONED_TABLE { return false }
     if table_row_count_est(st, from[0u64].index) < KEYED_MIN_ROWS { return false }
-    for pair in equijoin_pairs(on, from[0u64].width, from[1u64].width) { if has_key_column(st, from[0u64].index, pair.0) { return true } }
+    for k in join_keys(on, from[0u64].width, from[1u64].width) { if has_key_column(st, from[0u64].index, plain_column(k.left)) { return true } }
     false
 }
 
@@ -598,7 +702,20 @@ fn hash_matches(
         lcols.push(pair.0)
         rcols.push(pair.1)
     }
-    if lcols.len() == 0u64 { return .None }
+    // Without a pair of columns, a pair of expressions: one column of what it yields for each row.
+    let computed = lcols.len() == 0u64
+    let lkeys: Vec<Vec<Val>> = []
+    let rkeys: Vec<Vec<Val>> = []
+    if computed {
+        let sides = join_keys(on, left_width, right_width)
+        if sides.len() == 0u64 { return .None }
+        let .Some(rvals) = side_values(sides[0u64].right, right, st, env, mut cx)? else { return .None }
+        let .Some(lvals) = side_values(sides[0u64].left, left, st, env, mut cx)? else { return .None }
+        for v in move lvals { lkeys.push([move v]) }
+        for v in move rvals { rkeys.push([move v]) }
+        lcols.push(0u64)
+        rcols.push(0u64)
+    }
 
     // Per-query non-constant FNV-1a seed to defeat unseeded hash-collision DoS.
     let now_bits: u64 = if env.now_pg_us < 0i64 { (0i64 - (env.now_pg_us + 1i64)).to_u64() } else { env.now_pg_us.to_u64() }
@@ -608,8 +725,8 @@ fn hash_matches(
     seed = fnv_mix_u64(seed, st.stmt_seq)
 
     let kinds = Vec.filled(lcols.len(), 0u8)
-    let .Some(rhashes) = join_hashes(st, right, rcols, seed, mut kinds, mut cx)? else { return .None }
-    let .Some(lhashes) = join_hashes(st, left, lcols, seed, mut kinds, mut cx)? else { return .None }
+    let .Some(rhashes) = join_hashes(st, if computed { rkeys } else { right }, rcols, seed, mut kinds, mut cx)? else { return .None }
+    let .Some(lhashes) = join_hashes(st, if computed { lkeys } else { left }, lcols, seed, mut kinds, mut cx)? else { return .None }
     let keep = (join == JOIN_LEFT || join == JOIN_FULL, join == JOIN_RIGHT || join == JOIN_FULL)
     if spill_hash_matches(mut left, lhashes, mut right, rhashes, keep, on, st, env, mut cx, mut of)? is .Some(found) { return .Some(move found) }
     let build_left = left.len() < right.len()
