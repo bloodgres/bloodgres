@@ -38,6 +38,7 @@ const CKPT_PAGES_PER_TICK: u64 = 16u64
 const CKPT_SPILL_ROWS_PER_TICK: u64 = 128u64
 const AUTOVAC_THRESHOLD: u64 = 256u64
 const AUTOVAC_MAX_ROWS: u64 = 128u64
+const I8_AUTOVAC_MAX_BUDGET: u64 = 65536u64
 const AUTOVAC_MAX_PAGES: u64 = 4u64
 const AUTOVAC_DRAIN_BIT: u64 = 9223372036854775808u64
 const AUTOVAC_COUNT_MASK: u64 = 9223372036854775807u64
@@ -2055,6 +2056,7 @@ pub fn bp_spill_table(mut st: EngineState, ti: u64, max_rows: u64) -> u64 needs 
         }
     }
     st.tables[ti].rows = move kept
+    shrink_rows(mut st.tables[ti].rows)
     st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti])
     if move fail_err is .Some(PgError { state, message }) { fail PgError { state, message: move message } }
     spilled
@@ -2563,8 +2565,9 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
 
     let oldest = bp_oldest_active_xid(st)
     let touched_pages = false
+    let pruned_rows: u64 = 0u64
     for ti in ready_tis {
-        if vacuum_one_table(mut st, ti, opts, oldest)? { touched_pages = true }
+        if vacuum_one_table(mut st, ti, opts, oldest, mut pruned_rows)? { touched_pages = true }
     }
 
     // VACUUM FULL: rebuild secondary indexes densely + 2-step crash-safe pages.bg shrink/truncate!
@@ -2687,6 +2690,10 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
         finish_commit_watched(mut st, vxid)
         if move log_res is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
     }
+    if !opts.full && pruned_rows > 0u64 {
+        index_vacuum_watched(mut st)
+    }
+    if pruned_rows >= 256u64 { let _ = std.mem.trim_heap() }
 
     // Optional ANALYZE pass (H6: always end/rollback temp analyze XID on cancel or error!).
     if opts.analyze {
@@ -2739,7 +2746,7 @@ fn bp_prune_row(st: EngineState, mut r: RowRecord, oldest: u64) -> (bool, u64) {
 /// Vacuum a single table: cancel-safe overlay prune (C6), rollback-safe leaf compaction (C8),
 /// guaranteed unpin on EIO (M5), and accurate resident byte update (H4).
 @overflow(wrap)
-priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest: u64) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest: u64, mut pruned_rows: u64) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let is_paged = table_is_paged(st, ti)
     let lsn = st.wal_durable_lsn
     let rows = std.mem.take(mut st.tables[ti].rows)
@@ -2784,7 +2791,9 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
         kept.push(move r)
         i = i + 1u64
     }
+    if n > kept.len() { pruned_rows = pruned_rows + (n - kept.len()) }
     st.tables[ti].rows = move kept
+    shrink_rows(mut st.tables[ti].rows)
     st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti])
     if move fail_err is .Some(PgError { state, message }) { fail PgError { state, message: move message } }
     st.tables[ti].dead_tuples = 0u64
@@ -2919,30 +2928,40 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
 }
 
 /// Opportunistic bounded auto-prune triggered at commit completion (`remove_active_xid_watched`).
-/// Respects `autovacuum` GUC, micro-budget (`<= 128` rows / `4` pages), and decrements `dead_tuples`
-/// accurately on undo-version pruning so steady-state updates stay O(1) (H4).
+/// Respects `autovacuum` GUC, visits tables in round-robin order so later tables cannot starve,
+/// scales its row budget up to what a bulk commit or TRUNCATE just left dead, and decrements
+/// `dead_tuples` accurately on undo-version pruning so steady-state updates stay O(1) (H4).
 @overflow(wrap)
 pub fn autovacuum_step(mut st: EngineState) needs { std.sys.Fs, QueryWatch } {
+    let commit_dead = std.mem.replace(mut st.i8_commit_dead, 0u64)
     let none: Vec<TxnGuc> = []
     if !active_autovacuum(st, none) { return }
+    let ntables = st.tables.len()
+    if ntables == 0u64 { return }
     let oldest = bp_oldest_active_xid(st)
-    let budget = AUTOVAC_MAX_ROWS
+    let budget = if commit_dead > AUTOVAC_MAX_ROWS {
+        if commit_dead > I8_AUTOVAC_MAX_BUDGET { I8_AUTOVAC_MAX_BUDGET } else { commit_dead }
+    } else {
+        AUTOVAC_MAX_ROWS
+    }
     let page_ops: u64 = 0u64
     let lsn = st.wal_durable_lsn
-    let ti: u64 = 0u64
-    while ti < st.tables.len() && budget > 0u64 {
+    let start = st.i8_autovac_cursor % ntables
+    let scanned: u64 = 0u64
+    let total_pruned: u64 = 0u64
+    while scanned < ntables && budget > 0u64 {
+        let ti = (start + scanned) % ntables
+        scanned = scanned + 1u64
         let raw_dead = st.tables[ti].dead_tuples
         let dead_cnt = raw_dead & AUTOVAC_COUNT_MASK
         let draining = (raw_dead & AUTOVAC_DRAIN_BIT) != 0u64
         // A pass looks at every row, so it waits until a share of them is dead.
         let enough = AUTOVAC_THRESHOLD + st.tables[ti].rows.len() / 16u64
         if (!draining && dead_cnt < enough) || dead_cnt == 0u64 || st.tables[ti].dropped_xid != 0u64 {
-            ti = ti + 1u64
             continue
         }
         // Skip re-scanning a table whose remaining dead tuples are held back by the same open snapshot.
         if st.tables[ti].autovac_blocked_xid != 0u64 && oldest <= st.tables[ti].autovac_blocked_xid && dead_cnt < enough * 2u64 {
-            ti = ti + 1u64
             continue
         }
         let is_paged = table_is_paged(st, ti)
@@ -2950,10 +2969,18 @@ pub fn autovacuum_step(mut st: EngineState) needs { std.sys.Fs, QueryWatch } {
             // The more rows a pass looks at, the more it may take out.
             let n = st.tables[ti].rows.len() / 8u64
             let (pruned, remain, ended) = prune_table(mut st, ti, oldest, if n > budget { n } else { budget })
-            st.tables[ti].dead_tuples = if ended && remain > 0u64 { remain | AUTOVAC_DRAIN_BIT } else { remain }
-            st.tables[ti].autovac_blocked_xid = if remain > 0u64 && !ended { oldest } else { 0u64 }
+            if ended {
+                let rem = if dead_cnt > pruned { dead_cnt - pruned } else { 0u64 }
+                if rem < remain + 1u64 { rem = remain + 1u64 }
+                st.tables[ti].dead_tuples = rem | AUTOVAC_DRAIN_BIT
+                st.tables[ti].autovac_blocked_xid = 0u64
+            } else {
+                st.tables[ti].dead_tuples = remain
+                st.tables[ti].autovac_blocked_xid = if remain > 0u64 { oldest } else { 0u64 }
+            }
+            total_pruned = total_pruned + pruned
             budget = if budget > pruned { budget - pruned } else { 0u64 }
-            ti = ti + 1u64
+            st.i8_autovac_cursor = (ti + 1u64) % ntables
             continue
         }
         let kept: Vec<RowRecord> = Vec.with_capacity(st.tables[ti].rows.len())
@@ -2983,6 +3010,7 @@ pub fn autovacuum_step(mut st: EngineState) needs { std.sys.Fs, QueryWatch } {
             kept.push(move r)
         }
         st.tables[ti].rows = move kept
+        shrink_rows(mut st.tables[ti].rows)
         if pruned > 0u64 { st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti]) }
         if !hit_budget {
             st.tables[ti].dead_tuples = if rem_dead > 0u64 && pruned > 0u64 { rem_dead | AUTOVAC_DRAIN_BIT } else { rem_dead }
@@ -2992,9 +3020,11 @@ pub fn autovacuum_step(mut st: EngineState) needs { std.sys.Fs, QueryWatch } {
             st.tables[ti].dead_tuples = if rem > 0u64 && pruned > 0u64 { rem | AUTOVAC_DRAIN_BIT } else { rem }
             st.tables[ti].autovac_blocked_xid = 0u64
         }
+        total_pruned = total_pruned + pruned
         budget = if budget > pruned { budget - pruned } else { 0u64 }
-        ti = ti + 1u64
+        st.i8_autovac_cursor = (ti + 1u64) % ntables
     }
+    give_back_memory(total_pruned)
 }
 
 // --- Observability Catalogs: pg_statio_user_tables & pg_statio_all_tables ---
