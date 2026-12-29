@@ -106,8 +106,9 @@ async fn drop_database_over_the_wire() {
 }
 
 /// One client that moves money between accounts, and now and then does something else.
-async fn customer(url: String, db: usize, me: usize, stop: Arc<AtomicBool>, work: Arc<AtomicU64>) {
+async fn customer(url: String, peer: String, db: usize, me: usize, stop: Arc<AtomicBool>, work: Arc<AtomicU64>) {
     let c = connect(&url).await;
+    let peer = connect(&peer).await;
     let mut rng = Rng(0x9E37_79B9 + (db * 100 + me) as u64);
     let mut round = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -128,8 +129,11 @@ async fn customer(url: String, db: usize, me: usize, stop: Arc<AtomicBool>, work
                 // Alone in its database, or the other client may be the one who fails.
                 if attempt(&c, &format!("BEGIN; CREATE ROLE {name}; GRANT SELECT ON acc TO {name}; COMMIT")).await {
                     assert_eq!(number(&c, &format!("SELECT count(*) FROM pg_roles WHERE rolname = '{name}'")).await, 1);
+                    // Whoever has been told of the commit can count on it anywhere.
+                    assert_eq!(number(&peer, &format!("SELECT count(*) FROM pg_roles WHERE rolname = '{name}'")).await, 1);
                     while !attempt(&c, &format!("REVOKE SELECT ON acc FROM {name}")).await {}
                     while !attempt(&c, &format!("DROP ROLE {name}")).await {}
+                    assert_eq!(number(&peer, &format!("SELECT count(*) FROM pg_roles WHERE rolname = '{name}'")).await, 0);
                 }
             }
             2 => {
@@ -168,9 +172,9 @@ async fn many_databases_at_once_stay_whole() {
     let stop = Arc::new(AtomicBool::new(false));
     let work: Vec<_> = (0..DATABASES).map(|_| Arc::new(AtomicU64::new(0))).collect();
     let mut tasks = Vec::new();
-    for db in 0..DATABASES {
+    for (db, done) in work.iter().enumerate() {
         for me in 0..2 {
-            tasks.push(tokio::spawn(customer(server.tcp_url(&format!("db{db}")), db, me, stop.clone(), work[db].clone())));
+            tasks.push(tokio::spawn(customer(server.tcp_url(&format!("db{db}")), server.tcp_url(&format!("db{}", (db + 1) % DATABASES)), db, me, stop.clone(), done.clone())));
         }
     }
     // Copies of the whole server, taken all the while, are whole.
