@@ -4165,7 +4165,10 @@ fn dump_database_sql(
             let pk_order = meta
                 .indexes
                 .values()
-                .find(|ix| ix.table_oid == rel.oid && ix.unique && ix.name.ends_with("_pkey"))
+                .find(|ix| {
+                    let name = ix.name.trim_end_matches(|c: char| c.is_ascii_digit());
+                    ix.table_oid == rel.oid && ix.unique && name.ends_with("_pkey")
+                })
                 .map(|ix| {
                     ix.col_names
                         .iter()
