@@ -416,7 +416,7 @@ async fn age_rank_and_real_have_the_types_and_bytes_of_postgresql() {
 
 // ---- COPY ----
 
-async fn copy_in(client: &Client, sql: &str, data: &'static [u8]) -> Result<u64, DbError> {
+async fn copy_in(client: &Client, sql: &str, data: &'static [u8]) -> Result<u64, Box<DbError>> {
     let sink = client.copy_in::<_, Bytes>(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     let mut sink = pin!(sink);
     let sent = sink.send(Bytes::from_static(data)).await;
@@ -424,7 +424,7 @@ async fn copy_in(client: &Client, sql: &str, data: &'static [u8]) -> Result<u64,
         Ok(()) => sink.finish().await,
         Err(e) => Err(e),
     };
-    done.map_err(|e| e.as_db_error().unwrap_or_else(|| panic!("{sql}: {e:?}")).clone())
+    done.map_err(|e| Box::new(e.as_db_error().unwrap_or_else(|| panic!("{sql}: {e:?}")).clone()))
 }
 
 async fn copy_out(client: &Client, sql: &str) -> String {
