@@ -15,10 +15,10 @@
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -555,10 +555,86 @@ impl Drop for TcpAuthConfig {
     }
 }
 
+/// Condition-variable notifier that wakes sessions blocked on row/table locks as soon as
+/// another session finishes a `feed` call (zero mutex traffic when nobody is waiting).
+struct LockWaiter {
+    epoch: AtomicU64,
+    waiters: AtomicUsize,
+    mu: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl LockWaiter {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            waiters: AtomicUsize::new(0),
+            mu: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn generation(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn notify(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if self.waiters.load(Ordering::SeqCst) > 0 {
+            let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+            self.cvar.notify_all();
+        }
+    }
+
+    fn wait(&self, seen_gen: u64, max_wait: Duration) {
+        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        if self.epoch.load(Ordering::Acquire) == seen_gen {
+            let _ = self.cvar.wait_timeout(guard, max_wait);
+        }
+        self.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wakes blocking `accept()` loops immediately when shutdown or a poisoned engine occurs.
+struct AcceptWake {
+    tcp_port: u16,
+    #[cfg(unix)]
+    unix_path: Mutex<Option<PathBuf>>,
+}
+
+impl AcceptWake {
+    fn new(tcp_port: u16) -> Self {
+        Self {
+            tcp_port,
+            #[cfg(unix)]
+            unix_path: Mutex::new(None),
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_unix_path(&self, path: PathBuf) {
+        *self.unix_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    fn wake(&self) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.tcp_port));
+        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        #[cfg(unix)]
+        if let Some(path) = self.unix_path.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            let _ = UnixStream::connect(&path);
+        }
+    }
+}
+
 /// Running in-process PostgreSQL v3.0 server backed by a Bloodgres [`Engine`].
 pub struct Server {
     engine: Engine,
     shutdown: Arc<AtomicBool>,
+    lock_waiter: Arc<LockWaiter>,
+    accept_wake: Arc<AcceptWake>,
     was_standby: Arc<AtomicBool>,
     timeline: Arc<AtomicU32>,
     promote_lock: Mutex<()>,
@@ -660,7 +736,6 @@ impl Server {
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
         let tcp_listener = TcpListener::bind("127.0.0.1:0")?;
         let tcp_port = tcp_listener.local_addr()?.port();
-        tcp_listener.set_nonblocking(true)?;
 
         // L8: if the caller provided a precomputed `postgres_verifier` without an explicit
         // `tcp_token`, do not generate a mismatched random token that would mislead `tcp_url()`.
@@ -712,9 +787,13 @@ impl Server {
         let max_sessions = config.max_sessions;
 
         // Built before any thread starts, so that an error below drops it and stops them.
+        let lock_waiter = Arc::new(LockWaiter::new());
+        let accept_wake = Arc::new(AcceptWake::new(tcp_port));
         let mut server = Self {
             engine,
             shutdown: Arc::new(AtomicBool::new(false)),
+            lock_waiter: Arc::clone(&lock_waiter),
+            accept_wake: Arc::clone(&accept_wake),
             was_standby,
             timeline,
             promote_lock: Mutex::new(()),
@@ -732,11 +811,13 @@ impl Server {
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
             let ctx = Arc::clone(&repl_ctx);
+            let lw = Arc::clone(&lock_waiter);
+            let aw = Arc::clone(&accept_wake);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-tcp-accept".into())
                     .spawn(move || {
-                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions, ctx)
+                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions, ctx, lw, aw)
                     })?,
             );
         }
@@ -756,16 +837,18 @@ impl Server {
                 );
             }
             let unix_listener = UnixListener::bind(&sock_path)?;
-            unix_listener.set_nonblocking(true)?;
+            accept_wake.set_unix_path(sock_path);
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
             let auth_timeout = server.config.auth_timeout;
             let ctx = Arc::clone(&repl_ctx);
+            let lw = Arc::clone(&lock_waiter);
+            let aw = Arc::clone(&accept_wake);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-uds-accept".into())
                     .spawn(move || {
-                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout, ctx)
+                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout, ctx, lw, aw)
                     })?,
             );
         }
@@ -1162,6 +1245,8 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.walrecv_stop.store(true, Ordering::Release);
         self.shutdown.store(true, Ordering::Release);
+        self.lock_waiter.notify();
+        self.accept_wake.wake();
         if !self.engine.is_poisoned() {
             let _ = self.engine.cancel_all();
         }
@@ -1632,12 +1717,15 @@ impl<S: HangUp> Sessions<S> {
     /// exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy), optional
     /// TLS 1.3 upgrade, authentication, and replication privilege checks, returning an
     /// [`AdmittedClient`] or `None` to close.
+    #[allow(clippy::too_many_arguments)]
     fn spawn<A>(
         &mut self,
         stream: S,
         engine: Engine,
         shutdown: Arc<AtomicBool>,
         repl_ctx: Arc<WalsenderContext>,
+        lock_waiter: Arc<LockWaiter>,
+        accept_wake: Arc<AcceptWake>,
         admit: A,
     ) where
         A: FnOnce(
@@ -1673,7 +1761,14 @@ impl<S: HangUp> Sessions<S> {
                 {
                     match mode {
                         ClientMode::Sql => {
-                            run_session(&mut transport, engine, &shutdown, &startup);
+                            run_session(
+                                &mut transport,
+                                engine,
+                                &shutdown,
+                                &startup,
+                                &lock_waiter,
+                                &accept_wake,
+                            );
                         }
                         ClientMode::Replication {
                             mode,
@@ -1727,6 +1822,7 @@ impl<S: HangUp> Sessions<S> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn accept_tcp_loop(
     listener: TcpListener,
     engine: Engine,
@@ -1734,6 +1830,8 @@ fn accept_tcp_loop(
     auth: Arc<TcpAuthConfig>,
     max_sessions: usize,
     repl_ctx: Arc<WalsenderContext>,
+    lock_waiter: Arc<LockWaiter>,
+    accept_wake: Arc<AcceptWake>,
 ) {
     let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
@@ -1743,6 +1841,13 @@ fn accept_tcp_loop(
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) || engine.is_poisoned() {
+                    if engine.is_poisoned() {
+                        shut_down_poisoned(&shutdown, None);
+                    }
+                    drop(stream);
+                    break;
+                }
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_nonblocking(false);
                 let auth = Arc::clone(&auth);
@@ -1751,13 +1856,12 @@ fn accept_tcp_loop(
                     engine.clone(),
                     Arc::clone(&shutdown),
                     Arc::clone(&repl_ctx),
+                    Arc::clone(&lock_waiter),
+                    Arc::clone(&accept_wake),
                     move |stream, engine, shutdown, active, max_sessions| {
                         admit_tcp(stream, engine, shutdown, &auth, active, max_sessions)
                     },
                 );
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_micros(250));
             }
             Err(e)
                 if matches!(
@@ -1765,6 +1869,7 @@ fn accept_tcp_loop(
                     io::ErrorKind::Interrupted
                         | io::ErrorKind::ConnectionAborted
                         | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::WouldBlock
                 ) => {}
             // e.g. running out of descriptors: back off briefly and keep serving.
             Err(_) => thread::sleep(Duration::from_millis(10)),
@@ -1776,6 +1881,7 @@ fn accept_tcp_loop(
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn accept_unix_loop(
     listener: UnixListener,
     engine: Engine,
@@ -1783,6 +1889,8 @@ fn accept_unix_loop(
     max_sessions: usize,
     auth_timeout: Duration,
     repl_ctx: Arc<WalsenderContext>,
+    lock_waiter: Arc<LockWaiter>,
+    accept_wake: Arc<AcceptWake>,
 ) {
     let mut sessions = Sessions::new(max_sessions);
     while !shutdown.load(Ordering::Acquire) {
@@ -1792,6 +1900,13 @@ fn accept_unix_loop(
         }
         match listener.accept() {
             Ok((stream, _)) => {
+                if shutdown.load(Ordering::Acquire) || engine.is_poisoned() {
+                    if engine.is_poisoned() {
+                        shut_down_poisoned(&shutdown, None);
+                    }
+                    drop(stream);
+                    break;
+                }
                 let _ = stream.set_nonblocking(false);
                 // Only this user can reach the socket, so no password is requested, but we still
                 // intercept `CancelRequest` before opening a Blood session so cancellation never
@@ -1801,13 +1916,12 @@ fn accept_unix_loop(
                     engine.clone(),
                     Arc::clone(&shutdown),
                     Arc::clone(&repl_ctx),
+                    Arc::clone(&lock_waiter),
+                    Arc::clone(&accept_wake),
                     move |stream, engine, shutdown, active, max_sessions| {
                         admit_unix(stream, engine, shutdown, active, max_sessions, auth_timeout)
                     },
                 );
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_micros(250));
             }
             Err(e)
                 if matches!(
@@ -1815,6 +1929,7 @@ fn accept_unix_loop(
                     io::ErrorKind::Interrupted
                         | io::ErrorKind::ConnectionAborted
                         | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::WouldBlock
                 ) => {}
             Err(_) => thread::sleep(Duration::from_millis(10)),
         }
@@ -2563,6 +2678,8 @@ fn run_session(
     engine: Engine,
     shutdown: &AtomicBool,
     startup: &[u8],
+    lock_waiter: &LockWaiter,
+    accept_wake: &AcceptWake,
 ) {
     if shutdown.load(Ordering::Acquire) {
         return;
@@ -2572,6 +2689,7 @@ fn run_session(
         Err(e) => {
             if engine.is_poisoned() {
                 shut_down_poisoned(shutdown, Some(&e));
+                accept_wake.wake();
             } else if !shutdown.load(Ordering::Acquire) {
                 eprintln!("bloodgres: failed to open session: {e}");
                 let _ = transport.write_all_checked(
@@ -2586,9 +2704,18 @@ fn run_session(
     let mut rx = vec![0u8; BUFFER_BYTES];
     let mut tx = vec![0u8; BUFFER_BYTES];
     let mut clean_close = false;
+    let is_tls = transport.is_tls();
 
     if !startup.is_empty() {
-        match pump(&mut session, transport, startup, &mut tx, shutdown) {
+        match pump(
+            &mut session,
+            transport,
+            startup,
+            &mut tx,
+            shutdown,
+            lock_waiter,
+            accept_wake,
+        ) {
             PumpOutcome::Continue => {}
             PumpOutcome::CleanTerminate => {
                 if !shutdown.load(Ordering::Acquire) {
@@ -2604,12 +2731,16 @@ fn run_session(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        // H1: cap each read with an absolute `IDLE_POLL_INTERVAL` deadline so a client slow-dripping
-        // bytes inside an incomplete TLS record cannot starve async `LISTEN`/`NOTIFY` delivery or
-        // `COPY FROM STDIN` statement timeouts!
-        transport.set_read_deadline(Some(deadline_after(IDLE_POLL_INTERVAL)));
+        // Plaintext TCP and Unix sockets already have `SO_RCVTIMEO = IDLE_POLL_INTERVAL` set once
+        // at admission (`admit_tcp`/`admit_unix`); only TLS needs a per-read absolute deadline to
+        // bound slow-drip partial TLS records without invoking `setsockopt` on every statement.
+        if is_tls {
+            transport.set_read_deadline(Some(deadline_after(IDLE_POLL_INTERVAL)));
+        }
         let read_res = transport.read(&mut rx);
-        transport.set_read_deadline(None);
+        if is_tls {
+            transport.set_read_deadline(None);
+        }
 
         let n = match read_res {
             Ok(0) => {
@@ -2625,7 +2756,15 @@ fn run_session(
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
-                match pump(&mut session, transport, &[], &mut tx, shutdown) {
+                match pump(
+                    &mut session,
+                    transport,
+                    &[],
+                    &mut tx,
+                    shutdown,
+                    lock_waiter,
+                    accept_wake,
+                ) {
                     PumpOutcome::Continue => continue,
                     PumpOutcome::CleanTerminate => {
                         clean_close = true;
@@ -2639,7 +2778,15 @@ fn run_session(
         if shutdown.load(Ordering::Acquire) {
             break;
         }
-        match pump(&mut session, transport, &rx[..n], &mut tx, shutdown) {
+        match pump(
+            &mut session,
+            transport,
+            &rx[..n],
+            &mut tx,
+            shutdown,
+            lock_waiter,
+            accept_wake,
+        ) {
             PumpOutcome::Continue => {}
             PumpOutcome::CleanTerminate => {
                 clean_close = true;
@@ -2654,6 +2801,9 @@ fn run_session(
     if clean_close && !shutdown.load(Ordering::Acquire) {
         transport.shutdown_write();
     }
+    // Session close may roll back an open transaction and release its locks.
+    drop(session);
+    lock_waiter.notify();
 }
 
 /// Write all of `data` to `stream`, aborting promptly on `shutdown` or if the peer makes
@@ -2701,10 +2851,14 @@ fn pump(
     mut input: &[u8],
     tx: &mut Vec<u8>,
     shutdown: &AtomicBool,
+    lock_waiter: &LockWaiter,
+    accept_wake: &AcceptWake,
 ) -> PumpOutcome {
     loop {
+        let gen_before = lock_waiter.generation();
         match session.feed(input, tx) {
             Ok(FeedStatus::Ok(written)) => {
+                lock_waiter.notify();
                 let sent = written == 0
                     || transport.write_all_checked(&tx[..written], shutdown, WRITE_STALL_LIMIT);
                 // One large result must not stay allocated for the life of the session.
@@ -2720,20 +2874,26 @@ fn pump(
             }
             Ok(FeedStatus::NeedMore) => return PumpOutcome::Continue,
             Ok(FeedStatus::WouldBlock) => {
-                // Resumable row-lock wait: sleep briefly so the lock holder can
-                // commit, then re-enter `feed` with empty input to retry cleanly!
+                // Resumable row/table-lock wait: block on `lock_waiter` until another session
+                // completes a statement (or up to 1 ms for timeouts / pg_sleep), then retry.
                 input = &[];
                 if shutdown.load(Ordering::Acquire) {
                     return PumpOutcome::Abort;
                 }
-                thread::sleep(Duration::from_millis(1));
+                lock_waiter.wait(gen_before, Duration::from_millis(1));
             }
-            Ok(FeedStatus::Terminated) => return PumpOutcome::CleanTerminate,
+            Ok(FeedStatus::Terminated) => {
+                lock_waiter.notify();
+                return PumpOutcome::CleanTerminate;
+            }
             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
                 shut_down_poisoned(shutdown, Some(&e));
+                lock_waiter.notify();
+                accept_wake.wake();
                 return PumpOutcome::Abort;
             }
             Err(e) => {
+                lock_waiter.notify();
                 eprintln!("bloodgres: closing a session: {e}");
                 return PumpOutcome::Abort;
             }

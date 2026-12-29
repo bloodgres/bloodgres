@@ -293,6 +293,44 @@ fn i10_find_probe(st: EngineState, ti_drive: u64, ti_other: u64, pairs: Vec<(u64
     best
 }
 
+/// Split single-table movable predicates from `core.where_prog` and `core.from[1].on` directly
+/// for a 2-table join without running full `plan_joins` cost estimation.
+@overflow(wrap)
+fn i10_split_two_filters(core: CorePlan, drive: u64, other: u64) -> (ExprProg, ExprProg) {
+    let d_off = core.from[drive].offset
+    let d_hi = d_off + core.from[drive].width
+    let o_off = core.from[other].offset
+    let o_hi = o_off + core.from[other].width
+    let place: Vec<u64> = Vec.filled(core.input_width, 0u64)
+    for c in 0u64..core.from[drive].width { place[d_off + c] = c }
+    for c in 0u64..core.from[other].width { place[o_off + c] = c }
+    let jkind = core.from[1u64].join
+    let is_inn = is_inner(jkind)
+    let d_flt = empty_prog()
+    let o_flt = empty_prog()
+    if core.where_prog.code.len() > 0u64 {
+        for (s, e) in and_conjuncts(core.where_prog) {
+            if !is_movable(core.where_prog, s, e) { continue }
+            if i10_span_in_range(core.where_prog, s, e, d_off, d_hi) {
+                and_term(mut d_flt, core.where_prog, s, e, place)
+            } else if is_inn && i10_span_in_range(core.where_prog, s, e, o_off, o_hi) {
+                and_term(mut o_flt, core.where_prog, s, e, place)
+            }
+        }
+    }
+    if core.from[1u64].on.code.len() > 0u64 {
+        for (s, e) in and_conjuncts(core.from[1u64].on) {
+            if !is_movable(core.from[1u64].on, s, e) { continue }
+            if is_inn && i10_span_in_range(core.from[1u64].on, s, e, d_off, d_hi) {
+                and_term(mut d_flt, core.from[1u64].on, s, e, place)
+            } else if (is_inn || (drive == 0u64 && jkind == JOIN_LEFT)) && i10_span_in_range(core.from[1u64].on, s, e, o_off, o_hi) {
+                and_term(mut o_flt, core.from[1u64].on, s, e, place)
+            }
+        }
+    }
+    (move d_flt, move o_flt)
+}
+
 /// Plan a fast Join + ORDER BY ... LIMIT execution if beneficial.
 @overflow(wrap)
 fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, want: u64) -> Option<i10_JoinOrderPlan> needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -306,33 +344,48 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
     let is_inn = is_inner(jkind)
     let other_is_left_pad = (drive == 0u64 && jkind == JOIN_LEFT) || (drive == 1u64 && jkind == JOIN_RIGHT)
 
-    let jplan = plan_joins(core, false, st, env, mut cx)?
-    let drive_filter = jplan.filters[drive].clone()
-    let other_filter = jplan.filters[other].clone()
-    // For RIGHT JOIN driven by from[1], single-table WHERE terms on from[1] are also safe to push.
-    if jkind == JOIN_RIGHT && drive == 1u64 && core.where_prog.code.len() > 0u64 {
-        let d_off = core.from[1u64].offset
-        let place: Vec<u64> = Vec.filled(core.input_width, 0u64)
-        for c in 0u64..core.from[1u64].width { place[d_off + c] = c }
-        for (s, e) in and_conjuncts(core.where_prog) {
-            if is_movable(core.where_prog, s, e) && i10_span_in_range(core.where_prog, s, e, d_off, d_off + core.from[1u64].width) {
-                and_term(mut drive_filter, core.where_prog, s, e, place)
-            }
-        }
-    }
+    let (drive_filter, other_filter) = i10_split_two_filters(core, drive, other)
 
     let pairs = i10_join_eq_pairs(core, drive, is_inn)
     let (probe_kind, probe_dcol, probe_ocol, probe_ix) = i10_find_probe(st, ti_drive, ti_other, pairs)
     let preserves = i10_join_preserves_rows(st, env.snap, core, drive, other, pairs)
     let xid = env.snap.self_xid
-    let drive_rows = estimate_table_rows(st, xid, ti_drive) * filter_selectivity(st, env, mut cx, ti_drive, drive_filter)?
-    if drive_rows < 1.0f64 { drive_rows = 1.0f64 }
-    let other_rows = estimate_table_rows(st, xid, ti_other) * filter_selectivity(st, env, mut cx, ti_other, other_filter)?
-    if other_rows < 1.0f64 { other_rows = 1.0f64 }
 
     // Strategy 1: Index-order streaming join (drive in index order -> probe other -> stop at `want`).
     if probe_kind != I10_PROBE_NONE && (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) == 0u8 {
         if i10_choose_ordered_table(st, env, mut cx, ti_drive, drive_filter, drive_order, want, false)? is .Some(dpath) {
+            let o_total = table_row_count_est(st, ti_other).to_f64()
+            let p_cost = if probe_kind == I10_PROBE_PK {
+                COST_OP * log2_rows(o_total) + COST_ROW
+            } else {
+                COST_PROBE + COST_FETCH + COST_OP * log2_rows(o_total) + COST_ROW
+            }
+            // Fast path: 1-to-1 preserving join where `want` is much smaller than the index range
+            // unconditionally beats scanning and sorting the whole range.
+            if preserves && dpath.pass >= 0.99f64 && want.to_f64() * 4.0f64 < dpath.entries {
+                let expected = want.to_f64()
+                let stream_cost = COST_PROBE + expected * (COST_ENTRY + COST_FETCH + COST_ROW + p_cost)
+                return .Some(i10_JoinOrderPlan {
+                    strategy: I10_JOIN_STREAM,
+                    drive,
+                    other,
+                    drive_order: move drive_order,
+                    drive_filter: move drive_filter,
+                    other_filter: move other_filter,
+                    drive_path: move dpath,
+                    probe_kind,
+                    probe_dcol,
+                    probe_ocol,
+                    probe_ix,
+                    other_is_left_pad,
+                    expected_probes: expected,
+                    stream_cost,
+                })
+            }
+            let drive_rows = estimate_table_rows(st, xid, ti_drive) * filter_selectivity(st, env, mut cx, ti_drive, drive_filter)?
+            if drive_rows < 1.0f64 { drive_rows = 1.0f64 }
+            let other_rows = estimate_table_rows(st, xid, ti_other) * filter_selectivity(st, env, mut cx, ti_other, other_filter)?
+            if other_rows < 1.0f64 { other_rows = 1.0f64 }
             let p_match: f64 = 1.0f64
             if !preserves {
                 let d_dist = estimate_distinct(st, xid, ti_drive, probe_dcol)
@@ -349,12 +402,6 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
             }
             let expected = want.to_f64() / (dpath.pass * p_match)
             if expected > dpath.entries { expected = dpath.entries }
-            let o_total = table_row_count_est(st, ti_other).to_f64()
-            let p_cost = if probe_kind == I10_PROBE_PK {
-                COST_OP * log2_rows(o_total) + COST_ROW
-            } else {
-                COST_PROBE + COST_FETCH + COST_OP * log2_rows(o_total) + COST_ROW
-            }
             let stream_cost = COST_PROBE + expected * (COST_ENTRY + COST_FETCH + COST_ROW + p_cost)
             let d_access = choose_access(st, env, mut cx, ti_drive, drive_filter)?
             let o_access = choose_access(st, env, mut cx, ti_other, other_filter)?
@@ -383,25 +430,29 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
     }
 
     // Strategy 2: Top-N pushdown before join when join preserves every row of `drive` 1-to-1.
-    if preserves && want <= 4096u64 && (want * 2u64).to_f64() < drive_rows {
-        let dpath = choose_access(st, env, mut cx, ti_drive, drive_filter)?
-        if dpath.kind != ACCESS_NONE {
-            return .Some(i10_JoinOrderPlan {
-                strategy: I10_JOIN_TOPN,
-                drive,
-                other,
-                drive_order: move drive_order,
-                drive_filter: move drive_filter,
-                other_filter: move other_filter,
-                drive_path: move dpath,
-                probe_kind,
-                probe_dcol,
-                probe_ocol,
-                probe_ix,
-                other_is_left_pad,
-                expected_probes: want.to_f64(),
-                stream_cost: dpath.cost + sort_cost(want.to_f64()),
-            })
+    if preserves && want <= 4096u64 {
+        let drive_rows = estimate_table_rows(st, xid, ti_drive) * filter_selectivity(st, env, mut cx, ti_drive, drive_filter)?
+        if drive_rows < 1.0f64 { drive_rows = 1.0f64 }
+        if (want * 2u64).to_f64() < drive_rows {
+            let dpath = choose_access(st, env, mut cx, ti_drive, drive_filter)?
+            if dpath.kind != ACCESS_NONE {
+                return .Some(i10_JoinOrderPlan {
+                    strategy: I10_JOIN_TOPN,
+                    drive,
+                    other,
+                    drive_order: move drive_order,
+                    drive_filter: move drive_filter,
+                    other_filter: move other_filter,
+                    drive_path: move dpath,
+                    probe_kind,
+                    probe_dcol,
+                    probe_ocol,
+                    probe_ix,
+                    other_is_left_pad,
+                    expected_probes: want.to_f64(),
+                    stream_cost: dpath.cost + sort_cost(want.to_f64()),
+                })
+            }
         }
     }
     .None
@@ -599,7 +650,7 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
             let ix: view IndexDef = st.indexes[jp.drive_path.at]
             let si: view SecondaryIndex = ix.sec_index
             let d_ix_cols = searchable_columns(st, ti_drive, jp.drive_path.at) ?? []
-            let walk = index_walk(ix, jp.drive_path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
+            let walk = if jp.drive_path.i10_walk is .Some(w) { w } else { index_walk(ix, jp.drive_path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 } }
             let walks: Vec<IndexWalk> = []
             if jp.drive_path.i10_nulls_flip {
                 if i10_index_split_null(ix, jp.drive_path.range, walk) is .Some((nn, nl)) {

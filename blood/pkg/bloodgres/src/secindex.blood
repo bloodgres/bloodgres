@@ -37,6 +37,9 @@ pub struct SecondaryIndex {
     pub entries: u64 = 0u64
     pub stale: u64 = 0u64               // deletes since the last vacuum
     pub i10_all_live: bool = false      // true while every entry is a current live row (no stale/old versions)
+    pub i10_col_idxs: Vec<i64> = []     // cached plain-column positions (valid while table.alters == i10_table_alters)
+    pub i10_table_alters: u64 = 0u64
+    pub i10_added: Vec<(u64, Vec<Val>, i64)> = [] // (xid, key, row_id) newly inserted by open txns for O(log N) rollback removal
     pub hnsw: HnswIndex = HnswIndex {}
     pub gin: GinIndex = GinIndex {}
 }
@@ -102,8 +105,8 @@ priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64, after: bool) -
     (lo, a)
 }
 
-/// Add (key, row_id) unless that exact entry is already present.
-priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) {
+/// Add (key, row_id) unless that exact entry is already present. Returns true if newly inserted.
+priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) -> bool {
     let (leaf, slot) = sidx_seek(si, key, row_id, false)
     if leaf == si.leaves.len() {
         // Past the end: extend the last leaf, which keeps monotonic keys cheap.
@@ -113,19 +116,126 @@ priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) {
         } else {
             si.leaves[leaf - 1u64].entries.push(SecIndexEntry { key: move key, row_id })
         }
-        return
+        return true
     }
     let at = si.leaves[leaf].entries[slot].row_id
-    if at == row_id && sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) == 0i32 { return }
+    if at == row_id && sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) == 0i32 { return false }
     si.entries += 1u64
     si.leaves[leaf].entries.insert(slot, SecIndexEntry { key: move key, row_id }) catch { NotFound => {} }
-    if si.leaves[leaf].entries.len() <= SIDX_LEAF_MAX { return }
+    if si.leaves[leaf].entries.len() <= SIDX_LEAF_MAX { return true }
     let upper: Vec<SecIndexEntry> = Vec.with_capacity(SIDX_LEAF_MAX)
     while si.leaves[leaf].entries.len() > SIDX_LEAF_MAX / 2u64 {
         upper.push(si.leaves[leaf].entries.pop() catch { NotFound => break })
     }
     upper.reverse()
     si.leaves.insert(leaf + 1u64, SecIndexLeaf { entries: move upper }) catch { NotFound => {} }
+    true
+}
+
+/// Remove the exact `(key, row_id)` entry from `si`, returning true if found and removed.
+@overflow(wrap)
+priv fn i10_sidx_remove(mut si: SecondaryIndex, key: Vec<Val>, row_id: i64) -> bool {
+    let (leaf, slot) = sidx_seek(si, key, row_id, false)
+    if leaf >= si.leaves.len() || slot >= si.leaves[leaf].entries.len() { return false }
+    if si.leaves[leaf].entries[slot].row_id != row_id || sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) != 0i32 { return false }
+    let _ = try si.leaves[leaf].entries.remove(slot)
+    if si.leaves[leaf].entries.len() == 0u64 {
+        let _ = try si.leaves.remove(leaf)
+    }
+    if si.entries > 0u64 { si.entries -= 1u64 }
+    true
+}
+
+/// Fast plain-column key extraction using cached `si.i10_col_idxs` (avoids `sidx_plan` / `resolve_col`).
+@overflow(wrap)
+priv fn i10_fast_key(st: EngineState, t: TableDef, si: SecondaryIndex, vals: Vec<Val>) -> Option<Vec<Val>> needs { std.sys.Fs } fails { PgError } {
+    if si.i10_col_idxs.len() == 0u64 || t.alters != si.i10_table_alters || si.i10_col_idxs.len() != si.key_oids.len() { return .None }
+    let key: Vec<Val> = Vec.with_capacity(si.i10_col_idxs.len())
+    for i in 0u64..si.i10_col_idxs.len() {
+        let c = si.i10_col_idxs[i].to_u64()
+        if c >= vals.len() { key.push(Val.Null) }
+        else if is_toast(vals[c]) { key.push(val_coerce(detoast_val(st, vals[c])?, si.key_oids[i])?) }
+        else { key.push(val_coerce(vals[c], si.key_oids[i])?) }
+    }
+    .Some(move key)
+}
+
+@overflow(wrap)
+priv fn i10_record_added(mut st: EngineState, idx_i: u64, move key: Vec<Val>, row_id: i64) {
+    let xid = st.running_xid
+    if xid == 0u64 { return }
+    if st.indexes[idx_i].sec_index.i10_added.len() >= 64u64 {
+        let kept: Vec<(u64, Vec<Val>, i64)> = []
+        for e in move std.mem.take(mut st.indexes[idx_i].sec_index.i10_added) {
+            if is_xid_active(st, e.0) { kept.push(move e) }
+        }
+        st.indexes[idx_i].sec_index.i10_added = move kept
+    }
+    if st.indexes[idx_i].sec_index.i10_added.len() < 512u64 {
+        st.indexes[idx_i].sec_index.i10_added.push((xid, move key, row_id))
+    }
+}
+
+@overflow(wrap)
+priv fn i10_cols_match_key(st: EngineState, si: SecondaryIndex, key: Vec<Val>, cols: Vec<Val>) -> bool needs { std.sys.Fs } {
+    for i in 0u64..si.i10_col_idxs.len() {
+        let c = si.i10_col_idxs[i].to_u64()
+        if c >= cols.len() || val_is_null(cols[c]) {
+            if val_is_null(key[i]) { continue }
+            return false
+        }
+        if val_is_null(key[i]) { return false }
+        let held = if is_toast(cols[c]) { detoast_val(st, cols[c]) catch { PgError { .. } => return true } } else { Val.Null }
+        let v: view Val = if is_toast(cols[c]) { held } else { cols[c] }
+        if val_cmp(v, key[i]) == 0i32 { continue }
+        let cv = val_coerce(v, si.key_oids[i]) catch { PgError { .. } => return false }
+        if val_cmp(cv, key[i]) != 0i32 { return false }
+    }
+    true
+}
+
+/// Remove rolled-back `(key, row_id)` entries in O(log N) and discard committed entries from `i10_added`.
+/// MVCC-safe even while other transactions are active: an entry is removed only when its writer xid
+/// is no longer active AND zero current or undo versions of `row_id` in `t.rows` have that key.
+@overflow(wrap)
+priv fn i10_prune_added_entries(mut st: EngineState, idx_i: u64) needs { std.sys.Fs } {
+    if st.indexes[idx_i].sec_index.i10_added.len() == 0u64 { return }
+    let ti = sidx_table_of(st, st.indexes[idx_i].table_oid)
+    if ti < 0i64 || table_is_paged(st, ti.to_u64()) {
+        st.indexes[idx_i].sec_index.i10_added.truncate(0u64)
+        return
+    }
+    let t_idx = ti.to_u64()
+    let has_cols = st.indexes[idx_i].sec_index.i10_col_idxs.len() > 0u64 && st.tables[t_idx].alters == st.indexes[idx_i].sec_index.i10_table_alters
+    let pending = std.mem.take(mut st.indexes[idx_i].sec_index.i10_added)
+    let kept: Vec<(u64, Vec<Val>, i64)> = []
+    for e in move pending {
+        let (exid, key, row_id) = move e
+        if is_xid_active(st, exid) {
+            kept.push((exid, move key, row_id))
+            continue
+        }
+        let pos = sidx_row_start(st.tables[t_idx].rows, row_id)
+        let row_exists = pos < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[pos].row_id == row_id
+        let can_remove = !row_exists
+        if row_exists && has_cols {
+            let any_match = false
+            let r = pos
+            while r < st.tables[t_idx].rows.len() && st.tables[t_idx].rows[r].row_id == row_id {
+                if i10_cols_match_key(st, st.indexes[idx_i].sec_index, key, st.tables[t_idx].rows[r].cols) { any_match = true; break }
+                for u in st.tables[t_idx].rows[r].undo {
+                    if i10_cols_match_key(st, st.indexes[idx_i].sec_index, key, u.cols) { any_match = true; break }
+                }
+                if any_match { break }
+                r += 1u64
+            }
+            can_remove = !any_match
+        }
+        if can_remove && i10_sidx_remove(mut st.indexes[idx_i].sec_index, key, row_id) {
+            if st.indexes[idx_i].sec_index.stale > 0u64 { st.indexes[idx_i].sec_index.stale -= 1u64 }
+        }
+    }
+    st.indexes[idx_i].sec_index.i10_added = move kept
 }
 
 /// Row ids of entries whose leading columns equal `key`, ascending and unique.
@@ -321,7 +431,7 @@ priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) 
 /// Add one row version to a built index.
 priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64, deadline_ns: u64, suppress: bool) needs { QueryWatch } fails { PgError } {
     if sidx_is_tree(ix.method) {
-        sidx_insert(mut ix.sec_index, move key, row_id)
+        let _ = sidx_insert(mut ix.sec_index, move key, row_id)
         return
     }
     if sidx_is_gin(ix.method) {
@@ -440,6 +550,10 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         r += 1u64
     }
     st.indexes[index_idx].sec_index.i10_all_live = !sorted && !table_is_paged(st, t) && plan.filter.len() == 0u64 && sidx_is_tree(st.indexes[index_idx].method) && !added_old
+    if plan.progs.len() == 0u64 && plan.filter.len() == 0u64 && sidx_is_tree(st.indexes[index_idx].method) {
+        st.indexes[index_idx].sec_index.i10_col_idxs = plan.cols.clone()
+        st.indexes[index_idx].sec_index.i10_table_alters = st.tables[t].alters
+    }
     st.indexes[index_idx].sec_index.built = true
 }
 
@@ -471,7 +585,7 @@ priv fn spill_index_sort(mut st: EngineState, index_idx: u64, plan: KeyPlan, t: 
             while merge_next(mut m, sort.keys, mut cx)? is .Some(found) {
                 let key = move found
                 let row_id = take_number(mut key)?.to_i64()
-                sidx_insert(mut st.indexes[index_idx].sec_index, move key, row_id)
+                let _ = sidx_insert(mut st.indexes[index_idx].sec_index, move key, row_id)
             }
         }
         Result.Ok(())
@@ -615,6 +729,10 @@ pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: 
         // Only the transaction dropping an index can write to its table, and a rollback that brings
         // the index back takes these rows away again.
         if st.indexes[i].dropped_xid != 0u64 { continue }
+        if i10_fast_key(st, st.tables[table_idx], st.indexes[i].sec_index, vals)? is .Some(fkey) {
+            keys.push((i, move fkey))
+            continue
+        }
         let .Some(plan) = sidx_plan(st, st.indexes[i], st.tables[table_idx]) else {
             // An indexed column was dropped: stop answering from this index.
             st.indexes[i].sec_index = SecondaryIndex {}
@@ -632,7 +750,14 @@ pub fn index_insert_row(mut st: EngineState, table_idx: u64, row_id: i64, vals: 
     let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
     for k in move keys {
         let (i, key) = move k
-        sidx_add(mut st.indexes[i], move key, row_id, deadline, suppress)?
+        if sidx_is_tree(st.indexes[i].method) {
+            let track_key = if st.running_xid != 0u64 { key.clone() } else { [] }
+            if sidx_insert(mut st.indexes[i].sec_index, move key, row_id) && st.running_xid != 0u64 {
+                i10_record_added(mut st, i, move track_key, row_id)
+            }
+        } else {
+            sidx_add(mut st.indexes[i], move key, row_id, deadline, suppress)?
+        }
     }
 }
 
@@ -644,8 +769,21 @@ fn index_insert_rows(mut st: EngineState, table_idx: u64, ids: Vec<i64>, rows: V
         if !sidx_is_tree(st.indexes[i].method) { for n in 0u64..rows.len() { index_insert_row(mut st, table_idx, ids[n], rows[n])? }; return }
     }
     let ticks: u64 = 0u64
+    let track = st.running_xid != 0u64 && rows.len() <= 32u64
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built || st.indexes[i].dropped_xid != 0u64 { continue }
+        let fast = st.indexes[i].sec_index.i10_col_idxs.len() > 0u64 && st.tables[table_idx].alters == st.indexes[i].sec_index.i10_table_alters && st.indexes[i].sec_index.i10_col_idxs.len() == st.indexes[i].sec_index.key_oids.len()
+        if fast {
+            for n in 0u64..rows.len() {
+                if !st.suppress_interrupt { tick_interrupt(mut ticks, st.stmt_deadline_ns)? }
+                let .Some(key) = i10_fast_key(st, st.tables[table_idx], st.indexes[i].sec_index, rows[n])? else { break }
+                let track_key = if track { key.clone() } else { [] }
+                if sidx_insert(mut st.indexes[i].sec_index, move key, ids[n]) && track {
+                    i10_record_added(mut st, i, move track_key, ids[n])
+                }
+            }
+            continue
+        }
         let .Some(plan) = sidx_plan(st, st.indexes[i], st.tables[table_idx]) else {
             st.indexes[i].sec_index = SecondaryIndex {}
             continue
@@ -653,7 +791,10 @@ fn index_insert_rows(mut st: EngineState, table_idx: u64, ids: Vec<i64>, rows: V
         for n in 0u64..rows.len() {
             if !st.suppress_interrupt { tick_interrupt(mut ticks, st.stmt_deadline_ns)? }
             let key = sidx_key(st, plan, rows[n])?
-            sidx_insert(mut st.indexes[i].sec_index, move key, ids[n])
+            let track_key = if track { key.clone() } else { [] }
+            if sidx_insert(mut st.indexes[i].sec_index, move key, ids[n]) && track {
+                i10_record_added(mut st, i, move track_key, ids[n])
+            }
         }
     }
 }
@@ -742,6 +883,9 @@ pub fn index_walk(ix: IndexDef, range: KeyRange) -> Option<IndexWalk> {
     let si: view SecondaryIndex = ix.sec_index
     let bounded = range.lo is .Some(_) || range.hi is .Some(_)
     if !si.built || !sidx_is_tree(ix.method) || range.eq.len() + (if bounded { 1u64 } else { 0u64 }) > si.key_oids.len() { return .None }
+    if range.eq.len() == 0u64 && !bounded {
+        return .Some(IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: si.leaves.len(), end_slot: 0u64 })
+    }
     let nothing = IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
     let from: Vec<Val> = []
     for i in 0u64..range.eq.len() {
@@ -838,12 +982,35 @@ pub fn index_step(si: SecondaryIndex, mut w: IndexWalk) -> Option<(u64, u64)> {
 /// About how many entries a walk has. Exact unless it spans many leaves, so that asking is cheap.
 @overflow(wrap)
 pub fn index_walk_len(si: SecondaryIndex, w: IndexWalk) -> u64 {
+    if w.leaf == 0u64 && w.slot == 0u64 && w.end_leaf == si.leaves.len() && w.end_slot == 0u64 { return si.entries }
     if w.leaf == w.end_leaf { return w.end_slot - w.slot }
     let n = si.leaves[w.leaf].entries.len() - w.slot + w.end_slot
     let between = w.end_leaf - w.leaf - 1u64
     if between > 32u64 { return n + between * (si.entries / si.leaves.len()) }
     for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].entries.len() }
     n
+}
+
+/// Exact number of entries in `w` (never approximates across many leaves).
+@overflow(wrap)
+pub fn i10_index_walk_exact_len(si: SecondaryIndex, w: IndexWalk) -> u64 {
+    if w.leaf == 0u64 && w.slot == 0u64 && w.end_leaf == si.leaves.len() && w.end_slot == 0u64 { return si.entries }
+    if w.leaf == w.end_leaf { return w.end_slot - w.slot }
+    let n = si.leaves[w.leaf].entries.len() - w.slot + w.end_slot
+    for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].entries.len() }
+    n
+}
+
+/// Seek to the first entry with prefix >= `key` (single binary search for point lookups).
+@overflow(wrap)
+pub fn i10_sidx_seek_eq(si: SecondaryIndex, key: Vec<Val>) -> (u64, u64) {
+    sidx_seek(si, key, std.i64.MIN, false)
+}
+
+/// Compare an index entry's leading columns with `key` (wrapper for point lookup scans).
+@overflow(wrap)
+pub fn i10_sidx_prefix_eq(entry: Vec<Val>, key: Vec<Val>) -> bool {
+    sidx_prefix_cmp(entry, key) == 0i32
 }
 
 /// Row ids of the entries in `range` by ascending key (NULLs last) or descending key, at most `limit`
@@ -1183,6 +1350,17 @@ pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self
     let ti = sidx_table_of(st, ix.table_oid)
     if !ix.unique || ti < 0i64 { return .None }
     let t: view TableDef = st.tables[ti.to_u64()]
+    if ix.sec_index.built && sidx_is_tree(ix.method) && !table_is_paged(st, ti.to_u64()) {
+        if i10_fast_key(st, t, ix.sec_index, vals)? is .Some(fkey) {
+            if !ix.nulls_not_distinct {
+                for v in fkey { if val_is_null(v) { return .None } }
+            }
+            let (lf, sl) = sidx_seek(ix.sec_index, fkey, std.i64.MIN, false)
+            if lf >= ix.sec_index.leaves.len() || sidx_prefix_cmp(ix.sec_index.leaves[lf].entries[sl].key, fkey) != 0i32 {
+                return .None
+            }
+        }
+    }
     let .Some(plan) = sidx_plan(st, ix, t) else {
         fail pg_err_of(SqlState.FeatureNotSupported, "unique index \"%\" is not on columns of its table", ix.name)
     }
@@ -1263,6 +1441,14 @@ pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_
 /// Vacuum bloated indexes on `touched` tables in `db_name` when `db_name` has no other active
 /// transactions, so concurrent activity in other databases never starves index cleanup.
 pub fn index_vacuum_db_watched(mut st: EngineState, db_name: str, touched: Vec<u32>) needs { std.sys.Fs, QueryWatch } {
+    // O(log N) removal of rolled-back entries is MVCC-safe even while other transactions are active.
+    let pi: u64 = 0u64
+    while pi < st.indexes.len() {
+        if touched.contains(st.indexes[pi].table_oid) && st.indexes[pi].sec_index.built && st.indexes[pi].sec_index.i10_added.len() > 0u64 {
+            i10_prune_added_entries(mut st, pi)
+        }
+        pi += 1u64
+    }
     for x in st.active_xids {
         if st.committing.contains(x) { continue }
         let known = false
@@ -1406,7 +1592,7 @@ test "key tree: random inserts, duplicates, prefixes and NULLs" {
     let i: i64 = 0i64
     while i < 3000i64 {
         x = (x * 1103515245u64 + 12345u64) % 2147483648u64
-        sidx_insert(mut si, [Val.Int((x % 500u64).to_i64()), Val.Text("k${i}")], i)
+        let _ = sidx_insert(mut si, [Val.Int((x % 500u64).to_i64()), Val.Text("k${i}")], i)
         i += 1i64
     }
     assert si.entries == 3000u64 && si.leaves.len() > 10u64
@@ -1434,9 +1620,9 @@ test "key tree: random inserts, duplicates, prefixes and NULLs" {
     let one = sidx_lookup(si, first.key)
     assert one.len() == 1u64 && one[0u64] == first.row_id
     // The same (key, row) is stored once; NULL keys sort last.
-    sidx_insert(mut si, first.key.clone(), first.row_id)
+    let _ = sidx_insert(mut si, first.key.clone(), first.row_id)
     assert si.entries == 3000u64
-    sidx_insert(mut si, [Val.Null, Val.Null], 9999i64)
+    let _ = sidx_insert(mut si, [Val.Null, Val.Null], 9999i64)
     let last = si.leaves[si.leaves.len() - 1u64].entries.len() - 1u64
     assert si.leaves[si.leaves.len() - 1u64].entries[last].row_id == 9999i64
 }

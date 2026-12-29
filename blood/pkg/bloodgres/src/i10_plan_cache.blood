@@ -1,0 +1,412 @@
+namespace bloodgres
+
+// Issue #10: prepared statement plan caching, unique secondary-index point lookups,
+// and zero-reparse fast paths for plain BEGIN/ROLLBACK and pure read-only queries.
+
+pub const I10_CTRL_NONE: u8 = 0u8
+pub const I10_CTRL_BEGIN: u8 = 1u8
+pub const I10_CTRL_ROLLBACK: u8 = 2u8
+
+/// `SELECT cols FROM table WHERE k1 = expr1 AND ... [LIMIT >= 1]` over a unique btree index.
+pub struct i10_SecPointPlan {
+    pub table_oid: u32
+    pub alters: u64
+    pub index_oid: u32
+    pub index_cols: Vec<u64>
+    pub key_progs: Vec<ExprProg>
+    pub cols: Vec<u64>
+}
+
+@derive(Copy)
+pub struct i10_DepTable {
+    pub ti: u64
+    pub oid: u32
+    pub alters: u64
+}
+
+pub struct i10_CachedQuery {
+    pub plan: QueryPlan
+    pub deps: Vec<u32>
+    pub tables: Vec<i10_DepTable>
+    pub catalog_epoch: u64
+    pub db_name: str
+    pub role: u32
+    pub session_role: u32
+    pub search_path: str
+    pub pure_ro: bool
+}
+
+pub struct i10_CachedDml {
+    pub plan: DmlPlan
+    pub deps: Vec<u32>
+    pub tables: Vec<i10_DepTable>
+    pub target_oid: u32
+    pub catalog_epoch: u64
+    pub db_name: str
+    pub role: u32
+    pub session_role: u32
+    pub search_path: str
+}
+
+/// Per-PreparedMeta compiled plan cache populated lazily on first execution and invalidated on DDL.
+pub struct i10_PlanCache {
+    pub active: bool = false
+    pub query: Option<i10_CachedQuery> = .None
+    pub dml: Option<i10_CachedDml> = .None
+}
+
+// --- Plain BEGIN / ROLLBACK detection ---
+
+/// Detect plain `BEGIN [WORK|TRANSACTION] [;]` or `ROLLBACK [WORK|TRANSACTION] [;]`.
+@overflow(wrap)
+pub fn i10_detect_fast_ctrl(toks: Vec<Token>) -> u8 {
+    if toks.len() == 0u64 || toks[0u64].kind != TOK_IDENT || toks[0u64].num != 0i64 { return I10_CTRL_NONE }
+    let kind = if text_is(toks[0u64].text, "begin") { I10_CTRL_BEGIN }
+        else if text_is(toks[0u64].text, "rollback") { I10_CTRL_ROLLBACK }
+        else { return I10_CTRL_NONE }
+    let i: u64 = 1u64
+    if i < toks.len() && toks[i].kind == TOK_IDENT && toks[i].num == 0i64 && (text_is(toks[i].text, "work") || text_is(toks[i].text, "transaction")) {
+        i = i + 1u64
+    }
+    while i < toks.len() && toks[i].kind == TOK_SYM && text_is(toks[i].text, ";") { i = i + 1u64 }
+    if i < toks.len() && toks[i].kind != TOK_EOF { return I10_CTRL_NONE }
+    kind
+}
+
+// --- Unique Secondary Index Point Lookup ---
+
+@overflow(wrap)
+fn i10_prog_has_fn_not_const(prog: ExprProg) -> bool {
+    for ins in prog.code {
+        if ins.op == OP_CALL_FN && ins.arg == FN_NOT_CONSTANT { return true }
+    }
+    false
+}
+
+/// Recognize `SELECT plain_cols FROM table WHERE k1 = expr1 [AND ...] [LIMIT >= 1]` matching a
+/// committed, non-deferrable, non-partial, non-expression UNIQUE btree index.
+@overflow(wrap)
+pub fn i10_sec_point_plan(st: EngineState, snap: Snapshot, plan: QueryPlan) -> Option<i10_SecPointPlan> {
+    if plan.ctes.len() + plan.order.len() + plan.offset.code.len() > 0u64 || plan.for_update || plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 { return .None }
+    if plan.limit.code.len() > 0u64 {
+        if plan.limit.code.len() != 1u64 || plan.limit.code[0u64].op != OP_PUSH_CONST { return .None }
+        if !(plan.limit.consts[plan.limit.code[0u64].arg.to_u64()] is Val.Int(n) && n > 0i64) { return .None }
+    }
+    let core: view CorePlan = plan.body.core[0u64]
+    if core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 || core.const_rows.len() > 0u64 { return .None }
+    if core.from.len() != 1u64 || core.from[0u64].src != SRC_TABLE || core.from[0u64].sys_cols != 0u8 || core.from[0u64].lock != 0u8 || core.from[0u64].guarded { return .None }
+    let ti = core.from[0u64].index
+    let t: view TableDef = st.tables[ti]
+    if t.relkind != REL_TABLE || core.where_prog.code.len() == 0u64 || core.where_prog.subs.len() > 0u64 { return .None }
+
+    let cols: Vec<u64> = Vec.with_capacity(core.targets.len())
+    for target in core.targets {
+        if target.code.len() != 1u64 || target.code[0u64].op != OP_LOAD_COL { return .None }
+        let c = target.code[0u64].arg.to_u64()
+        if c >= t.cols.len() { return .None }
+        cols.push(c)
+    }
+
+    let eq_cols: Vec<u64> = []
+    let eq_progs: Vec<ExprProg> = []
+    for (start, end) in and_conjuncts(core.where_prog) {
+        if end <= start || core.where_prog.code[end - 1u64].op != OP_EQ { return .None }
+        let .Some(cop) = column_op(core.where_prog, start, end) else { return .None }
+        if cop.col >= t.cols.len() || eq_cols.contains(cop.col) || cop.value.subs.len() > 0u64 { return .None }
+        if !i10_sje_oid_reflexive(t.cols[cop.col].oid) || !is_movable(cop.value, 0u64, cop.value.code.len()) || i10_prog_has_fn_not_const(cop.value) { return .None }
+        eq_cols.push(cop.col)
+        eq_progs.push(move cop.value)
+    }
+    if eq_cols.len() == 0u64 { return .None }
+
+    for at in 0u64..st.indexes.len() {
+        let ix: view IndexDef = st.indexes[at]
+        if ix.table_oid != t.oid || !ix.unique || ix.deferrable || !ix.sec_index.built || !sidx_is_tree(ix.method) { continue }
+        if ix.where_toks.len() > 0u64 || ix.expr_toks.len() > 0u64 || ix.dropped_xid != 0u64 || ix.dropped_horizon != 0u64 { continue }
+        if !index_visible(st, snap, ix) || ix.col_names.len() != eq_cols.len() { continue }
+        let ix_cols: Vec<u64> = Vec.with_capacity(ix.col_names.len())
+        let key_progs: Vec<ExprProg> = Vec.with_capacity(ix.col_names.len())
+        let ok = true
+        for name in ix.col_names {
+            let ci = find_col_idx(t.cols, name)
+            if ci < 0i64 { ok = false; break }
+            let found: i64 = -1i64
+            for k in 0u64..eq_cols.len() { if eq_cols[k] == ci.to_u64() { found = k.to_i64(); break } }
+            if found < 0i64 { ok = false; break }
+            ix_cols.push(ci.to_u64())
+            key_progs.push(eq_progs[found.to_u64()].clone())
+        }
+        if ok {
+            return .Some(i10_SecPointPlan {
+                table_oid: t.oid,
+                alters: t.alters,
+                index_oid: ix.oid,
+                index_cols: move ix_cols,
+                key_progs: move key_progs,
+                cols: move cols,
+            })
+        }
+    }
+    .None
+}
+
+/// Fast zero-env evaluator for simple constant / parameter / text-concatenation key expressions.
+@overflow(wrap)
+pub fn i10_eval_simple_key(prog: ExprProg, params: Vec<Val>) -> Option<Val> {
+    if prog.code.len() == 1u64 {
+        let ins = prog.code[0u64]
+        if ins.op == OP_PUSH_CONST { return .Some(prog.consts[ins.arg.to_u64()].clone()) }
+        if ins.op == OP_LOAD_PARAM {
+            let idx = ins.arg.to_u64()
+            return if idx < params.len() { .Some(params[idx].clone()) } else { .Some(Val.Null) }
+        }
+        return .None
+    }
+    let stack: Vec<Val> = Vec.with_capacity(4u64)
+    for ins in prog.code {
+        if ins.op == OP_PUSH_CONST {
+            stack.push(prog.consts[ins.arg.to_u64()].clone())
+        } else if ins.op == OP_LOAD_PARAM {
+            let idx = ins.arg.to_u64()
+            stack.push(if idx < params.len() { params[idx].clone() } else { Val.Null })
+        } else if ins.op == OP_CONCAT && ins.aux == 0u8 {
+            let slen = stack.len()
+            if slen < 2u64 { return .None }
+            let b = stack.pop() catch { NotFound => return .None }
+            let a = stack.pop() catch { NotFound => return .None }
+            if val_is_null(a) || val_is_null(b) {
+                stack.push(Val.Null)
+            } else {
+                let buf = std.bytes.Bytes.new()
+                for v in [a, b] { if v is Val.Bool(x) { buf.push_str(if x { "true" } else { "false" }) } else { encode_val_text(v, mut buf) } }
+                stack.push(Val.Text(bs(buf)))
+            }
+        } else {
+            return .None
+        }
+    }
+    if stack.len() == 1u64 {
+        let v = stack.pop() catch { NotFound => return .None }
+        .Some(move v)
+    } else { .None }
+}
+
+/// Find the unique visible row in `ti` matching `key` on index `ix_at`, checking exact SQL `=`
+/// equality (including exact text equality beyond collation).
+@overflow(wrap)
+pub fn i10_sec_point_lookup(st: EngineState, snap: Snapshot, ti: u64, ix_at: u64, ix_cols: Vec<u64>, key: Vec<Val>) -> Option<(u64, u64)> needs { std.sys.Fs } fails { PgError } {
+    let si: view SecondaryIndex = st.indexes[ix_at].sec_index
+    let (lf, sl) = i10_sidx_seek_eq(si, key)
+    while lf < si.leaves.len() {
+        let entries: view Vec<SecIndexEntry> = si.leaves[lf].entries
+        while sl < entries.len() {
+            let entry: view SecIndexEntry = entries[sl]
+            if !i10_sidx_prefix_eq(entry.key, key) { return .None }
+            if point_row(st, snap, ti, entry.row_id) is .Some(found) {
+                let row: view RowRecord = st.tables[ti].rows[found.0]
+                let cols: view Vec<Val> = if found.1 == 0u64 { row.cols } else { row.undo[found.1 - 1u64].cols }
+                let exact = true
+                for k in 0u64..ix_cols.len() {
+                    let c = ix_cols[k]
+                    if c >= cols.len() || val_is_null(cols[c]) { exact = false; break }
+                    let held = if is_toast(cols[c]) { detoast_val(st, cols[c])? } else { Val.Null }
+                    let rv: view Val = if is_toast(cols[c]) { held } else { cols[c] }
+                    let kv: view Val = key[k]
+                    if rv is Val.Int(x) && kv is Val.Int(y) {
+                        if x != y { exact = false; break }
+                    } else if rv is Val.Text(x) && kv is Val.Text(y) {
+                        if x != y { exact = false; break }
+                    } else if val_cmp(rv, kv) != 0i32 {
+                        exact = false
+                        break
+                    }
+                }
+                if exact { return .Some(found) }
+            }
+            sl += 1u64
+        }
+        lf += 1u64
+        sl = 0u64
+    }
+    .None
+}
+
+// --- General Prepared Plan Caching ---
+
+/// Current effective search_path string; fast empty string when no GUCs are set.
+@overflow(wrap)
+pub fn i10_current_search_path(st: EngineState) -> str {
+    if st.running_gucs.len() == 0u64 && st.session_gucs.len() == 0u64 && st.db_gucs.len() == 0u64 { return "" }
+    let i = st.running_gucs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if st.running_gucs[i].name == "search_path" { return if st.running_gucs[i].value is .Some(v) { v.clone() } else { "" } }
+    }
+    for g in st.session_gucs { if g.0 == "search_path" { return g.1.clone() } }
+    for g in st.db_gucs { if g.0 == st.running_db && g.1 == "search_path" { return g.2.clone() } }
+    ""
+}
+
+@overflow(wrap)
+pub fn i10_toks_has_json_or_for(toks: Vec<Token>, check_for: bool) -> bool {
+    for t in toks {
+        if check_for && t.kind == TOK_IDENT && t.num == 0i64 && text_is(t.text, "for") { return true }
+        if t.kind == TOK_SYM && (text_is(t.text, "->") || text_is(t.text, "->>") || text_is(t.text, "#>") || text_is(t.text, "#>>") || text_is(t.text, "?") || text_is(t.text, "?|") || text_is(t.text, "?&") || text_is(t.text, "@>") || text_is(t.text, "<@") || text_is(t.text, "#-")) {
+            return true
+        }
+    }
+    false
+}
+
+/// Snapshot `(ti, oid, alters)` for every relation in `oids`, returning .None if any relation
+/// has an open ALTER, RLS, or is an unpopulated matview.
+@overflow(wrap)
+pub fn i10_collect_dep_tables(st: EngineState, snap: Snapshot, oids: Vec<u32>) -> Option<Vec<i10_DepTable>> {
+    let out: Vec<i10_DepTable> = Vec.with_capacity(oids.len())
+    for oid in oids {
+        let dup = false
+        for d in out { if d.oid == oid { dup = true; break } }
+        if dup { continue }
+        let found: i64 = -1i64
+        for ti in 0u64..st.tables.len() {
+            if st.tables[ti].oid == oid { found = ti.to_i64(); break }
+        }
+        if found < 0i64 { return .None }
+        let ti = found.to_u64()
+        let t: view TableDef = st.tables[ti]
+        if t.altered_xid != 0u64 || t.dropped_xid != 0u64 || !relation_visible(st, snap, t) { return .None }
+        if t.relkind == REL_MATVIEW && !t.populated { return .None }
+        if find_sec(st, snap, SEC_RELATION, oid) is .Some(at) && (st.secs[at].flags & SEC_RLS) != 0u8 { return .None }
+        out.push(i10_DepTable { ti, oid, alters: t.alters })
+    }
+    .Some(move out)
+}
+
+@overflow(wrap)
+pub fn i10_deps_valid(st: EngineState, snap: Snapshot, tables: Vec<i10_DepTable>, write_oid: u32, xid: u64) -> bool {
+    for d in tables {
+        if d.ti >= st.tables.len() { return false }
+        let t: view TableDef = st.tables[d.ti]
+        if t.oid != d.oid || t.alters != d.alters || t.altered_xid != 0u64 || t.dropped_xid != 0u64 || !relation_visible(st, snap, t) { return false }
+        if t.relkind == REL_MATVIEW && !t.populated { return false }
+        let mode = if d.oid == write_oid { TLOCK_ROW_EXCLUSIVE } else { TLOCK_ACCESS_SHARE }
+        if check_table_lock(st, d.oid, xid, mode) != 0u64 { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+fn i10_prog_has_env_fn(prog: ExprProg) -> bool {
+    for ins in prog.code {
+        if ins.op == OP_CALL_FN && (ins.arg == FN_CURRENT_DB || ins.arg == FN_CURRENT_USER) { return true }
+    }
+    for sub in prog.subs {
+        if i10_plan_has_env_fn(sub) { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+fn i10_plan_has_env_fn(plan: QueryPlan) -> bool {
+    if i10_prog_has_env_fn(plan.limit) || i10_prog_has_env_fn(plan.offset) { return true }
+    i10_set_has_env_fn(plan.body)
+}
+
+@overflow(wrap)
+fn i10_set_has_env_fn(node: SetNode) -> bool {
+    for c in node.core {
+        for item in c.from {
+            if i10_prog_has_env_fn(item.on) { return true }
+            for sub in item.sub { if i10_plan_has_env_fn(sub) { return true } }
+        }
+        if i10_prog_has_env_fn(c.where_prog) || i10_prog_has_env_fn(c.having) { return true }
+        for g in c.group { if i10_prog_has_env_fn(g.prog) { return true } }
+        for a in c.aggs {
+            if i10_prog_has_env_fn(a.filter) { return true }
+            for e in a.args { if i10_prog_has_env_fn(e) { return true } }
+            for e in a.order { if i10_prog_has_env_fn(e) { return true } }
+        }
+        for t in c.targets { if i10_prog_has_env_fn(t) { return true } }
+        for r in c.const_rows { for e in r { if i10_prog_has_env_fn(e) { return true } } }
+        for op in c.post {
+            for e in op.args { if i10_prog_has_env_fn(e) { return true } }
+            for e in op.partition { if i10_prog_has_env_fn(e) { return true } }
+            for e in op.order { if i10_prog_has_env_fn(e) { return true } }
+            for e in op.doc { if i10_prog_has_env_fn(e) { return true } }
+            for a in op.agg {
+                for e in a.args { if i10_prog_has_env_fn(e) { return true } }
+                if i10_prog_has_env_fn(a.filter) { return true }
+            }
+        }
+    }
+    for q in node.query { if i10_plan_has_env_fn(q) { return true } }
+    for k in node.kids { if i10_set_has_env_fn(k) { return true } }
+    false
+}
+
+/// Build a cached query entry if `plan` is eligible for reuse across prepared executions.
+@overflow(wrap)
+pub fn i10_make_cached_query(st: EngineState, snap: Snapshot, pl: Planner, plan: QueryPlan, toks: Vec<Token>) -> Option<i10_CachedQuery> {
+    if plan.for_update || plan.ctes.len() > 0u64 || pl.env.vrels.len() > 0u64 || pl.hoisted.len() > 0u64 || pl.written.len() > 0u64 || pl.vars.len() > 0u64 || pl.guarding.len() > 0u64 { return .None }
+    if !is_superuser(st, snap, st.running_role) || i10_toks_has_json_or_for(toks, false) { return .None }
+    let .Some(tables) = i10_collect_dep_tables(st, snap, pl.deps) else { return .None }
+    let pure_ro = plan_is_cacheable(plan, 0u64) && !i10_plan_has_env_fn(plan)
+    .Some(i10_CachedQuery {
+        plan: plan.clone(),
+        deps: pl.deps.clone(),
+        tables: move tables,
+        catalog_epoch: st.catalog_epoch,
+        db_name: st.running_db.clone(),
+        role: st.running_role,
+        session_role: st.running_session_role,
+        search_path: i10_current_search_path(st),
+        pure_ro,
+    })
+}
+
+/// Build a cached DML entry if `plan` is eligible for reuse across prepared executions.
+@overflow(wrap)
+pub fn i10_make_cached_dml(st: EngineState, snap: Snapshot, pl: Planner, plan: DmlPlan, ctes: Vec<CtePlan>, toks: Vec<Token>) -> Option<i10_CachedDml> {
+    if ctes.len() > 0u64 || pl.env.vrels.len() > 0u64 || pl.hoisted.len() > 0u64 || pl.vars.len() > 0u64 || pl.guarding.len() > 0u64 { return .None }
+    if plan.kind != DML_INSERT && plan.kind != DML_UPDATE && plan.kind != DML_DELETE { return .None }
+    if !is_superuser(st, snap, st.running_role) || i10_toks_has_json_or_for(toks, true) { return .None }
+    let ti = dml_table(plan)
+    if ti >= st.tables.len() || st.tables[ti].relkind != REL_TABLE { return .None }
+    let target_oid = st.tables[ti].oid
+    let all_oids = pl.deps.clone()
+    all_oids.push(target_oid)
+    let .Some(tables) = i10_collect_dep_tables(st, snap, all_oids) else { return .None }
+    .Some(i10_CachedDml {
+        plan: plan.clone(),
+        deps: pl.deps.clone(),
+        tables: move tables,
+        target_oid,
+        catalog_epoch: st.catalog_epoch,
+        db_name: st.running_db.clone(),
+        role: st.running_role,
+        session_role: st.running_session_role,
+        search_path: i10_current_search_path(st),
+    })
+}
+
+@overflow(wrap)
+pub fn i10_cached_query_valid(st: EngineState, snap: Snapshot, cq: i10_CachedQuery, db_name: str, xid: u64) -> bool {
+    st.catalog_epoch == cq.catalog_epoch
+        && cq.db_name == db_name
+        && cq.role == st.running_role
+        && cq.session_role == st.running_session_role
+        && is_superuser(st, snap, st.running_role)
+        && i10_current_search_path(st) == cq.search_path
+        && i10_deps_valid(st, snap, cq.tables, 0u32, xid)
+}
+
+@overflow(wrap)
+pub fn i10_cached_dml_valid(st: EngineState, snap: Snapshot, cd: i10_CachedDml, db_name: str, xid: u64) -> bool {
+    st.catalog_epoch == cd.catalog_epoch
+        && cd.db_name == db_name
+        && cd.role == st.running_role
+        && cd.session_role == st.running_session_role
+        && is_superuser(st, snap, st.running_role)
+        && i10_current_search_path(st) == cd.search_path
+        && i10_deps_valid(st, snap, cd.tables, cd.target_oid, xid)
+}
