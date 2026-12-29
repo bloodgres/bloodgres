@@ -480,6 +480,8 @@ pub struct DatabaseUndo {
     pub partitions: Vec<PartitionRec> = []
     pub schemas: Vec<SchemaDef> = []
     pub db_gucs: Vec<(str, str, str)> = []
+    pub added: Vec<str> = []                        // ClusterPart.added and .dropped as they were
+    pub dropped: Vec<str> = []
 }
 
 pub struct SavepointState {
@@ -509,7 +511,7 @@ pub const EXCLUSIVE_WAIT_XID: u64 = 18446744073709551615u64
 pub const SLEEP_WAIT_BASE: u64 = 13835058055282163712u64
 
 pub fn is_sleep_wait(wait_xid: u64) -> bool {
-    wait_xid >= SLEEP_WAIT_BASE && wait_xid < EXCLUSIVE_WAIT_XID
+    wait_xid >= SLEEP_WAIT_BASE && wait_xid < CLUSTER_WAIT_BASE
 }
 
 /// Immutable COW snapshot for O(1) Laravel test slot branching.
@@ -667,6 +669,7 @@ pub struct EngineState {
     pub repl_senders: Vec<ReplSenderInfo> = []  // active physical senders for pg_stat_replication
     pub wal_upgrading: bool = false             // true during open-time WAL v1/v2 -> v3 checkpoint upgrade
     pub standby_conflict_xids: Vec<u64> = []    // active standby txns canceled by conflicting DDL replay (40001)
+    pub cl: ClusterPart = ClusterPart {}        // when each database has a state of its own (cluster.blood)
 }
 
 /// A statement begins. Those of one transaction may find everything else as the one before did, and still
@@ -723,6 +726,7 @@ pub fn has_database(st: EngineState, name: str) -> bool {
 pub fn register_database(mut st: EngineState, name: str) {
     if !has_database(st, name) {
         st.databases.push(name.clone())
+        if st.cl.on { st.cl.added.push(name.clone()) }
         if name != "template1" && has_database(st, "template1") {
             let tmpl_snap = engine_take_snapshot_in(st, 0u64, "template1")
             let inherited: Vec<str> = []
@@ -884,6 +888,7 @@ pub fn session_node(session_id: u32) -> u64 {
 /// Record that transaction `xid` of session `session_id` waits for `holder`, or return false when
 /// `holder` already waits, directly or not, for one of them: a deadlock.
 pub fn begin_wait(mut st: EngineState, xid: u64, session_id: u32, holder: u64) -> bool {
+    if is_cluster_wait(holder) { cluster_ask(mut st, holder); return true }
     let me: Vec<u64> = []
     if xid != 0u64 { me.push(xid) }
     if session_id != 0u32 { me.push(session_node(session_id)) }
@@ -1138,6 +1143,7 @@ fn remove_active_xid_watched(mut st: EngineState, xid: u64) needs { std.sys.Fs, 
     st.xid_dbs.retain { p => p.0 != xid }
     st.xid_horizons.retain { p => p.0 != xid }
     st.ddl_xids.retain { x => x != xid }
+    if st.cl.xids.len() > 0u64 { st.cl.xids.retain { x => x != xid } }
     if st.committing.len() > 0u64 { st.committing.retain { x => x != xid } }
     if st.standby_conflict_xids.len() > 0u64 { st.standby_conflict_xids.retain { x => x != xid } }
     st.xid_sessions.retain { x => x.0 != xid }
@@ -1270,6 +1276,7 @@ pub fn finish_commit_watched(mut st: EngineState, xid: u64) needs { std.sys.Fs, 
     toast_end_txn(mut st, xid, true)
     commit_stats(mut st, xid)
     ssi_end(mut st, xid, true)
+    if st.cl.xids.contains(xid) { st.cl.changed = true }
     remove_active_xid_watched(mut st, xid)
     release_xid_locks(mut st, xid)
     release_xact_advisory(mut st, xid)
@@ -1343,13 +1350,25 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
 
 /// Create database `name` for transaction `txn`, inheriting extensions from `template1` if present.
 pub fn add_database(mut st: EngineState, mut txn: TxnState, name: str) {
-    txn.database_undo = .Some(DatabaseUndo { databases: st.databases.clone() })
+    txn.database_undo = .Some(DatabaseUndo { databases: st.databases.clone(), added: st.cl.added.clone(), dropped: st.cl.dropped.clone() })
     register_database(mut st, name)
     st.catalog_epoch = st.catalog_epoch + 1u64
 }
 
 /// Drop database `name` and everything in it for transaction `txn`, which must be nothing else.
 pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) needs { std.sys.Fs } {
+    let undo = take_database(mut st, name)
+    if st.cl.on {
+        undo.added = st.cl.added.clone()
+        undo.dropped = st.cl.dropped.clone()
+        st.cl.added.retain { d => d != name }
+        st.cl.dropped.push(name.clone())
+    }
+    txn.database_undo = .Some(move undo)
+}
+
+/// Take database `name` and everything in it out of the engine.
+pub fn take_database(mut st: EngineState, name: str) -> DatabaseUndo needs { std.sys.Fs } {
     let undo = DatabaseUndo { databases: st.databases.clone() }
     for ti in 0u64..st.tables.len() {
         if st.tables[ti].db_name == name && table_is_paged(st, ti) {
@@ -1406,14 +1425,16 @@ pub fn remove_database(mut st: EngineState, mut txn: TxnState, name: str) needs 
     tidy_security(mut st)
     st.counters.retain { c => c.oid != 0u32 || c.db != name }
     st.catalog_epoch = st.catalog_epoch + 1u64
-    txn.database_undo = .Some(move undo)
+    move undo
 }
 
 /// Put everything back in its old place, first to last, so that each place is right when its turn
 /// comes. The indexes were kept with their contents.
 fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
-    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers, secs, partitions, schemas, db_gucs } = move undo
+    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers, secs, partitions, schemas, db_gucs, added, dropped } = move undo
     st.databases = move databases
+    st.cl.added = move added
+    st.cl.dropped = move dropped
     st.extensions.retain { e => st.databases.contains(e.db_name) }
     if secs.len() > 0u64 { st.secs = move secs }
     for e in move tables { let (at, t) = move e; st.tables.insert(at, move t) catch { NotFound => {} } }
@@ -1941,6 +1962,11 @@ pub fn ensure_db_gucs_backup(st: EngineState, mut txn: TxnState) {
 /// Capture a reusable database template snapshot for instant Laravel test branching.
 pub fn engine_create_db_snapshot(mut st: EngineState) -> u64 needs { std.sys.Fs } fails { PgError } {
     let copy = committed_copy(st)?
+    engine_keep_copy(mut st, move copy)
+}
+
+/// Keep `copy` for branches. Returns its id.
+pub fn engine_keep_copy(mut st: EngineState, move copy: DbSnapshot) -> u64 {
     st.snapshots.push(move copy)
     st.snapshots.len() - 1u64
 }
