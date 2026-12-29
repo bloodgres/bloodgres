@@ -347,6 +347,61 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
     move plan
 }
 
+const VREL_IDX_BUCKETS: u64 = 1024u64
+const VREL_IDX_SEED: u64 = 2166136261u64
+
+/// Extract `(col, rhs_prog)` from an equality conjunct `col = <row_independent>` in `filter`,
+/// preferring outer-column / parameter probes (highest selectivity on correlated catalog scans).
+@overflow(wrap)
+fn vrel_eq_probe(filter: ExprProg) -> Option<(u64, ExprProg)> {
+    let best: Option<(u64, ExprProg)> = .None
+    for span in and_conjuncts(filter) {
+        let (start, end) = span
+        if end <= start + 2u64 || filter.code[end - 1u64].op != OP_EQ { continue }
+        let .Some(mid) = operand_start(filter, end - 1u64) else { continue }
+        let col: i64 = -1i64
+        let rhs: Option<ExprProg> = .None
+        if mid == start + 1u64 && filter.code[start].op == OP_LOAD_COL {
+            col = filter.code[start].arg.to_i64()
+            rhs = row_independent(filter, mid, end - 1u64)
+        } else if end - 1u64 == mid + 1u64 && filter.code[mid].op == OP_LOAD_COL {
+            col = filter.code[mid].arg.to_i64()
+            rhs = row_independent(filter, start, mid)
+        }
+        if col < 0i64 { continue }
+        let .Some(rp) = move rhs else { continue }
+        let has_outer = false
+        for ins in rp.code { if ins.op == OP_LOAD_OUTER || ins.op == OP_LOAD_PARAM { has_outer = true; break } }
+        if has_outer { return .Some((col.to_u64(), move rp)) }
+        if best is .None { best = .Some((col.to_u64(), move rp)) }
+    }
+    move best
+}
+
+/// Find or lazily build a 1024-bucket hash index on `(vrel, col)` inside `cx.vrel_idx`.
+@overflow(wrap)
+fn vrel_get_index(vrows: Vec<Vec<Val>>, vrel: u64, col: u64, mut cx: ExecCx) -> u64 {
+    for i in 0u64..cx.vrel_idx.len() {
+        if cx.vrel_idx[i].vrel == vrel && cx.vrel_idx[i].col == col { return i }
+    }
+    let idx = VRelIndex { vrel, col, usable: true, key_tag: 0u8, buckets: Vec.with_capacity(VREL_IDX_BUCKETS) }
+    for _ in 0u64..VREL_IDX_BUCKETS { idx.buckets.push([]) }
+    for ri in 0u64..vrows.len() {
+        if col >= vrows[ri].len() { idx.usable = false; break }
+        let (tag, h) = join_key_hash(vrows[ri][col], VREL_IDX_SEED)
+        if tag == 255u8 { idx.usable = false; break }
+        if tag == 0u8 { continue }
+        if idx.key_tag == 0u8 { idx.key_tag = tag }
+        else if idx.key_tag != tag { idx.usable = false; break }
+        let b = fnv_mix_u32(h, VREL_IDX_SEED) & (VREL_IDX_BUCKETS - 1u64)
+        idx.buckets[b].push(ri)
+    }
+    if !idx.usable { idx.buckets = [] }
+    let pos = cx.vrel_idx.len()
+    cx.vrel_idx.push(move idx)
+    pos
+}
+
 /// The rows of relation `item` that pass `filter`.
 fn filtered_source(item: FromItem, filter: ExprProg, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if filter.code.len() == 0u64 { return scan_source(item, st, env, mut cx)? }
@@ -359,6 +414,35 @@ fn filtered_source(item: FromItem, filter: ExprProg, st: EngineState, env: Query
         let found = read_table(st, env, mut cx, item.index, path, [], filter, 0u64, mut ids, item.sys_cols)?
         if item.lock != 0u8 { append_row_ids(mut found, ids) }
         return move found
+    }
+    if item.src == SRC_VIRTUAL {
+        let vrows: view Vec<Vec<Val>> = env.vrels[item.index].rows
+        let out: Vec<Vec<Val>> = []
+        if vrows.len() > 32u64 {
+            if vrel_eq_probe(filter) is .Some((col, rhs)) {
+                let target = eval_prog(rhs, [], st, env, mut cx)?
+                if val_is_null(target) { return move out }
+                let (tag, h) = join_key_hash(target, VREL_IDX_SEED)
+                if tag != 255u8 && tag != 0u8 {
+                    let ix = vrel_get_index(vrows, item.index, col, mut cx)
+                    if cx.vrel_idx[ix].usable && (cx.vrel_idx[ix].key_tag == 0u8 || cx.vrel_idx[ix].key_tag == tag) {
+                        let b = fnv_mix_u32(h, VREL_IDX_SEED) & (VREL_IDX_BUCKETS - 1u64)
+                        let cand = cx.vrel_idx[ix].buckets[b].clone()
+                        for ri in cand {
+                            charge_steps(mut cx, 1u64)?
+                            if eval_pred(filter, vrows[ri], st, env, mut cx)? { out.push(vrows[ri].clone()) }
+                        }
+                        return move out
+                    }
+                }
+            }
+        }
+        charge_steps(mut cx, vrows.len())?
+        for ri in 0u64..vrows.len() {
+            charge_steps(mut cx, 1u64)?
+            if eval_pred(filter, vrows[ri], st, env, mut cx)? { out.push(vrows[ri].clone()) }
+        }
+        return move out
     }
     let out: Vec<Vec<Val>> = []
     for r in move scan_source(item, st, env, mut cx)? {

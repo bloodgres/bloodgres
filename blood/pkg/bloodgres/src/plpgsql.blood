@@ -92,14 +92,19 @@ pub fn regenerate_rows(mut st: EngineState, tx: TxnState, ti: u64, env: QueryEnv
     }
 }
 
-/// INSERT may give a generated column nothing but DEFAULT.
-fn refuse_generated_values(st: EngineState, ti: u64, targets: Vec<u64>, values: Vec<Vec<ExprProg>>, query: Vec<QueryPlan>) fails { PgError } {
+/// INSERT may give a generated or GENERATED ALWAYS AS IDENTITY column nothing but DEFAULT (unless OVERRIDING SYSTEM VALUE for identity).
+fn refuse_generated_values(st: EngineState, ti: u64, targets: Vec<u64>, values: Vec<Vec<ExprProg>>, query: Vec<QueryPlan>, overriding_system: bool) fails { PgError } {
     for k in 0u64..targets.len() {
         let col: view ColumnDef = st.tables[ti].cols[targets[k]]
-        if col.generated_toks.len() == 0u64 { continue }
+        let is_gen = col.generated_toks.len() > 0u64
+        let is_always_id = col.identity == 97u8 && !overriding_system
+        if !is_gen && !is_always_id { continue }
         let given = query.len() > 0u64 && k < query[0u64].cols.len()
         for row in values { if k < row.len() && row[k].code.len() > 0u64 { given = true } }
-        if given { fail pg_err_of(SqlState.SyntaxError, "cannot insert a non-DEFAULT value into column \"%\"", col.name) }
+        if given {
+            let state = if is_always_id { custom_state("428C9") } else { SqlState.SyntaxError }
+            fail pg_err_of(state, "cannot insert a non-DEFAULT value into column \"%\"", col.name)
+        }
     }
 }
 
@@ -109,8 +114,9 @@ fn refuse_generated_values(st: EngineState, ti: u64, targets: Vec<u64>, values: 
 
 pub const SYS_XMIN: u8 = 1u8
 pub const SYS_TABLEOID: u8 = 2u8
+pub const SYS_CTID: u8 = 4u8
 
-/// Let a statement that mentions `xmin` / `tableoid` use those of relation `rel` as hidden trailing columns.
+/// Let a statement that mentions `xmin` / `tableoid` / `ctid` use those of relation `rel` as hidden trailing columns.
 pub fn push_sys_cols(mut s: Scope, toks: Vec<Token>, rel: str) -> u8 {
     let mask: u8 = if push_xmin(mut s, toks, rel) { SYS_XMIN } else { 0u8 }
     let named = false
@@ -118,8 +124,15 @@ pub fn push_sys_cols(mut s: Scope, toks: Vec<Token>, rel: str) -> u8 {
     let lo = ascii_lower(rel)
     for c in s.cols { if c.name == "tableoid" && c.rel == lo { named = false } }
     if named {
-        s.cols.push(ScopeCol { rel: move lo, name: "tableoid", label: "tableoid", oid: OID_OID, qualified_only: false, hidden: true })
+        s.cols.push(ScopeCol { rel: lo.clone(), name: "tableoid", label: "tableoid", oid: OID_OID, qualified_only: false, hidden: true })
         mask = mask | SYS_TABLEOID
+    }
+    let has_ctid = false
+    for t in toks { if t.kind == TOK_IDENT && text_is(t.text, "ctid") { has_ctid = true; break } }
+    for c in s.cols { if c.name == "ctid" && c.rel == lo { has_ctid = false } }
+    if has_ctid {
+        s.cols.push(ScopeCol { rel: move lo, name: "ctid", label: "ctid", oid: OID_TID, qualified_only: false, hidden: true })
+        mask = mask | SYS_CTID
     }
     mask
 }
@@ -196,11 +209,20 @@ fn sequence_arg(st: EngineState, snap: Snapshot, v: Val) -> u64 fails { PgError 
     }
     let raw = val_to_str(v)
     let parts = split_qualified_text(raw)
-    let at = find_sequence(st, snap, parts[parts.len() - 1u64])
+    let has_schema = parts.len() == 2u64 && schema_oid_in(st, snap, parts[0u64]) != 0i64
+    let at: i64 = -1i64
+    if has_schema {
+        let hit = find_table_in_schema(st, snap, parts[0u64], parts[1u64])
+        if hit >= 0i64 && st.tables[hit.to_u64()].relkind == REL_SEQUENCE { at = hit }
+    } else if parts.len() > 0u64 {
+        let target = if parts.len() == 1u64 { parts[0u64].clone() } else { raw.clone() }
+        at = find_sequence(st, snap, target)
+    }
     if at < 0i64 {
         let serial = serial_sequence_table(st, snap, raw)
         if serial >= 0i64 { return serial.to_u64() }
-        if find_table_idx(st, snap, parts[parts.len() - 1u64]) >= 0i64 { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a sequence", raw) }
+        let tbl = if has_schema { find_table_in_schema(st, snap, parts[0u64], parts[1u64]) } else { find_table_idx(st, snap, if parts.len() == 1u64 { parts[0u64].clone() } else { raw.clone() }) }
+        if tbl >= 0i64 { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a sequence", raw) }
         fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", raw)
     }
     at.to_u64()
@@ -234,16 +256,23 @@ fn eval_routine_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, m
     Val.Int(to)
 }
 
-/// How regclass writes an OID.
+/// How regclass writes an OID (schema-qualifying when not first visible on search_path).
 fn regclass_name(st: EngineState, snap: Snapshot, oid: i64) -> str {
     for t in st.tables {
         if !relation_visible(st, snap, t) { continue }
-        if t.oid.to_i64() == oid { return ddl_ident(table_seen_name(st, snap, t)) }
+        let sc = table_schema(t)
+        let tname = table_seen_name(st, snap, t)
+        if t.oid.to_i64() == oid {
+            let hit = find_table_in_path(st, snap, tname)
+            let on_path = hit >= 0i64 && st.tables[hit.to_u64()].oid == t.oid
+            return if on_path { ddl_ident(tname) } else { pgdump_cat2(ddl_ident(sc), pgdump_cat2(".", ddl_ident(tname))) }
+        }
         if oid >= 7000000i64 && is_table_rel(t.relkind) {
             let cols = table_seen_cols(st, snap, t)
             for ci in 0u64..cols.len() {
                 if cols[ci].auto_inc && cols[ci].default_seq == 0u32 && serial_seq_oid(t.oid, ci).to_i64() == oid {
-                    return ddl_ident(pgdump_cat2(table_seen_name(st, snap, t), pgdump_cat2("_", pgdump_cat2(cols[ci].name, "_seq"))))
+                    let sn = pgdump_cat2(tname, pgdump_cat2("_", pgdump_cat2(cols[ci].name, "_seq")))
+                    return if text_is(sc, "public") && !is_empty_search_path(st, st.running_gucs) { ddl_ident(sn) } else { pgdump_cat2(ddl_ident(sc), pgdump_cat2(".", ddl_ident(sn))) }
                 }
             }
         }
@@ -293,6 +322,7 @@ const MAX_PL_STEPS: u64 = 500000u64
 pub struct FunctionDef {
     pub oid: u32
     pub name: str
+    pub schema: str = "public"
     pub db_name: str
     pub arg_names: Vec<str>             // "" for one without a name
     pub arg_oids: Vec<u32>              // for the row type of a table, the table's OID
@@ -496,11 +526,51 @@ fn function_seen(st: EngineState, snap: Snapshot, i: u64) -> bool {
     st.functions[i].db_name == snap.db_name && st.functions[i].name.len() > 0u64 && routine_seen(st, snap, st.functions[i].created_xid, st.functions[i].dropped_xid)
 }
 
-/// The visible functions called `name`, as places in `st.functions`.
-fn functions_named(st: EngineState, snap: Snapshot, name: str) -> Vec<u64> {
+pub fn fn_schema(f: FunctionDef) -> str {
+    if f.schema.len() > 0u64 { f.schema.clone() } else { "public" }
+}
+
+/// The visible functions in `schema` called `name`, as places in `st.functions`.
+pub fn functions_in_schema(st: EngineState, snap: Snapshot, schema: str, name: str) -> Vec<u64> {
+    let qs = ascii_lower(schema)
+    let want = ascii_lower(name)
     let out: Vec<u64> = []
-    for i in 0u64..st.functions.len() { if st.functions[i].name == name && function_seen(st, snap, i) { out.push(i) } }
+    for i in 0u64..st.functions.len() {
+        if ascii_lower(fn_schema(st.functions[i])) == qs && ascii_lower(st.functions[i].name) == want && function_seen(st, snap, i) {
+            out.push(i)
+        }
+    }
     move out
+}
+
+/// If `search_path` explicitly lists `pg_catalog` and an earlier schema defines user function `name`,
+/// return that schema name (so `sim_clock.now()` shadows `pg_catalog.now()`).
+pub fn search_path_user_schema_before_builtin(st: EngineState, snap: Snapshot, name: str) -> Option<str> {
+    let path = active_search_path(st, snap, st.running_gucs)
+    let has_pgcat = false
+    for sp in path { if text_is(sp, "pg_catalog") { has_pgcat = true; break } }
+    if !has_pgcat { return .None }
+    for sp in path {
+        if text_is(sp, "pg_catalog") { return .None }
+        if sp.starts_with("pg_temp") { continue }
+        if functions_in_schema(st, snap, sp, name).len() > 0u64 { return .Some(sp.clone()) }
+    }
+    .None
+}
+
+/// The visible functions called `raw_name` (`schema.name` or resolved along `search_path`).
+fn functions_named(st: EngineState, snap: Snapshot, raw_name: str) -> Vec<u64> {
+    let (qs, qn) = split_qualified_name(raw_name)
+    if qs.len() > 0u64 {
+        return functions_in_schema(st, snap, qs, qn)
+    }
+    let path = active_search_path(st, snap, st.running_gucs)
+    for sp in path {
+        if text_is(sp, "pg_catalog") || sp.starts_with("pg_temp") { continue }
+        let hit = functions_in_schema(st, snap, sp, raw_name)
+        if hit.len() > 0u64 { return move hit }
+    }
+    []
 }
 
 fn function_with_oid(st: EngineState, snap: Snapshot, oid: u32) -> Option<u64> {
@@ -679,7 +749,7 @@ fn parse_routine_type(mut p: Parser, st: EngineState, snap: Snapshot) -> (u32, b
         .Ok(oid) => (oid, false),
         .Err(PgError { state, message }) => {
             p.pos = start
-            let name = strip_schema(p_parse_qualified_name(mut p)?)
+            let name = p_parse_qualified_name(mut p)?
             let at = find_table_idx(st, snap, name)
             if at < 0i64 || st.tables[at.to_u64()].relkind == REL_SEQUENCE { fail PgError { state, message: move message } }
             (st.tables[at.to_u64()].oid, true)
@@ -850,7 +920,8 @@ fn parse_fn_return_plain(mut p: Parser, st: EngineState, snap: Snapshot, name: s
 /// CREATE [OR REPLACE] FUNCTION, after the word.
 @overflow(wrap)
 pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_replace: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let name = parse_object_name(mut p)?
+    let (raw_schema, raw_name) = parse_qualified_object(mut p)?
+    let (schema, name) = resolve_create_schema(st, tx.snapshot, raw_schema, move raw_name)?
     let ra = parse_routine_args(mut p, st, tx.snapshot)?
     let out_idx: Vec<u64> = []
     for a in 0u64..ra.modes.len() { if fn_is_output_mode(ra.modes[a]) { out_idx.push(a) } }
@@ -860,7 +931,7 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
         parse_fn_return_plain(mut p, st, tx.snapshot, name, ra.names)?
     }
     let f = FunctionDef {
-        oid: 0u32, name: move name, db_name: tx.snapshot.db_name.clone(), arg_names: move ra.names, arg_oids: move ra.oids, arg_rows: move ra.rows, arg_defaults: move ra.defaults, arg_modes: move ra.modes,
+        oid: 0u32, name: move name, schema: move schema, db_name: tx.snapshot.db_name.clone(), arg_names: move ra.names, arg_oids: move ra.oids, arg_rows: move ra.rows, arg_defaults: move ra.defaults, arg_modes: move ra.modes,
         ret_oid, ret_set, ret_cols: move ret_cols, lang: LANG_SQL, volatility: 118u8, strict: false, source: "", expr_toks: [], prog: PlProg {}, created_xid: tx.xid,
     }
     let definer = parse_function_options(mut p, mut f)?
@@ -881,7 +952,7 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
     guard_statement(mut st, mut tx)?
     ensure_ddl_backup(mut st, mut tx)
     let f_in = fn_input_oids(f)
-    for i in functions_named(st, tx.snapshot, f.name) {
+    for i in functions_in_schema(st, tx.snapshot, f.schema, f.name) {
         if fn_input_oids(st.functions[i]) != f_in { continue }
         if !or_replace { fail pg_err_of(custom_state("42723"), "function \"%\" already exists with same argument types", f.name) }
         if st.functions[i].ret_oid != f.ret_oid || st.functions[i].ret_set != f.ret_set || !same_ret_cols(st.functions[i].ret_cols, f.ret_cols) {
@@ -893,7 +964,11 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
         st.functions[i].dropped_seq = next_seq_mark(mut st)
     }
     // One that is replaced keeps its owner and its grants.
-    if f.oid == 0u32 { f.oid = allocate_oid(mut st)?; own_new(mut st, mut tx, SEC_FUNCTION, f.oid)? }
+    if f.oid == 0u32 {
+        f.oid = allocate_oid(mut st)?
+        let soid = schema_oid_in(st, tx.snapshot, f.schema).to_u32()
+        own_new_in(mut st, mut tx, SEC_FUNCTION, f.oid, soid)?
+    }
     set_definer(mut st, mut tx, f.oid, definer)?
     f.created_seq = next_seq_mark(mut st)
     st.functions.push(move f)
@@ -1214,7 +1289,9 @@ pub fn function_rows(st: EngineState, snap: Snapshot, mut rows: Vec<Vec<Val>>) {
             nargs = nargs + 1i64
             if f.arg_defaults[a].len() > 0u64 { defaults = defaults + 1i64 }
         }
-        rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(NS_PUBLIC), Val.Text("f"), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(bs(tb)),
+        let fn_ns = schema_oid_in(st, snap, fn_schema(f))
+        if fn_ns == 0i64 { fn_ns = NS_PUBLIC }
+        rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(fn_ns), Val.Text("f"), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(bs(tb)),
             Val.Text(f.source.clone()), Val.Text(if f.volatility == 105u8 { "i" } else if f.volatility == 115u8 { "s" } else { "v" }), Val.Bool(f.strict), Val.Bool(f.ret_set)])
         add_security_columns(st, snap, SEC_FUNCTION, f.oid, [SEC_DEFINER], mut rows)
         let last = rows.len() - 1u64
@@ -3819,7 +3896,7 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
                 if r == PL_NEEDS_WRITE { fail pg_err_of(SqlState.FeatureNotSupported, "function \"%\" changes data, so its call must be a whole column of a SELECT of its own", f.name) }
             },
             .Err(PgError { state, message }) => {
-                if state is SqlState.WouldBlock(wx) && wx != EXCLUSIVE_WAIT_XID && st.lock_timeout_fired && !lt_used {
+                if state is SqlState.WouldBlock(wx) && wx != EXCLUSIVE_WAIT_XID && !is_sleep_wait(wx) && st.lock_timeout_fired && !lt_used {
                     lt_used = true
                     state = SqlState.LockNotAvailable
                     message = "canceling statement due to lock timeout"
@@ -3928,7 +4005,7 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
             .Err(PgError { state, message }) => {
                 // Settings and locks of the failed step count for nothing, except when it will run again.
                 if state is SqlState.WouldBlock(wx) {
-                    if wx != EXCLUSIVE_WAIT_XID && st.lock_timeout_fired {
+                    if wx != EXCLUSIVE_WAIT_XID && !is_sleep_wait(wx) && st.lock_timeout_fired {
                         st.lock_timeout_fired = false
                         state = SqlState.LockNotAvailable
                         message = "canceling statement due to lock timeout"

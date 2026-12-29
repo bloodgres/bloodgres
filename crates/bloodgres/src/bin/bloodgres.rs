@@ -159,6 +159,7 @@ fn print_main_help() -> io::Result<()> {
          \x20                 [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
          \x20                 [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
          \x20                 [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
+         \x20                 [--user NAME] [--extension NAME ...]\n\
          \x20 bloodgres snapshot --dir PATH --out FILE\n\
          \x20 bloodgres dump --dir PATH [--db NAME] [--schema-only | --data-only] [--out FILE]\n\
          \x20 bloodgres restore --in FILE --dir PATH [--wal-archive DIR]\n\
@@ -194,6 +195,8 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
     let mut require_tls = false;
+    let mut user: Option<String> = None;
+    let mut extensions: Vec<String> = Vec::new();
 
     while let Some(arg) = args.next() {
         if arg == "--memory" {
@@ -208,6 +211,10 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
                 return Err("--db name must be non-empty and must not contain NUL".into());
             }
             dbs.push(name);
+        } else if let Some(val) = take_opt_os(&arg, "--user", &mut args)? {
+            user = Some(parse_name("--user", val)?);
+        } else if let Some(val) = take_opt_os(&arg, "--extension", &mut args)? {
+            extensions.push(parse_name("--extension", val)?);
         } else if let Some(val) = take_opt_os(&arg, "--ready-file", &mut args)? {
             ready_file = Some(PathBuf::from(val));
         } else if let Some(val) = take_opt_os(&arg, "--archive-dir", &mut args)? {
@@ -240,7 +247,11 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
                 "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
                  \x20                      [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
                  \x20                      [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
-                 \x20                      [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n",
+                 \x20                      [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
+                 \x20                      [--user NAME] [--extension NAME ...]\n\
+                 \n\
+                 \x20 --user NAME       create a non-superuser role (LOGIN CREATEDB) and print its URLs\n\
+                 \x20 --extension NAME  install an extension in each database (repeatable)\n",
             )?;
             return Ok(());
         } else {
@@ -257,6 +268,18 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     if replica_of.is_some() && !dbs.is_empty() {
         return Err(
             "serve: --db cannot be used with --replica-of (standby replicates databases from primary)"
+                .into(),
+        );
+    }
+    if replica_of.is_some() && user.is_some() {
+        return Err(
+            "serve: --user cannot be used with --replica-of (standby replicates roles from primary)"
+                .into(),
+        );
+    }
+    if replica_of.is_some() && !extensions.is_empty() {
+        return Err(
+            "serve: --extension cannot be used with --replica-of (standby replicates extensions from primary)"
                 .into(),
         );
     }
@@ -350,13 +373,22 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     };
 
     let server = handle.server();
+    let serve_user = user.as_deref().unwrap_or("postgres");
+    if !is_replica {
+        // SCRAM modes read role passwords from `pg_authid`; cleartext accepts the token as is.
+        let password = match auth_mode {
+            AuthMode::Cleartext => None,
+            _ => server.tcp_token(),
+        };
+        provision(server.engine(), serve_user, password, &dbs, &extensions)?;
+    }
     let primary_db = dbs.first().map(String::as_str).unwrap_or("postgres");
-    let uds_url = server.url(primary_db);
-    let tcp_url = server.tcp_url(primary_db);
+    let uds_url = server.url_for_user(serve_user, primary_db);
+    let tcp_url = server.tcp_url_for_user(serve_user, primary_db);
     let port = server.port();
 
     let payload = if server.has_tls() {
-        let tls_url = server.tls_url(primary_db);
+        let tls_url = server.tls_url_for_user(serve_user, primary_db);
         if require_tls {
             format!("UDS_URL={uds_url}\nTLS_URL={tls_url}\nDATABASE_URL={uds_url}\nPORT={port}\n")
         } else {
@@ -398,6 +430,93 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
         }
     }
     Ok(())
+}
+
+fn parse_name(flag: &str, val: OsString) -> Result<String, Box<dyn std::error::Error>> {
+    let name = val
+        .into_string()
+        .map_err(|_| format!("{flag} name must be valid UTF-8"))?;
+    if name.is_empty() || name.contains('\0') {
+        return Err(format!("{flag} name must be non-empty and must not contain NUL").into());
+    }
+    Ok(name)
+}
+
+/// Create the `--user` role, then grant it `public` and install the `--extension`s in each
+/// target database. Runs as `postgres` in process, before readiness is published.
+fn provision(
+    engine: &Engine,
+    user: &str,
+    password: Option<&str>,
+    dbs: &[String],
+    extensions: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let role = (user != "postgres").then(|| quote_ident(user));
+    if role.is_none() && extensions.is_empty() {
+        return Ok(());
+    }
+
+    if let Some(role) = &role {
+        let mut session = LocalSession::connect(engine, "postgres", "postgres")?;
+        let create =
+            format!("CREATE ROLE {role} LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOBYPASSRLS");
+        run_setup(&mut session, &create, "CREATE ROLE", Some("42710"))?;
+        // Set on every start: the token changes between restarts.
+        if let Some(password) = password {
+            let alter = format!(
+                "ALTER ROLE {role} WITH PASSWORD {}",
+                quote_sql_literal(password)
+            );
+            run_setup(&mut session, &alter, "ALTER ROLE ... PASSWORD", None)?;
+        }
+    }
+
+    let mut targets: Vec<&str> = dbs.iter().map(String::as_str).collect();
+    if role.is_some() || targets.is_empty() {
+        targets.push("postgres");
+    }
+    if !extensions.is_empty() {
+        let mut session = LocalSession::connect(engine, "postgres", "postgres")?;
+        run_setup(
+            &mut session,
+            "CREATE DATABASE \"template1\"",
+            "CREATE DATABASE template1",
+            Some("42P04"),
+        )?;
+        targets.push("template1");
+    }
+    let mut seen = HashSet::new();
+    targets.retain(|db| seen.insert(*db));
+
+    for db in targets {
+        let mut session = LocalSession::connect(engine, "postgres", db)?;
+        if let Some(role) = &role {
+            let grant = format!("GRANT USAGE, CREATE ON SCHEMA public TO {role}");
+            run_setup(&mut session, &grant, "GRANT ON SCHEMA public", None)?;
+        }
+        for ext in extensions {
+            let create = format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext));
+            let label = format!("CREATE EXTENSION {ext} in database {db}");
+            run_setup(&mut session, &create, &label, Some("42710"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Run one setup statement. Errors name `label`, never the SQL, which may hold a password.
+fn run_setup(
+    session: &mut LocalSession,
+    sql: &str,
+    label: &str,
+    ignore: Option<&str>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let reply = exchange_pg_message(&mut session.session, &pg_simple_query(sql))?;
+    match find_pg_error(&reply)? {
+        Some((code, msg)) if ignore != Some(code.as_str()) => {
+            Err(format!("serve: {label} failed ({code}): {msg}").into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Pre-create databases via an in-process PG v3.0 session (zero sockets, zero Tokio).
@@ -4967,6 +5086,62 @@ trait ViewSortable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serve_error(args: &[&str]) -> String {
+        cmd_serve(args.iter().map(OsString::from))
+            .expect_err("serve must reject these arguments")
+            .to_string()
+    }
+
+    #[test]
+    fn serve_rejects_bad_user_and_extension_args() {
+        const PRIMARY: &str = "postgres://postgres@127.0.0.1:1/postgres";
+        let err = serve_error(&["--user", "app", "--replica-of", PRIMARY]);
+        assert!(
+            err.contains("--user cannot be used with --replica-of"),
+            "{err}"
+        );
+        let err = serve_error(&["--extension=vector", "--replica-of", PRIMARY]);
+        assert!(
+            err.contains("--extension cannot be used with --replica-of"),
+            "{err}"
+        );
+        for args in [["--user", ""], ["--extension", ""], ["--user", "a\0b"]] {
+            let err = serve_error(&args);
+            assert!(err.contains("must be non-empty"), "{err}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn serve_rejects_non_utf8_user() {
+        let args = [
+            OsString::from("--user"),
+            OsStr::from_bytes(b"\xff").to_os_string(),
+        ];
+        let err = cmd_serve(args.into_iter())
+            .expect_err("non-UTF-8 name")
+            .to_string();
+        assert!(err.contains("valid UTF-8"), "{err}");
+    }
+
+    #[test]
+    fn urls_percent_encode_custom_user() {
+        let server = Server::from_engine(Engine::in_memory().unwrap()).unwrap();
+        for url in [
+            server.url_for_user("a b@c", "app"),
+            server.tcp_url_for_user("a b@c", "app"),
+            server.tls_url_for_user("a b@c", "app"),
+        ] {
+            assert!(url.starts_with("postgres://a%20b%40c"), "{url}");
+            assert!(url.contains("/app?"), "{url}");
+        }
+        assert_eq!(server.url("app"), server.url_for_user("postgres", "app"));
+        assert_eq!(
+            server.tcp_url("app"),
+            server.tcp_url_for_user("postgres", "app")
+        );
+    }
 
     #[test]
     fn rfc3339_to_pg_micros_valid_and_edge_cases() {

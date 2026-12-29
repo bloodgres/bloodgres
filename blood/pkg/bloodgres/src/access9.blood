@@ -24,6 +24,7 @@ const ACCESS_SCAN: u8 = 0u8
 const ACCESS_PK: u8 = 1u8
 const ACCESS_INDEX: u8 = 2u8
 const ACCESS_NONE: u8 = 3u8                 // no row can match
+const ACCESS_OR: u8 = 4u8                   // union of index sub-paths (BitmapOr)
 
 /// A condition an index can help with: `col op value`, or `col IN (values)` as OP_IN_LIST with the
 /// values ascending, different and not NULL.
@@ -47,11 +48,75 @@ struct AccessPath {
     desc: bool = false          // backwards,
     run: u64 = 0u64             // which this many key columns make up
     pass: f64 = 1.0f64          // the part of the proposed rows that match (ordered only)
+    or_paths: Vec<AccessPath> = [] // ACCESS_OR: branch paths to union
 }
 
 fn log2_rows(n: f64) -> f64 { std.f64.log2(n + 1.0f64) }
 
 // --- Conditions ---
+
+/// Extract one `IndexTerm` from `[start, end)` of `filter`:
+/// `.None` = evaluation error (caller must abort index planning and fall back to scan),
+/// `.Some(.None)` = not a single-column indexable predicate, `.Some(.Some(term))` = usable term.
+@overflow(wrap)
+fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, start: u64, end: u64, conjunct: u64) -> Option<Option<IndexTerm>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if end <= start { return .Some(.None) }
+    let ins = filter.code[end - 1u64]
+    let col: u64 = 0u64
+    let op = ins.op
+    let vals: Vec<Val> = []
+    if op == OP_EQ || (op >= OP_LT && op <= OP_GE) {
+        let .Some(term) = column_op(filter, start, end) else { return .Some(.None) }
+        col = term.col
+        // `value < column` is `column > value`.
+        if term.flipped && op != OP_EQ { op = if op == OP_LT { OP_GT } else if op == OP_LE { OP_GE } else if op == OP_GT { OP_LT } else { OP_LE } }
+        let .Some(v) = gin_eval_rhs(term.value, st, env, mut cx)? else { return .None }
+        vals.push(move v)
+    } else if op == OP_IN_LIST || (op == OP_ANY_ARRAY && ins.aux == OP_EQ) {
+        op = OP_IN_LIST
+        let from = end - 1u64
+        let simple = true
+        for _ in 0u64..(if ins.op == OP_IN_LIST { ins.arg.to_u64() } else { 1u64 }) {
+            tick_cx(mut cx)?
+            let .Some(mid) = operand_start(filter, from) else { simple = false; break }
+            let .Some(value) = row_independent(filter, mid, from) else { simple = false; break }
+            let .Some(v) = gin_eval_rhs(value, st, env, mut cx)? else { return .None }
+            vals.push(move v)
+            from = mid
+        }
+        if !simple || from != start + 1u64 || filter.code[start].op != OP_LOAD_COL { return .Some(.None) }
+        col = filter.code[start].arg.to_u64()
+        if ins.op == OP_ANY_ARRAY && !val_is_null(vals[0u64]) {
+            let res: Result<Vec<Val>, PgError> = try { Result.Ok(array_items(vals[0u64])?) } catch {
+                PgError { state, message } => Result.Err(PgError { state, message: move message }),
+            }
+            vals = match move res {
+                .Ok(xs) => move xs,
+                .Err(PgError { state, message }) => {
+                    if state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
+                    return .None
+                },
+            }
+        }
+    } else {
+        return .Some(.None)
+    }
+    if col >= st.tables[ti].cols.len() { return .Some(.None) }
+    // Comparing with NULL is never true.
+    vals.retain { v => !val_is_null(v) }
+    let usable = true
+    for v in vals { if !index_comparable(st.tables[ti].cols[col].oid, v) { usable = false } }
+    if !usable { return .Some(.None) }
+    if vals.len() > 1u64 {
+        let sorted: Vec<Val> = Vec.with_capacity(vals.len())
+        for i in (merge_order(vals.len()) { a, b => val_cmp(vals[a], vals[b]) < 0i32 }) {
+            if sorted.len() == 0u64 || val_cmp(sorted[sorted.len() - 1u64], vals[i]) != 0i32 { sorted.push(vals[i].clone()) }
+        }
+        vals = move sorted
+    }
+    if op == OP_IN_LIST && vals.len() == 1u64 { op = OP_EQ }
+    .Some(.Some(IndexTerm { col, op, vals: move vals, conjunct }))
+}
 
 /// What `filter` says about single columns of table `ti`, or .None when a value fails to evaluate:
 /// it must fail in the scan, where SQL says it does. QueryCanceled is always propagated.
@@ -62,63 +127,32 @@ fn index_terms(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: 
     for conjunct in 0u64..spans.len() {
         tick_cx(mut cx)?
         let (start, end) = spans[conjunct]
-        let ins = filter.code[end - 1u64]
-        let col: u64 = 0u64
-        let op = ins.op
-        let vals: Vec<Val> = []
-        if op == OP_EQ || (op >= OP_LT && op <= OP_GE) {
-            let .Some(term) = column_op(filter, start, end) else { continue }
-            col = term.col
-            // `value < column` is `column > value`.
-            if term.flipped && op != OP_EQ { op = if op == OP_LT { OP_GT } else if op == OP_LE { OP_GE } else if op == OP_GT { OP_LT } else { OP_LE } }
-            let .Some(v) = gin_eval_rhs(term.value, st, env, mut cx)? else { return .None }
-            vals.push(move v)
-        } else if op == OP_IN_LIST || (op == OP_ANY_ARRAY && ins.aux == OP_EQ) {
-            op = OP_IN_LIST
-            let from = end - 1u64
-            let simple = true
-            for _ in 0u64..(if ins.op == OP_IN_LIST { ins.arg.to_u64() } else { 1u64 }) {
-                tick_cx(mut cx)?
-                let .Some(mid) = operand_start(filter, from) else { simple = false; break }
-                let .Some(value) = row_independent(filter, mid, from) else { simple = false; break }
-                let .Some(v) = gin_eval_rhs(value, st, env, mut cx)? else { return .None }
-                vals.push(move v)
-                from = mid
-            }
-            if !simple || from != start + 1u64 || filter.code[start].op != OP_LOAD_COL { continue }
-            col = filter.code[start].arg.to_u64()
-            if ins.op == OP_ANY_ARRAY && !val_is_null(vals[0u64]) {
-                let res: Result<Vec<Val>, PgError> = try { Result.Ok(array_items(vals[0u64])?) } catch {
-                    PgError { state, message } => Result.Err(PgError { state, message: move message }),
-                }
-                vals = match move res {
-                    .Ok(xs) => move xs,
-                    .Err(PgError { state, message }) => {
-                        if state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
-                        return .None
-                    },
-                }
-            }
-        } else {
-            continue
-        }
-        if col >= st.tables[ti].cols.len() { continue }
-        // Comparing with NULL is never true.
-        vals.retain { v => !val_is_null(v) }
-        let usable = true
-        for v in vals { if !index_comparable(st.tables[ti].cols[col].oid, v) { usable = false } }
-        if !usable { continue }
-        if vals.len() > 1u64 {
-            let sorted: Vec<Val> = Vec.with_capacity(vals.len())
-            for i in (merge_order(vals.len()) { a, b => val_cmp(vals[a], vals[b]) < 0i32 }) {
-                if sorted.len() == 0u64 || val_cmp(sorted[sorted.len() - 1u64], vals[i]) != 0i32 { sorted.push(vals[i].clone()) }
-            }
-            vals = move sorted
-        }
-        if op == OP_IN_LIST && vals.len() == 1u64 { op = OP_EQ }
-        out.push(IndexTerm { col, op, vals: move vals, conjunct })
+        let .Some(maybe) = extract_index_term(st, env, mut cx, ti, filter, start, end, conjunct)? else { return .None }
+        if maybe is .Some(term) { out.push(move term) }
     }
     .Some(move out)
+}
+
+/// Top-level `OR`-joined spans inside `[start, end)` of `prog`.
+@overflow(wrap)
+fn or_disjuncts(prog: ExprProg, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let todo: Vec<(u64, u64)> = [(start, end)]
+    while todo.len() > 0u64 {
+        let (s, e) = todo.pop() catch { NotFound => break }
+        if e <= s { continue }
+        if prog.code[e - 1u64].op == OP_OR {
+            if operand_start(prog, e - 1u64) is .Some(mid) {
+                if mid > s {
+                    todo.push((mid, e - 1u64))
+                    todo.push((s, mid))
+                    continue
+                }
+            }
+        }
+        out.push((s, e))
+    }
+    move out
 }
 
 /// The first condition `col = value`, or `col IN (values)`, as a position in `terms`.
@@ -303,12 +337,53 @@ fn count_entries(st: EngineState, ti: u64, mut path: AccessPath) -> bool {
     true
 }
 
+/// Try a BitmapOr union of index scans for any `A OR B` conjunct in `filter` when it beats `best`.
+@overflow(wrap)
+fn choose_or_access(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, terms: Vec<IndexTerm>, quals: u64, move best: AccessPath) -> AccessPath needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if best.kind == ACCESS_NONE || best.entries <= 4.0f64 || filter.code.len() == 0u64 { return move best }
+    if (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) != 0u8 { return move best }
+    let spans = and_conjuncts(filter)
+    for ci in 0u64..spans.len() {
+        let (start, end) = spans[ci]
+        if end <= start || filter.code[end - 1u64].op != OP_OR { continue }
+        let branches = or_disjuncts(filter, start, end)
+        if branches.len() < 2u64 || branches.len() > 8u64 { continue }
+        let paths: Vec<AccessPath> = []
+        let ok = true
+        let sum_entries: f64 = 0.0f64
+        let sum_cost: f64 = 0.0f64
+        for bi in 0u64..branches.len() {
+            let (bs, be) = branches[bi]
+            let .Some(maybe) = extract_index_term(st, env, mut cx, ti, filter, bs, be, ci)? else { ok = false; break }
+            let .Some(bt) = move maybe else { ok = false; break }
+            let bt_terms = terms.clone()
+            bt_terms.push(move bt)
+            let bp = access_for_terms(st, mut cx, ti, bt_terms, quals)
+            if bp.kind == ACCESS_SCAN { ok = false; break }
+            if bp.kind != ACCESS_NONE {
+                sum_entries = sum_entries + bp.entries
+                sum_cost = sum_cost + bp.cost
+                paths.push(move bp)
+            }
+        }
+        if !ok { continue }
+        if paths.len() == 0u64 { return AccessPath { kind: ACCESS_NONE } }
+        if sum_cost < best.cost && sum_entries < best.entries {
+            best = AccessPath { kind: ACCESS_OR, entries: sum_entries, cost: sum_cost, or_paths: move paths }
+        }
+    }
+    move best
+}
+
 /// The cheapest way to the rows of table `ti` that can satisfy `filter`, in table order.
 fn choose_access(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> AccessPath needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if st.tables[ti].relkind == REL_PARTITIONED_TABLE { return AccessPath {} }
     let terms: Vec<IndexTerm> = []
     if filter.code.len() > 0u64 { terms = index_terms(st, env, mut cx, ti, filter)? ?? [] }
-    access_for_terms(st, mut cx, ti, terms, if filter.code.len() > 0u64 { and_conjuncts(filter).len() } else { 0u64 })
+    let quals = if filter.code.len() > 0u64 { and_conjuncts(filter).len() } else { 0u64 }
+    let best = access_for_terms(st, mut cx, ti, terms, quals)
+    if filter.code.len() > 0u64 { best = choose_or_access(st, env, mut cx, ti, filter, terms, quals, move best)? }
+    move best
 }
 
 @overflow(wrap)
@@ -358,8 +433,31 @@ fn access_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: Ac
 }
 
 @overflow(wrap)
+fn merge_sorted_u64(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] { out.push(a[i]); i = i + 1u64 }
+        else if b[j] < a[i] { out.push(b[j]); j = j + 1u64 }
+        else { out.push(a[i]); i = i + 1u64; j = j + 1u64 }
+    }
+    while i < a.len() { out.push(a[i]); i = i + 1u64 }
+    while j < b.len() { out.push(b[j]); j = j + 1u64 }
+    move out
+}
+
+@overflow(wrap)
 fn path_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: AccessPath, filter: ExprProg) -> Option<Vec<u64>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if path.kind == ACCESS_NONE { return .Some([]) }
+    if path.kind == ACCESS_OR {
+        let merged: Vec<u64> = []
+        for sub in path.or_paths {
+            let .Some(part) = path_rows(st, env, mut cx, ti, sub, filter)? else { return .None }
+            merged = if merged.len() == 0u64 { move part } else { merge_sorted_u64(merged, part) }
+        }
+        return .Some(move merged)
+    }
     let use_gin = (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) == 0u8
     if path.kind == ACCESS_SCAN {
         if !use_gin { return .None }
@@ -465,6 +563,7 @@ fn order_columns(plan: QueryPlan, st: EngineState) -> Option<Vec<SortKey>> {
     if core.from.len() != 1u64 || core.from[0u64].src != SRC_TABLE || st.tables[core.from[0u64].index].relkind == REL_PARTITIONED_TABLE || core.from[0u64].sys_cols != 0u8 || core.from[0u64].lock != 0u8 || core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 { return .None }
     let out: Vec<SortKey> = []
     for k in plan.order {
+        if k.c_collate { return .None }
         let prog: view ExprProg = core.targets[k.col]
         if prog.code.len() != 1u64 || prog.code[0u64].op != OP_LOAD_COL || prog.code[0u64].arg.to_u64() >= st.tables[core.from[0u64].index].cols.len() { return .None }
         out.push(SortKey { col: prog.code[0u64].arg.to_u64(), desc: k.desc, nulls_first: k.nulls_first })
@@ -511,6 +610,7 @@ fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
     if keys.len() == 0u64 { return .None }
 
     let plain = access_for_terms(st, mut cx, ti, terms, quals)
+    if core.where_prog.code.len() > 0u64 { plain = choose_or_access(st, env, mut cx, ti, core.where_prog, terms, quals, move plain)? }
     if plain.kind == ACCESS_NONE { return .None }
     if (flags & PLAN_NO_SEQSCAN) != 0u8 && terms.len() == 0u64 { plain.cost = plain.cost + COST_DISABLED }
     let matching = estimate_table_rows(st, env.snap.self_xid, ti) * filter_selectivity(st, env, mut cx, ti, core.where_prog)?
