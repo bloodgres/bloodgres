@@ -1,0 +1,14 @@
+SELECT count(*), sum(s) FROM (SELECT s FROM answer1) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer2) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer3) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer4) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer5) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer6) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer7) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer8) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer9) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer10) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer11) q;
+SELECT count(*), sum(s) FROM (SELECT s FROM answer12) q;
+SELECT count(*), sum(v) FROM big;
+SELECT count(*), sum(v) FROM (SELECT v FROM big) q;
