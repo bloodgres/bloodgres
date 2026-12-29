@@ -123,13 +123,8 @@ SECTIONS
 }
 EOF
 
-        if [ -n "$TARGET" ]; then
-            linkers="ld.lld ld"
-            strippers="llvm-strip strip"
-        else
-            linkers="ld ld.lld"
-            strippers="strip llvm-strip"
-        fi
+        linkers="ld ld.lld"
+        strippers="strip llvm-strip"
 
         compacted=0
         for member in "$@"; do
@@ -145,11 +140,13 @@ EOF
             cur="$obj"
             for tool in $linkers; do
                 if command -v "$tool" >/dev/null 2>&1 &&
-                    "$tool" -r -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null; then
+                    "$tool" -r -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null &&
+                    nm -g "$tmp_dir/merged.o" >/dev/null 2>&1; then
                     cur="$tmp_dir/merged.o"
                     compacted=1
                     break
                 fi
+                rm -f "$tmp_dir/merged.o"
             done
             cp "$cur" "$dst"
             rm -f "$tmp_dir/merged.o"
