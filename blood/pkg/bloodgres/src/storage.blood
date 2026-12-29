@@ -483,6 +483,9 @@ pub struct DatabaseUndo {
     pub db_gucs: Vec<(str, str, str)> = []
     pub added: Vec<str> = []                        // ClusterPart.added and .dropped as they were
     pub dropped: Vec<str> = []
+    pub i8_stats: Vec<TableStats> = []
+    pub i8_io_stats: Vec<IoStat> = []
+    pub i8_counters: Vec<UseCount> = []
 }
 
 pub struct SavepointState {
@@ -865,6 +868,9 @@ fn prune_aborted(mut st: EngineState) {
     if st.aborted_xids.len() == 0u64 { return }
     let oldest = if st.active_xids.len() > 0u64 { st.active_xids[0u64] } else { st.next_xid }
     st.aborted_xids.retain { a => a.horizon > oldest }
+    if st.aborted_xids.len() == 0u64 && st.aborted_xids.cap() > 1024u64 {
+        st.aborted_xids = Vec.new()
+    }
 }
 
 pub fn is_xid_active_in_snap(snap: Snapshot, xid: u64) -> bool {
@@ -937,6 +943,7 @@ pub fn end_session(mut st: EngineState, session_id: u32) {
     forget_waits(mut st, session_node(session_id))
     forget_listener(mut st, session_id)
     st.activity.retain { a => a.pid != session_id }
+    if st.cl.kicked.len() > 0u64 { st.cl.kicked.retain { p => p != session_id } }
     drop_sql_prepared(mut st, session_id, "")
     let kept: Vec<(u32, IsolationLevel)> = []
     for e in st.session_iso { if e.0 != session_id { kept.push(e) } }
@@ -1138,6 +1145,7 @@ pub fn release_xid_locks(mut st: EngineState, xid: u64) {
     let before = st.locks.len()
     if before == 0u64 { return }
     st.locks.retain { l => l.owner_xid != xid }
+    if st.locks.len() == 0u64 && st.locks.cap() > 1024u64 { st.locks = Vec.new() }
     if st.locks.len() != before { rebuild_lock_index(mut st) }
 }
 
@@ -1172,13 +1180,21 @@ fn prune_dead_tables(mut st: EngineState) needs { std.sys.Fs } {
     if !any { return }
     let oldest = if st.active_xids.len() == 0u64 && st.committing.len() == 0u64 { std.u64.MAX } else { bp_oldest_active_xid(st) }
     let dropped_oids: Vec<u32> = []
+    let reclaimed_rows: u64 = 0u64
     let kept: Vec<TableDef> = Vec.with_capacity(st.tables.len())
     for t in move std.mem.take(mut st.tables) {
         if t.dropped_horizon == 0u64 || t.dropped_horizon > oldest { kept.push(move t) }
-        else { dropped_oids.push(t.oid) }
+        else {
+            reclaimed_rows = reclaimed_rows + t.rows.len()
+            dropped_oids.push(t.oid)
+        }
     }
     st.tables = move kept
-    for oid in dropped_oids { bp_drop_table_pages(mut st, oid) }
+    if dropped_oids.len() > 0u64 {
+        for oid in dropped_oids { bp_drop_table_pages(mut st, oid) }
+        st.stats.retain { s => !dropped_oids.contains(s.table_oid) }
+        st.bufpool.io_stats.retain { s => !dropped_oids.contains(s.oid) }
+    }
     let kept_ix: Vec<IndexDef> = Vec.with_capacity(st.indexes.len())
     for ix in move std.mem.take(mut st.indexes) {
         if ix.dropped_horizon == 0u64 || ix.dropped_horizon > oldest { kept_ix.push(move ix) }
@@ -1201,6 +1217,7 @@ fn prune_dead_tables(mut st: EngineState) needs { std.sys.Fs } {
     st.schemas = move kept_sc
     prune_dead_routines(mut st, oldest)
     maintain_partitions(mut st, 2u8, 0u64, oldest, [], 0u64)
+    if reclaimed_rows >= 256u64 || dropped_oids.len() >= 4u64 { let _ = std.mem.trim_heap() }
 }
 
 /// Stamp relations, indexes, types, extensions, functions and triggers dropped by committing
@@ -1345,6 +1362,21 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
             }
             t.est_bytes = bp_est_table_bytes(t)
         }
+        // If ALTER TABLE already restored prior rows via table_without_xid, undo_rows_of sees 0 rows
+        // even though secondary indexes still hold entries inserted by xid before or after ALTER.
+        for oid in touched_tables {
+            let accounted = false
+            for u in undone { if u.0 == oid { accounted = true; break } }
+            if accounted { continue }
+            let ops_on_oid: u64 = 0u64
+            for op in pending_wal {
+                if op.table_oid == oid && (op.op_tag == OP_INSERT || op.op_tag == OP_UPDATE || op.op_tag == OP_UPDATE32 || op.op_tag == OP_DELETE) {
+                    ops_on_oid = ops_on_oid + 1u64
+                }
+            }
+            for r in retired_rows { if r.0 == oid { ops_on_oid = ops_on_oid + 1u64 } }
+            if ops_on_oid > 0u64 { undone.push((oid, ops_on_oid)) }
+        }
         for u in undone { index_mark_stale_table(mut st, u.0, u.1) }
     }
     toast_end_txn(mut st, xid, false)
@@ -1403,9 +1435,10 @@ pub fn take_database(mut st: EngineState, name: str) -> DatabaseUndo needs { std
     }
     st.tables = move tables
     let indexes: Vec<IndexDef> = []
+    let dead_ix: Vec<u32> = []
     at = 0u64
     for ix in move std.mem.take(mut st.indexes) {
-        if dead.contains(ix.table_oid) { undo.indexes.push((at, move ix)) } else { indexes.push(move ix) }
+        if dead.contains(ix.table_oid) { dead_ix.push(ix.oid); undo.indexes.push((at, move ix)) } else { indexes.push(move ix) }
         at = at + 1u64
     }
     st.indexes = move indexes
@@ -1439,7 +1472,22 @@ pub fn take_database(mut st: EngineState, name: str) -> DatabaseUndo needs { std
     st.databases.retain { d => d != name }
     undo.secs = st.secs.clone()
     tidy_security(mut st)
-    st.counters.retain { c => c.oid != 0u32 || c.db != name }
+    let kept_stats: Vec<TableStats> = []
+    for s in move std.mem.take(mut st.stats) {
+        if dead.contains(s.table_oid) { undo.i8_stats.push(move s) } else { kept_stats.push(move s) }
+    }
+    st.stats = move kept_stats
+    let kept_io: Vec<IoStat> = []
+    for s in move std.mem.take(mut st.bufpool.io_stats) {
+        if dead.contains(s.oid) { undo.i8_io_stats.push(move s) } else { kept_io.push(move s) }
+    }
+    st.bufpool.io_stats = move kept_io
+    let kept_counters: Vec<UseCount> = []
+    for c in move std.mem.take(mut st.counters) {
+        let drop_c = (c.oid == 0u32 && c.db == name) || (c.oid != 0u32 && (dead.contains(c.oid) || dead_ix.contains(c.oid)))
+        if drop_c { undo.i8_counters.push(move c) } else { kept_counters.push(move c) }
+    }
+    st.counters = move kept_counters
     st.catalog_epoch = st.catalog_epoch + 1u64
     move undo
 }
@@ -1447,7 +1495,7 @@ pub fn take_database(mut st: EngineState, name: str) -> DatabaseUndo needs { std
 /// Put everything back in its old place, first to last, so that each place is right when its turn
 /// comes. The indexes were kept with their contents.
 fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
-    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers, secs, partitions, schemas, db_gucs, added, dropped } = move undo
+    let DatabaseUndo { databases, tables, types, indexes, extensions, functions, triggers, secs, partitions, schemas, db_gucs, added, dropped, i8_stats, i8_io_stats, i8_counters } = move undo
     st.databases = move databases
     st.cl.added = move added
     st.cl.dropped = move dropped
@@ -1462,6 +1510,12 @@ fn undo_database_change(mut st: EngineState, move undo: DatabaseUndo) {
     for pr in move partitions { st.partitions.push(move pr) }
     for sc in move schemas { st.schemas.push(move sc) }
     for g in move db_gucs { st.db_gucs.push(move g) }
+    for s in move i8_stats { st.stats.push(move s) }
+    for s in move i8_io_stats { st.bufpool.io_stats.push(move s) }
+    for c in move i8_counters {
+        let place = counter_place(st, c.oid)
+        st.counters.insert(place, move c) catch { NotFound => {} }
+    }
     st.catalog_epoch = st.catalog_epoch + 1u64
 }
 
@@ -1645,6 +1699,7 @@ fn undo_rows_of(mut rows: Vec<RowRecord>, xid: u64) -> u64 {
     let kept: Vec<RowRecord> = Vec.with_capacity(rows.len())
     for r in move std.mem.take(mut rows) { if row_without_xid(move r, xid) is .Some(old) { kept.push(move old) } }
     rows = move kept
+    shrink_rows(mut rows)
     count
 }
 
