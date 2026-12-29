@@ -23,9 +23,22 @@ struct i10_LikeTest {
     caseless: bool
 }
 
-/// One remaining AND conjunct of a scan filter: either a prepared LIKE test or a short-circuiting ExprProg.
+/// Pre-built hash set for a correlated `[NOT] EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k [AND ...])`.
+struct i10_ExistsTest {
+    outer_cols: Vec<u64>
+    negate: bool
+    heads: Vec<u64>
+    keys: Vec<Vec<Val>>
+    hashes: Vec<u64>
+    next: Vec<u64>
+    seed: u64
+}
+
+/// One remaining AND conjunct of a scan filter: a prepared LIKE test, a correlated EXISTS hash set,
+/// or a short-circuiting ExprProg.
 struct i10_RestTest {
     like_idx: i64 = -1i64
+    exists_idx: i64 = -1i64
     prog: ExprProg
 }
 
@@ -35,6 +48,7 @@ struct RowTests {
     tests: Vec<IndexTerm> = []
     rest: ExprProg              // unused when i10_rests is populated; kept for empty default
     i10_likes: Vec<i10_LikeTest> = []
+    i10_exists: Vec<i10_ExistsTest> = []
     i10_rests: Vec<i10_RestTest> = []
 }
 
@@ -85,6 +99,153 @@ fn i10_extract_like_test(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64
     .Some(i10_LikeTest { col, kind, needle: move needle, esc: move esc, negate, caseless: false })
 }
 
+/// Try to materialize a correlated `[NOT] EXISTS` subquery into a hash semi-join set.
+@overflow(wrap)
+fn i10_build_exists_test(st: EngineState, env: QueryEnv, mut cx: ExecCx, outer_ti: u64, filter: ExprProg, start: u64, end: u64) -> Option<i10_ExistsTest> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let negate = false
+    if end - start == 1u64 && filter.code[start].op == OP_EXISTS {
+        negate = false
+    } else if end - start == 2u64 && filter.code[start].op == OP_EXISTS && filter.code[start + 1u64].op == OP_NOT {
+        negate = true
+    } else {
+        return .None
+    }
+    let sub_idx = filter.code[start].arg.to_u64()
+    if sub_idx >= filter.subs.len() { return .None }
+    let sub: view QueryPlan = filter.subs[sub_idx]
+    if sub.ctes.len() > 0u64 || sub.for_update || sub.offset.code.len() > 0u64 || sub.body.op != SET_LEAF || sub.body.core.len() != 1u64 { return .None }
+    if sub.limit.code.len() > 0u64 {
+        if sub.limit.code.len() != 1u64 || sub.limit.code[0u64].op != OP_PUSH_CONST { return .None }
+        if !(sub.limit.consts[sub.limit.code[0u64].arg.to_u64()] is Val.Int(lim) && lim > 0i64) { return .None }
+    }
+    let inner: view CorePlan = sub.body.core[0u64]
+    if inner.has_agg || inner.group.len() > 0u64 || inner.having.code.len() > 0u64 || inner.post.len() > 0u64 || inner.const_rows.len() > 0u64 { return .None }
+    if inner.from.len() != 1u64 || inner.from[0u64].src != SRC_TABLE || inner.from[0u64].lock != 0u8 || inner.from[0u64].sys_cols != 0u8 || inner.from[0u64].guarded { return .None }
+    let inner_ti = inner.from[0u64].index
+    let inner_t: view TableDef = st.tables[inner_ti]
+    let outer_t: view TableDef = st.tables[outer_ti]
+    if inner_t.relkind != REL_TABLE || table_is_paged(st, inner_ti) || inner.where_prog.code.len() == 0u64 || inner.where_prog.subs.len() > 0u64 { return .None }
+    for tp in inner.targets {
+        if tp.code.len() != 1u64 || (tp.code[0u64].op != OP_PUSH_CONST && tp.code[0u64].op != OP_LOAD_COL) { return .None }
+    }
+
+    let inner_cols: Vec<u64> = []
+    let outer_cols: Vec<u64> = []
+    let inner_filter = empty_prog()
+    let id_place: Vec<u64> = Vec.with_capacity(inner_t.cols.len())
+    for c in 0u64..inner_t.cols.len() { id_place.push(c) }
+    for (s, e) in and_conjuncts(inner.where_prog) {
+        if e - s == 3u64 && inner.where_prog.code[e - 1u64].op == OP_EQ {
+            let i0 = inner.where_prog.code[s]
+            let i1 = inner.where_prog.code[s + 1u64]
+            let ic = std.u64.MAX
+            let oc = std.u64.MAX
+            if i0.op == OP_LOAD_COL && i1.op == OP_LOAD_OUTER && i1.aux == 1u8 {
+                ic = i0.arg.to_u64()
+                oc = i1.arg.to_u64()
+            } else if i1.op == OP_LOAD_COL && i0.op == OP_LOAD_OUTER && i0.aux == 1u8 {
+                ic = i1.arg.to_u64()
+                oc = i0.arg.to_u64()
+            }
+            if ic < inner_t.cols.len() && oc < outer_t.cols.len() {
+                if !i10_sje_oid_reflexive(inner_t.cols[ic].oid) || !i10_sje_oid_reflexive(outer_t.cols[oc].oid) { return .None }
+                if !i10_oids_join_compat(inner_t.cols[ic].oid, outer_t.cols[oc].oid) { return .None }
+                inner_cols.push(ic)
+                outer_cols.push(oc)
+                continue
+            }
+        }
+        if !is_movable(inner.where_prog, s, e) { return .None }
+        for k in s..e {
+            let ins = inner.where_prog.code[k]
+            if ins.op == OP_LOAD_OUTER { return .None }
+            if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= inner_t.cols.len() { return .None }
+            if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < s || ins.arg.to_u64() > e) { return .None }
+        }
+        and_term(mut inner_filter, inner.where_prog, s, e, id_place)
+    }
+    if inner_cols.len() == 0u64 { return .None }
+
+    let path = choose_access(st, env, mut cx, inner_ti, inner_filter)?
+    let scan = row_scan_start(st, env, mut cx, inner_ti, path, inner_filter)?
+    let seed = fnv_mix_u64(fnv_mix_u64(2166136261u64, st.wal_salt ^ st.wal_seed), st.stmt_seq ^ st.next_xid)
+    let et = i10_ExistsTest { outer_cols: move outer_cols, negate, heads: Vec.filled(64u64, 0u64), keys: [], hashes: [], next: [], seed }
+    while row_scan_next(st, env, mut cx, mut scan, inner_filter)? is .Some((ri, ver)) {
+        let row: view RowRecord = st.tables[inner_ti].rows[ri]
+        let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+        let h: u64 = 14695981039346656037u64
+        let bad = false
+        let key: Vec<Val> = Vec.with_capacity(inner_cols.len())
+        for ic in inner_cols {
+            if ic >= cols.len() || val_is_null(cols[ic]) { bad = true; break }
+            let v = if is_toast(cols[ic]) { detoast_val(st, cols[ic])? } else { cols[ic].clone() }
+            let (tag, nh) = join_key_hash(v, h)
+            if tag == 255u8 { row_scan_stop(mut cx, mut scan)?; return .None }
+            h = nh
+            key.push(move v)
+        }
+        if bad { continue }
+        h = fnv_mix_u32(h, et.seed)
+        let b = (h ^ (h >> 15u64)) & (et.heads.len() - 1u64)
+        let g = et.heads[b]
+        let found = false
+        while g != 0u64 {
+            let idx = g - 1u64
+            if et.hashes[idx] == h {
+                let eq = true
+                for k in 0u64..key.len() { if !same_value(et.keys[idx][k], key[k]) { eq = false; break } }
+                if eq { found = true; break }
+            }
+            g = et.next[idx]
+        }
+        if found { continue }
+        if et.keys.len() >= 200000u64 { row_scan_stop(mut cx, mut scan)?; return .None }
+        if et.keys.len() >= et.heads.len() {
+            let nsz = et.heads.len() * 4u64
+            et.heads = Vec.filled(nsz, 0u64)
+            for i in 0u64..et.keys.len() {
+                let nb = (et.hashes[i] ^ (et.hashes[i] >> 15u64)) & (nsz - 1u64)
+                et.next[i] = et.heads[nb]
+                et.heads[nb] = i + 1u64
+            }
+            b = (h ^ (h >> 15u64)) & (nsz - 1u64)
+        }
+        let ni = et.keys.len()
+        et.keys.push(move key)
+        et.hashes.push(h)
+        et.next.push(et.heads[b])
+        et.heads[b] = ni + 1u64
+    }
+    .Some(move et)
+}
+
+@overflow(wrap)
+fn i10_exists_test_passes(st: EngineState, et: i10_ExistsTest, cols: Vec<Val>) -> bool needs { std.sys.Fs } fails { PgError } {
+    if et.keys.len() == 0u64 { return et.negate }
+    let h: u64 = 14695981039346656037u64
+    let vals: Vec<Val> = Vec.with_capacity(et.outer_cols.len())
+    for oc in et.outer_cols {
+        if oc >= cols.len() || val_is_null(cols[oc]) { return et.negate }
+        let v = if is_toast(cols[oc]) { detoast_val(st, cols[oc])? } else { cols[oc].clone() }
+        let (_, nh) = join_key_hash(v, h)
+        h = nh
+        vals.push(move v)
+    }
+    h = fnv_mix_u32(h, et.seed)
+    let b = (h ^ (h >> 15u64)) & (et.heads.len() - 1u64)
+    let g = et.heads[b]
+    while g != 0u64 {
+        let idx = g - 1u64
+        if et.hashes[idx] == h {
+            let eq = true
+            for k in 0u64..vals.len() { if !same_value(et.keys[idx][k], vals[k]) { eq = false; break } }
+            if eq { return !et.negate }
+        }
+        g = et.next[idx]
+    }
+    et.negate
+}
+
 /// Prepare `filter` for `count` rows of table `ti`, which `path` was chosen for.
 fn row_tests(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: AccessPath, filter: ExprProg, count: u64) -> RowTests needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let out = RowTests { rest: empty_prog() }
@@ -112,7 +273,11 @@ fn row_tests(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: Acce
             if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= place.len() { return RowTests { rest: empty_prog() } }
             if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < start || ins.arg.to_u64() > end) { return RowTests { rest: empty_prog() } }
         }
-        if i10_extract_like_test(st, env, mut cx, ti, filter, start, end)? is .Some(lt) {
+        if count >= ROW_TESTS_MIN && i10_build_exists_test(st, env, mut cx, ti, filter, start, end)? is .Some(et) {
+            let idx = out.i10_exists.len().to_i64()
+            out.i10_exists.push(move et)
+            out.i10_rests.push(i10_RestTest { exists_idx: idx, prog: empty_prog() })
+        } else if i10_extract_like_test(st, env, mut cx, ti, filter, start, end)? is .Some(lt) {
             let idx = out.i10_likes.len().to_i64()
             out.i10_likes.push(move lt)
             out.i10_rests.push(i10_RestTest { like_idx: idx, prog: empty_prog() })
@@ -120,10 +285,10 @@ fn row_tests(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: Acce
             let sub = empty_prog()
             if filter.subs.len() > 0u64 { sub.subs = filter.subs.clone() }
             and_term(mut sub, filter, start, end, place)
-            out.i10_rests.push(i10_RestTest { like_idx: -1i64, prog: move sub })
+            out.i10_rests.push(i10_RestTest { prog: move sub })
         }
     }
-    if terms.len() == 0u64 && out.i10_likes.len() == 0u64 && out.i10_rests.len() <= 1u64 { return RowTests { rest: empty_prog() } }
+    if terms.len() == 0u64 && out.i10_likes.len() == 0u64 && out.i10_exists.len() == 0u64 && out.i10_rests.len() <= 1u64 { return RowTests { rest: empty_prog() } }
     out.tests = move terms
     out.ready = true
     move out
@@ -188,7 +353,9 @@ fn row_passes(st: EngineState, env: QueryEnv, mut cx: ExecCx, cond: RowTests, fi
         } else if !value_passes(t, cols[t.col]) { return false }
     }
     for r in cond.i10_rests {
-        if r.like_idx >= 0i64 {
+        if r.exists_idx >= 0i64 {
+            if !i10_exists_test_passes(st, cond.i10_exists[r.exists_idx.to_u64()], cols)? { return false }
+        } else if r.like_idx >= 0i64 {
             if !i10_like_test_passes(st, mut cx, cond.i10_likes[r.like_idx.to_u64()], cols)? { return false }
         } else {
             if !eval_pred(r.prog, cols, st, env, mut cx)? { return false }
@@ -445,14 +612,17 @@ fn scan_project(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, 
 // --- Aggregates ---
 
 const SUM_NONE: u8 = 0u8
-const SUM_SCALED: u8 = 1u8      // `whole` / 10^`scale`
+const SUM_SCALED: u8 = 1u8      // `(i10_hi * 10^17 + whole)` / 10^`scale`
 const SUM_TEXT: u8 = 2u8        // `text`
-const SCALED_MAX: i64 = 1000000000000000000i64      // one operand; four of them fit an i64
+const I10_DEC_BASE: i64 = 100000000000000000i64       // 10^17
+const I10_DEC_DIV10: i64 = 10000000000000000i64       // 10^16
+const I10_DEC_HI_LIM: i64 = 300000000000000000i64     // 3 * 10^17 (34 digits capacity)
 
 /// An aggregate over the rows seen so far, NULLs left out.
 struct AggSoFar {
     n: i64 = 0i64
     whole: i64 = 0i64
+    i10_hi: i64 = 0i64
     scale: u64 = 0u64
     held: u8 = 0u8              // SUM_*
     real: f64 = 0.0f64
@@ -501,17 +671,19 @@ struct GroupTable {
     held: u64 = 0u64
 }
 
-/// A plain decimal of at most 18 digits as an integer and its scale.
+/// A plain decimal of up to 34 digits as `(hi, lo, scale)` in signed base `10^17`.
 @overflow(wrap)
-priv fn small_decimal(s: [u8]) -> Option<(i64, u64)> {
+priv fn i10_wide_decimal(s: [u8]) -> Option<(i64, i64, u64)> {
     let n = s.len()
     let i: u64 = 0u64
     let neg = n > 0u64 && s[0u64] == '-'
     if neg { i = 1u64 }
-    if n - i > 19u64 || i >= n { return .None }
+    if i >= n || n - i > 35u64 { return .None }
     let first = i
-    let v: i64 = 0i64
+    let hi: i64 = 0i64
+    let lo: i64 = 0i64
     let point = n
+    let ndig: u64 = 0u64
     while i < n {
         let c = s[i]
         if c == '.' {
@@ -519,20 +691,39 @@ priv fn small_decimal(s: [u8]) -> Option<(i64, u64)> {
             point = i
         } else {
             if c < '0' || c > '9' { return .None }
-            v = v * 10i64 + (c - '0').to_i64()
+            ndig = ndig + 1u64
+            if ndig > 34u64 { return .None }
+            let carry = lo / I10_DEC_DIV10
+            lo = (lo % I10_DEC_DIV10) * 10i64 + (c - '0').to_i64()
+            if hi >= I10_DEC_BASE / 10i64 { return .None }
+            hi = hi * 10i64 + carry
         }
         i = i + 1u64
     }
-    if v >= SCALED_MAX || point + 1u64 == n || (neg && v == 0i64) { return .None }
+    if point + 1u64 == n { return .None }
     if s[first] == '0' && first + 1u64 < n && point != first + 1u64 { return .None }
-    .Some((if neg { -v } else { v }, if point == n { 0u64 } else { n - point - 1u64 }))
+    let scale = if point == n { 0u64 } else { n - point - 1u64 }
+    if neg { .Some((-hi, -lo, scale)) } else { .Some((hi, lo, scale)) }
 }
 
 @overflow(wrap)
-priv fn scaled_text(whole: i64, scale: u64) -> str {
-    let digits = std.text.show(if whole < 0i64 { -whole } else { whole })
+priv fn i10_scaled_text(hi: i64, lo: i64, scale: u64) -> str {
+    let neg = hi < 0i64 || lo < 0i64
+    let ahi = if hi < 0i64 { -hi } else { hi }
+    let alo = if lo < 0i64 { -lo } else { lo }
+    let digits = ""
+    if ahi == 0i64 {
+        digits = std.text.show(alo)
+    } else {
+        let db = std.bytes.Bytes.with_capacity(36u64)
+        db.push_str(std.text.show(ahi))
+        let lo_s = std.text.show(alo)
+        for _ in lo_s.len()..17u64 { db.push_byte('0') }
+        db.push_str(lo_s)
+        digits = bs(db)
+    }
     let out = std.bytes.Bytes.with_capacity(digits.len() + scale + 3u64)
-    if whole < 0i64 { out.push_byte('-') }
+    if neg && (ahi > 0i64 || alo > 0i64) { out.push_byte('-') }
     let lead = if digits.len() > scale { digits.len() - scale } else { 0u64 }
     if lead == 0u64 { out.push_byte('0') }
     for i in 0u64..lead { out.push_byte(digits.byte(i)) }
@@ -544,25 +735,54 @@ priv fn scaled_text(whole: i64, scale: u64) -> str {
     bs(out)
 }
 
-/// Bring the sum to `scale` and add `v`. False, with nothing changed, if that does not fit.
 @overflow(wrap)
-priv fn add_scaled(mut a: AggSoFar, v: i64, scale: u64) -> bool {
-    let sum = a.whole
-    let more = v
+priv fn i10_mul10_2limb(mut hi: i64, mut lo: i64) -> bool {
+    if hi >= I10_DEC_HI_LIM / 10i64 || hi <= -I10_DEC_HI_LIM / 10i64 { return false }
+    let neg = hi < 0i64 || lo < 0i64
+    let ahi = if hi < 0i64 { -hi } else { hi }
+    let alo = if lo < 0i64 { -lo } else { lo }
+    let carry = alo / I10_DEC_DIV10
+    alo = (alo % I10_DEC_DIV10) * 10i64
+    ahi = ahi * 10i64 + carry
+    hi = if neg { -ahi } else { ahi }
+    lo = if neg { -alo } else { alo }
+    true
+}
+
+/// Bring the 2-limb sum to `scale` and add `(vhi, vlo)`. False, with nothing changed, if overflow.
+@overflow(wrap)
+priv fn add_scaled(mut a: AggSoFar, vhi: i64, vlo: i64, scale: u64) -> bool {
+    if a.held == SUM_NONE {
+        a.i10_hi = vhi
+        a.whole = vlo
+        a.scale = scale
+        a.held = SUM_SCALED
+        return true
+    }
+    let shi = a.i10_hi
+    let slo = a.whole
     let at = a.scale
     while at < scale {
-        if sum > SCALED_MAX / 10i64 || sum < -SCALED_MAX / 10i64 { return false }
-        sum = sum * 10i64
+        if !i10_mul10_2limb(mut shi, mut slo) { return false }
         at = at + 1u64
     }
+    let mhi = vhi
+    let mlo = vlo
     let from = scale
     while from < at {
-        if more > SCALED_MAX / 10i64 || more < -SCALED_MAX / 10i64 { return false }
-        more = more * 10i64
+        if !i10_mul10_2limb(mut mhi, mut mlo) { return false }
         from = from + 1u64
     }
-    if sum > 3i64 * SCALED_MAX || sum < -3i64 * SCALED_MAX || more > SCALED_MAX || more < -SCALED_MAX { return false }
-    a.whole = sum + more
+    if shi > I10_DEC_HI_LIM || shi < -I10_DEC_HI_LIM || mhi > I10_DEC_HI_LIM || mhi < -I10_DEC_HI_LIM { return false }
+    let nlo = slo + mlo
+    let nhi = shi + mhi
+    if nlo >= I10_DEC_BASE { nlo = nlo - I10_DEC_BASE; nhi = nhi + 1i64 }
+    else if nlo <= -I10_DEC_BASE { nlo = nlo + I10_DEC_BASE; nhi = nhi - 1i64 }
+    if nhi > 0i64 && nlo < 0i64 { nhi = nhi - 1i64; nlo = nlo + I10_DEC_BASE }
+    else if nhi < 0i64 && nlo > 0i64 { nhi = nhi + 1i64; nlo = nlo - I10_DEC_BASE }
+    if nhi > I10_DEC_HI_LIM || nhi < -I10_DEC_HI_LIM { return false }
+    a.i10_hi = nhi
+    a.whole = nlo
     a.scale = at
     a.held = SUM_SCALED
     true
@@ -570,14 +790,14 @@ priv fn add_scaled(mut a: AggSoFar, v: i64, scale: u64) -> bool {
 
 priv fn add_numeric(mut a: AggSoFar, v: Val) fails { PgError } {
     if a.held != SUM_TEXT {
-        let small: Option<(i64, u64)> = match v {
-            Val.Int(n) => if n < SCALED_MAX && n > -SCALED_MAX { .Some((n, 0u64)) } else { .None },
-            Val.Numeric(s) => small_decimal(s),
+        let wide: Option<(i64, i64, u64)> = match v {
+            Val.Int(n) => if n != std.i64.MIN { .Some((n / I10_DEC_BASE, n % I10_DEC_BASE, 0u64)) } else { .None },
+            Val.Numeric(s) => i10_wide_decimal(s),
             _ => .None,
         }
-        if small is .Some((x, scale)) && add_scaled(mut a, x, scale) { return }
+        if wide is .Some((hi, lo, scale)) && add_scaled(mut a, hi, lo, scale) { return }
         let text = val_to_numeric(v)?
-        a.text = if a.held == SUM_NONE { move text } else { add_numeric_str(scaled_text(a.whole, a.scale), text)? }
+        a.text = if a.held == SUM_NONE { move text } else { add_numeric_str(i10_scaled_text(a.i10_hi, a.whole, a.scale), text)? }
         a.held = SUM_TEXT
         return
     }
@@ -626,7 +846,7 @@ priv fn agg_result(spec: AggSpec, a: AggSoFar) -> Val fails { PgError } {
     if spec.kind != AGG_SUM && spec.kind != AGG_AVG { return a.best.clone() }
     if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 { return Val.Int(a.whole) }
     if spec.result_oid == OID_NUMERIC {
-        let sum = if a.held == SUM_TEXT { a.text.clone() } else { scaled_text(a.whole, a.scale) }
+        let sum = if a.held == SUM_TEXT { a.text.clone() } else { i10_scaled_text(a.i10_hi, a.whole, a.scale) }
         return Val.Numeric(if spec.kind == AGG_SUM { move sum } else { div_numeric_str(sum, std.text.show(a.n))? })
     }
     Val.Float(if spec.kind == AGG_SUM { a.real } else { a.real / a.n.to_f64() })
