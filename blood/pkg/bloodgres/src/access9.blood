@@ -35,6 +35,16 @@ struct IndexTerm {
     conjunct: u64               // which one of and_conjuncts
 }
 
+/// Conditions and paths number an expression that is item `i` of the index at `n` EXPR_COL + n * EXPR_ITEMS + i,
+/// behind all columns.
+const EXPR_COL: u64 = 4294967296u64
+const EXPR_ITEMS: u64 = 4096u64
+
+struct KeyExpr {
+    col: u64
+    prog: ExprProg
+}
+
 struct AccessPath {
     kind: u8 = 0u8
     at: u64 = 0u64              // ACCESS_INDEX: position in st.indexes
@@ -55,18 +65,81 @@ fn log2_rows(n: f64) -> f64 { std.f64.log2(n + 1.0f64) }
 
 // --- Conditions ---
 
+/// The expressions that btree indexes of table `ti` are searched by, unless `filter` has none at all.
+@overflow(wrap)
+fn key_exprs(st: EngineState, ti: u64, filter: ExprProg) -> Vec<KeyExpr> {
+    let out: Vec<KeyExpr> = []
+    let any = false
+    for ins in filter.code { if ins.op == OP_JSON_GET || ins.op == OP_CAST || ins.op == OP_CALL_FN { any = true; break } }
+    if !any { return move out }
+    for at in 0u64..st.indexes.len() {
+        if st.indexes[at].table_oid != st.tables[ti].oid || st.indexes[at].expr_toks.len() == 0u64 || searchable_columns(st, ti, at) is .None { continue }
+        for found in index_expressions(st, st.indexes[at], st.tables[ti]) {
+            out.push(KeyExpr { col: EXPR_COL + at * EXPR_ITEMS + found.0, prog: found.1.clone() })
+        }
+    }
+    move out
+}
+
+fn same_const(a: Val, b: Val) -> bool {
+    match a {
+        Val.Null => val_is_null(b),
+        Val.Int(x) => b is Val.Int(y) && x == y,
+        Val.Text(x) => b is Val.Text(y) && x == y,
+        Val.Jsonb(x) => b is Val.Jsonb(y) && x == y,
+        Val.Numeric(_) => b is Val.Numeric(_) && val_to_str(a) == val_to_str(b),
+        Val.Array(x, _) => b is Val.Array(y, _) && x == y && val_to_str(a) == val_to_str(b),
+        _ => false,
+    }
+}
+
+/// Is `[start, end)` of `prog` the expression `key`? Constants must be the same, not only equal: 1.0 and 1.00 differ as text.
+@overflow(wrap)
+fn is_key_expr(prog: ExprProg, start: u64, end: u64, key: ExprProg) -> bool {
+    if end - start != key.code.len() || !subexpr_matches(prog, start, key) { return false }
+    for i in 0u64..key.code.len() {
+        if key.code[i].op == OP_PUSH_CONST && !same_const(prog.consts[prog.code[start + i].arg.to_u64()], key.consts[key.code[i].arg.to_u64()]) { return false }
+    }
+    true
+}
+
+/// The column, or else the one of `exprs`, that `[start, end)` of `prog` is.
+@overflow(wrap)
+fn key_operand(prog: ExprProg, start: u64, end: u64, exprs: Vec<KeyExpr>) -> Option<u64> {
+    if end - start == 1u64 && prog.code[start].op == OP_LOAD_COL { return .Some(prog.code[start].arg.to_u64()) }
+    for e in exprs { if is_key_expr(prog, start, end, e.prog) { return .Some(e.col) } }
+    .None
+}
+
+/// column_op for an expression in the place of the column.
+@overflow(wrap)
+fn expression_op(prog: ExprProg, start: u64, end: u64, exprs: Vec<KeyExpr>) -> Option<ColumnOp> {
+    if exprs.len() == 0u64 { return .None }
+    let .Some(mid) = operand_start(prog, end - 1u64) else { return .None }
+    if mid <= start { return .None }
+    if key_operand(prog, start, mid, exprs) is .Some(col) {
+        if row_independent(prog, mid, end - 1u64) is .Some(value) { return .Some(ColumnOp { col, value: value.clone() }) }
+    }
+    if key_operand(prog, mid, end - 1u64, exprs) is .Some(col) {
+        if row_independent(prog, start, mid) is .Some(value) { return .Some(ColumnOp { col, value: value.clone(), flipped: true }) }
+    }
+    .None
+}
+
 /// Extract one `IndexTerm` from `[start, end)` of `filter`:
 /// `.None` = evaluation error (caller must abort index planning and fall back to scan),
 /// `.Some(.None)` = not a single-column indexable predicate, `.Some(.Some(term))` = usable term.
 @overflow(wrap)
-fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, start: u64, end: u64, conjunct: u64) -> Option<Option<IndexTerm>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, start: u64, end: u64, conjunct: u64, exprs: Vec<KeyExpr>) -> Option<Option<IndexTerm>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if end <= start { return .Some(.None) }
     let ins = filter.code[end - 1u64]
     let col: u64 = 0u64
     let op = ins.op
     let vals: Vec<Val> = []
     if op == OP_EQ || (op >= OP_LT && op <= OP_GE) {
-        let .Some(term) = column_op(filter, start, end) else { return .Some(.None) }
+        let found = column_op(filter, start, end)
+        if found is .None { found = expression_op(filter, start, end, exprs) }
+        let .Some(term) = move found else { return .Some(.None) }
         col = term.col
         // `value < column` is `column > value`.
         if term.flipped && op != OP_EQ { op = if op == OP_LT { OP_GT } else if op == OP_LE { OP_GE } else if op == OP_GT { OP_LT } else { OP_LE } }
@@ -84,8 +157,9 @@ fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
             vals.push(move v)
             from = mid
         }
-        if !simple || from != start + 1u64 || filter.code[start].op != OP_LOAD_COL { return .Some(.None) }
-        col = filter.code[start].arg.to_u64()
+        if !simple || from <= start { return .Some(.None) }
+        let .Some(at) = key_operand(filter, start, from, exprs) else { return .Some(.None) }
+        col = at
         if ins.op == OP_ANY_ARRAY && !val_is_null(vals[0u64]) {
             let res: Result<Vec<Val>, PgError> = try { Result.Ok(array_items(vals[0u64])?) } catch {
                 PgError { state, message } => Result.Err(PgError { state, message: move message }),
@@ -101,11 +175,14 @@ fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
     } else {
         return .Some(.None)
     }
-    if col >= st.tables[ti].cols.len() { return .Some(.None) }
+    let oid = OID_UNSPECIFIED
+    if col < st.tables[ti].cols.len() { oid = st.tables[ti].cols[col].oid }
+    else { for e in exprs { if e.col == col { oid = e.prog.result_oid } } }
+    if oid == OID_UNSPECIFIED { return .Some(.None) }
     // Comparing with NULL is never true.
     vals.retain { v => !val_is_null(v) }
     let usable = true
-    for v in vals { if !index_comparable(st.tables[ti].cols[col].oid, v) { usable = false } }
+    for v in vals { if !index_comparable(oid, v) { usable = false } }
     if !usable { return .Some(.None) }
     if vals.len() > 1u64 {
         let sorted: Vec<Val> = Vec.with_capacity(vals.len())
@@ -123,12 +200,21 @@ fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
 @overflow(wrap)
 fn index_terms(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg) -> Option<Vec<IndexTerm>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let out: Vec<IndexTerm> = []
+    let exprs = key_exprs(st, ti, filter)
     let spans = and_conjuncts(filter)
     for conjunct in 0u64..spans.len() {
         tick_cx(mut cx)?
         let (start, end) = spans[conjunct]
-        let .Some(maybe) = extract_index_term(st, env, mut cx, ti, filter, start, end, conjunct)? else { return .None }
-        if maybe is .Some(term) { out.push(move term) }
+        let .Some(maybe) = extract_index_term(st, env, mut cx, ti, filter, start, end, conjunct, exprs)? else { return .None }
+        let .Some(term) = move maybe else { continue }
+        if term.col >= EXPR_COL {
+            // Other indexes may have the same expression.
+            for a in exprs {
+                if a.col != term.col { continue }
+                for b in exprs { if b.col != a.col && is_key_expr(b.prog, 0u64, b.prog.code.len(), a.prog) { out.push(IndexTerm { col: b.col, op: term.op, vals: term.vals.clone(), conjunct }) } }
+            }
+        }
+        out.push(move term)
     }
     .Some(move out)
 }
@@ -194,6 +280,8 @@ fn filter_selectivity(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
     let seen: Vec<u64> = []
     for t in terms {
         if t.vals.len() == 0u64 { return 0.0f64 }
+        // There are no statistics of expressions.
+        if t.col >= EXPR_COL { continue }
         if t.op == OP_EQ || t.op == OP_IN_LIST {
             part = part * estimate_in_selectivity(st, xid, ti, t.col, t.vals)
         } else if !seen.contains(t.col) {
@@ -206,7 +294,7 @@ fn filter_selectivity(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
     let spans = and_conjuncts(filter)
     for i in 0u64..spans.len() {
         let known = false
-        for t in terms { if t.conjunct == i { known = true } }
+        for t in terms { if t.conjunct == i && t.col < EXPR_COL { known = true } }
         if known { continue }
         let (start, end) = spans[i]
         let op = filter.code[end - 1u64].op
@@ -249,14 +337,15 @@ fn sort_cost(rows: f64) -> f64 { 2.0f64 * COST_OP * rows * log2_rows(rows) }
 // --- The choice ---
 
 /// The columns of a btree index in the engine's hands, by position, or .None if it cannot
-/// be searched. An expression, which no column equals, is std.u64.MAX.
+/// be searched. An expression has a number from EXPR_COL on.
 @overflow(wrap)
 fn searchable_columns(st: EngineState, ti: u64, at: u64) -> Option<Vec<u64>> {
     let ix: view IndexDef = st.indexes[at]
     if ix.table_oid != st.tables[ti].oid || !ix.sec_index.built || ix.dropped_xid != 0u64 || ix.where_toks.len() > 0u64 || !sidx_is_tree(ix.method) { return .None }
     let out: Vec<u64> = Vec.with_capacity(ix.col_names.len())
     for i in 0u64..ix.col_names.len() {
-        let ci = if i < ix.expr_toks.len() && ix.expr_toks[i].len() > 0u64 { -1i64 } else { find_col_idx(st.tables[ti].cols, ix.col_names[i]) }
+        if i < ix.expr_toks.len() && ix.expr_toks[i].len() > 0u64 { out.push(EXPR_COL + at * EXPR_ITEMS + i); continue }
+        let ci = find_col_idx(st.tables[ti].cols, ix.col_names[i])
         out.push(if ci < 0i64 { std.u64.MAX } else { ci.to_u64() })
     }
     .Some(move out)
@@ -342,6 +431,7 @@ fn count_entries(st: EngineState, ti: u64, mut path: AccessPath) -> bool {
 fn choose_or_access(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, terms: Vec<IndexTerm>, quals: u64, move best: AccessPath) -> AccessPath needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if best.kind == ACCESS_NONE || best.entries <= 4.0f64 || filter.code.len() == 0u64 { return move best }
     if (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) != 0u8 { return move best }
+    let exprs = key_exprs(st, ti, filter)
     let spans = and_conjuncts(filter)
     for ci in 0u64..spans.len() {
         let (start, end) = spans[ci]
@@ -354,7 +444,7 @@ fn choose_or_access(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, fil
         let sum_cost: f64 = 0.0f64
         for bi in 0u64..branches.len() {
             let (bs, be) = branches[bi]
-            let .Some(maybe) = extract_index_term(st, env, mut cx, ti, filter, bs, be, ci)? else { ok = false; break }
+            let .Some(maybe) = extract_index_term(st, env, mut cx, ti, filter, bs, be, ci, exprs)? else { ok = false; break }
             let .Some(bt) = move maybe else { ok = false; break }
             let bt_terms = terms.clone()
             bt_terms.push(move bt)
@@ -629,7 +719,9 @@ fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
         } else {
             let .Some(found) = searchable_columns(st, ti, n - 1u64) else { continue }
             // An entry is told from outdated ones by its whole key, which must be columns for that.
-            if found.contains(std.u64.MAX) { continue }
+            let plain_cols = true
+            for c in found { if c >= EXPR_COL { plain_cols = false } }
+            if !plain_cols { continue }
             cols = move found
         }
         let path = path_start(terms, cols, if n == 0u64 { ACCESS_PK } else { ACCESS_INDEX }, if n == 0u64 { 0u64 } else { n - 1u64 }, true)
