@@ -1,0 +1,109 @@
+namespace bloodgres
+
+// TRUNCATE leaves the rows it removes behind as dead ones, like DELETE. They have to count as dead,
+// or autovacuum never looks at a table that is only ever truncated: the way a test suite puts its
+// tables back between tests. Each cycle then left its rows in the table for good, and every insert
+// after it had more dead versions of its key to step over (a cycle of 205 rows took 2.6 ms at first
+// and 26 ms after 300 cycles; PostgreSQL 18 takes 6.5 ms throughout).
+
+priv fn tv_records(st: EngineState, name: str) -> u64 {
+    for t in st.tables { if t.name == name && t.dropped_xid == 0u64 { return t.rows.len() } }
+    0u64
+}
+
+/// `n` small transactions, each with a dead row of its own: autovacuum runs as each one ends.
+priv fn tv_commits(mut st: EngineState, mut tx: Option<TxnState>, n: u64) needs { std.sys.Fs } fails { PgError } {
+    let done: u64 = 0u64
+    while done < n {
+        p1_ok(mut st, mut tx, ["INSERT INTO tv_other (v) VALUES (1)", "DELETE FROM tv_other"])?
+        done = done + 1u64
+    }
+}
+
+test "TRUNCATE: its rows are pruned, so truncating and seeding again keeps a table's size" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE tv_users (id bigserial PRIMARY KEY, email text NOT NULL UNIQUE)",
+            "CREATE TABLE tv_posts (id bigserial PRIMARY KEY, user_id bigint NOT NULL REFERENCES tv_users (id) ON DELETE CASCADE, title text NOT NULL)",
+            "CREATE INDEX tv_posts_user ON tv_posts (user_id)",
+            "CREATE TABLE tv_other (v int)",
+        ])?
+        let cycle: u64 = 0u64
+        while cycle < 40u64 {
+            p1_ok(mut st, mut tx, [
+                "TRUNCATE tv_posts, tv_users RESTART IDENTITY CASCADE",
+                "INSERT INTO tv_users (email) SELECT 'u' || g || '@x.test' FROM generate_series(1, 50) g",
+                "INSERT INTO tv_posts (user_id, title) SELECT 1 + g % 50, 'T' || g FROM generate_series(1, 150) g",
+            ])?
+            cycle = cycle + 1u64
+        }
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts), (SELECT max(id) FROM tv_posts)", "50|150|150")?
+        // 40 cycles wrote 2,000 and 6,000 rows. 50 and 150 are alive; the dead may wait for a pass of
+        // autovacuum (256 of them and a sixteenth of the table), not for ever.
+        assert tv_records(st, "tv_users") <= 650u64
+        assert tv_records(st, "tv_posts") <= 1050u64
+
+        // The same without RESTART IDENTITY, where every cycle brings new keys.
+        cycle = 0u64
+        while cycle < 40u64 {
+            p1_ok(mut st, mut tx, [
+                "TRUNCATE tv_posts, tv_users CASCADE",
+                "INSERT INTO tv_users (email) SELECT 'u' || g || '@x.test' FROM generate_series(1, 50) g",
+                "INSERT INTO tv_posts (user_id, title) SELECT (SELECT min(id) FROM tv_users) + g % 50, 'T' || g FROM generate_series(1, 150) g",
+            ])?
+            cycle = cycle + 1u64
+        }
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts), (SELECT max(id) - min(id) FROM tv_posts)", "50|150|149")?
+        assert tv_records(st, "tv_users") <= 650u64
+        assert tv_records(st, "tv_posts") <= 1050u64
+
+        // A TRUNCATE that is rolled back gives every row back, and what it counted does no harm.
+        p1_ok(mut st, mut tx, ["BEGIN", "TRUNCATE tv_posts, tv_users CASCADE"])?
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts)", "0|0")?
+        p1_ok(mut st, mut tx, ["ROLLBACK"])?
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts)", "50|150")?
+        tv_commits(mut st, mut tx, 8u64)?
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts), (SELECT count(*) FROM tv_posts WHERE user_id = (SELECT min(id) FROM tv_users))", "50|150|3")?
+    }
+}
+
+test "TRUNCATE: a snapshot from before it keeps the rows until it ends" {
+    provide { std.sys.MemFs } {
+        let st = engine_state_new(":memory:")
+        let tx: Option<TxnState> = .None
+        p1_ok(mut st, mut tx, [
+            "CREATE TABLE tv_users (id bigserial PRIMARY KEY, email text NOT NULL UNIQUE)",
+            "CREATE TABLE tv_posts (id bigserial PRIMARY KEY, user_id bigint NOT NULL REFERENCES tv_users (id) ON DELETE CASCADE, title text NOT NULL)",
+            "CREATE INDEX tv_posts_user ON tv_posts (user_id)",
+            "CREATE TABLE tv_other (v int)",
+            "INSERT INTO tv_users (email) SELECT 'u' || g || '@x.test' FROM generate_series(1, 600) g",
+            "INSERT INTO tv_posts (user_id, title) SELECT 1 + g % 600, 'T' || g FROM generate_series(1, 1800) g",
+        ])?
+        let old: Option<TxnState> = .None
+        p1_ok(mut st, mut old, ["BEGIN ISOLATION LEVEL REPEATABLE READ"])?
+        p1_eq(mut st, mut old, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts)", "600|1800")?
+        p1_ok(mut st, mut tx, ["TRUNCATE tv_posts, tv_users RESTART IDENTITY CASCADE"])?
+        // Far more of both tables is dead now than autovacuum waits for, and it runs 80 times.
+        tv_commits(mut st, mut tx, 40u64)?
+        p1_eq(mut st, mut tx, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts)", "0|0")?
+        p1_eq(mut st, mut old, "SELECT (SELECT count(*) FROM tv_users), (SELECT count(*) FROM tv_posts), (SELECT count(*) FROM tv_posts WHERE user_id = 7)", "600|1800|3")?
+        assert tv_records(st, "tv_users") >= 600u64
+        assert tv_records(st, "tv_posts") >= 1800u64
+        p1_ok(mut st, mut old, ["COMMIT"])?
+        // Nobody can read them any more: they go, a share of the table at each commit.
+        tv_commits(mut st, mut tx, 40u64)?
+        assert tv_records(st, "tv_users") <= 100u64
+        assert tv_records(st, "tv_posts") <= 300u64
+
+        // With autovacuum off nothing clears them away.
+        p1_ok(mut st, mut tx, [
+            "INSERT INTO tv_users (email) SELECT 'u' || g || '@x.test' FROM generate_series(1, 600) g",
+            "SET autovacuum = off",
+            "TRUNCATE tv_posts, tv_users CASCADE",
+        ])?
+        tv_commits(mut st, mut tx, 40u64)?
+        assert tv_records(st, "tv_users") >= 600u64
+    }
+}
