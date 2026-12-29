@@ -1,0 +1,16 @@
+CREATE TABLE users (id bigserial PRIMARY KEY, email text NOT NULL UNIQUE, name text NOT NULL, role text NOT NULL DEFAULT 'member', settings jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz);
+CREATE TABLE sessions (id bigserial PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE, token text NOT NULL UNIQUE, expires_at timestamptz NOT NULL);
+CREATE TABLE posts (id bigserial PRIMARY KEY, user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE, title text NOT NULL, body text NOT NULL, status text NOT NULL DEFAULT 'draft', views int NOT NULL DEFAULT 0, published_at timestamptz, created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX posts_user_idx ON posts (user_id);
+CREATE INDEX posts_status_idx ON posts (status, published_at);
+CREATE TABLE tags (id bigserial PRIMARY KEY, name text NOT NULL UNIQUE);
+CREATE TABLE post_tags (post_id bigint NOT NULL REFERENCES posts (id) ON DELETE CASCADE, tag_id bigint NOT NULL REFERENCES tags (id) ON DELETE CASCADE, PRIMARY KEY (post_id, tag_id));
+CREATE TABLE comments (id bigserial PRIMARY KEY, post_id bigint NOT NULL REFERENCES posts (id) ON DELETE CASCADE, user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE, body text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+CREATE INDEX comments_post_idx ON comments (post_id);
+CREATE INDEX comments_user_idx ON comments (user_id);
+INSERT INTO users (email, name) SELECT 'seed' || g || '@x.test', 'Seed ' || g FROM generate_series(1, 2000) g;
+INSERT INTO tags (name) SELECT 'tag' || g FROM generate_series(1, 40) g;
+INSERT INTO posts (user_id, title, body, status, views) SELECT 1 + g % 2000, 'Title ' || g, 'Body of post ' || g, CASE WHEN g % 3 = 0 THEN 'published' ELSE 'draft' END, g % 500 FROM generate_series(1, 6000) g;
+INSERT INTO post_tags SELECT g, 1 + g % 40 FROM generate_series(1, 6000) g;
+INSERT INTO comments (post_id, user_id, body) SELECT 1 + g % 6000, 1 + g % 2000, 'Comment ' || g FROM generate_series(1, 12000) g;
+ANALYZE;
