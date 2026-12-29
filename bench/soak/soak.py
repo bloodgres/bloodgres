@@ -268,7 +268,47 @@ def read_proc_mem(pid):
                     break
     except OSError:
         pass
-    return rss_kib / 1024.0, hwm_kib / 1024.0, anon_kib / 1024.0
+    vmas = 0
+    try:
+        with open(f"/proc/{pid}/maps", "r") as f:
+            for _ in f:
+                vmas += 1
+    except OSError:
+        pass
+    return rss_kib / 1024.0, hwm_kib / 1024.0, anon_kib / 1024.0, vmas
+
+
+class MemSampler:
+    """Background /proc/<pid> sampler tracking peak RSS, Anonymous, and VMA count during a run."""
+    def __init__(self, pid, interval=0.2):
+        self.pid = pid
+        self.interval = interval
+        self.stop_ev = threading.Event()
+        self.peak_rss = 0.0
+        self.peak_anon = 0.0
+        self.peak_vmas = 0
+        self.th = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self):
+        self.th.start()
+
+    def _loop(self):
+        while not self.stop_ev.is_set():
+            try:
+                rss, _, anon, vmas = read_proc_mem(self.pid)
+                if rss > self.peak_rss:
+                    self.peak_rss = rss
+                if anon > self.peak_anon:
+                    self.peak_anon = anon
+                if vmas > self.peak_vmas:
+                    self.peak_vmas = vmas
+            except OSError:
+                break
+            self.stop_ev.wait(self.interval)
+
+    def stop(self):
+        self.stop_ev.set()
+        self.th.join(timeout=2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -424,17 +464,25 @@ def url_for_db(base_url, db, user=None):
     return urllib.parse.urlunparse((parsed.scheme, netloc, "/" + db, parsed.params, parsed.query, parsed.fragment))
 
 
-def setup_db_schema(db_url):
+def setup_db_schema(db_url, wide_schema=False):
     conn = PgConn(db_url)
     try:
         for mig in MIGRATIONS:
             conn.simple(mig)
+        if wide_schema:
+            for wi in range(1, 16):
+                conn.simple(
+                    f"CREATE TABLE IF NOT EXISTS wide_ext_{wi} ("
+                    f"id bigserial PRIMARY KEY, user_id bigint REFERENCES users(id) ON DELETE CASCADE, "
+                    f"k text NOT NULL, v int NOT NULL DEFAULT 0, meta jsonb NOT NULL DEFAULT '{{}}');"
+                    f"CREATE INDEX IF NOT EXISTS wide_ext_{wi}_k_idx ON wide_ext_{wi} (k);"
+                )
         conn.simple(SEED_SQL)
     finally:
         conn.close(clean=True)
 
 
-def reset_databases(base_url, admin_url, dbs, mode, user, extensions):
+def reset_databases(base_url, admin_url, dbs, mode, user, extensions, wide_schema=False):
     if mode == "none":
         return
     if mode == "truncate":
@@ -449,9 +497,20 @@ def reset_databases(base_url, admin_url, dbs, mode, user, extensions):
         for db in dbs:
             conn = PgConn(url_for_db(base_url, db))
             try:
+                if wide_schema:
+                    for wi in range(1, 16):
+                        conn.simple(f"DROP TABLE IF EXISTS wide_ext_{wi} CASCADE")
                 conn.simple(DROP_ALL_SQL)
                 for mig in MIGRATIONS:
                     conn.simple(mig)
+                if wide_schema:
+                    for wi in range(1, 16):
+                        conn.simple(
+                            f"CREATE TABLE IF NOT EXISTS wide_ext_{wi} ("
+                            f"id bigserial PRIMARY KEY, user_id bigint REFERENCES users(id) ON DELETE CASCADE, "
+                            f"k text NOT NULL, v int NOT NULL DEFAULT 0, meta jsonb NOT NULL DEFAULT '{{}}');"
+                            f"CREATE INDEX IF NOT EXISTS wide_ext_{wi}_k_idx ON wide_ext_{wi} (k);"
+                        )
                 conn.simple(SEED_SQL)
             finally:
                 conn.close(clean=True)
@@ -472,43 +531,48 @@ def reset_databases(base_url, admin_url, dbs, mode, user, extensions):
                     db_adm.simple(f'GRANT ALL ON SCHEMA public TO "{user}"')
             finally:
                 db_adm.close(clean=True)
-            setup_db_schema(url_for_db(base_url, db))
+            setup_db_schema(url_for_db(base_url, db), wide_schema=wide_schema)
     else:
         raise ValueError(f"unknown reset mode: {mode}")
 
 
-def run_one_test(db_url, run_idx, worker_idx, test_idx, bulk_every, ddl_every, abrupt_every, bulk_rows):
-    """Simulate one integration test on a brand-new connection using extended protocol."""
+def _prepare_suite(conn):
+    conn.prepare("s_begin", "BEGIN")
+    conn.prepare("s_rollback", "ROLLBACK")
+    conn.prepare("s_ins_user", "INSERT INTO users (email, name, settings) VALUES ($1, $2, $3::jsonb) RETURNING id")
+    conn.prepare("s_ins_sess", "INSERT INTO sessions (user_id, token, expires_at) VALUES ($1::bigint, $2, now() + interval '1 hour')")
+    conn.prepare("s_sel_user", "SELECT id, email, name, role FROM users WHERE email = $1")
+    conn.prepare(
+        "s_ins_post",
+        "INSERT INTO posts (user_id, title, body, status, meta, embedding) "
+        "VALUES ($1::bigint, $2, $3, $4, $5::jsonb, $6::vector) RETURNING id",
+    )
+    conn.prepare("s_upd_post", "UPDATE posts SET status = 'published', views = views + 1, published_at = now() WHERE id = $1::bigint")
+    conn.prepare("s_ins_comment", "INSERT INTO comments (post_id, user_id, body) VALUES ($1::bigint, $2::bigint, $3)")
+    conn.prepare(
+        "s_join",
+        "SELECT p.id, p.title, count(c.id) FROM posts p "
+        "LEFT JOIN comments c ON c.post_id = p.id "
+        "WHERE p.user_id = $1::bigint GROUP BY p.id, p.title ORDER BY p.id LIMIT 20",
+    )
+    conn.prepare("s_del_post", "DELETE FROM posts WHERE id = $1::bigint")
+    conn.prepare("s_vec", "SELECT id FROM posts WHERE embedding IS NOT NULL ORDER BY embedding <=> $1::vector LIMIT 3")
+
+
+def run_one_test(db_url, run_idx, worker_idx, test_idx, bulk_every, ddl_every, abrupt_every, bulk_rows, pooled_conn=None):
+    """Simulate one integration test on a fresh or pooled connection using extended protocol."""
     uid_tag = f"r{run_idx}_w{worker_idx}_t{test_idx}"
     is_bulk = bulk_every > 0 and (test_idx % bulk_every == bulk_every - 1)
     is_ddl = ddl_every > 0 and (test_idx % ddl_every == 2)
     is_abrupt = abrupt_every > 0 and (test_idx % abrupt_every == abrupt_every - 1)
     seed_user = 1 + ((test_idx * 7 + worker_idx * 31) % 200)
 
-    conn = PgConn(db_url)
+    owns_conn = pooled_conn is None or is_abrupt
+    conn = PgConn(db_url) if owns_conn else pooled_conn
     clean_close = True
     try:
-        # Prepare a suite of statements (like tokio-postgres / sqlx / laravel-rust connection init)
-        conn.prepare("s_begin", "BEGIN")
-        conn.prepare("s_rollback", "ROLLBACK")
-        conn.prepare("s_ins_user", "INSERT INTO users (email, name, settings) VALUES ($1, $2, $3::jsonb) RETURNING id")
-        conn.prepare("s_ins_sess", "INSERT INTO sessions (user_id, token, expires_at) VALUES ($1::bigint, $2, now() + interval '1 hour')")
-        conn.prepare("s_sel_user", "SELECT id, email, name, role FROM users WHERE email = $1")
-        conn.prepare(
-            "s_ins_post",
-            "INSERT INTO posts (user_id, title, body, status, meta, embedding) "
-            "VALUES ($1::bigint, $2, $3, $4, $5::jsonb, $6::vector) RETURNING id",
-        )
-        conn.prepare("s_upd_post", "UPDATE posts SET status = 'published', views = views + 1, published_at = now() WHERE id = $1::bigint")
-        conn.prepare("s_ins_comment", "INSERT INTO comments (post_id, user_id, body) VALUES ($1::bigint, $2::bigint, $3)")
-        conn.prepare(
-            "s_join",
-            "SELECT p.id, p.title, count(c.id) FROM posts p "
-            "LEFT JOIN comments c ON c.post_id = p.id "
-            "WHERE p.user_id = $1::bigint GROUP BY p.id, p.title ORDER BY p.id LIMIT 20",
-        )
-        conn.prepare("s_del_post", "DELETE FROM posts WHERE id = $1::bigint")
-        conn.prepare("s_vec", "SELECT id FROM posts WHERE embedding IS NOT NULL ORDER BY embedding <=> $1::vector LIMIT 3")
+        if owns_conn:
+            _prepare_suite(conn)
 
         conn.exec_prepared("s_begin")
 
@@ -587,16 +651,28 @@ def run_one_test(db_url, run_idx, worker_idx, test_idx, bulk_every, ddl_every, a
 
         conn.exec_prepared("s_del_post", (p2,))
         conn.exec_prepared("s_rollback")
+        if is_bulk and not owns_conn:
+            conn.close_stmt("s_bulk")
     finally:
-        conn.close(clean=clean_close)
+        if owns_conn:
+            conn.close(clean=clean_close)
 
 
-def worker_loop(db_url, run_idx, worker_idx, n_tests, bulk_every, ddl_every, abrupt_every, bulk_rows, errors):
+def worker_loop(db_url, run_idx, worker_idx, n_tests, bulk_every, ddl_every, abrupt_every, bulk_rows, pool_size, errors):
+    pool = []
     try:
+        for _ in range(pool_size):
+            c = PgConn(db_url)
+            _prepare_suite(c)
+            pool.append(c)
         for t in range(n_tests):
-            run_one_test(db_url, run_idx, worker_idx, t, bulk_every, ddl_every, abrupt_every, bulk_rows)
+            pc = pool[t % pool_size] if pool_size > 0 else None
+            run_one_test(db_url, run_idx, worker_idx, t, bulk_every, ddl_every, abrupt_every, bulk_rows, pooled_conn=pc)
     except Exception as exc:
         errors.append((worker_idx, exc))
+    finally:
+        for c in pool:
+            c.close(clean=True)
 
 
 def main():
@@ -614,6 +690,9 @@ def main():
     ap.add_argument("--bulk-rows", type=int, default=5000)
     ap.add_argument("--ddl-every", type=int, default=10)
     ap.add_argument("--abrupt-every", type=int, default=12)
+    ap.add_argument("--no-drain", action="store_true", help="Keep persistent idle connections open across all runs (never drain to 0 sessions)")
+    ap.add_argument("--pool-size", type=int, default=0, help="Reuse N persistent pooled connections per worker instead of reconnecting per test")
+    ap.add_argument("--wide-schema", action="store_true", help="Add 15 extra indexed tables per DB to stress catalog retention")
     ap.add_argument("--max-slowdown-pct", type=float, default=15.0)
     ap.add_argument("--max-rss-growth-pct", type=float, default=15.0)
     ap.add_argument("--rss-slack-mib", type=float, default=6.0)
@@ -626,59 +705,79 @@ def main():
 
     # Initial schema + seed on all databases
     for db in dbs:
-        setup_db_schema(url_for_db(args.url, db))
+        setup_db_schema(url_for_db(args.url, db), wide_schema=args.wide_schema)
+    hold_conns = []
+    if args.no_drain and args.reset != "drop-db":
+        # Keep one idle session open on every DB across all runs so the server never drains to 0 sessions.
+        for db in dbs:
+            hc = PgConn(url_for_db(args.url, db))
+            hc.simple("SELECT 1")
+            hold_conns.append(hc)
     time.sleep(0.3)
-    rss0, hwm0, anon0 = read_proc_mem(args.pid)
+    rss0, hwm0, anon0, vmas0 = read_proc_mem(args.pid)
     print(f"setup: reset={args.reset} dbs={len(dbs)} tests/run={args.tests_per_db * len(dbs)} "
-          f"RSS={rss0:.1f} MiB HWM={hwm0:.1f} MiB Anon={anon0:.1f} MiB", flush=True)
-    print(f"{'run':>3} {'wall_s':>8} {'tests/s':>9} {'rss_pre':>9} {'rss_end':>9} {'hwm':>9} {'anon':>9}", flush=True)
+          f"no_drain={args.no_drain} pool={args.pool_size} wide={args.wide_schema} "
+          f"RSS={rss0:.1f} MiB HWM={hwm0:.1f} MiB Anon={anon0:.1f} MiB VMAs={vmas0}", flush=True)
+    print(f"{'run':>3} {'wall_s':>8} {'tests/s':>9} {'rss_pre':>9} {'rss_end':>9} {'peak_rss':>9} {'hwm':>9} {'anon':>9} {'vmas':>6}", flush=True)
 
     run_times = []
     run_rss = []
     total_tests = args.tests_per_db * len(dbs)
 
-    for run_idx in range(1, args.runs + 1):
-        if run_idx > 1:
-            reset_databases(args.url, admin_url, dbs, args.reset, args.user, exts)
-            time.sleep(0.2)
-        rss_pre, _, _ = read_proc_mem(args.pid)
+    try:
+        for run_idx in range(1, args.runs + 1):
+            if run_idx > 1:
+                reset_databases(args.url, admin_url, dbs, args.reset, args.user, exts, wide_schema=args.wide_schema)
+                time.sleep(0.2)
+            rss_pre, _, _, _ = read_proc_mem(args.pid)
 
-        t0 = time.monotonic()
-        errors = []
-        threads = []
-        for wi, db in enumerate(dbs):
-            th = threading.Thread(
-                target=worker_loop,
-                args=(
-                    url_for_db(args.url, db),
-                    run_idx,
-                    wi,
-                    args.tests_per_db,
-                    args.bulk_every,
-                    args.ddl_every,
-                    args.abrupt_every,
-                    args.bulk_rows,
-                    errors,
-                ),
-            )
-            th.start()
-            threads.append(th)
-        for th in threads:
-            th.join()
-        wall = time.monotonic() - t0
+            sampler = MemSampler(args.pid)
+            sampler.start()
+            t0 = time.monotonic()
+            errors = []
+            threads = []
+            for wi, db in enumerate(dbs):
+                th = threading.Thread(
+                    target=worker_loop,
+                    args=(
+                        url_for_db(args.url, db),
+                        run_idx,
+                        wi,
+                        args.tests_per_db,
+                        args.bulk_every,
+                        args.ddl_every,
+                        args.abrupt_every,
+                        args.bulk_rows,
+                        args.pool_size,
+                        errors,
+                    ),
+                )
+                th.start()
+                threads.append(th)
+            for th in threads:
+                th.join()
+            wall = time.monotonic() - t0
+            sampler.stop()
 
-        if errors:
-            for wi, exc in errors:
-                print(f"ERROR worker {wi} in run {run_idx}: {exc}", file=sys.stderr)
-            sys.exit(2)
+            if errors:
+                for wi, exc in errors:
+                    print(f"ERROR worker {wi} in run {run_idx}: {exc}", file=sys.stderr)
+                sys.exit(2)
 
-        # Wait briefly so server session threads finish closing & releasing SessionBox
-        time.sleep(0.4)
-        rss_end, hwm_end, anon_end = read_proc_mem(args.pid)
-        tps = total_tests / wall if wall > 0 else 0.0
-        run_times.append(wall)
-        run_rss.append(rss_end)
-        print(f"{run_idx:>3} {wall:>8.2f} {tps:>9.1f} {rss_pre:>9.1f} {rss_end:>9.1f} {hwm_end:>9.1f} {anon_end:>9.1f}", flush=True)
+            # Wait briefly so server session threads finish closing & releasing SessionBox
+            if not args.no_drain:
+                time.sleep(0.4)
+            else:
+                time.sleep(0.1)
+            rss_end, hwm_end, anon_end, vmas_end = read_proc_mem(args.pid)
+            peak_rss = max(sampler.peak_rss, rss_end)
+            tps = total_tests / wall if wall > 0 else 0.0
+            run_times.append(wall)
+            run_rss.append(rss_end)
+            print(f"{run_idx:>3} {wall:>8.2f} {tps:>9.1f} {rss_pre:>9.1f} {rss_end:>9.1f} {peak_rss:>9.1f} {hwm_end:>9.1f} {anon_end:>9.1f} {vmas_end:>6}", flush=True)
+    finally:
+        for hc in hold_conns:
+            hc.close(clean=True)
 
     # Verify live row counts are untouched on every DB after all rollbacks
     for db in dbs:
@@ -694,14 +793,14 @@ def main():
             c.close(clean=True)
 
     time.sleep(0.3)
-    rss_final, hwm_final, anon_final = read_proc_mem(args.pid)
+    rss_final, hwm_final, anon_final, vmas_final = read_proc_mem(args.pid)
     slowdown_pct = (run_times[-1] / run_times[0] - 1.0) * 100.0 if run_times[0] > 0 else 0.0
     rss_growth_pct = (run_rss[-1] / run_rss[0] - 1.0) * 100.0 if run_rss[0] > 0 else 0.0
     rss_delta_mib = run_rss[-1] - run_rss[0]
     print(
         f"summary: slowdown={slowdown_pct:+.1f}% (run1={run_times[0]:.2f}s run{args.runs}={run_times[-1]:.2f}s) "
         f"rss_growth={rss_growth_pct:+.1f}% ({rss_delta_mib:+.1f} MiB, setup={rss0:.1f} run1={run_rss[0]:.1f} "
-        f"run{args.runs}={run_rss[-1]:.1f} final={rss_final:.1f} HWM={hwm_final:.1f})",
+        f"run{args.runs}={run_rss[-1]:.1f} final={rss_final:.1f} HWM={hwm_final:.1f} VMAs={vmas_final})",
         flush=True,
     )
 

@@ -6,6 +6,7 @@
 #   scripts/soak-long-lived.sh --bin PATH              test another bloodgres binary
 #   scripts/soak-long-lived.sh --reset MODE            one of: none, truncate, drop-tables, drop-db, all
 #   scripts/soak-long-lived.sh --runs N --tests-per-db M --transport tcp|uds
+#   scripts/soak-long-lived.sh --no-drain --pool-size N --wide-schema   extra soak.py stress flags
 #   scripts/soak-long-lived.sh --no-fail               print results without failing on thresholds
 set -euo pipefail
 export LC_ALL=C PGHOST=/nonexistent
