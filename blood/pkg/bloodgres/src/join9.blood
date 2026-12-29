@@ -251,6 +251,15 @@ fn greedy_order(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>,
     move order
 }
 
+/// Can the first of two tables be read by the values that `on` compares its columns with?
+fn reads_by_key(core: CorePlan, on: ExprProg, st: EngineState) -> bool {
+    let from: view Vec<FromItem> = core.from
+    if from[0u64].src != SRC_TABLE || from[1u64].src != SRC_TABLE || st.tables[from[0u64].index].relkind == REL_PARTITIONED_TABLE { return false }
+    if table_row_count_est(st, from[0u64].index) < KEYED_MIN_ROWS { return false }
+    for pair in equijoin_pairs(on, from[0u64].width, from[1u64].width) { if has_key_column(st, from[0u64].index, pair.0) { return true } }
+    false
+}
+
 @overflow(wrap)
 fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> JoinPlan needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let from: view Vec<FromItem> = core.from
@@ -304,7 +313,8 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
         }
     }
 
-    if !explained && (!free || n < 3u64) { return move plan }     // the sizes would decide nothing
+    let by_key = free && n == 2u64 && reads_by_key(core, plan.ons[1u64], st)
+    if !explained && !by_key && (!free || n < 3u64) { return move plan }     // the sizes would decide nothing
     for i in 0u64..n {
         let rows: f64 = 1000.0f64
         if from[i].src == SRC_TABLE { rows = estimate_table_rows(st, xid, from[i].index) * filter_selectivity(st, env, mut cx, from[i].index, plan.filters[i])? }
@@ -318,12 +328,14 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
     }
     let (written, sizes) = order_cost(core, st, xid, terms, plan.rows, plan.order)
     plan.joined = move sizes
-    if !free || n < 3u64 || written < JOIN_REORDER_MIN || (planner_flags(st, mut cx) & PLAN_NO_REORDER) != 0u8 { return move plan }
-    let order = greedy_order(core, st, xid, terms, plan.rows)
+    if by_key { by_key = plan.rows[1u64] * 8.0f64 < plan.rows[0u64] }
+    if !free || (n < 3u64 && !by_key) || written < JOIN_REORDER_MIN || (planner_flags(st, mut cx) & PLAN_NO_REORDER) != 0u8 { return move plan }
+    let order: Vec<u64> = [1u64, 0u64]
+    if !by_key { order = greedy_order(core, st, xid, terms, plan.rows) }
     let (cost, better) = order_cost(core, st, xid, terms, plan.rows, order)
     // Putting the rows back in order must pay as well.
     let last = better[n - 1u64]
-    if cost + last * log2_rows(last) > 0.7f64 * written { return move plan }
+    if !by_key && cost + last * log2_rows(last) > 0.7f64 * written { return move plan }
 
     plan.moved = true
     plan.joined = move better
@@ -403,15 +415,15 @@ fn vrel_get_index(vrows: Vec<Vec<Val>>, vrel: u64, col: u64, mut cx: ExecCx) -> 
 }
 
 /// The rows of relation `item` that pass `filter`.
-fn filtered_source(item: FromItem, filter: ExprProg, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    if filter.code.len() == 0u64 { return scan_source(item, st, env, mut cx)? }
+fn filtered_source(item: FromItem, filter: ExprProg, keys: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if filter.code.len() == 0u64 && keys.len() == 0u64 { return scan_source(item, st, env, mut cx)? }
     if item.src == SRC_TABLE {
         let ids: Vec<i64> = []
         if st.tables[item.index].relkind == REL_PARTITIONED_TABLE {
             return read_table_partitioned(st, env, mut cx, item.index, filter, 0u64, item.lock != 0u8, mut ids, item.sys_cols)?
         }
         let path = choose_access(st, env, mut cx, item.index, filter)?
-        let found = read_table(st, env, mut cx, item.index, path, [], filter, 0u64, mut ids, item.sys_cols)?
+        let found = read_table(st, env, mut cx, item.index, path, keys, filter, 0u64, mut ids, item.sys_cols)?
         if item.lock != 0u8 { append_row_ids(mut found, ids) }
         return move found
     }
@@ -462,7 +474,8 @@ fn joined_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
     let tail = if plan.moved { 1u64 } else { 0u64 }
     for p in 0u64..plan.order.len() {
         let i = plan.order[p]
-        rows = join_item(from[i], (i, p), plan.filters[i], plan.ons[p], plan.moved, move rows, width, st, env, mut cx)?
+        let keys = if from[i].src == SRC_TABLE { needed_columns(core, st, i) } else { [] }
+        rows = join_item(from[i], (i, p), plan.filters[i], plan.ons[p], keys, plan.moved, move rows, width, st, env, mut cx)?
         width = width + from[i].width + tail
     }
     if !plan.moved || rows.len() == 0u64 { return move rows }
@@ -490,12 +503,14 @@ fn joined_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
 /// Join `item`, relation `at.0` of FROM, to `rows`, which are `width` columns wide. At place `at.1` 0
 /// there are none yet. If `numbered`, its rows end in their number.
 @overflow(wrap)
-fn join_item(item: FromItem, at: (u64, u64), filter: ExprProg, on: ExprProg, numbered: bool, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+fn join_item(item: FromItem, at: (u64, u64), filter: ExprProg, on: ExprProg, keys: Vec<u64>, numbered: bool, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let first = at.1 == 0u64
     if !first && rows.len() == 0u64 && item.join != JOIN_RIGHT && item.join != JOIN_FULL { return move rows }
     if !first && reads_left(item) { return join_dependent(item, on, move rows, width, st, env, mut cx)? }
     let began = trace_now(cx)
-    let right = filtered_source(item, filter, st, env, mut cx)?
+    let right: Vec<Vec<Val>> = []
+    if !first && keyed_source(item, filter, on, rows, width, keys, st, env, mut cx)? is .Some(found) { right = move found }
+    else { right = filtered_source(item, filter, keys, st, env, mut cx)? }
     trace_node(mut cx, TRACE_ITEM + at.0, right.len(), began, 0u8)
     if numbered { for k in 0u64..right.len() { right[k].push(Val.Int(k.to_i64())) } }
     if first { return move right }
@@ -525,7 +540,7 @@ fn join_dependent(item: FromItem, on: ExprProg, move rows: Vec<Vec<Val>>, width:
 fn join_from(from: Vec<FromItem>, move rows: Vec<Vec<Val>>, width: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let w = width
     for item in from {
-        rows = join_item(item, (0u64, 1u64), empty_prog(), item.on, false, move rows, w, st, env, mut cx)?
+        rows = join_item(item, (0u64, 1u64), empty_prog(), item.on, [], false, move rows, w, st, env, mut cx)?
         w = w + item.width
     }
     move rows
@@ -709,6 +724,7 @@ fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, ma
         }
         let path = choose_access(st, env, mut cx, ti, core.where_prog)?
         let keys = covering_columns(core, st, mut cx, ti, path)
+        if keys.len() == 0u64 { keys = needed_columns(core, st, 0u64) }
         let began = trace_now(cx)
         let found = read_table(st, env, mut cx, ti, path, keys, core.where_prog, early, mut ids, core.from[0u64].sys_cols)?
         trace_node(mut cx, TRACE_ITEM, found.len(), began, 0u8)
