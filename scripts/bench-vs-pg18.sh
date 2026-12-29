@@ -80,6 +80,15 @@ LABELS+=(pg18) URLS+=("$PG_URL") SPIDS+=("")
 sql() { "$PGBIN/psql" "$1" -X -q -At -v ON_ERROR_STOP=1 "${@:2}" 2> >(grep -v NOTICE >&2); }
 median() { sort -g | awk '{ v[NR] = $1 } END { if (NR == 0) print "nan"; else print (NR % 2) ? v[(NR + 1) / 2] : (v[NR / 2] + v[NR / 2 + 1]) / 2 }'; }
 mem() { awk -v k="$2:" '$1 == k { printf "%.0f", $2 / 1024 }' "/proc/$1/status"; }
+# PostgreSQL marks the rows of a commit as visible to all only once the commit is on disk, and with
+# synchronous_commit off that is not at once: a VACUUM straight after the load sets no page of the
+# visibility map, index-only scans then go to the table for every row, and PostgreSQL is half as fast
+# as it is a minute later on whatever counts or joins by an index. A checkpoint first makes the VACUUM
+# count, so that PostgreSQL is measured as a database that has been up for a while.
+settled() { # index of a server: vacuum and analyze what was just loaded
+    [ "${LABELS[$1]}" != pg18 ] || sql "${URLS[$1]}" -c checkpoint >/dev/null
+    sql "${URLS[$1]}" -c "vacuum analyze $2" >/dev/null
+}
 
 # One line per measurement; ratio is always "how many times faster than pg18".
 report() { # title, file prefix, higher|lower is better
@@ -102,9 +111,12 @@ header() {
 
 if [ "$PART" != bulk ]; then
     for round in $(seq "$ROUNDS"); do
-        for u in "${URLS[@]}"; do sql "$u" -f "$DIR/schema.sql"; sql "$u" -c 'vacuum analyze items' >/dev/null; done
         for f in "$DIR"/statements/*"$ONLY"*.sql; do
             for i in "${!URLS[@]}"; do
+                # Every statement meets the table as the load left it. What the updates and inserts of
+                # one leave behind is not what the next one reads: PostgreSQL's index-only scans pay
+                # for the pages they touched, and it came out up to five times slower on the join.
+                sql "${URLS[$i]}" -f "$DIR/schema.sql"; settled "$i" items
                 "$PGBIN/pgbench" -n -M prepared -c 1 -T "$SECONDS_EACH" -f "$f" "${URLS[$i]}" 2>"$TMP/err" |
                     awk '/^tps/ { printf "%.0f\n", $3 }' >>"$TMP/s.$(basename "$f" .sql).${LABELS[$i]}" || cat "$TMP/err" >&2
             done
@@ -121,7 +133,7 @@ if [ "$PART" != statements ]; then
         for i in "${!URLS[@]}"; do
             l=${LABELS[$i]}
             sql "${URLS[$i]}" -f "$DIR/bulk_schema.sql"
-            sql "${URLS[$i]}" -c 'vacuum analyze' >/dev/null
+            settled "$i" ""
             [ -z "${SPIDS[$i]}" ] || { sleep 0.2; mem "${SPIDS[$i]}" VmRSS >"$TMP/rss0.$l"; echo 5 >"/proc/${SPIDS[$i]}/clear_refs"; }
             # Up to a failure the phases still count, but there is no total then.
             ok=1
