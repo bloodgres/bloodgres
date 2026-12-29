@@ -42,8 +42,11 @@ const I8_AUTOVAC_MAX_BUDGET: u64 = 1048576u64
 const AUTOVAC_MAX_PAGES: u64 = 4u64
 const AUTOVAC_DRAIN_BIT: u64 = 9223372036854775808u64
 const AUTOVAC_COUNT_MASK: u64 = 9223372036854775807u64
-const CX_MISS_CACHE_MAX: u64 = 4u64
+const CX_MISS_CACHE_MAX: u64 = 16u64
 const BP_MAX_USAGE: u8 = 5u8
+const BF_ROOT: u8 = 1u8
+const BF_INNER: u8 = 2u8
+const BF_BULK: u8 = 4u8
 
 // --- @derive(Copy) Descriptors (0 COMDAT drop/retain/rehome glue) ---
 
@@ -55,6 +58,7 @@ pub struct BufFrameMeta {
     pub usage: u8 = 0u8
     pub dirty: bool = false
     pub pinned: u32 = 0u32
+    pub flags: u8 = 0u8
 }
 
 @derive(Copy)
@@ -68,6 +72,7 @@ pub struct PagedTableMeta {
     pub max_row_id: i64 = 0i64
     pub height: u8 = 1u8
     pub has_ext_toast: bool = false
+    pub root_frame_hint: u32 = 0u32
 }
 
 @derive(Copy)
@@ -643,14 +648,22 @@ priv fn bp_ensure_file(mut st: EngineState) needs { std.sys.Fs } fails { PgError
     st.bufpool.max_frames = bp_target_frames(st)
 }
 
-priv fn bp_read_page_disk(path: str, page_id: u64, total_pages: u64, expected_oid: u32) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+priv fn bp_close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move opt is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn bp_read_page_disk_fd(path: str, page_id: u64, total_pages: u64, expected_oid: u32, mut open_fd: Option<std.os.Fd>) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
     if page_id == 0u64 { fail corrupted("pages.bg cannot read page 0 as data page") }
-    let pfile = pages_file(path)
     let raw: Vec<u8> = try {
-        let fd = open_file(pfile, std.sys.OpenHow.Read)?
-        defer std.sys.Fs.close_quiet(move fd)
+        if open_fd is .None {
+            let fd = open_file(pages_file(path), std.sys.OpenHow.Read)?
+            let prev = std.mem.replace(mut open_fd, .Some(move fd))
+            bp_close_opt_fd(move prev)
+        }
         let buf = std.bytes.Bytes.with_capacity(PAGE_SIZE)
-        let _ = std.sys.Fs.read_at(fd, page_id * PAGE_SIZE, PAGE_SIZE, mut buf)?
+        if open_fd is .Some(fd) {
+            let _ = std.sys.Fs.read_at(fd, page_id * PAGE_SIZE, PAGE_SIZE, mut buf)?
+        }
         std.bytes.Bytes.into_vec(move buf)
     } catch {
         std.sys.IoError { kind, path: p } => {
@@ -660,6 +673,12 @@ priv fn bp_read_page_disk(path: str, page_id: u64, total_pages: u64, expected_oi
     }
     bp_validate_page(raw.view_of(), page_id, total_pages, expected_oid)?
     move raw
+}
+
+priv fn bp_read_page_disk(path: str, page_id: u64, total_pages: u64, expected_oid: u32) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
+    bp_read_page_disk_fd(path, page_id, total_pages, expected_oid, mut open_fd)?
 }
 
 priv fn bp_write_page_disk(path: str, page_id: u64, data: [u8]) needs { std.sys.Fs } fails { PgError } {
@@ -673,36 +692,39 @@ priv fn bp_write_page_disk(path: str, page_id: u64, data: [u8]) needs { std.sys.
     }
 }
 
-/// CLOCK-sweep eviction: evicts 1 unpinned frame (respecting WAL-before-data via monotonic `wal_durable_lsn`).
+/// 2-pass CLOCK-sweep eviction: prefers evicting bulk/leaf frames before B-tree root/inner pages,
+/// with an unconditional fallback pass so small `shared_buffers` (`max_frames = 4`) always succeed.
 @overflow(wrap)
 priv fn bp_evict_one(mut st: EngineState, allow_dirty: bool) -> Option<u64> needs { std.sys.Fs } fails { PgError } {
     let n = st.bufpool.metas.len()
     if n == 0u64 { return .None }
     let limit = n * (BP_MAX_USAGE.to_u64() + 2u64)
-    let steps: u64 = 0u64
     let hand = st.bufpool.clock_hand % n
-    while steps < limit {
-        let m = st.bufpool.metas[hand]
-        let blocked = m.pinned > 0u32 || (m.dirty && (!allow_dirty || m.page_lsn_xid > st.wal_durable_lsn))
-        if !blocked {
-            if m.usage > 0u8 {
-                st.bufpool.metas[hand].usage = m.usage - 1u8
-            } else {
-                if m.dirty {
-                    bp_ensure_file(mut st)?
-                    bp_write_page_disk(st.path, m.page_id, st.bufpool.data[hand].view_of())?
-                    st.bufpool.metas[hand].dirty = false
-                    if st.bufpool.dirty_count > 0u64 { st.bufpool.dirty_count = st.bufpool.dirty_count - 1u64 }
+    for pass in 0u8..2u8 {
+        let steps: u64 = 0u64
+        while steps < limit {
+            let m = st.bufpool.metas[hand]
+            let blocked = m.pinned > 0u32 || (m.dirty && (!allow_dirty || m.page_lsn_xid > st.wal_durable_lsn))
+            if !blocked && (pass == 1u8 || (m.flags & (BF_ROOT | BF_INNER)) == 0u8) {
+                if m.usage > 0u8 {
+                    st.bufpool.metas[hand].usage = m.usage - 1u8
+                } else {
+                    if m.dirty {
+                        bp_ensure_file(mut st)?
+                        bp_write_page_disk(st.path, m.page_id, st.bufpool.data[hand].view_of())?
+                        st.bufpool.metas[hand].dirty = false
+                        if st.bufpool.dirty_count > 0u64 { st.bufpool.dirty_count = st.bufpool.dirty_count - 1u64 }
+                    }
+                    bp_hash_remove(mut st.bufpool, m.page_id, hand)
+                    st.bufpool.metas[hand] = BufFrameMeta {}
+                    st.bufpool.evictions = st.bufpool.evictions + 1u64
+                    st.bufpool.clock_hand = (hand + 1u64) % n
+                    return .Some(hand)
                 }
-                bp_hash_remove(mut st.bufpool, m.page_id, hand)
-                st.bufpool.metas[hand] = BufFrameMeta {}
-                st.bufpool.evictions = st.bufpool.evictions + 1u64
-                st.bufpool.clock_hand = (hand + 1u64) % n
-                return .Some(hand)
             }
+            hand = (hand + 1u64) % n
+            steps = steps + 1u64
         }
-        hand = (hand + 1u64) % n
-        steps = steps + 1u64
     }
     st.bufpool.clock_hand = hand
     .None
@@ -809,22 +831,44 @@ priv fn bp_alloc_page(mut st: EngineState, table_oid: u32, lsn_xid: u64, page_ty
     (pid, fi)
 }
 
+priv fn bp_find_root_frame(bp: BufferPool, meta: PagedTableMeta) -> Option<u64> {
+    let h = meta.root_frame_hint.to_u64()
+    if h < bp.metas.len() && bp.metas[h].page_id == meta.root_page && bp.metas[h].table_oid == meta.table_oid {
+        return .Some(h)
+    }
+    bp_find_frame(bp, meta.root_page)
+}
+
+priv fn bp_update_root_hint(mut bp: BufferPool, table_oid: u32, page_id: u64, fi: u64) {
+    let ti = bp_table_idx(bp, table_oid)
+    if ti >= 0i64 && bp.tables[ti.to_u64()].root_page == page_id {
+        bp.tables[ti.to_u64()].root_frame_hint = fi.to_u32()
+    }
+}
+
 pub fn bp_pin_page(mut st: EngineState, table_oid: u32, page_id: u64, is_idx: bool) -> u64 needs { std.sys.Fs } fails { PgError } {
     if bp_find_frame(st.bufpool, page_id) is .Some(fi) {
         if table_oid != 0u32 && st.bufpool.metas[fi].table_oid != table_oid {
             fail corrupted("pages.bg table_oid mismatch")
         }
         st.bufpool.metas[fi].pinned = st.bufpool.metas[fi].pinned + 1u32
+        st.bufpool.metas[fi].flags = st.bufpool.metas[fi].flags & (255u8 ^ BF_BULK)
+        if is_idx { st.bufpool.metas[fi].flags = st.bufpool.metas[fi].flags | BF_INNER }
         if st.bufpool.metas[fi].usage < BP_MAX_USAGE { st.bufpool.metas[fi].usage = st.bufpool.metas[fi].usage + 1u8 }
+        bp_update_root_hint(mut st.bufpool, table_oid, page_id, fi)
         bp_record_io(mut st.bufpool.io_stats, table_oid, is_idx, true)
         return fi
     }
     let raw = bp_read_page_disk(st.path, page_id, st.bufpool.total_pages, table_oid)?
     let lsn = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    let ptype = raw[28u64]
     let fi = bp_claim_slot(mut st)?
+    let flags: u8 = if is_idx || ptype == PAGE_BTREE_INNER { BF_INNER } else { 0u8 }
+    let init_usage: u8 = if flags != 0u8 { 3u8 } else { 1u8 }
     st.bufpool.data[fi] = move raw
-    st.bufpool.metas[fi] = BufFrameMeta { page_id, table_oid, page_lsn_xid: lsn, usage: 1u8, dirty: false, pinned: 1u32 }
+    st.bufpool.metas[fi] = BufFrameMeta { page_id, table_oid, page_lsn_xid: lsn, usage: init_usage, dirty: false, pinned: 1u32, flags }
     bp_hash_insert(mut st.bufpool, page_id, fi)
+    bp_update_root_hint(mut st.bufpool, table_oid, page_id, fi)
     bp_record_io(mut st.bufpool.io_stats, table_oid, is_idx, false)
     fi
 }
@@ -867,45 +911,66 @@ priv fn bp_pin_writable(mut st: EngineState, table_oid: u32, pid: u64, lsn_xid: 
 }
 
 /// Read page in immutable-`st` query context (`ExecCx`): returns `(0, bufpool_fi)` on buffer pool hit
-/// or `(1, cx_slot)` on `cx` miss-ring hit/disk fetch. Zero 8 KiB clones on hits!
+/// or `(1, cx_slot)` on `cx` miss-ring hit/disk fetch. Uses lazy shared `open_fd` on misses and
+/// protects B-tree inner/root pages from bulk sequential scan eviction.
 @overflow(wrap)
-priv fn bp_fetch_page_cx(st: EngineState, mut cx: ExecCx, table_oid: u32, page_id: u64, is_idx: bool) -> (u8, u64) needs { std.sys.Fs } fails { PgError } {
+priv fn bp_fetch_page_cx_ex(st: EngineState, mut cx: ExecCx, table_oid: u32, page_id: u64, is_idx: bool, bulk: bool, mut open_fd: Option<std.os.Fd>) -> (u8, u64) needs { std.sys.Fs } fails { PgError } {
     if cx.bp_gen != st.bufpool.gen {
         cx.bp_miss_meta.truncate(0u64)
         cx.bp_miss_data.truncate(0u64)
+        cx.bp_miss_next = 0u64
         cx.bp_touched.truncate(0u64)
         cx.bp_gen = st.bufpool.gen
     }
     if bp_find_frame(st.bufpool, page_id) is .Some(fi) {
         if table_oid != 0u32 && st.bufpool.metas[fi].table_oid != table_oid { fail corrupted("pages.bg table_oid mismatch") }
         bp_record_io(mut cx.bp_io, table_oid, is_idx, true)
-        if cx.bp_touched.len() < 32u64 && !cx.bp_touched.contains(page_id) { cx.bp_touched.push(page_id) }
+        if !bulk && cx.bp_touched.len() < 32u64 && !cx.bp_touched.contains(page_id) { cx.bp_touched.push(page_id) }
         return (0u8, fi)
     }
     let i: u64 = 0u64
     while i < cx.bp_miss_meta.len() {
         if cx.bp_miss_meta[i].page_id == page_id {
             if table_oid != 0u32 && cx.bp_miss_meta[i].table_oid != table_oid { fail corrupted("pages.bg table_oid mismatch") }
+            if !bulk { cx.bp_miss_meta[i].flags = cx.bp_miss_meta[i].flags & (255u8 ^ BF_BULK) }
             bp_record_io(mut cx.bp_io, table_oid, is_idx, true)
             return (1u8, i)
         }
         i = i + 1u64
     }
-    let raw = bp_read_page_disk(st.path, page_id, st.bufpool.total_pages, table_oid)?
+    let raw = bp_read_page_disk_fd(st.path, page_id, st.bufpool.total_pages, table_oid, mut open_fd)?
     let lsn = std.bytes.load_u64_le(raw.view_of(), 8u64)
+    let ptype = raw[28u64]
     bp_record_io(mut cx.bp_io, table_oid, is_idx, false)
-    let meta = BufFrameMeta { page_id, table_oid, page_lsn_xid: lsn, usage: 1u8, dirty: false, pinned: 0u32 }
+    let flags: u8 = if is_idx || ptype == PAGE_BTREE_INNER { BF_INNER } else if bulk { BF_BULK } else { 0u8 }
+    let init_usage: u8 = if (flags & BF_INNER) != 0u8 { 3u8 } else if bulk { 0u8 } else { 1u8 }
+    let meta = BufFrameMeta { page_id, table_oid, page_lsn_xid: lsn, usage: init_usage, dirty: false, pinned: 0u32, flags }
     if cx.bp_miss_meta.len() < CX_MISS_CACHE_MAX {
         let slot = cx.bp_miss_meta.len()
         cx.bp_miss_meta.push(meta)
         cx.bp_miss_data.push(move raw)
         return (1u8, slot)
     }
-    // Ring-evict oldest slot in `cx` scratch (keeps scratch <= 32 KiB).
-    let slot = cx.steps % CX_MISS_CACHE_MAX
+    // Round-robin eviction in `cx` scratch; bulk leaf misses avoid evicting inner/root nodes.
+    let slot = cx.bp_miss_next % CX_MISS_CACHE_MAX
+    if bulk {
+        let tries: u64 = 0u64
+        while tries < CX_MISS_CACHE_MAX && (cx.bp_miss_meta[slot].flags & (BF_ROOT | BF_INNER)) != 0u8 {
+            slot = (slot + 1u64) % CX_MISS_CACHE_MAX
+            tries = tries + 1u64
+        }
+    }
+    cx.bp_miss_next = (slot + 1u64) % CX_MISS_CACHE_MAX
     cx.bp_miss_meta[slot] = meta
     cx.bp_miss_data[slot] = move raw
     (1u8, slot)
+}
+
+@overflow(wrap)
+priv fn bp_fetch_page_cx(st: EngineState, mut cx: ExecCx, table_oid: u32, page_id: u64, is_idx: bool) -> (u8, u64) needs { std.sys.Fs } fails { PgError } {
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
+    bp_fetch_page_cx_ex(st, mut cx, table_oid, page_id, is_idx, false, mut open_fd)?
 }
 
 /// Merge read stats, CLOCK touches, and recently missed pages from `cx` into `st.bufpool` (with Fs).
@@ -921,8 +986,9 @@ pub fn bp_flush_cx(mut st: EngineState, mut cx: ExecCx) needs { std.sys.Fs } {
         if m.page_id != 0u64 && bp_find_frame(st.bufpool, m.page_id) is .None {
             if (try bp_claim_slot(mut st)) is .Ok(fi) {
                 st.bufpool.data[fi] = std.mem.take(mut datas[i])
-                st.bufpool.metas[fi] = BufFrameMeta { page_id: m.page_id, table_oid: m.table_oid, page_lsn_xid: m.page_lsn_xid, usage: 1u8, dirty: false, pinned: 0u32 }
+                st.bufpool.metas[fi] = BufFrameMeta { page_id: m.page_id, table_oid: m.table_oid, page_lsn_xid: m.page_lsn_xid, usage: m.usage, dirty: false, pinned: 0u32, flags: m.flags }
                 bp_hash_insert(mut st.bufpool, m.page_id, fi)
+                bp_update_root_hint(mut st.bufpool, m.table_oid, m.page_id, fi)
             }
         }
         i = i + 1u64
@@ -950,13 +1016,17 @@ pub fn bp_flush_cx_ro(mut st: EngineState, mut cx: ExecCx) {
     }
     cx.bp_io.truncate(0u64)
     for pid in cx.bp_touched {
-        if bp_find_frame(st.bufpool, pid) is .Some(fi) && st.bufpool.metas[fi].usage < BP_MAX_USAGE {
-            st.bufpool.metas[fi].usage = st.bufpool.metas[fi].usage + 1u8
+        if bp_find_frame(st.bufpool, pid) is .Some(fi) {
+            st.bufpool.metas[fi].flags = st.bufpool.metas[fi].flags & (255u8 ^ BF_BULK)
+            if st.bufpool.metas[fi].usage < BP_MAX_USAGE {
+                st.bufpool.metas[fi].usage = st.bufpool.metas[fi].usage + 1u8
+            }
         }
     }
     cx.bp_touched.truncate(0u64)
     cx.bp_miss_meta.truncate(0u64)
     cx.bp_miss_data.truncate(0u64)
+    cx.bp_miss_next = 0u64
 }
 
 /// Read-only page fetch without `ExecCx` (used by `committed_copy`, `encode_image`, unique checks).
@@ -1211,66 +1281,110 @@ priv fn bp_leaf_find_row(st: EngineState, page: [u8], row_id: i64, defs: Vec<Col
     .None
 }
 
+/// Descend B-tree in `ExecCx` mode and return the leaf `(src, slot)` holding `row_id`.
 @overflow(wrap)
-pub fn bp_table_get_row_cx(st: EngineState, mut cx: ExecCx, ti: u64, row_id: i64) -> Option<RowRecord> needs { std.sys.Fs } fails { PgError } {
-    let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
-    if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return .None }
-    let meta = st.bufpool.tables[idx.to_u64()]
+priv fn bp_table_find_leaf_cx(st: EngineState, mut cx: ExecCx, meta: PagedTableMeta, row_id: i64, mut open_fd: Option<std.os.Fd>) -> (u8, u64) needs { std.sys.Fs } fails { PgError } {
     let pid = meta.root_page
     let depth: u8 = 0u8
     while depth < 16u8 {
-        let (src, slot) = bp_fetch_page_cx(st, mut cx, meta.table_oid, pid, depth + 1u8 < meta.height)?
+        let (src, slot) = if depth == 0u8 && bp_find_root_frame(st.bufpool, meta) is .Some(rfi) {
+            bp_record_io(mut cx.bp_io, meta.table_oid, meta.height > 1u8, true)
+            if cx.bp_touched.len() < 32u64 && !cx.bp_touched.contains(pid) { cx.bp_touched.push(pid) }
+            (0u8, rfi)
+        } else {
+            bp_fetch_page_cx_ex(st, mut cx, meta.table_oid, pid, depth + 1u8 < meta.height, false, mut open_fd)?
+        }
         let page: view Vec<u8> = if src == 0u8 { st.bufpool.data[slot] } else { cx.bp_miss_data[slot] }
-        if page[28u64] == PAGE_HEAP_LEAF { return bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)? }
+        if page[28u64] == PAGE_HEAP_LEAF { return (src, slot) }
         if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
         let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
         pid = child
         depth = depth + 1u8
     }
     fail corrupted("pages.bg bad btree")
+}
+
+@overflow(wrap)
+pub fn bp_table_get_row_cx(st: EngineState, mut cx: ExecCx, ti: u64, row_id: i64) -> Option<RowRecord> needs { std.sys.Fs } fails { PgError } {
+    let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
+    if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return .None }
+    let meta = st.bufpool.tables[idx.to_u64()]
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
+    let (src, slot) = bp_table_find_leaf_cx(st, mut cx, meta, row_id, mut open_fd)?
+    let page: view Vec<u8> = if src == 0u8 { st.bufpool.data[slot] } else { cx.bp_miss_data[slot] }
+    bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)?
 }
 
 pub fn bp_table_get_row_ro(st: EngineState, ti: u64, row_id: i64) -> Option<RowRecord> needs { std.sys.Fs } fails { PgError } {
     let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
     if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return .None }
     let meta = st.bufpool.tables[idx.to_u64()]
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
     let pid = meta.root_page
     let depth: u8 = 0u8
     while depth < 16u8 {
-        let page = bp_read_page_ro(st, pid, meta.table_oid)?
-        if page[28u64] == PAGE_HEAP_LEAF { return bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)? }
-        if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
-        let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
-        pid = child
+        let hit = if depth == 0u8 { bp_find_root_frame(st.bufpool, meta) } else { bp_find_frame(st.bufpool, pid) }
+        if hit is .Some(fi) {
+            if meta.table_oid != 0u32 && st.bufpool.metas[fi].table_oid != meta.table_oid { fail corrupted("pages.bg table_oid mismatch") }
+            let page: view Vec<u8> = st.bufpool.data[fi]
+            if page[28u64] == PAGE_HEAP_LEAF { return bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)? }
+            if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
+            let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
+            pid = child
+        } else {
+            let page = bp_read_page_disk_fd(st.path, pid, st.bufpool.total_pages, meta.table_oid, mut open_fd)?
+            if page[28u64] == PAGE_HEAP_LEAF { return bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)? }
+            if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
+            let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
+            pid = child
+        }
         depth = depth + 1u8
     }
     fail corrupted("pages.bg bad btree")
 }
 
-/// Fast key-presence check in `pages.bg` without decoding tuple columns or checking TOAST spots (C1).
+/// Fast key-presence check in `pages.bg` without decoding tuple columns or cloning resident pages (C1).
 pub fn bp_table_has_row_ro(st: EngineState, ti: u64, row_id: i64) -> bool needs { std.sys.Fs } fails { PgError } {
     let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
     if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return false }
     let meta = st.bufpool.tables[idx.to_u64()]
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
     let pid = meta.root_page
     let depth: u8 = 0u8
     while depth < 16u8 {
-        let page = bp_read_page_ro(st, pid, meta.table_oid)?
-        if page[28u64] == PAGE_HEAP_LEAF {
-            let slots = std.bytes.load_u16_le(page.view_of(), 30u64).to_u64()
-            let pos = bp_leaf_lower_bound(page.view_of(), row_id)
-            return pos < slots && bp_slot_row_id(page.view_of(), pos) == row_id
+        let hit = if depth == 0u8 { bp_find_root_frame(st.bufpool, meta) } else { bp_find_frame(st.bufpool, pid) }
+        if hit is .Some(fi) {
+            if meta.table_oid != 0u32 && st.bufpool.metas[fi].table_oid != meta.table_oid { fail corrupted("pages.bg table_oid mismatch") }
+            let page: view Vec<u8> = st.bufpool.data[fi]
+            if page[28u64] == PAGE_HEAP_LEAF {
+                let slots = std.bytes.load_u16_le(page.view_of(), 30u64).to_u64()
+                let pos = bp_leaf_lower_bound(page.view_of(), row_id)
+                return pos < slots && bp_slot_row_id(page.view_of(), pos) == row_id
+            }
+            if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
+            let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
+            pid = child
+        } else {
+            let page = bp_read_page_disk_fd(st.path, pid, st.bufpool.total_pages, meta.table_oid, mut open_fd)?
+            if page[28u64] == PAGE_HEAP_LEAF {
+                let slots = std.bytes.load_u16_le(page.view_of(), 30u64).to_u64()
+                let pos = bp_leaf_lower_bound(page.view_of(), row_id)
+                return pos < slots && bp_slot_row_id(page.view_of(), pos) == row_id
+            }
+            if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
+            let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
+            pid = child
         }
-        if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
-        let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
-        pid = child
         depth = depth + 1u8
     }
     fail corrupted("pages.bg bad btree")
 }
 
-/// Buffer-pool-pinned point lookup for `execute_point` (M2): admits missed pages into CLOCK and
-/// records `pg_statio_user_tables` hits/reads, guaranteeing unpin on any error.
+/// Buffer-pool-pinned point lookup for `execute_point` & `bp_fault_row_in`: admits missed pages into
+/// CLOCK and records `pg_statio_user_tables` hits/reads, guaranteeing unpin on any error.
 pub fn bp_table_get_row_mut(mut st: EngineState, ti: u64, row_id: i64) -> Option<RowRecord> needs { std.sys.Fs } fails { PgError } {
     let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
     if idx < 0i64 || st.bufpool.tables[idx.to_u64()].root_page == 0u64 { return .None }
@@ -1278,7 +1392,15 @@ pub fn bp_table_get_row_mut(mut st: EngineState, ti: u64, row_id: i64) -> Option
     let pid = meta.root_page
     let depth: u8 = 0u8
     while depth < 16u8 {
-        let fi = bp_pin_page(mut st, meta.table_oid, pid, depth + 1u8 < meta.height)?
+        let fi = if depth == 0u8 && bp_find_root_frame(st.bufpool, meta) is .Some(rfi) {
+            st.bufpool.metas[rfi].pinned = st.bufpool.metas[rfi].pinned + 1u32
+            st.bufpool.metas[rfi].flags = (st.bufpool.metas[rfi].flags & (255u8 ^ BF_BULK)) | BF_ROOT
+            if st.bufpool.metas[rfi].usage < BP_MAX_USAGE { st.bufpool.metas[rfi].usage = st.bufpool.metas[rfi].usage + 1u8 }
+            bp_record_io(mut st.bufpool.io_stats, meta.table_oid, meta.height > 1u8, true)
+            rfi
+        } else {
+            bp_pin_page(mut st, meta.table_oid, pid, depth + 1u8 < meta.height)?
+        }
         let ptype = st.bufpool.data[fi][28u64]
         if ptype == PAGE_HEAP_LEAF {
             let res = try bp_leaf_find_row(st, st.bufpool.data[fi].view_of(), row_id, st.tables[ti].cols)
@@ -1304,7 +1426,7 @@ pub fn bp_fault_row_in(mut st: EngineState, ti: u64, row_id: i64, mut done: Vec<
     if pos < st.tables[ti].rows.len() && st.tables[ti].rows[pos].row_id == row_id {
         return .Some(pos)
     }
-    let .Some(cold) = bp_table_get_row_ro(st, ti, row_id)? else { return .None }
+    let .Some(cold) = bp_table_get_row_mut(mut st, ti, row_id)? else { return .None }
     let b = bp_row_est_bytes(cold.cols)
     insert_clustered_row(mut st.tables[ti].rows, move cold)
     st.tables[ti].est_bytes = sat_add_u64(st.tables[ti].est_bytes, b)
@@ -1482,6 +1604,14 @@ pub fn bp_read_table(
     } else if path.kind == ACCESS_PK && path.vals.len() > 0u64 {
         let ids: Vec<i64> = Vec.with_capacity(path.vals.len())
         for v in path.vals { ids.push(val_as_i64(v)) }
+        if ids.len() > 1u64 {
+            let sorted: Vec<i64> = Vec.with_capacity(ids.len())
+            for k in (merge_order(ids.len()) { a, b => ids[a] < ids[b] }) {
+                let id = ids[k]
+                if sorted.len() == 0u64 || sorted[sorted.len() - 1u64] != id { sorted.push(id) }
+            }
+            ids = move sorted
+        }
         cand_ids = .Some(move ids)
     } else if path.kind == ACCESS_PK && has_lo && has_hi && lo_id == hi_id {
         cand_ids = .Some([lo_id])
@@ -1531,6 +1661,19 @@ pub fn bp_read_table(
         if path.kind == ACCESS_PK || path.kind == ACCESS_INDEX {
             note_scan(mut cx, if path.kind == ACCESS_PK { primary_index(st, oid) } else { st.indexes[path.at].oid }, COUNT_IDX_SCAN, ids.len())
         }
+        let bp_idx = bp_table_idx(st.bufpool, oid)
+        let has_cold = bp_idx >= 0i64 && st.bufpool.tables[bp_idx.to_u64()].root_page != 0u64
+        let meta = if has_cold { st.bufpool.tables[bp_idx.to_u64()] } else { PagedTableMeta {} }
+        let open_fd: Option<std.os.Fd> = .None
+        defer bp_close_opt_fd(move open_fd)
+        // Clustered leaf-range cursor: `ids` is ascending, so consecutive cold rows in the same
+        // 8 KiB leaf reuse the already-fetched leaf with zero B-tree descents or disk reads!
+        let cur_valid = false
+        let cur_min_rid: i64 = 0i64
+        let cur_max_rid: i64 = 0i64
+        let cur_src: u8 = 0u8
+        let cur_slot: u64 = 0u64
+        let cur_owned: Vec<u8> = []
         for id in ids {
             let pos = lower_bound_row_id(ov, id)
             if pos < ov.len() && ov[pos].row_id == id {
@@ -1539,9 +1682,29 @@ pub fn bp_read_table(
                     if max_rows > 0u64 && out.len() >= max_rows { return move out }
                     pos = pos + 1u64
                 }
-            } else if bp_table_get_row_cx(st, mut cx, ti, id)? is .Some(cold) {
-                bp_emit_row(st, env, mut cx, cold, ti, keys, filter, sys_cols, true, mut row_ids, mut out)?
-                if max_rows > 0u64 && out.len() >= max_rows { return move out }
+            } else if has_cold {
+                if !cur_valid || id < cur_min_rid || id > cur_max_rid {
+                    let (src, slot) = bp_table_find_leaf_cx(st, mut cx, meta, id, mut open_fd)?
+                    cur_src = src
+                    cur_slot = slot
+                    if src == 1u8 { cur_owned = cx.bp_miss_data[slot].clone() } else { cur_owned.truncate(0u64) }
+                    let lview: view Vec<u8> = if src == 0u8 { st.bufpool.data[slot] } else { cur_owned }
+                    let slots = std.bytes.load_u16_le(lview.view_of(), 30u64).to_u64()
+                    if slots > 0u64 {
+                        cur_valid = true
+                        cur_min_rid = bp_slot_row_id(lview.view_of(), 0u64)
+                        cur_max_rid = bp_slot_row_id(lview.view_of(), slots - 1u64)
+                    } else {
+                        cur_valid = false
+                    }
+                }
+                if cur_valid {
+                    let lview: view Vec<u8> = if cur_src == 0u8 { st.bufpool.data[cur_slot] } else { cur_owned }
+                    if bp_leaf_find_row(st, lview.view_of(), id, st.tables[ti].cols)? is .Some(cold) {
+                        bp_emit_row(st, env, mut cx, cold, ti, keys, filter, sys_cols, true, mut row_ids, mut out)?
+                        if max_rows > 0u64 && out.len() >= max_rows { return move out }
+                    }
+                }
             }
         }
         return move out
@@ -1550,6 +1713,8 @@ pub fn bp_read_table(
     // Case 2: PK range / full streaming sequential merge scan.
     if has_lo && has_hi && lo_id > hi_id { return move out }
     let meta = st.bufpool.tables[bp_table_idx(st.bufpool, oid).to_u64()]
+    let open_fd: Option<std.os.Fd> = .None
+    defer bp_close_opt_fd(move open_fd)
     let leaves: Vec<u64> = []
     let visited: u64 = 0u64
     bp_btree_collect_leaves_cx(st, mut cx, meta, has_lo, lo_id, has_hi, hi_id, meta.root_page, 0u8, mut visited, mut leaves)?
@@ -1557,13 +1722,17 @@ pub fn bp_read_table(
     let scanned: u64 = 0u64
     let done = false
     let desc = path.kind == ACCESS_PK && path.desc
+    let bulk = leaves.len() > 2u64
     let oi = if desc { ov_to } else { ov_from }
 
     for li in 0u64..leaves.len() {
         if done { break }
         let lpid = if desc { leaves[leaves.len() - 1u64 - li] } else { leaves[li] }
-        let (src, slot) = bp_fetch_page_cx(st, mut cx, oid, lpid, false)?
-        let lpage = (if src == 0u8 { st.bufpool.data[slot] } else { cx.bp_miss_data[slot] }).clone()
+        let (src, slot) = bp_fetch_page_cx_ex(st, mut cx, oid, lpid, false, bulk, mut open_fd)?
+        // Zero-copy borrow on buffer-pool hit (`src == 0`, immutable `st`); local owned copy on
+        // miss (`src == 1`) so subqueries in `filter` cannot ring-evict `cx.bp_miss_data[slot]`.
+        let owned_miss: Vec<u8> = if src == 1u8 { cx.bp_miss_data[slot].clone() } else { [] }
+        let lpage: view Vec<u8> = if src == 0u8 { st.bufpool.data[slot] } else { owned_miss }
         let slots = std.bytes.load_u16_le(lpage.view_of(), 30u64).to_u64()
         let s_lo: u64 = if !desc && has_lo { bp_leaf_lower_bound(lpage.view_of(), lo_id) } else { 0u64 }
         for step in s_lo..slots {
@@ -1637,12 +1806,12 @@ pub fn bp_ordered_scan(
         let run = next
         while index_step(si, mut run) is .Some(at) {
             charge_steps(mut cx, 1u64)?
-            let entry: view SecIndexEntry = si.leaves[at.0].entries[at.1]
-            let ri = lower_bound_row_id(ov, entry.row_id)
-            if ri < ov.len() && ov[ri].row_id == entry.row_id {
-                while ri < ov.len() && ov[ri].row_id == entry.row_id {
+            let erid = si.leaves[at.0].row_ids[at.1]
+            let ri = lower_bound_row_id(ov, erid)
+            if ri < ov.len() && ov[ri].row_id == erid {
+                while ri < ov.len() && ov[ri].row_id == erid {
                     if visible_part(st, env.snap, ov[ri], width, keys) is .Some(row)
-                        && entry_is_current(st, si, cols, entry.key, row)?
+                        && entry_is_current(st, si, cols, si.leaves[at.0].keys[at.1], row)?
                         && eval_pred(filter, row, st, env, mut cx)?
                     {
                         out.push(move row)
@@ -1650,9 +1819,9 @@ pub fn bp_ordered_scan(
                     }
                     ri = ri + 1u64
                 }
-            } else if bp_table_get_row_cx(st, mut cx, ti, entry.row_id)? is .Some(cold) {
+            } else if bp_table_get_row_cx(st, mut cx, ti, erid)? is .Some(cold) {
                 if visible_part(st, env.snap, cold, width, keys) is .Some(row)
-                    && entry_is_current(st, si, cols, entry.key, row)?
+                    && entry_is_current(st, si, cols, si.leaves[at.0].keys[at.1], row)?
                     && eval_pred(filter, row, st, env, mut cx)?
                 {
                     out.push(move row)
@@ -1685,6 +1854,47 @@ pub fn bp_match_hits(
     let hit_from: Vec<u64> = []
     let has_from = sources.len() > 0u64
     let rounds = if has_from { sources.len() } else { 1u64 }
+
+    // Single-descent fast path for exact-PK UPDATE/DELETE on paged tables: avoids decoding the
+    // cold row twice (once in `bp_read_table` and again in `bp_fault_row_in`).
+    if guards.len() == 0u64 && !has_from {
+        let fast_path = choose_access(st, env, mut cx, ti, where_prog)?
+        if fast_path.kind == ACCESS_PK && fast_path.vals.len() == 0u64 {
+            let (hlo, lid, hhi, hid) = bp_pk_bounds(fast_path.range)
+            if hlo && hhi && lid == hid {
+                ssi_note_read(st, env, mut cx, ti, where_prog)?
+                charge_steps(mut cx, 1u64)?
+                let oid = st.tables[ti].oid
+                note_scan(mut cx, oid, COUNT_IDX_SCAN, 1u64)
+                note_scan(mut cx, primary_index(st, oid), COUNT_IDX_SCAN, 1u64)
+                let pos = lower_bound_row_id(st.tables[ti].rows, lid)
+                if pos < st.tables[ti].rows.len() && st.tables[ti].rows[pos].row_id == lid {
+                    let matched = false
+                    while pos < st.tables[ti].rows.len() && st.tables[ti].rows[pos].row_id == lid {
+                        if visible_part(st, snap, st.tables[ti].rows[pos], st.tables[ti].cols.len(), []) is .Some(cv) {
+                            if with_xmin { cv.push(Val.Int(seen_xmin(st, snap, st.tables[ti].rows[pos]))) }
+                            if eval_pred(where_prog, cv, st, env, mut cx)? { matched = true; break }
+                        }
+                        pos = pos + 1u64
+                    }
+                    if matched && visible_row_at(st, snap, ti, lid) is .Some(ri) { hits.push(ri) }
+                    return
+                }
+                if bp_table_get_row_mut(mut st, ti, lid)? is .Some(cold) {
+                    if visible_part(st, snap, cold, st.tables[ti].cols.len(), []) is .Some(cv) {
+                        if with_xmin { cv.push(Val.Int(seen_xmin(st, snap, cold))) }
+                        if eval_pred(where_prog, cv, st, env, mut cx)? {
+                            let b = bp_row_est_bytes(cold.cols)
+                            insert_clustered_row(mut st.tables[ti].rows, move cold)
+                            st.tables[ti].est_bytes = sat_add_u64(st.tables[ti].est_bytes, b)
+                            if visible_row_at(st, snap, ti, lid) is .Some(ri) { hits.push(ri) }
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
 
     for k in 0u64..rounds {
         let direct_where = guards.len() == 0u64 && !has_from

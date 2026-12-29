@@ -24,19 +24,20 @@ const SIDX_MERGE_THRESH: u64 = 32u64
 const SIDX_MERGE_CAP: u64 = 96u64
 const I8_INDEX_UNDO_CAP: u64 = 50000u64
 
-pub struct SecIndexEntry {
-    pub key: Vec<Val>
-    pub row_id: i64
-}
-
+/// Cache-conscious Structure-of-Arrays (SoA) leaf (SIGMOD '25): keeps 8-byte key heads contiguous
+/// in L1 cache so binary search avoids touching `keys: Vec<Vec<Val>>` until a head tie.
 pub struct SecIndexLeaf {
-    pub entries: Vec<SecIndexEntry>     // sorted by (key, row_id), never empty
+    pub heads: Vec<u64> = []
+    pub row_ids: Vec<i64> = []
+    pub keys: Vec<Vec<Val>> = []        // sorted by (key, row_id), never empty
 }
 
 pub struct SecondaryIndex {
     pub built: bool = false             // false: contents unknown, lookups answer "scan"
     pub key_oids: Vec<u32> = []         // column types the keys are coerced to
     pub leaves: Vec<SecIndexLeaf> = []
+    pub leaf_max_heads: Vec<u64> = []   // parallel max head per leaf for L1-resident directory search
+    pub i10_head_mode: u8 = 0u8         // 0 = unset, 1 = 1-col u64 head, 2 = 2-col (hi32, lo32) head
     pub entries: u64 = 0u64
     pub stale: u64 = 0u64               // deletes since the last vacuum
     pub i10_all_live: bool = false      // true while every entry is a current live row (no stale/old versions)
@@ -82,97 +83,293 @@ priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
     0i32
 }
 
-priv fn sidx_entry_less(e: SecIndexEntry, key: Vec<Val>, row_id: i64, after: bool) -> bool {
-    let c = sidx_prefix_cmp(e.key, key)
-    c < 0i32 || (c == 0i32 && (after || e.row_id < row_id))
+/// Order-preserving 64-bit head for a single value (NULL -> u64::MAX, all non-NULL < u64::MAX).
+/// Non-ASCII/non-Latin L1 weights >= 1000 write 0x25 and STOP immediately so collation order is
+/// strictly monotonic (ties safely fall back to `sidx_prefix_cmp`).
+@overflow(wrap)
+priv fn sidx_head64(v: Val) -> u64 {
+    match v {
+        Val.Null => std.u64.MAX,
+        Val.Bool(b) => if b { 2u64 } else { 1u64 },
+        Val.Int(x) => {
+            let u = x.to_u64() ^ 9223372036854775808u64
+            if u == std.u64.MAX { u - 1u64 } else { u }
+        },
+        Val.Timestamp(us) => {
+            let u = us.to_u64() ^ 9223372036854775808u64
+            if u == std.u64.MAX { u - 1u64 } else { u }
+        },
+        Val.Date(d) => (d.to_i64() + 2147483648i64).to_u64(),
+        Val.Float(f) => {
+            if std.f64.is_nan(f) { return std.u64.MAX - 1u64 }
+            let bits = if f == 0.0f64 { 0u64 } else { std.f64.to_bits(f) }
+            let enc = if (bits >> 63u64) != 0u64 { bits ^ std.u64.MAX } else { bits ^ 9223372036854775808u64 }
+            if enc >= std.u64.MAX - 1u64 { std.u64.MAX - 2u64 } else { enc }
+        },
+        Val.Uuid(bs) => {
+            let h: u64 = 0u64
+            let n = if bs.len() < 8u64 { bs.len() } else { 8u64 }
+            for i in 0u64..n { h = (h << 8u64) | bs[i].to_u64() }
+            if n < 8u64 { h = h << ((8u64 - n) * 8u64) }
+            if h == std.u64.MAX { h - 1u64 } else { h }
+        },
+        Val.Enum(pos, _) => pos.to_u64(),
+        Val.Text(s) => {
+            let h: u64 = 0u64
+            let shift: u64 = 56u64
+            let i: u64 = 0u64
+            while i < s.len() {
+                let (pa, _, _, _, next_i) = coll_next(s, i)
+                i = next_i
+                if pa == 0u32 { continue }
+                let code: u64 = if pa >= 100u32 && pa <= 109u32 { (1u32 + (pa - 100u32)).to_u64() }
+                    else if pa >= 200u32 && pa <= 225u32 { (11u32 + (pa - 200u32)).to_u64() }
+                    else { 37u64 }
+                h = h | (code << shift)
+                if code == 37u64 || shift == 0u64 { break }
+                shift -= 8u64
+            }
+            h
+        },
+        _ => 0u64,
+    }
+}
+
+/// Order-preserving 32-bit head for 2-column composite indexes (NULL -> 0xFFFFFFFF, non-NULL < 0xFFFFFFFF).
+/// Saturates Int to +-2.14B (bijective for normal IDs) and shifts Timestamp >> 20 (~1s resolution, 1928..2071).
+@overflow(wrap)
+priv fn sidx_head32(v: Val) -> u32 {
+    match v {
+        Val.Null => 4294967295u32,
+        Val.Bool(b) => if b { 2u32 } else { 1u32 },
+        Val.Int(x) => {
+            if x <= -2147483647i64 { 0u32 }
+            else if x >= 2147483647i64 { 4294967294u32 }
+            else { (x + 2147483647i64).to_u32() }
+        },
+        Val.Timestamp(us) => {
+            let q = us >> 20i64
+            if q <= -2147483647i64 { 0u32 }
+            else if q >= 2147483647i64 { 4294967294u32 }
+            else { (q + 2147483647i64).to_u32() }
+        },
+        Val.Date(d) => {
+            let u = d.to_u32() ^ 2147483648u32
+            if u == 4294967295u32 { 4294967294u32 } else { u }
+        },
+        Val.Float(f) => {
+            if std.f64.is_nan(f) { return 4294967294u32 }
+            let bits = if f == 0.0f64 { 0u64 } else { std.f64.to_bits(f) }
+            let enc = if (bits >> 63u64) != 0u64 { bits ^ std.u64.MAX } else { bits ^ 9223372036854775808u64 }
+            let h32 = (enc >> 32u64).to_u32()
+            if h32 >= 4294967294u32 { 4294967293u32 } else { h32 }
+        },
+        Val.Uuid(bs) => {
+            let h: u32 = 0u32
+            let n = if bs.len() < 4u64 { bs.len() } else { 4u64 }
+            for i in 0u64..n { h = (h << 8u32) | bs[i].to_u32() }
+            if n < 4u64 { h = h << ((4u64 - n).to_u32() * 8u32) }
+            if h == 4294967295u32 { h - 1u32 } else { h }
+        },
+        Val.Enum(pos, _) => if pos == 4294967295u32 { 4294967294u32 } else { pos },
+        Val.Text(s) => {
+            let h: u32 = 0u32
+            let shift: u32 = 24u32
+            let i: u64 = 0u64
+            while i < s.len() {
+                let (pa, _, _, _, next_i) = coll_next(s, i)
+                i = next_i
+                if pa == 0u32 { continue }
+                let code: u32 = if pa >= 100u32 && pa <= 109u32 { 1u32 + (pa - 100u32) }
+                    else if pa >= 200u32 && pa <= 225u32 { 11u32 + (pa - 200u32) }
+                    else { 37u32 }
+                h = h | (code << shift)
+                if code == 37u32 || shift == 0u32 { break }
+                shift -= 8u32
+            }
+            h
+        },
+        _ => 0u32,
+    }
+}
+
+/// Exact-injective 32-bit head for column 0 of a 2-column index (`mode == 2`, where col 0 is
+/// integer, bool, or date). Returns `(hi32, injective)`. Whenever `injective == false`, column 1
+/// MUST NOT be packed into `lo32` so `A < B => head(A) <= head(B)` holds unconditionally!
+@overflow(wrap)
+priv fn sidx_head32_col0(v: Val) -> (u32, bool) {
+    match v {
+        Val.Null => (4294967295u32, true),
+        Val.Bool(b) => (if b { 2u32 } else { 1u32 }, true),
+        Val.Int(x) => {
+            if x <= -2147483647i64 { (0u32, false) }
+            else if x >= 2147483647i64 { (4294967294u32, false) }
+            else { ((x + 2147483647i64).to_u32(), true) }
+        },
+        Val.Date(d) => {
+            if d == 2147483647i32 { (4294967294u32, false) }
+            else { (d.to_u32() ^ 2147483648u32, true) }
+        },
+        _ => (0u32, false),
+    }
+}
+
+/// Encode `(head, valid_mask)` for a full or prefix key according to `mode`.
+/// - `mode == 1`: full 64-bit monotonic head of `key[0]` (valid for every SQL type).
+/// - `mode == 2`: 32-bit injective `key[0]` in high 32 bits + 32-bit `key[1]` in low 32 bits
+///   (if `key[0]` overflows the injective range, `lo32` stays 0 and `mask` checks only `hi32`).
+@overflow(wrap)
+pub fn sidx_encode_head(key: Vec<Val>, mode: u8) -> (u64, u64) {
+    if key.len() == 0u64 || mode == 0u8 { return (0u64, 0u64) }
+    if mode == 1u8 { return (sidx_head64(key[0u64]), std.u64.MAX) }
+    let (h0, inj) = sidx_head32_col0(key[0u64])
+    let hi = h0.to_u64() << 32u64
+    if !inj || key.len() == 1u64 { return (hi, 18446744069414584320u64) } // 0xFFFFFFFF_00000000
+    (hi | sidx_head32(key[1u64]).to_u64(), std.u64.MAX)
+}
+
+@overflow(wrap)
+priv fn sidx_slot_less(leaf: SecIndexLeaf, sl: u64, kh: u64, mask: u64, key: Vec<Val>, row_id: i64, after: bool) -> bool {
+    let eh = leaf.heads[sl] & mask
+    if eh != kh { return eh < kh }
+    let c = sidx_prefix_cmp(leaf.keys[sl], key)
+    c < 0i32 || (c == 0i32 && (after || leaf.row_ids[sl] < row_id))
 }
 
 /// Leaf and slot of the first entry not less than (key, row_id) or, with `after`, of the first one
 /// whose key is greater. The leaf may equal the leaf count when every entry is less.
+@overflow(wrap)
 priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64, after: bool) -> (u64, u64) {
+    let (kh, mask) = sidx_encode_head(key, si.i10_head_mode)
     let lo: u64 = 0u64
     let hi: u64 = si.leaves.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        let last = si.leaves[mid].entries.len() - 1u64
-        if sidx_entry_less(si.leaves[mid].entries[last], key, row_id, after) { lo = mid + 1u64 } else { hi = mid }
+        let mh = si.leaf_max_heads[mid] & mask
+        if mh < kh { lo = mid + 1u64; continue }
+        if mh > kh { hi = mid; continue }
+        let last = si.leaves[mid].heads.len() - 1u64
+        if sidx_slot_less(si.leaves[mid], last, kh, mask, key, row_id, after) { lo = mid + 1u64 } else { hi = mid }
     }
     if lo == si.leaves.len() { return (lo, 0u64) }
+    let leaf: view SecIndexLeaf = si.leaves[lo]
     let a: u64 = 0u64
-    let b: u64 = si.leaves[lo].entries.len()
+    let b: u64 = leaf.heads.len()
     while a < b {
         let mid = a + (b - a) / 2u64
-        if sidx_entry_less(si.leaves[lo].entries[mid], key, row_id, after) { a = mid + 1u64 } else { b = mid }
+        let eh = leaf.heads[mid] & mask
+        if eh < kh { a = mid + 1u64; continue }
+        if eh > kh { b = mid; continue }
+        if sidx_slot_less(leaf, mid, kh, mask, key, row_id, after) { a = mid + 1u64 } else { b = mid }
     }
     (lo, a)
 }
 
 /// Add (key, row_id) unless that exact entry is already present. Returns true if newly inserted.
+@overflow(wrap)
 priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) -> bool {
+    if si.i10_head_mode == 0u8 && si.leaves.len() == 0u64 {
+        si.i10_head_mode = if key.len() >= 2u64 && (key[0u64] is Val.Int(_) || key[0u64] is Val.Bool(_) || key[0u64] is Val.Date(_)) { 2u8 } else { 1u8 }
+    }
+    let (h, _) = sidx_encode_head(key, si.i10_head_mode)
     let (leaf, slot) = sidx_seek(si, key, row_id, false)
     if leaf == si.leaves.len() {
         // Past the end: extend the last leaf, which keeps monotonic keys cheap.
         si.entries += 1u64
-        if leaf == 0u64 || si.leaves[leaf - 1u64].entries.len() >= SIDX_LEAF_MAX {
-            si.leaves.push(SecIndexLeaf { entries: [SecIndexEntry { key: move key, row_id }] })
+        if leaf == 0u64 || si.leaves[leaf - 1u64].heads.len() >= SIDX_LEAF_MAX {
+            si.leaves.push(SecIndexLeaf { heads: [h], row_ids: [row_id], keys: [move key] })
+            si.leaf_max_heads.push(h)
         } else {
-            si.leaves[leaf - 1u64].entries.push(SecIndexEntry { key: move key, row_id })
+            si.leaves[leaf - 1u64].heads.push(h)
+            si.leaves[leaf - 1u64].row_ids.push(row_id)
+            si.leaves[leaf - 1u64].keys.push(move key)
+            si.leaf_max_heads[leaf - 1u64] = h
         }
         return true
     }
-    let at = si.leaves[leaf].entries[slot].row_id
-    if at == row_id && sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) == 0i32 { return false }
+    let at = si.leaves[leaf].row_ids[slot]
+    if at == row_id && si.leaves[leaf].heads[slot] == h && sidx_prefix_cmp(si.leaves[leaf].keys[slot], key) == 0i32 { return false }
     si.entries += 1u64
-    si.leaves[leaf].entries.insert(slot, SecIndexEntry { key: move key, row_id }) catch { NotFound => {} }
-    if si.leaves[leaf].entries.len() <= SIDX_LEAF_MAX { return true }
-    let upper: Vec<SecIndexEntry> = Vec.with_capacity(SIDX_LEAF_MAX)
-    while si.leaves[leaf].entries.len() > SIDX_LEAF_MAX / 2u64 {
-        upper.push(si.leaves[leaf].entries.pop() catch { NotFound => break })
+    si.leaves[leaf].heads.insert(slot, h) catch { NotFound => {} }
+    si.leaves[leaf].row_ids.insert(slot, row_id) catch { NotFound => {} }
+    si.leaves[leaf].keys.insert(slot, move key) catch { NotFound => {} }
+    if slot + 1u64 == si.leaves[leaf].heads.len() { si.leaf_max_heads[leaf] = h }
+    if si.leaves[leaf].heads.len() <= SIDX_LEAF_MAX { return true }
+    let uh: Vec<u64> = Vec.with_capacity(SIDX_LEAF_MAX)
+    let ur: Vec<i64> = Vec.with_capacity(SIDX_LEAF_MAX)
+    let uk: Vec<Vec<Val>> = Vec.with_capacity(SIDX_LEAF_MAX)
+    while si.leaves[leaf].heads.len() > SIDX_LEAF_MAX / 2u64 {
+        uh.push(si.leaves[leaf].heads.pop() catch { NotFound => break })
+        ur.push(si.leaves[leaf].row_ids.pop() catch { NotFound => break })
+        uk.push(si.leaves[leaf].keys.pop() catch { NotFound => break })
     }
-    upper.reverse()
-    si.leaves.insert(leaf + 1u64, SecIndexLeaf { entries: move upper }) catch { NotFound => {} }
+    uh.reverse()
+    ur.reverse()
+    uk.reverse()
+    let lmax = si.leaves[leaf].heads[si.leaves[leaf].heads.len() - 1u64]
+    let umax = uh[uh.len() - 1u64]
+    si.leaf_max_heads[leaf] = lmax
+    si.leaves.insert(leaf + 1u64, SecIndexLeaf { heads: move uh, row_ids: move ur, keys: move uk }) catch { NotFound => {} }
+    si.leaf_max_heads.insert(leaf + 1u64, umax) catch { NotFound => {} }
     true
 }
 
 /// Merge an underfull leaf (`<= 32` entries) with a neighbor when combined size `<= 96` (3B/4 hysteresis).
 @overflow(wrap)
 priv fn sidx_maybe_merge(mut si: SecondaryIndex, leaf: u64) {
-    if leaf >= si.leaves.len() || si.leaves[leaf].entries.len() > SIDX_MERGE_THRESH { return }
-    let len = si.leaves[leaf].entries.len()
-    if leaf + 1u64 < si.leaves.len() && len + si.leaves[leaf + 1u64].entries.len() <= SIDX_MERGE_CAP {
+    if leaf >= si.leaves.len() || si.leaves[leaf].heads.len() > SIDX_MERGE_THRESH { return }
+    let len = si.leaves[leaf].heads.len()
+    if leaf + 1u64 < si.leaves.len() && len + si.leaves[leaf + 1u64].heads.len() <= SIDX_MERGE_CAP {
         let right = si.leaves.remove(leaf + 1u64) catch { NotFound => return }
-        for e in move right.entries { si.leaves[leaf].entries.push(move e) }
+        let _ = try si.leaf_max_heads.remove(leaf + 1u64)
+        for h in right.heads { si.leaves[leaf].heads.push(h) }
+        for r in right.row_ids { si.leaves[leaf].row_ids.push(r) }
+        for k in move right.keys { si.leaves[leaf].keys.push(move k) }
+        si.leaf_max_heads[leaf] = si.leaves[leaf].heads[si.leaves[leaf].heads.len() - 1u64]
         return
     }
-    if leaf > 0u64 && si.leaves[leaf - 1u64].entries.len() + len <= SIDX_MERGE_CAP {
+    if leaf > 0u64 && si.leaves[leaf - 1u64].heads.len() + len <= SIDX_MERGE_CAP {
         let cur = si.leaves.remove(leaf) catch { NotFound => return }
-        for e in move cur.entries { si.leaves[leaf - 1u64].entries.push(move e) }
+        let _ = try si.leaf_max_heads.remove(leaf)
+        for h in cur.heads { si.leaves[leaf - 1u64].heads.push(h) }
+        for r in cur.row_ids { si.leaves[leaf - 1u64].row_ids.push(r) }
+        for k in move cur.keys { si.leaves[leaf - 1u64].keys.push(move k) }
+        si.leaf_max_heads[leaf - 1u64] = si.leaves[leaf - 1u64].heads[si.leaves[leaf - 1u64].heads.len() - 1u64]
     }
 }
 
-/// Shrink `si.leaves` capacity with 4x hysteresis after removals/merges.
+/// Shrink `si.leaves` and `si.leaf_max_heads` capacity with 4x hysteresis after removals/merges.
 priv fn sidx_shrink_leaves(mut si: SecondaryIndex) {
     let len = si.leaves.len()
     if len == 0u64 {
         if si.leaves.cap() > 16u64 { si.leaves = Vec.new() }
+        if si.leaf_max_heads.cap() > 16u64 { si.leaf_max_heads = Vec.new() }
         return
     }
     if si.leaves.cap() <= len * 4u64 + 16u64 { return }
     let kept: Vec<SecIndexLeaf> = Vec.with_capacity(len + len / 4u64)
     for l in move std.mem.take(mut si.leaves) { kept.push(move l) }
     si.leaves = move kept
+    let kh: Vec<u64> = Vec.with_capacity(len + len / 4u64)
+    for h in move std.mem.take(mut si.leaf_max_heads) { kh.push(h) }
+    si.leaf_max_heads = move kh
 }
 
 /// Remove the exact `(key, row_id)` entry from `si`, merging underfull leaves cleanly.
 @overflow(wrap)
 priv fn sidx_remove(mut si: SecondaryIndex, key: Vec<Val>, row_id: i64) -> bool {
+    let (h, _) = sidx_encode_head(key, si.i10_head_mode)
     let (leaf, slot) = sidx_seek(si, key, row_id, false)
-    if leaf >= si.leaves.len() || slot >= si.leaves[leaf].entries.len() { return false }
-    if si.leaves[leaf].entries[slot].row_id != row_id || sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) != 0i32 { return false }
-    let _ = try si.leaves[leaf].entries.remove(slot)
-    if si.leaves[leaf].entries.len() == 0u64 {
+    if leaf >= si.leaves.len() || slot >= si.leaves[leaf].heads.len() { return false }
+    if si.leaves[leaf].row_ids[slot] != row_id || si.leaves[leaf].heads[slot] != h || sidx_prefix_cmp(si.leaves[leaf].keys[slot], key) != 0i32 { return false }
+    let _ = try si.leaves[leaf].heads.remove(slot)
+    let _ = try si.leaves[leaf].row_ids.remove(slot)
+    let _ = try si.leaves[leaf].keys.remove(slot)
+    if si.leaves[leaf].heads.len() == 0u64 {
         let _ = try si.leaves.remove(leaf)
+        let _ = try si.leaf_max_heads.remove(leaf)
     } else {
+        si.leaf_max_heads[leaf] = si.leaves[leaf].heads[si.leaves[leaf].heads.len() - 1u64]
         sidx_maybe_merge(mut si, leaf)
     }
     if si.entries > 0u64 { si.entries -= 1u64 }
@@ -316,13 +513,15 @@ pub fn undo_index_entries_from(mut st: EngineState, mut tx: TxnState, keep_len: 
 @overflow(wrap)
 priv fn sidx_lookup(si: SecondaryIndex, key: Vec<Val>) -> Vec<i64> {
     let out: Vec<i64> = []
+    let (kh, mask) = sidx_encode_head(key, si.i10_head_mode)
     let (leaf, slot) = sidx_seek(si, key, std.i64.MIN, false)
     while leaf < si.leaves.len() {
-        while slot < si.leaves[leaf].entries.len() {
-            if sidx_prefix_cmp(si.leaves[leaf].entries[slot].key, key) != 0i32 {
+        let lf: view SecIndexLeaf = si.leaves[leaf]
+        while slot < lf.heads.len() {
+            if (lf.heads[slot] & mask) != kh || sidx_prefix_cmp(lf.keys[slot], key) != 0i32 {
                 return sidx_unique_ids(move out)
             }
-            out.push(si.leaves[leaf].entries[slot].row_id)
+            out.push(lf.row_ids[slot])
             slot += 1u64
         }
         leaf += 1u64
@@ -564,6 +763,8 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
     st.index_builds += 1u64
     st.indexes[index_idx].build_id = st.index_builds
     for oid in plan.oids { st.indexes[index_idx].sec_index.key_oids.push(oid) }
+    let oid0 = plan.oids[0u64]
+    st.indexes[index_idx].sec_index.i10_head_mode = if plan.oids.len() >= 2u64 && (is_int_oid(oid0) || oid0 == OID_BOOL || oid0 == OID_DATE) { 2u8 } else { 1u8 }
     let l2 = st.indexes[index_idx].metric_l2
     let dim = if text_is(st.indexes[index_idx].method, "hnsw") { sidx_declared_dim(st.tables[t].cols[plan.cols[0u64].to_u64()]) } else { 0u64 }
     st.indexes[index_idx].sec_index.hnsw = hnsw_new(dim, l2)
@@ -997,10 +1198,11 @@ const WALK_AHEAD: u64 = 4u64        // entries tried one by one for the end of a
 /// Where a walk from (leaf, slot) to `to` ends. Most are short, so that the end is close by.
 priv fn sidx_end(si: SecondaryIndex, leaf: u64, slot: u64, to: Vec<Val>, after: bool) -> (u64, u64) {
     if leaf < si.leaves.len() {
-        let n = si.leaves[leaf].entries.len()
+        let (kh, mask) = sidx_encode_head(to, si.i10_head_mode)
+        let n = si.leaves[leaf].heads.len()
         let at = slot
         while at < n && at < slot + WALK_AHEAD {
-            if !sidx_entry_less(si.leaves[leaf].entries[at], to, std.i64.MIN, after) { return (leaf, at) }
+            if !sidx_slot_less(si.leaves[leaf], at, kh, mask, to, std.i64.MIN, after) { return (leaf, at) }
             at += 1u64
         }
     }
@@ -1080,9 +1282,9 @@ pub fn index_next_run(si: SecondaryIndex, mut w: IndexWalk, width: u64, desc: bo
         let slot = w.end_slot
         if slot == 0u64 {
             leaf -= 1u64
-            slot = si.leaves[leaf].entries.len()
+            slot = si.leaves[leaf].heads.len()
         }
-        let key = si.leaves[leaf].entries[slot - 1u64].key.clone()
+        let key = si.leaves[leaf].keys[slot - 1u64].clone()
         key.truncate(width)
         let start = sidx_seek(si, key, std.i64.MIN, false)
         // The walk itself may begin within the run.
@@ -1102,7 +1304,7 @@ pub fn index_step(si: SecondaryIndex, mut w: IndexWalk) -> Option<(u64, u64)> {
     if w.leaf == w.end_leaf && w.slot == w.end_slot { return .None }
     let at = (w.leaf, w.slot)
     w.slot += 1u64
-    if w.slot == si.leaves[w.leaf].entries.len() {
+    if w.slot == si.leaves[w.leaf].heads.len() {
         w.leaf += 1u64
         w.slot = 0u64
     }
@@ -1114,10 +1316,10 @@ pub fn index_step(si: SecondaryIndex, mut w: IndexWalk) -> Option<(u64, u64)> {
 pub fn index_walk_len(si: SecondaryIndex, w: IndexWalk) -> u64 {
     if w.leaf == 0u64 && w.slot == 0u64 && w.end_leaf == si.leaves.len() && w.end_slot == 0u64 { return si.entries }
     if w.leaf == w.end_leaf { return w.end_slot - w.slot }
-    let n = si.leaves[w.leaf].entries.len() - w.slot + w.end_slot
+    let n = si.leaves[w.leaf].heads.len() - w.slot + w.end_slot
     let between = w.end_leaf - w.leaf - 1u64
     if between > 32u64 { return n + between * (si.entries / si.leaves.len()) }
-    for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].entries.len() }
+    for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].heads.len() }
     n
 }
 
@@ -1126,8 +1328,8 @@ pub fn index_walk_len(si: SecondaryIndex, w: IndexWalk) -> u64 {
 pub fn i10_index_walk_exact_len(si: SecondaryIndex, w: IndexWalk) -> u64 {
     if w.leaf == 0u64 && w.slot == 0u64 && w.end_leaf == si.leaves.len() && w.end_slot == 0u64 { return si.entries }
     if w.leaf == w.end_leaf { return w.end_slot - w.slot }
-    let n = si.leaves[w.leaf].entries.len() - w.slot + w.end_slot
-    for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].entries.len() }
+    let n = si.leaves[w.leaf].heads.len() - w.slot + w.end_slot
+    for i in w.leaf + 1u64..w.end_leaf { n += si.leaves[i].heads.len() }
     n
 }
 
@@ -1157,7 +1359,7 @@ pub fn index_scan_ordered(ix: IndexDef, range: KeyRange, desc: bool, limit: Opti
         while index_step(ix.sec_index, mut run) is .Some(at) {
             if out.len() >= most { return .Some(move out) }
             tick_interrupt(mut ticks, deadline_ns)?
-            out.push(ix.sec_index.leaves[at.0].entries[at.1].row_id)
+            out.push(ix.sec_index.leaves[at.0].row_ids[at.1])
         }
     }
     .Some(move out)
@@ -1173,10 +1375,10 @@ pub fn i10_walk_row_ids(si: SecondaryIndex, w: IndexWalk, deadline_ns: u64) -> V
     let sl = w.slot
     let ticks: u64 = 0u64
     while lf < w.end_leaf {
-        let entries: view Vec<SecIndexEntry> = si.leaves[lf].entries
-        let n = entries.len()
+        let rids: view Vec<i64> = si.leaves[lf].row_ids
+        let n = rids.len()
         while sl < n {
-            ids.push(entries[sl].row_id)
+            ids.push(rids[sl])
             sl += 1u64
         }
         tick_interrupt(mut ticks, deadline_ns)?
@@ -1184,9 +1386,9 @@ pub fn i10_walk_row_ids(si: SecondaryIndex, w: IndexWalk, deadline_ns: u64) -> V
         sl = 0u64
     }
     if lf < si.leaves.len() && sl < w.end_slot {
-        let entries: view Vec<SecIndexEntry> = si.leaves[lf].entries
+        let rids: view Vec<i64> = si.leaves[lf].row_ids
         while sl < w.end_slot {
-            ids.push(entries[sl].row_id)
+            ids.push(rids[sl])
             sl += 1u64
         }
     }
@@ -1213,7 +1415,7 @@ pub fn index_lookup_in(ix: IndexDef, eq: Vec<Val>, vals: Vec<Val>, deadline_ns: 
         let .Some(walk) = index_walk(ix, KeyRange { eq: move key }) else { return .None }
         while index_step(si, mut walk) is .Some(at) {
             tick_interrupt(mut ticks, deadline_ns)?
-            out.push(si.leaves[at.0].entries[at.1].row_id)
+            out.push(si.leaves[at.0].row_ids[at.1])
         }
     }
     check_interrupt(deadline_ns)?
@@ -1244,7 +1446,7 @@ pub fn index_leading_values(ix: IndexDef, most: u64) -> Option<Vec<Val>> {
     let out: Vec<Val> = []
     let (leaf, slot) = (0u64, 0u64)
     while leaf < si.leaves.len() {
-        let v = si.leaves[leaf].entries[slot].key[0u64].clone()
+        let v = si.leaves[leaf].keys[slot][0u64].clone()
         if val_is_null(v) || out.len() == most { return .None }
         let (next_leaf, next_slot) = sidx_seek(si, [v.clone()], std.i64.MIN, true)
         out.push(move v)
@@ -1480,13 +1682,14 @@ pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self
     let ti = sidx_table_of(st, ix.table_oid)
     if !ix.unique || ti < 0i64 { return .None }
     let t: view TableDef = st.tables[ti.to_u64()]
-    if ix.sec_index.built && sidx_is_tree(ix.method) && !table_is_paged(st, ti.to_u64()) {
+    if ix.sec_index.built && sidx_is_tree(ix.method) {
         if i10_fast_key(st, t, ix.sec_index, vals)? is .Some(fkey) {
             if !ix.nulls_not_distinct {
                 for v in fkey { if val_is_null(v) { return .None } }
             }
+            let (kh, mask) = sidx_encode_head(fkey, ix.sec_index.i10_head_mode)
             let (lf, sl) = sidx_seek(ix.sec_index, fkey, std.i64.MIN, false)
-            if lf >= ix.sec_index.leaves.len() || sidx_prefix_cmp(ix.sec_index.leaves[lf].entries[sl].key, fkey) != 0i32 {
+            if lf >= ix.sec_index.leaves.len() || (ix.sec_index.leaves[lf].heads[sl] & mask) != kh || sidx_prefix_cmp(ix.sec_index.leaves[lf].keys[sl], fkey) != 0i32 {
                 return .None
             }
         }
@@ -1737,10 +1940,10 @@ test "key tree: random inserts, duplicates, prefixes and NULLs" {
     let prev: i64 = -1i64
     let seen: u64 = 0u64
     for leaf in si.leaves {
-        assert leaf.entries.len() > 0u64 && leaf.entries.len() <= SIDX_LEAF_MAX
-        for e in leaf.entries {
-            assert val_as_i64(e.key[0u64]) >= prev
-            prev = val_as_i64(e.key[0u64])
+        assert leaf.heads.len() > 0u64 && leaf.heads.len() <= SIDX_LEAF_MAX
+        for k in leaf.keys {
+            assert val_as_i64(k[0u64]) >= prev
+            prev = val_as_i64(k[0u64])
             seen += 1u64
         }
     }
@@ -1753,15 +1956,16 @@ test "key tree: random inserts, duplicates, prefixes and NULLs" {
         k += 1i64
     }
     assert total == 3000u64
-    let first = si.leaves[5u64].entries[3u64].clone()
-    let one = sidx_lookup(si, first.key)
-    assert one.len() == 1u64 && one[0u64] == first.row_id
+    let first_key = si.leaves[5u64].keys[3u64].clone()
+    let first_rid = si.leaves[5u64].row_ids[3u64]
+    let one = sidx_lookup(si, first_key)
+    assert one.len() == 1u64 && one[0u64] == first_rid
     // The same (key, row) is stored once; NULL keys sort last.
-    let _ = sidx_insert(mut si, first.key.clone(), first.row_id)
+    let _ = sidx_insert(mut si, first_key.clone(), first_rid)
     assert si.entries == 3000u64
     let _ = sidx_insert(mut si, [Val.Null, Val.Null], 9999i64)
-    let last = si.leaves[si.leaves.len() - 1u64].entries.len() - 1u64
-    assert si.leaves[si.leaves.len() - 1u64].entries[last].row_id == 9999i64
+    let last = si.leaves[si.leaves.len() - 1u64].heads.len() - 1u64
+    assert si.leaves[si.leaves.len() - 1u64].row_ids[last] == 9999i64
 }
 
 test "unique index: duplicates, self updates, deletes, in-progress rows and NULLs" { provide { std.sys.MemFs, QueryWatch.None } {
