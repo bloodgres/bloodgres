@@ -3895,6 +3895,12 @@ fn dump_database_sql(
         // 1. Extensions
         for r in &ext_rows {
             let ext = cell_req(r, 0)?;
+            // Earlier versions recorded extensions they did not have. Restoring one would fail.
+            if check_extensions(&[ext.to_owned()]).is_err() {
+                eprintln!("bloodgres: warning: extension {ext:?} is not available and was left out");
+                writeln!(out, "-- Extension {ext:?} is not available and was left out")?;
+                continue;
+            }
             writeln!(out, "CREATE EXTENSION IF NOT EXISTS {};", quote_ident(ext))?;
         }
         if !ext_rows.is_empty() {
