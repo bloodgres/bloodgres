@@ -3,7 +3,7 @@ namespace bloodgres
 // Phase 6B: the computed columns of a SELECT, filled after WHERE, GROUP BY and HAVING and before
 // projection: window functions, set-returning functions in the select list, and
 // `(jsonb_populate_record(base, doc)).*`. While a statement is planned they are read with
-// OP_LOAD_SLOT, which relocate_slots turns into ordinary column loads once the number of
+// OP_LOAD_SLOT, which place_computed turns into ordinary column loads once the number of
 // aggregates, whose columns come first, is known.
 
 pub const POST_WINDOW_DEF: u8 = 0u8  // a definition of the WINDOW clause, checked like a window but never run
@@ -41,6 +41,7 @@ pub struct PostOp {
     pub kind: u8
     pub slot: u64                    // its first computed column
     pub width: u64
+    pub column: u64 = 0u64           // where that is in the rows (place_computed)
     pub win: u8 = 0u8
     pub args: Vec<ExprProg> = []     // window: the arguments; record: the value of each column in the base
     pub partition: Vec<ExprProg> = []
@@ -59,24 +60,130 @@ pub struct PostOp {
     pub to: u8 = BOUND_CURRENT
     pub exclude: u8 = EXCLUDE_NONE
     pub offset_oid: u32 = OID_INT8   // the type of the frame offsets
+    pub sort_keys: Vec<SortKey> = []        // the sort of the window: `partition` first (order_windows)
+    pub turn: u64 = 0u64             // when the window is computed
+    pub keeps_order: bool = false    // the query is sorted after its windows, so leave the rows where they are
 }
 
-fn next_slot(pl: Planner) -> u64 {
-    if pl.post.len() == 0u64 { return 0u64 }
-    let last = pl.post.len() - 1u64
-    pl.post[last].slot + pl.post[last].width
+fn next_slot(pl: Planner) -> u64 { next_column(pl.post) }
+
+fn next_column(post: Vec<PostOp>) -> u64 {
+    if post.len() == 0u64 { return 0u64 }
+    let last = post.len() - 1u64
+    post[last].slot + post[last].width
 }
 
 fn require_post_allowed(pl: Planner, what: str) fails { PgError } {
     if !pl.post_allowed { fail pg_err_of(SqlState.FeatureNotSupported, "% is not allowed here", what) }
 }
 
-/// Turn the slot loads of `prog` into loads of the columns from `base` on.
-pub fn relocate_slots(mut prog: ExprProg, base: u64) {
-    for i in 0u64..prog.code.len() {
-        let ins = prog.code[i]
-        if ins.op == OP_LOAD_SLOT { prog.code[i] = Instr { op: OP_LOAD_COL, aux: 0u8, arg: ins.arg + base.to_u32() } }
+/// Mark in `used` what `prog` reads of its input. False if that cannot be told. Without any columns
+/// it only says whether `prog` is free of volatile functions.
+fn mark_prog(prog: ExprProg, mut used: Vec<bool>) -> bool {
+    if used.len() == 0u64 { prog_is_cacheable(prog, 1u64) } else { mark_columns(prog, mut used) }
+}
+
+fn mark_all(progs: Vec<ExprProg>, mut used: Vec<bool>) -> bool {
+    for e in progs { if !mark_prog(e, mut used) { return false } }
+    true
+}
+
+fn mark_aggregates(aggs: Vec<AggSpec>, mut used: Vec<bool>) -> bool {
+    for a in aggs { if !mark_prog(a.filter, mut used) || !mark_all(a.args, mut used) || !mark_all(a.order, mut used) { return false } }
+    true
+}
+
+fn mark_window(op: PostOp, mut used: Vec<bool>) -> bool {
+    op.kind <= POST_WINDOW && mark_all(op.partition, mut used) && mark_all(op.order, mut used) && mark_all(op.args, mut used) && mark_all(op.doc, mut used) && mark_aggregates(op.agg, mut used)
+}
+
+/// mark_all for `targets` and the windows `post`.
+fn mark_computed(post: Vec<PostOp>, targets: Vec<ExprProg>, mut used: Vec<bool>) -> bool {
+    for op in post { if !mark_window(op, mut used) { return false } }
+    mark_all(targets, mut used)
+}
+
+/// Choose the column of each computed value, and turn the slot loads of `targets` into loads of them:
+/// columns among the `base` of the input that nothing reads, if there are enough, or new ones behind
+/// them. A row need not grow then, which costs as much as a window.
+@overflow(wrap)
+fn place_computed(mut post: Vec<PostOp>, mut targets: Vec<ExprProg>, base: u64) {
+    let used = Vec.filled(base, false)
+    let known = mark_computed(post, targets, mut used)
+    let cols: Vec<u64> = []
+    for c in 0u64..base { if known && !used[c] { cols.push(c) } }
+    let count = next_column(post)
+    if cols.len() < count {
+        cols.truncate(0u64)
+        for i in 0u64..count { cols.push(base + i) }
     }
+    for op in mut post { if op.width > 0u64 { op.column = cols[op.slot] } }
+    for t in mut targets {
+        for i in 0u64..t.code.len() {
+            let ins = t.code[i]
+            if ins.op == OP_LOAD_SLOT { t.code[i] = Instr { op: OP_LOAD_COL, aux: 0u8, arg: cols[ins.arg.to_u64()].to_u32() } }
+        }
+    }
+}
+
+/// Do not compute a window of a subquery in `from` that the SELECT around it, whose parts these are,
+/// does not read: PostgreSQL leaves it out too, and with it its sort, which shows in the order of the
+/// rows. If it cannot be told what is read, all are computed.
+@overflow(wrap)
+fn drop_unread_windows(mut from: Vec<FromItem>, targets: Vec<ExprProg>, where_prog: ExprProg, having: ExprProg, group: Vec<GroupKey>, aggs: Vec<AggSpec>, post: Vec<PostOp>, base: u64) {
+    let found = false
+    for item in from { found = found || has_windowed_sub(item) }
+    if !found { return }
+    let used = Vec.filled(base, false)
+    if !mark_columns(where_prog, mut used) || !mark_columns(having, mut used) { return }
+    for item in from { if reads_left(item) || item.lock != 0u8 || !mark_columns(item.on, mut used) { return } }
+    // Targets also load what windows compute, though nothing below provides it.
+    for op in post { while used.len() <= op.column { used.push(false) } }
+    if !mark_computed(post, targets, mut used) || !mark_aggregates(aggs, mut used) { return }
+    for g in group { if !mark_columns(g.prog, mut used) { return } }
+    for item in mut from {
+        if item.locked_sub || !has_windowed_sub(item) { continue }
+        let order = item.sub[0u64].order.clone()
+        drop_from_core(mut item.sub[0u64].body.core[0u64], order, used, item.offset)
+    }
+}
+
+/// Is `item` a subquery that drop_unread_windows can look into?
+fn has_windowed_sub(item: FromItem) -> bool {
+    if item.sub.len() != 1u64 || item.sub[0u64].for_update { return false }
+    let body: view SetNode = item.sub[0u64].body
+    if body.op != SET_LEAF || body.core.len() != 1u64 || body.core[0u64].distinct != DISTINCT_NONE { return false }
+    if body.core[0u64].post.len() > 0u64 { return true }
+    for below in body.core[0u64].from { if has_windowed_sub(below) { return true } }
+    false
+}
+
+/// drop_unread_windows for `core`, sorted by `order`, whose first column is column `at` of `used`.
+@overflow(wrap)
+fn drop_from_core(mut core: CorePlan, order: Vec<SortKey>, used: Vec<bool>, at: u64) {
+    for i in 0u64..core.cols.len() {
+        let read = at + i >= used.len() || used[at + i] || !prog_is_cacheable(core.targets[i], 1u64)
+        for k in order { if k.col == i { read = true } }
+        for g in core.group { if g.target == i.to_i64() { read = true } }
+        if read { continue }
+        let none = empty_prog()
+        emit_const(mut none, Val.Null)
+        none.result_oid = core.targets[i].result_oid
+        core.targets[i] = move none
+    }
+    let left = false
+    for op in mut core.post {
+        if op.kind != POST_WINDOW { left = left || op.kind != POST_WINDOW_DEF; continue }
+        // Volatile functions are called all the same.
+        let none: Vec<bool> = []
+        let read = !mark_window(op, mut none)
+        for t in core.targets {
+            for ins in t.code { if ins.op == OP_LOAD_COL && ins.arg.to_u64() == op.column { read = true } }
+        }
+        if read { left = true } else { op.kind = POST_WINDOW_DEF }
+    }
+    if !left { core.post = [] }
+    drop_unread_windows(mut core.from, core.targets, core.where_prog, core.having, core.group, core.aggs, core.post, core.input_width + core.aggs.len())
 }
 
 /// Is the call whose '(' is at token `open` followed by OVER (perhaps after FILTER)?
@@ -193,7 +300,8 @@ fn compile_window_spec(mut p: Parser, mut pl: Planner, st: EngineState, mut op: 
         if base.len() > 0u64 { fail pg_err_of(SqlState.WindowingError, "cannot override PARTITION BY clause of window \"%\"", base) }
         p_require_kw(mut p, "by")?
         while true {
-            op.partition.push(compile_expr(mut p, mut pl, st)?)
+            let prog = compile_expr(mut p, mut pl, st)?
+            if find_matching_target(op.partition, op.partition.len(), prog) < 0i64 { op.partition.push(move prog) }
             if !p_eat_sym(mut p, ",") { break }
         }
     }
@@ -617,10 +725,10 @@ fn agg_inverts(spec: AggSpec) -> bool {
 
 @overflow(wrap)
 fn numeric_class(s: str) -> u64 {
-    if s == "NaN" { return 0u64 }
-    if s == "Infinity" { return 1u64 }
-    if s == "-Infinity" { return 2u64 }
-    for i in 0u64..s.len() { if s.byte(i) == '.' { return 2u64 + s.len() - i } }
+    let b: [u8] = s
+    // The infinities and NaN are the only ones that end in a letter.
+    if b.len() == 0u64 || b[b.len() - 1u64] > '9' { return if s == "NaN" { 0u64 } else if s == "Infinity" { 1u64 } else { 2u64 } }
+    for i in 0u64..b.len() { if b[i] == '.' { return 2u64 + b.len() - i } }
     3u64
 }
 
@@ -708,8 +816,8 @@ fn scaled(n: i64, by: u64) -> Option<i64> {
 fn numeric_units(s: str) -> Option<i64> {
     let out: i64 = 0i64
     let digits: u64 = 0u64
-    for i in 0u64..s.len() {
-        let b = s.byte(i)
+    let bytes: [u8] = s
+    for b in bytes {
         if b < '0' || b > '9' { continue }
         out = out * 10i64 + (b - '0').to_i64()
         if out != 0i64 { digits = digits + 1u64 }
@@ -718,20 +826,18 @@ fn numeric_units(s: str) -> Option<i64> {
     .Some(if s.starts_with("-") { 0i64 - out } else { out })
 }
 
-/// `n` in units of 10^-scale, as NUMERIC text.
+/// `n` in units of 10^-scale, at most 18, as NUMERIC text.
+@overflow(wrap)
 fn units_text(n: i64, scale: u64) -> str {
-    let digits = std.text.show(n)
-    if scale == 0u64 { return move digits }
-    let from: u64 = if n < 0i64 { 1u64 } else { 0u64 }
-    let len = digits.len() - from
-    let out = std.bytes.Bytes.with_capacity(24u64)
+    let out = ""
     if n < 0i64 { out.push_byte('-') }
-    let at = if len > scale { from + len - scale } else { from }
-    if len > scale { out.push_str(digits[from..at]) } else { out.push_byte('0') }
+    let size = if n < 0i64 { 0u64 - n.to_u64() } else { n.to_u64() }
+    if scale == 0u64 { std.text.push_u64(mut out, size); return move out }
+    let one = power_of_ten(scale)
+    std.text.push_u64(mut out, size / one)
     out.push_byte('.')
-    for _ in len..scale { out.push_byte('0') }
-    out.push_str(digits[at..digits.len()])
-    bs(out)
+    push_digits(mut out, size % one, scale)
+    move out
 }
 
 fn flush_int_sum(mut acc: Running) fails { PgError } {
@@ -769,6 +875,7 @@ struct FrameEdge {
     count: i64 = 0i64            // ROWS and GROUPS: how far the bound is, positive for FOLLOWING
     offset: Val = Val.Null       // RANGE
     negative: bool = false
+    step: Option<u64> = .None    // and in codes of the ORDER BY key, if offset_step knows
     group: u64 = std.u64.MAX     // the peer group `at` was found for
     at: u64 = 0u64               // RANGE: a peer group, which only moves forward
 }
@@ -824,9 +931,20 @@ fn range_limit(v: Val, edge: FrameEdge, desc: bool) -> Val fails { PgError } {
     move limit
 }
 
-/// Where the frame of row `i`, of peer group `g`, starts or ends. `starts` has the first row of
+/// The keys of a window: those of ORDER BY are in the low bits of the codes.
+struct WindowKeys {
+    sorted: Vec<u64> = []        // the codes of the rows in the order of the window
+    bits: u64 = 0u64             // how many ORDER BY takes
+    parts: bool = false          // is anything above them?
+    by: KeyCodes = KeyCodes {}   // of ORDER BY alone, but the codes may be gone
+    key: SortKey                 // RANGE with an offset: how the ORDER BY value is sorted,
+    own: Vec<Vec<Val>> = []      // in rows of its own or, if there are none, in the input
+}
+
+/// Where the frame of a row at `i`, of peer group `g`, starts or ends. `starts` has the first row of
 /// each peer group of the partition and the row after the last.
-fn edge_at(mut edge: FrameEdge, op: PostOp, i: u64, g: u64, starts: Vec<u64>, order: Vec<u64>, keys: Vec<Vec<Val>>, by_order: Vec<SortKey>, mut cx: ExecCx) -> u64 needs { QueryWatch } fails { PgError } {
+@overflow(wrap)
+fn edge_at(mut edge: FrameEdge, op: PostOp, i: u64, g: u64, starts: Vec<u64>, order: Vec<u64>, keys: WindowKeys, rows: Vec<Vec<Val>>, mut cx: ExecCx) -> u64 needs { QueryWatch } fails { PgError } {
     let groups = starts.len() - 1u64
     if edge.kind == BOUND_FIRST { return starts[0u64] }
     if edge.kind == BOUND_LAST { return starts[groups] }
@@ -841,12 +959,19 @@ fn edge_at(mut edge: FrameEdge, op: PostOp, i: u64, g: u64, starts: Vec<u64>, or
     }
     if edge.group != g {
         edge.group = g
-        let col = by_order[0u64].col
-        let probe = null_row(col)
-        probe.push(range_limit(keys[order[starts[g]]][col], edge, op.desc[0u64])?)
+        if edge.step is .Some(step) {
+            let mask = (1u64 << keys.bits) - 1u64
+            let limit = code_limit(keys.by, keys.sorted[starts[g]] & mask, edge, step) + edge.side
+            while edge.at < groups && (keys.sorted[starts[edge.at]] & mask) + 1u64 < limit { edge.at = edge.at + 1u64 }
+            return starts[edge.at]
+        }
+        let from: view Vec<Vec<Val>> = if keys.own.len() > 0u64 { keys.own } else { rows }
+        let probe = null_row(keys.key.col)
+        probe.push(range_limit(from[order[starts[g]]][keys.key.col], edge, op.desc[0u64])?)
+        let by: Vec<SortKey> = [keys.key]
         while edge.at < groups {
             tick_cx(mut cx)?
-            let c = compare_rows(keys[order[starts[edge.at]]], probe, by_order)
+            let c = compare_rows(from[order[starts[edge.at]]], probe, by)
             if c > 0i32 || (c == 0i32 && edge.side == 0u64) { break }
             edge.at = edge.at + 1u64
         }
@@ -931,43 +1056,96 @@ fn frame_aggregate(mut acc: Running, mut input: WindowInput, spec: AggSpec, f: W
     move v
 }
 
-/// Compute window `op` over `rows`, storing each row's value in its column `at`.
-fn apply_window(op: PostOp, mut rows: Vec<Vec<Val>>, at: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+/// The column of `rows` that `prog` just reads, if there is nothing to unpack in it.
+fn plain_column(prog: ExprProg, rows: Vec<Vec<Val>>) -> Option<u64> {
+    if prog.code.len() != 1u64 || prog.code[0u64].op != OP_LOAD_COL { return .None }
+    let col = prog.code[0u64].arg.to_u64()
+    for r in rows {
+        if col >= r.len() { return .None }
+        match r[col] {
+            Val.Int(_) | Val.Date(_) | Val.Timestamp(_) => { break },     // and so is the rest of the column
+            Val.Toast(_, _) => { return .None },
+            _ => {},
+        }
+    }
+    .Some(col)
+}
+
+/// The values of a key that is not a column of the input, each in a row of its own.
+fn key_values(prog: ExprProg, times: bool, rows: Vec<Vec<Val>>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let out: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let v = eval_quick(prog, r, st, env, mut cx)?
+        if times { if v is Val.Text(s) { v = Val.Int(time_micros(s)?) } }
+        out.push([move v])
+    }
+    move out
+}
+
+/// Bring `order` into the order of window `op`, and say what it is sorted by. Rows that tie stay in
+/// the order they were in.
+@overflow(wrap)
+fn sort_window(op: PostOp, rows: Vec<Vec<Val>>, mut order: Vec<u64>, mut moved: bool, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> WindowKeys needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let np = op.partition.len()
-    let no = op.order.len()
+    let offsets = op.mode == FRAME_RANGE && op.doc.len() > 0u64
+    let parts = KeyCodes {}
+    let out = WindowKeys { key: SortKey { col: 0u64, desc: false, nulls_first: false } }
+    for j in 0u64..np + op.order.len() {
+        let ordering = j >= np
+        let k = if ordering { j - np } else { j }
+        let prog: view ExprProg = if ordering { op.order[k] } else { op.partition[k] }
+        let key = if ordering { SortKey { col: 0u64, desc: op.desc[k], nulls_first: op.nulls_first[k] } } else { op.sort_keys[k] }
+        key.col = 0u64
+        key.c_collate = prog.collate_c
+        let times = offsets && ordering && prog.result_oid == OID_TIME
+        let own: Vec<Vec<Val>> = []
+        let col: Option<u64> = if times { .None } else { plain_column(prog, rows) }
+        if col is .Some(c) { key.col = c } else { own = key_values(prog, times, rows, st, env, mut cx)? }
+        let from: view Vec<Vec<Val>> = if own.len() > 0u64 { own } else { rows }
+        let codes = key_codes(from, key)
+        check_interrupt(cx.deadline_ns)?
+        if ordering && offsets { out.own = move own; out.key = key }
+        if ordering { combine_codes(mut out.by, mut codes) } else { combine_codes(mut parts, mut codes) }
+    }
+    combine_codes(mut parts, mut out.by)
+    if parts.codes.len() < rows.len() { parts.codes = Vec.filled(rows.len(), 0u64) }
+    out.bits = code_bits(out.by.top)
+    out.parts = parts.top > out.by.top
+    if code_order(parts.codes, parts.top, mut order) { moved = true }
+    if moved {
+        for r in order { out.sorted.push(parts.codes[r]) }
+    } else { std.mem.swap(mut out.sorted, mut parts.codes) }
+    check_interrupt(cx.deadline_ns)?
+    move out
+}
+
+/// Compute window `op` over `rows`, storing each row's value in its column `at`. `order` is that of
+/// the window before, and then that of this one; `moved` is false while it is that of the rows.
+@overflow(wrap)
+fn apply_window(op: PostOp, mut rows: Vec<Vec<Val>>, at: u64, mut order: Vec<u64>, mut moved: bool, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let n = rows.len()
     let used: u64 = 0u64
     let first = frame_edge(op, 0u64, mut used, n, st, env, mut cx)?
     let last = frame_edge(op, 1u64, mut used, n, st, env, mut cx)?
-    let times = op.mode == FRAME_RANGE && op.doc.len() > 0u64 && op.order[0u64].result_oid == OID_TIME
-    let keys: Vec<Vec<Val>> = Vec.with_capacity(n)
-    for i in 0u64..n {
-        charge_steps(mut cx, 1u64)?
-        let key: Vec<Val> = Vec.with_capacity(np + no)
-        for e in op.partition { key.push(eval_quick(e, rows[i], st, env, mut cx)?) }
-        for e in op.order { key.push(eval_quick(e, rows[i], st, env, mut cx)?) }
-        if times { if key[np] is Val.Text(s) { key[np] = Val.Int(time_micros(s)?) } }
-        keys.push(move key)
+    charge_steps(mut cx, n)?
+    let keys = sort_window(op, rows, mut order, mut moved, st, env, mut cx)?
+    let shifts = op.mode == FRAME_RANGE && op.doc.len() > 0u64
+    if shifts {
+        let column = op.order[0u64].result_oid
+        first.step = offset_step(keys.by, first.offset, column)
+        last.step = offset_step(keys.by, last.offset, column)
     }
-    let by_partition = all_columns_keys(np)
-    let by_order: Vec<SortKey> = Vec.new()
-    for j in 0u64..no { by_order.push(SortKey { col: np + j, desc: op.desc[j], nulls_first: op.nulls_first[j], c_collate: op.order[j].collate_c }) }
-    let both = by_partition.clone()
-    for k in by_order { both.push(k) }
-    let order = sort_indices(keys, both)
-
-    let out = null_row(n)
-    let input = WindowInput { vals: null_row(if op.win == WIN_AGG { n } else { 0u64 }), seen: Vec.filled(if op.win == WIN_AGG { n } else { 0u64 }, 0u8) }
+    let totals: Option<WindowTotals> = if op.win == WIN_AGG { window_totals(op.agg[0u64], rows, order) } else { .None }
+    let runs = op.win == WIN_AGG && totals is .None
+    if op.win == WIN_AGG && !runs { charge_steps(mut cx, n)? }
+    let input = WindowInput { vals: null_row(if runs { n } else { 0u64 }), seen: Vec.filled(if runs { n } else { 0u64 }, 0u8) }
+    // Who looks at the peers of a row?
+    let peers = op.win != WIN_ROW_NUMBER && (shifts || (op.win != WIN_LAG && op.win != WIN_LEAD)) && (op.mode != FRAME_ROWS || op.exclude >= EXCLUDE_GROUP)
+    let starts: Vec<u64> = []
     let start: u64 = 0u64
     while start < n {
         // Rows equal in ORDER BY are peers; without one the whole partition is.
-        let starts: Vec<u64> = [start]
-        let end = start + 1u64
-        while end < n && compare_rows(keys[order[start]], keys[order[end]], by_partition) == 0i32 {
-            if compare_rows(keys[order[end - 1u64]], keys[order[end]], by_order) != 0i32 { starts.push(end) }
-            end = end + 1u64
-        }
-        starts.push(end)
+        let end = window_partition(keys, start, peers, mut starts)
         let acc = Running { lo: start, hi: start }
         first.group = std.u64.MAX
         first.at = 0u64
@@ -977,42 +1155,79 @@ fn apply_window(op: PostOp, mut rows: Vec<Vec<Val>>, at: u64, st: EngineState, e
         let agg_val = Val.Null
         for g in 0u64..starts.len() - 1u64 {
             let peer = starts[g]
-            for i in peer..starts[g + 1u64] {
+            let next = starts[g + 1u64]
+            if op.win <= WIN_DENSE_RANK {
                 tick_cx(mut cx)?
-                if op.win <= WIN_DENSE_RANK {
-                    out[order[i]] = Val.Int((if op.win == WIN_ROW_NUMBER { i - start } else if op.win == WIN_RANK { peer - start } else { g }).to_i64() + 1i64)
+                for i in peer..next { rows[order[i]][at] = Val.Int((if op.win == WIN_ROW_NUMBER { i - start } else if op.win == WIN_RANK { peer - start } else { g }).to_i64() + 1i64) }
+                continue
+            }
+            if op.win == WIN_LAG || op.win == WIN_LEAD {
+                if shifts {
+                    // Only to refuse a bad offset.
+                    let _ = edge_at(mut first, op, peer, g, starts, order, keys, rows, mut cx)?
+                    let _ = edge_at(mut last, op, peer, g, starts, order, keys, rows, mut cx)?
+                }
+                for i in peer..next {
+                    tick_cx(mut cx)?
+                    let v = lag_value(op, rows, order, i, start, end, st, env, mut cx)?
+                    rows[order[i]][at] = move v
+                }
+                continue
+            }
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            for i in peer..next {
+                tick_cx(mut cx)?
+                if op.mode == FRAME_ROWS || i == peer {
+                    lo = edge_at(mut first, op, i, g, starts, order, keys, rows, mut cx)?
+                    hi = edge_at(mut last, op, i, g, starts, order, keys, rows, mut cx)?
+                    if hi < lo { hi = lo }
+                }
+                let f = exclude_rows(op.exclude, i, peer, next, lo, hi)
+                if totals is .Some(t) {
+                    rows[order[i]][at] = totals_value(t, op.agg[0u64], f)?
                     continue
                 }
-                let lo = edge_at(mut first, op, i, g, starts, order, keys, by_order, mut cx)?
-                let hi = edge_at(mut last, op, i, g, starts, order, keys, by_order, mut cx)?
-                if op.win == WIN_LAG || op.win == WIN_LEAD {
-                    out[order[i]] = lag_value(op, rows, order, i, start, end, st, env, mut cx)?
-                    continue
-                }
-                let f = exclude_rows(op.exclude, i, peer, starts[g + 1u64], lo, if hi < lo { lo } else { hi })
                 if op.win == WIN_AGG {
                     if f != shown {
                         agg_val = frame_aggregate(mut acc, mut input, op.agg[0u64], f, rows, order, st, env, mut cx)?
                         shown = f
                     }
-                    out[order[i]] = agg_val.clone()
+                    rows[order[i]][at] = agg_val.clone()
                     continue
                 }
                 let size = frame_len(f)
                 let k: u64 = if op.win == WIN_LAST_VALUE { if size > 0u64 { size - 1u64 } else { 0u64 } } else { 0u64 }
                 if op.win == WIN_NTH_VALUE {
                     let v = eval_prog(op.args[1u64], rows[order[i]], st, env, mut cx)?
-                    if val_is_null(v) { continue }
+                    if val_is_null(v) { rows[order[i]][at] = Val.Null; continue }
                     let nth = val_as_i64(v)
                     if nth < 1i64 { fail pg_err(custom_state("22016"), "argument of nth_value must be greater than zero") }
                     k = nth.to_u64() - 1u64
                 }
-                if k < size { out[order[i]] = eval_quick(op.args[0u64], rows[order[frame_row(f, k)]], st, env, mut cx)? }
+                let v = if k < size { eval_quick(op.args[0u64], rows[order[frame_row(f, k)]], st, env, mut cx)? } else { Val.Null }
+                rows[order[i]][at] = move v
             }
         }
         start = end
     }
-    for i in 0u64..n { rows[i][at] = std.mem.replace(mut out[i], Val.Null) }
+}
+
+/// The row after the partition that begins at `start`. With `peers`, `starts` gets the first row of
+/// each of its peer groups, else only `start`, and then that row.
+@overflow(wrap)
+fn window_partition(keys: WindowKeys, start: u64, peers: bool, mut starts: Vec<u64>) -> u64 {
+    let n = keys.sorted.len()
+    starts.truncate(0u64)
+    starts.push(start)
+    let end = if keys.parts { start + 1u64 } else { n }
+    let part = keys.sorted[start] >> keys.bits
+    if keys.parts { while end < n && (keys.sorted[end] >> keys.bits) == part { end = end + 1u64 } }
+    if peers && keys.bits > 0u64 {
+        for i in start + 1u64..end { if keys.sorted[i] != keys.sorted[i - 1u64] { starts.push(i) } }
+    }
+    starts.push(end)
+    end
 }
 
 fn lag_value(op: PostOp, rows: Vec<Vec<Val>>, order: Vec<u64>, i: u64, start: u64, end: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -1028,7 +1243,7 @@ fn lag_value(op: PostOp, rows: Vec<Vec<Val>>, order: Vec<u64>, i: u64, start: u6
     if op.win == WIN_LAG { offset = 0i64 - offset }
     let target = i.to_i64() + offset
     if target >= start.to_i64() && target < end.to_i64() {
-        return eval_prog(op.args[0u64], rows[order[target.to_u64()]], st, env, mut cx)?
+        return eval_quick(op.args[0u64], rows[order[target.to_u64()]], st, env, mut cx)?
     }
     if op.args.len() > 2u64 { return eval_prog(op.args[2u64], row, st, env, mut cx)? }
     Val.Null
@@ -1037,14 +1252,27 @@ fn lag_value(op: PostOp, rows: Vec<Vec<Val>>, order: Vec<u64>, i: u64, start: u6
 /// Append the computed columns of `post` to `rows`, whose first `base` columns are the input.
 /// Set-returning functions then make one row per value they return.
 pub fn apply_post(post: Vec<PostOp>, mut rows: Vec<Vec<Val>>, base: u64, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let total: u64 = 0u64
-    for op in post { total = total + op.width }
+    let width = base
+    for op in post { if op.column + op.width > width { width = op.column + op.width } }
     for i in 0u64..rows.len() {
-        rows[i].truncate(base)
-        while rows[i].len() < base + total { rows[i].push(Val.Null) }
+        if rows[i].len() > base { rows[i].truncate(base) }
+        while rows[i].len() < width { rows[i].push(Val.Null) }
     }
-    for op in post {
-        if op.kind == POST_WINDOW { apply_window(op, mut rows, base + op.slot, st, env, mut cx)? }
+    // The windows one after the other. The rows end up in the order of the last.
+    let order = positions(rows.len())
+    let moved = false
+    let keeps_order = false
+    for turn in 0u64..post.len() {
+        for op in post {
+            if op.kind != POST_WINDOW || op.turn != turn { continue }
+            apply_window(op, mut rows, op.column, mut order, mut moved, st, env, mut cx)?
+            keeps_order = op.keeps_order
+        }
+    }
+    if moved && !keeps_order {
+        let sorted: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+        for i in order { sorted.push(std.mem.take(mut rows[i])) }
+        rows = move sorted
     }
     let srfs: u64 = 0u64
     for op in post {
@@ -1053,7 +1281,7 @@ pub fn apply_post(post: Vec<PostOp>, mut rows: Vec<Vec<Val>>, base: u64, st: Eng
         for i in 0u64..rows.len() {
             charge_steps(mut cx, 1u64)?
             let row = rows[i].clone()
-            fill_populated_record(op, row, base + op.slot, mut rows[i], st, env, mut cx)?
+            fill_populated_record(op, row, op.column, mut rows[i], st, env, mut cx)?
         }
     }
     if srfs == 0u64 { return }
@@ -1074,7 +1302,7 @@ pub fn apply_post(post: Vec<PostOp>, mut rows: Vec<Vec<Val>>, base: u64, st: Eng
             let k: u64 = 0u64
             for op in post {
                 if op.kind != POST_SRF { continue }
-                if r < lists[k].len() { copy[base + op.slot] = lists[k][r][0u64].clone() }
+                if r < lists[k].len() { copy[op.column] = lists[k][r][0u64].clone() }
                 k = k + 1u64
             }
             out.push(move copy)

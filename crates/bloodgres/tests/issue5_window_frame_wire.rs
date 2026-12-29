@@ -1,5 +1,6 @@
 //! Window frame clauses (issue #5): the probes of `fixtures/issue5_window_frames.txt`, whose
 //! expected results come from PostgreSQL 18, plus parameters, EXPLAIN, and views through pg_dump.
+//! Those of `fixtures/issue5_window_order.txt` are about the order in which the rows come back.
 //!
 //! In the fixture `> sql` starts a probe, `| a | b` is a row it returns and `! 42P20 text` its
 //! error. A probe that starts with `~ ` compares only the SQLSTATE, where the wording of the engine
@@ -25,8 +26,8 @@ async fn connect(url: &str) -> Client {
     client
 }
 
-fn fixture() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/issue5_window_frames.txt")
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
 
 async fn answer(client: &Client, sql: &str) -> String {
@@ -67,7 +68,17 @@ fn probes(text: &str) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn probes_answer_as_postgresql_18() {
-    let text = std::fs::read_to_string(fixture()).expect("fixture");
+    replay("issue5_window_frames.txt", 300).await;
+}
+
+#[tokio::test]
+async fn rows_come_in_the_order_of_postgresql_18() {
+    replay("issue5_window_order.txt", 150).await;
+}
+
+/// Run the probes of a fixture, which has more than `least`, in a server of their own.
+async fn replay(name: &str, least: usize) {
+    let text = std::fs::read_to_string(fixture(name)).expect("fixture");
     let probes = probes(&text);
     if let Ok(url) = std::env::var("BLOODGRES_ORACLE_URL") {
         let pg = connect(&url).await;
@@ -76,10 +87,10 @@ async fn probes_answer_as_postgresql_18() {
             let got = answer(&pg, sql.trim_start_matches("~ ")).await;
             let _ = write!(out, "> {sql}\n{got}");
         }
-        std::fs::write(fixture(), out).expect("write fixture");
+        std::fs::write(fixture(name), out).expect("write fixture");
         return;
     }
-    assert!(probes.len() > 300, "only {} probes", probes.len());
+    assert!(probes.len() > least, "only {} probes", probes.len());
     let srv = Server::in_memory().expect("start server");
     let c = connect(&srv.url("postgres")).await;
     let mut wrong = String::new();
