@@ -1,0 +1,739 @@
+namespace bloodgres
+
+// Issue #10: bounded top-N sort, index-order streaming joins, and top-N pushdown before joins.
+
+const I10_JOIN_STREAM: u8 = 1u8
+const I10_JOIN_TOPN: u8 = 2u8
+
+const I10_PROBE_NONE: u8 = 0u8
+const I10_PROBE_PK: u8 = 1u8
+const I10_PROBE_IDX: u8 = 2u8
+
+struct i10_JoinOrderPlan {
+    strategy: u8
+    drive: u64
+    other: u64
+    drive_order: Vec<SortKey>
+    drive_filter: ExprProg
+    other_filter: ExprProg
+    drive_path: AccessPath
+    probe_kind: u8
+    probe_dcol: u64
+    probe_ocol: u64
+    probe_ix: u64
+    other_is_left_pad: bool
+    expected_probes: f64
+    stream_cost: f64
+}
+
+// --- Bounded Top-N Sort ---
+
+/// True if row `a` comes after row `b` in the stable sort order of `keys` (ties broken by index).
+@overflow(wrap)
+fn i10_row_after(rows: Vec<Vec<Val>>, a: u64, b: u64, keys: Vec<SortKey>) -> bool {
+    let c = compare_rows(rows[a], rows[b], keys)
+    c > 0i32 || (c == 0i32 && a > b)
+}
+
+/// Sort `rows`, keeping only the first `keep` rows. Uses an O(N log K) bounded max-heap in memory
+/// when `keep` is small compared to `rows.len()`, preserving exact tie order.
+@overflow(wrap)
+pub fn i10_sort_top_n(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, keys: Vec<SortKey>, keep: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if keep == 0u64 { rows.clear(); return }
+    let n = rows.len()
+    if n < 2u64 { return }
+    if keep >= n || n <= 32u64 || keep * 2u64 >= n {
+        sort_all(st, mut cx, mut rows, keys, keep)?
+        return
+    }
+    if is_durable(st) && spill_due(st, cx, rows) {
+        sort_all(st, mut cx, mut rows, keys, keep)?
+        return
+    }
+    if keep == 1u64 {
+        let best: u64 = 0u64
+        for i in 1u64..n {
+            tick_cx(mut cx)?
+            if i10_row_after(rows, best, i, keys) { best = i }
+        }
+        let win = std.mem.take(mut rows[best])
+        rows = [move win]
+        return
+    }
+    let heap: Vec<u64> = Vec.with_capacity(keep)
+    for i in 0u64..n {
+        tick_cx(mut cx)?
+        let at = heap.len()
+        if at < keep {
+            heap.push(i)
+            while at > 0u64 {
+                let parent = (at - 1u64) / 2u64
+                if !i10_row_after(rows, heap[at], heap[parent], keys) { break }
+                heap.swap(at, parent)
+                at = parent
+            }
+            continue
+        }
+        if !i10_row_after(rows, heap[0u64], i, keys) { continue }
+        heap[0u64] = i
+        at = 0u64
+        while true {
+            let worst = at
+            let left = 2u64 * at + 1u64
+            if left < keep && i10_row_after(rows, heap[left], heap[worst], keys) { worst = left }
+            let right = left + 1u64
+            if right < keep && i10_row_after(rows, heap[right], heap[worst], keys) { worst = right }
+            if worst == at { break }
+            heap.swap(at, worst)
+            at = worst
+        }
+    }
+    let order = merge_order(heap.len()) { a, b => i10_row_after(rows, heap[b], heap[a], keys) }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(heap.len())
+    for idx in order { out.push(std.mem.take(mut rows[heap[idx]])) }
+    rows = move out
+}
+
+// --- Join + ORDER BY ... LIMIT analysis ---
+
+/// True if every column loaded by `prog` (with no subqueries) lies inside `[low, high)`.
+@overflow(wrap)
+fn i10_span_in_range(prog: ExprProg, start: u64, end: u64, low: u64, high: u64) -> bool {
+    for i in start..end {
+        let ins = prog.code[i]
+        if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB || ins.op == OP_ROW_SUB || ins.op == OP_ARRAY_SUB { return false }
+        if ins.op == OP_LOAD_COL {
+            let c = ins.arg.to_u64()
+            if c < low || c >= high { return false }
+        }
+    }
+    true
+}
+
+/// True if `prog` has no subqueries and reads only columns in `[low, high)`.
+fn i10_prog_only_range(prog: ExprProg, low: u64, high: u64) -> bool {
+    prog.subs.len() == 0u64 && i10_span_in_range(prog, 0u64, prog.code.len(), low, high)
+}
+
+/// Which relation of a 2-table join owns all ORDER BY keys, and those keys in local column numbers.
+@overflow(wrap)
+fn i10_join_order_drive(core: CorePlan, order: Vec<SortKey>, st: EngineState, snap: Snapshot) -> Option<(u64, Vec<SortKey>)> {
+    if order.len() == 0u64 || core.from.len() != 2u64 || core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 || core.const_rows.len() > 0u64 { return .None }
+    for item in core.from {
+        if item.src != SRC_TABLE || item.lock != 0u8 || item.sys_cols != 0u8 || reads_left(item) { return .None }
+        let t: view TableDef = st.tables[item.index]
+        if t.relkind == REL_PARTITIONED_TABLE || (t.relkind == REL_MATVIEW && !t.populated) || table_is_paged(st, item.index) { return .None }
+        if t.rewrite_xid != 0u64 && !xid_visible(st, snap, t.rewrite_xid) { return .None }
+    }
+    let drive: i64 = -1i64
+    let out: Vec<SortKey> = []
+    for k in order {
+        if k.c_collate { return .None }
+        let prog: view ExprProg = core.targets[k.col]
+        if prog.code.len() != 1u64 || prog.code[0u64].op != OP_LOAD_COL { return .None }
+        let col = prog.code[0u64].arg.to_u64()
+        let owner = item_of(core.from, col)
+        if drive < 0i64 { drive = owner.to_i64() }
+        else if owner != drive.to_u64() { return .None }
+        let local = col - core.from[owner].offset
+        if local >= st.tables[core.from[owner].index].cols.len() { return .None }
+        out.push(SortKey { col: local, desc: k.desc, nulls_first: k.nulls_first })
+    }
+    if drive < 0i64 { return .None }
+    let d = drive.to_u64()
+    let jkind = core.from[1u64].join
+    if d == 0u64 && !(is_inner(jkind) || jkind == JOIN_LEFT) { return .None }
+    if d == 1u64 && !(is_inner(jkind) || jkind == JOIN_RIGHT) { return .None }
+    .Some((d, move out))
+}
+
+/// All `(drive_col, other_col)` equijoin pairs from `on` (and `where_prog` for inner joins).
+@overflow(wrap)
+fn i10_join_eq_pairs(core: CorePlan, drive: u64, is_inn: bool) -> Vec<(u64, u64)> {
+    let w0 = core.from[0u64].width
+    let w1 = core.from[1u64].width
+    let out: Vec<(u64, u64)> = []
+    for p in equijoin_pairs(core.from[1u64].on, w0, w1) {
+        let pair = if drive == 0u64 { p } else { (p.1, p.0) }
+        out.push(pair)
+    }
+    if is_inn && core.where_prog.code.len() > 0u64 {
+        for p in equijoin_pairs(core.where_prog, w0, w1) {
+            let pair = if drive == 0u64 { p } else { (p.1, p.0) }
+            if !out.contains(pair) { out.push(pair) }
+        }
+    }
+    move out
+}
+
+fn i10_oids_join_compat(a: u32, b: u32) -> bool {
+    a == b || (is_int_oid(a) && is_int_oid(b)) || (is_text_oid(a) && is_text_oid(b))
+}
+
+/// True if `cols` is a superset of a committed, non-deferrable, non-partial PK or UNIQUE key of `ti`.
+@overflow(wrap)
+fn i10_has_unique_key(st: EngineState, snap: Snapshot, ti: u64, cols: Vec<u64>) -> bool {
+    let t: view TableDef = st.tables[ti]
+    if t.altered_xid != 0u64 && t.altered_xid != snap.self_xid && st.active_xids.contains(t.altered_xid) { return false }
+    if t.pk_col >= 0i32 && cols.contains(t.pk_col.to_u64()) { return true }
+    for ix in st.indexes {
+        if ix.table_oid != t.oid || !ix.unique || ix.deferrable || ix.where_toks.len() > 0u64 || ix.expr_toks.len() > 0u64 || ix.dropped_xid != 0u64 || ix.dropped_horizon != 0u64 { continue }
+        if !index_visible(st, snap, ix) { continue }
+        let ok = ix.col_names.len() > 0u64
+        for name in ix.col_names {
+            let ci = find_col_idx(t.cols, name)
+            if ci < 0i64 || !cols.contains(ci.to_u64()) { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// True if `ti_drive` has a validated, non-deferrable NOT NULL foreign key to `ti_other` whose
+/// exact column pairs equal `pairs`.
+@overflow(wrap)
+fn i10_has_exact_not_null_fk(st: EngineState, snap: Snapshot, ti_drive: u64, ti_other: u64, pairs: Vec<(u64, u64)>) -> bool {
+    if pairs.len() == 0u64 { return false }
+    let td: view TableDef = st.tables[ti_drive]
+    let to: view TableDef = st.tables[ti_other]
+    if td.altered_xid != 0u64 && td.altered_xid != snap.self_xid && st.active_xids.contains(td.altered_xid) { return false }
+    if to.altered_xid != 0u64 && to.altered_xid != snap.self_xid && st.active_xids.contains(to.altered_xid) { return false }
+    for fk in td.fks {
+        if fk.ref_oid != to.oid || !fk.validated || fk.deferrable || fk.dropped_xid != 0u64 || !xid_visible(st, snap, fk.created_xid) { continue }
+        let .Some(fcols) = fk_positions(st, ti_drive, fk.cols) else { continue }
+        let .Some(rcols) = fk_positions(st, ti_other, fk.ref_cols) else { continue }
+        if fcols.len() == 0u64 || fcols.len() != rcols.len() || fcols.len() != pairs.len() { continue }
+        let all_ok = true
+        for k in 0u64..fcols.len() {
+            if !td.cols[fcols[k]].not_null { all_ok = false; break }
+            if !i10_oids_join_compat(td.cols[fcols[k]].oid, to.cols[rcols[k]].oid) { all_ok = false; break }
+            if !pairs.contains((fcols[k], rcols[k])) { all_ok = false; break }
+        }
+        if all_ok { return true }
+    }
+    false
+}
+
+/// True if every conjunct of `prog` either reads only `drive` (and is movable) or is a simple
+/// equijoin `col_a = col_b` between `from[0]` and `from[1]`.
+@overflow(wrap)
+fn i10_only_drive_or_eq(prog: ExprProg, w0: u64, w1: u64, d_lo: u64, d_hi: u64) -> bool {
+    if prog.code.len() == 0u64 { return true }
+    if prog.subs.len() > 0u64 { return false }
+    for (start, end) in and_conjuncts(prog) {
+        if !is_movable(prog, start, end) { return false }
+        if i10_span_in_range(prog, start, end, d_lo, d_hi) { continue }
+        if end - start == 3u64 && prog.code[end - 1u64].op == OP_EQ && prog.code[start].op == OP_LOAD_COL && prog.code[start + 1u64].op == OP_LOAD_COL {
+            let a = prog.code[start].arg.to_u64()
+            let b = prog.code[start + 1u64].arg.to_u64()
+            if (a < w0 && b >= w0 && b < w0 + w1) || (b < w0 && a >= w0 && a < w0 + w1) { continue }
+        }
+        return false
+    }
+    true
+}
+
+/// True when joining `other` to `drive` can neither drop nor multiply any row of `drive` that
+/// passes `drive_filter`.
+@overflow(wrap)
+fn i10_join_preserves_rows(st: EngineState, snap: Snapshot, core: CorePlan, drive: u64, other: u64, pairs: Vec<(u64, u64)>) -> bool {
+    if pairs.len() == 0u64 { return false }
+    let ti_drive = core.from[drive].index
+    let ti_other = core.from[other].index
+    let d_lo = core.from[drive].offset
+    let d_hi = d_lo + core.from[drive].width
+    let ocols: Vec<u64> = []
+    for p in pairs { ocols.push(p.1) }
+    if !i10_has_unique_key(st, snap, ti_other, ocols) { return false }
+    let jkind = core.from[1u64].join
+    let is_left_pad = (drive == 0u64 && jkind == JOIN_LEFT) || (drive == 1u64 && jkind == JOIN_RIGHT)
+    if is_left_pad {
+        // Every WHERE conjunct must be movable and read only `drive`.
+        if core.where_prog.code.len() > 0u64 {
+            if !i10_prog_only_range(core.where_prog, d_lo, d_hi) { return false }
+            for (s, e) in and_conjuncts(core.where_prog) { if !is_movable(core.where_prog, s, e) { return false } }
+        }
+        return true
+    }
+    // INNER / CROSS join: no extra predicates on `other`, and exact NOT NULL FK from `drive` to `other`.
+    let w0 = core.from[0u64].width
+    let w1 = core.from[1u64].width
+    if !i10_only_drive_or_eq(core.from[1u64].on, w0, w1, d_lo, d_hi) { return false }
+    if !i10_only_drive_or_eq(core.where_prog, w0, w1, d_lo, d_hi) { return false }
+    i10_has_exact_not_null_fk(st, snap, ti_drive, ti_other, pairs)
+}
+
+/// Choose the best single-key probe into `ti_other` for `pairs`: `(probe_kind, dcol, ocol, ix)`.
+@overflow(wrap)
+fn i10_find_probe(st: EngineState, ti_drive: u64, ti_other: u64, pairs: Vec<(u64, u64)>) -> (u8, u64, u64, u64) {
+    let td: view TableDef = st.tables[ti_drive]
+    let to: view TableDef = st.tables[ti_other]
+    for (dc, oc) in pairs {
+        if dc < td.cols.len() && oc < to.cols.len() && to.pk_col >= 0i32 && oc == to.pk_col.to_u64() && is_int_oid(to.cols[oc].oid) && is_int_oid(td.cols[dc].oid) {
+            return (I10_PROBE_PK, dc, oc, 0u64)
+        }
+    }
+    let best = (I10_PROBE_NONE, 0u64, 0u64, 0u64)
+    let best_unique = false
+    for (dc, oc) in pairs {
+        if dc >= td.cols.len() || oc >= to.cols.len() || !i10_oids_join_compat(td.cols[dc].oid, to.cols[oc].oid) { continue }
+        for at in 0u64..st.indexes.len() {
+            let .Some(cols) = searchable_columns(st, ti_other, at) else { continue }
+            if cols[0u64] != oc { continue }
+            let plain = true
+            for c in cols { if c >= EXPR_COL { plain = false; break } }
+            if !plain { continue }
+            let is_u = st.indexes[at].unique && cols.len() == 1u64
+            if best.0 == I10_PROBE_NONE || (is_u && !best_unique) {
+                best = (I10_PROBE_IDX, dc, oc, at)
+                best_unique = is_u
+            }
+        }
+    }
+    best
+}
+
+/// Plan a fast Join + ORDER BY ... LIMIT execution if beneficial.
+@overflow(wrap)
+fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, want: u64) -> Option<i10_JoinOrderPlan> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if want == 0u64 || plan.for_update || plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    let .Some((drive, drive_order)) = i10_join_order_drive(core, plan.order, st, env.snap) else { return .None }
+    let other = 1u64 - drive
+    let ti_drive = core.from[drive].index
+    let ti_other = core.from[other].index
+    let jkind = core.from[1u64].join
+    let is_inn = is_inner(jkind)
+    let other_is_left_pad = (drive == 0u64 && jkind == JOIN_LEFT) || (drive == 1u64 && jkind == JOIN_RIGHT)
+
+    let jplan = plan_joins(core, false, st, env, mut cx)?
+    let drive_filter = jplan.filters[drive].clone()
+    let other_filter = jplan.filters[other].clone()
+    // For RIGHT JOIN driven by from[1], single-table WHERE terms on from[1] are also safe to push.
+    if jkind == JOIN_RIGHT && drive == 1u64 && core.where_prog.code.len() > 0u64 {
+        let d_off = core.from[1u64].offset
+        let place: Vec<u64> = Vec.filled(core.input_width, 0u64)
+        for c in 0u64..core.from[1u64].width { place[d_off + c] = c }
+        for (s, e) in and_conjuncts(core.where_prog) {
+            if is_movable(core.where_prog, s, e) && i10_span_in_range(core.where_prog, s, e, d_off, d_off + core.from[1u64].width) {
+                and_term(mut drive_filter, core.where_prog, s, e, place)
+            }
+        }
+    }
+
+    let pairs = i10_join_eq_pairs(core, drive, is_inn)
+    let (probe_kind, probe_dcol, probe_ocol, probe_ix) = i10_find_probe(st, ti_drive, ti_other, pairs)
+    let preserves = i10_join_preserves_rows(st, env.snap, core, drive, other, pairs)
+    let xid = env.snap.self_xid
+    let drive_rows = estimate_table_rows(st, xid, ti_drive) * filter_selectivity(st, env, mut cx, ti_drive, drive_filter)?
+    if drive_rows < 1.0f64 { drive_rows = 1.0f64 }
+    let other_rows = estimate_table_rows(st, xid, ti_other) * filter_selectivity(st, env, mut cx, ti_other, other_filter)?
+    if other_rows < 1.0f64 { other_rows = 1.0f64 }
+
+    // Strategy 1: Index-order streaming join (drive in index order -> probe other -> stop at `want`).
+    if probe_kind != I10_PROBE_NONE && (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) == 0u8 {
+        if i10_choose_ordered_table(st, env, mut cx, ti_drive, drive_filter, drive_order, want, false)? is .Some(dpath) {
+            let p_match: f64 = 1.0f64
+            if !preserves {
+                let d_dist = estimate_distinct(st, xid, ti_drive, probe_dcol)
+                if d_dist > drive_rows { d_dist = drive_rows }
+                if d_dist < 1.0f64 { d_dist = 1.0f64 }
+                let o_dist = estimate_distinct(st, xid, ti_other, probe_ocol)
+                if o_dist > other_rows { o_dist = other_rows }
+                if o_dist < 1.0f64 { o_dist = 1.0f64 }
+                let est_j = drive_rows * other_rows / (if d_dist > o_dist { d_dist } else { o_dist })
+                if other_is_left_pad { est_j = drive_rows * 0.33f64 }
+                p_match = est_j / drive_rows
+                if p_match > 1.0f64 { p_match = 1.0f64 }
+                if p_match < 0.001f64 { p_match = 0.001f64 }
+            }
+            let expected = want.to_f64() / (dpath.pass * p_match)
+            if expected > dpath.entries { expected = dpath.entries }
+            let o_total = table_row_count_est(st, ti_other).to_f64()
+            let p_cost = if probe_kind == I10_PROBE_PK {
+                COST_OP * log2_rows(o_total) + COST_ROW
+            } else {
+                COST_PROBE + COST_FETCH + COST_OP * log2_rows(o_total) + COST_ROW
+            }
+            let stream_cost = COST_PROBE + expected * (COST_ENTRY + COST_FETCH + COST_ROW + p_cost)
+            let d_access = choose_access(st, env, mut cx, ti_drive, drive_filter)?
+            let o_access = choose_access(st, env, mut cx, ti_other, other_filter)?
+            let full_join_cost = d_access.cost + o_access.cost + (drive_rows + other_rows) * COST_OP + sort_cost(drive_rows * p_match)
+            let rev_cost = o_access.cost + other_rows * (COST_FETCH + COST_OP * log2_rows(table_row_count_est(st, ti_drive).to_f64())) + sort_cost(other_rows)
+            let alt = if is_inn && rev_cost < full_join_cost { rev_cost } else { full_join_cost }
+            if stream_cost < alt {
+                return .Some(i10_JoinOrderPlan {
+                    strategy: I10_JOIN_STREAM,
+                    drive,
+                    other,
+                    drive_order: move drive_order,
+                    drive_filter: move drive_filter,
+                    other_filter: move other_filter,
+                    drive_path: move dpath,
+                    probe_kind,
+                    probe_dcol,
+                    probe_ocol,
+                    probe_ix,
+                    other_is_left_pad,
+                    expected_probes: expected,
+                    stream_cost,
+                })
+            }
+        }
+    }
+
+    // Strategy 2: Top-N pushdown before join when join preserves every row of `drive` 1-to-1.
+    if preserves && want <= 4096u64 && (want * 2u64).to_f64() < drive_rows {
+        let dpath = choose_access(st, env, mut cx, ti_drive, drive_filter)?
+        if dpath.kind != ACCESS_NONE {
+            return .Some(i10_JoinOrderPlan {
+                strategy: I10_JOIN_TOPN,
+                drive,
+                other,
+                drive_order: move drive_order,
+                drive_filter: move drive_filter,
+                other_filter: move other_filter,
+                drive_path: move dpath,
+                probe_kind,
+                probe_dcol,
+                probe_ocol,
+                probe_ix,
+                other_is_left_pad,
+                expected_probes: want.to_f64(),
+                stream_cost: dpath.cost + sort_cost(want.to_f64()),
+            })
+        }
+    }
+    .None
+}
+
+// --- Execution helpers ---
+
+@overflow(wrap)
+fn i10_build_joined(drive: u64, w0: u64, w1: u64, dcols: Vec<Val>, ocols: Vec<Val>) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(w0 + w1)
+    if drive == 0u64 {
+        for c in 0u64..w0 { out.push(if c < dcols.len() { dcols[c].clone() } else { Val.Null }) }
+        for c in 0u64..w1 { out.push(if c < ocols.len() { ocols[c].clone() } else { Val.Null }) }
+    } else {
+        for c in 0u64..w0 { out.push(if c < ocols.len() { ocols[c].clone() } else { Val.Null }) }
+        for c in 0u64..w1 { out.push(if c < dcols.len() { dcols[c].clone() } else { Val.Null }) }
+    }
+    move out
+}
+
+@overflow(wrap)
+fn i10_build_padded(drive: u64, w0: u64, w1: u64, dcols: Vec<Val>) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity(w0 + w1)
+    if drive == 0u64 {
+        for c in 0u64..w0 { out.push(if c < dcols.len() { dcols[c].clone() } else { Val.Null }) }
+        for _ in 0u64..w1 { out.push(Val.Null) }
+    } else {
+        for _ in 0u64..w0 { out.push(Val.Null) }
+        for c in 0u64..w1 { out.push(if c < dcols.len() { dcols[c].clone() } else { Val.Null }) }
+    }
+    move out
+}
+
+/// Evaluate `other_filter`, `on`, and `where_prog` for one visible candidate row `ocols` of `other`.
+/// Sets `matched_on = true` if `on` matched, and pushes to `out` if `where_prog` also holds.
+@overflow(wrap)
+fn i10_try_other_row(
+    jp: i10_JoinOrderPlan,
+    core: CorePlan,
+    dcols: Vec<Val>,
+    ocols: Vec<Val>,
+    other_cond: RowTests,
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    mut other_hits: u64,
+    mut matched_on: bool,
+    mut out: Vec<Vec<Val>>,
+) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if jp.other_filter.code.len() > 0u64 && !row_passes(st, env, mut cx, other_cond, jp.other_filter, ocols)? { return }
+    other_hits = other_hits + 1u64
+    let joined = i10_build_joined(jp.drive, core.from[0u64].width, core.from[1u64].width, dcols, ocols)
+    if eval_pred(core.from[1u64].on, joined, st, env, mut cx)? {
+        matched_on = true
+        if eval_pred(core.where_prog, joined, st, env, mut cx)? {
+            out.push(move joined)
+        }
+    }
+}
+
+/// Probe `ti_other` for one visible `drive` row `dcols`, pushing matching joined rows into `out`
+/// up to `want`. Updates `other_hits` with the number of `other` rows examined.
+@overflow(wrap)
+fn i10_probe_one_drive(
+    jp: i10_JoinOrderPlan,
+    core: CorePlan,
+    dcols: Vec<Val>,
+    other_cond: RowTests,
+    other_ix_cols: Vec<u64>,
+    settled: u64,
+    st: EngineState,
+    env: QueryEnv,
+    mut cx: ExecCx,
+    want: u64,
+    mut other_hits: u64,
+    mut out: Vec<Vec<Val>>,
+) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let ti_other = core.from[jp.other].index
+    let orows: view Vec<RowRecord> = st.tables[ti_other].rows
+    let w0 = core.from[0u64].width
+    let w1 = core.from[1u64].width
+    let matched_on = false
+    let dval = if jp.probe_dcol < dcols.len() {
+        if is_toast(dcols[jp.probe_dcol]) { detoast_val(st, dcols[jp.probe_dcol])? } else { dcols[jp.probe_dcol].clone() }
+    } else { Val.Null }
+
+    if jp.probe_kind == I10_PROBE_PK {
+        if dval is Val.Int(id) {
+            let at = lower_bound_row_id(orows, id)
+            while at < orows.len() && orows[at].row_id == id {
+                charge_steps(mut cx, 1u64)?
+                let orec: view RowRecord = orows[at]
+                let over_v = if orec.xmax == 0u64 && orec.xmin != 0u64 && orec.xmin < settled { 0u64 } else { visible_version(st, env.snap, orec) }
+                if over_v != NOT_VISIBLE {
+                    let ocols: view Vec<Val> = if over_v == 0u64 { orec.cols } else { orec.undo[over_v - 1u64].cols }
+                    i10_try_other_row(jp, core, dcols, ocols, other_cond, st, env, mut cx, mut other_hits, mut matched_on, mut out)?
+                    if out.len() >= want { return }
+                }
+                at = at + 1u64
+            }
+        }
+    } else if jp.probe_kind == I10_PROBE_IDX {
+        if !val_is_null(dval) {
+            let ix: view IndexDef = st.indexes[jp.probe_ix]
+            let si: view SecondaryIndex = ix.sec_index
+            if index_walk(ix, KeyRange { eq: [move dval] }) is .Some(walk) {
+                let w = walk
+                while index_step(si, mut w) is .Some(slot_at) {
+                    charge_steps(mut cx, 1u64)?
+                    let entry: view SecIndexEntry = si.leaves[slot_at.0].entries[slot_at.1]
+                    let at = lower_bound_row_id(orows, entry.row_id)
+                    while at < orows.len() && orows[at].row_id == entry.row_id {
+                        let orec: view RowRecord = orows[at]
+                        let over_v = if orec.xmax == 0u64 && orec.xmin != 0u64 && orec.xmin < settled { 0u64 } else { visible_version(st, env.snap, orec) }
+                        if over_v != NOT_VISIBLE {
+                            let ocols: view Vec<Val> = if over_v == 0u64 { orec.cols } else { orec.undo[over_v - 1u64].cols }
+                            if entry_is_current(st, si, other_ix_cols, entry.key, ocols)? {
+                                i10_try_other_row(jp, core, dcols, ocols, other_cond, st, env, mut cx, mut other_hits, mut matched_on, mut out)?
+                                if out.len() >= want { return }
+                            }
+                        }
+                        at = at + 1u64
+                    }
+                }
+            }
+        }
+    } else {
+        for at in 0u64..orows.len() {
+            charge_steps(mut cx, 1u64)?
+            let orec: view RowRecord = orows[at]
+            let over_v = if orec.xmax == 0u64 && orec.xmin != 0u64 && orec.xmin < settled { 0u64 } else { visible_version(st, env.snap, orec) }
+            if over_v != NOT_VISIBLE {
+                let ocols: view Vec<Val> = if over_v == 0u64 { orec.cols } else { orec.undo[over_v - 1u64].cols }
+                i10_try_other_row(jp, core, dcols, ocols, other_cond, st, env, mut cx, mut other_hits, mut matched_on, mut out)?
+                if out.len() >= want { return }
+            }
+        }
+    }
+    if !matched_on && jp.other_is_left_pad {
+        let padded = i10_build_padded(jp.drive, w0, w1, dcols)
+        if eval_pred(core.where_prog, padded, st, env, mut cx)? {
+            out.push(move padded)
+        }
+    }
+}
+
+@overflow(wrap)
+fn i10_rec_after(rows: Vec<RowRecord>, a: (u64, u64), b: (u64, u64), keys: Vec<SortKey>) -> bool {
+    let acols: view Vec<Val> = if a.1 == 0u64 { rows[a.0].cols } else { rows[a.0].undo[a.1 - 1u64].cols }
+    let bcols: view Vec<Val> = if b.1 == 0u64 { rows[b.0].cols } else { rows[b.0].undo[b.1 - 1u64].cols }
+    let c = compare_rows(acols, bcols, keys)
+    c > 0i32 || (c == 0i32 && a.0 > b.0)
+}
+
+/// Execute Strategy 1 (index-order streaming join) or Strategy 2 (top-N pushdown before join).
+/// Returns raw joined rows (written column order), already sorted and capped at `want = skip + limit`.
+@overflow(wrap)
+pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, bounds: LimitBounds) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if !bounds.has_limit || bounds.limit == 0u64 { return .None }
+    let want = sat_add_u64(bounds.skip, bounds.limit)
+    if want == 0u64 || want > MAX_EXEC_STEPS { return .None }
+    let .Some(jp) = i10_plan_join_order(plan, st, env, mut cx, want)? else { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    let ti_drive = core.from[jp.drive].index
+    let ti_other = core.from[jp.other].index
+    let began = trace_now(cx)
+
+    ssi_note_read(st, env, mut cx, ti_drive, jp.drive_filter)?
+    ssi_note_read(st, env, mut cx, ti_other, jp.other_filter)?
+    let settled = settled_before(st, env.snap)
+    let other_cond = row_tests(st, env, mut cx, ti_other, AccessPath {}, jp.other_filter, want)?
+    let other_ix_cols: Vec<u64> = if jp.probe_kind == I10_PROBE_IDX { searchable_columns(st, ti_other, jp.probe_ix) ?? [] } else { [] }
+    let out: Vec<Vec<Val>> = Vec.with_capacity(if want < 256u64 { want } else { 256u64 })
+    let drive_hits: u64 = 0u64
+    let other_hits: u64 = 0u64
+
+    if jp.strategy == I10_JOIN_STREAM {
+        let drows: view Vec<RowRecord> = st.tables[ti_drive].rows
+        let drive_cond = row_tests(st, env, mut cx, ti_drive, jp.drive_path, jp.drive_filter, jp.drive_path.entries.to_u64())?
+        if jp.drive_path.kind == ACCESS_PK {
+            let (from_i, to_i) = pk_span(drows, jp.drive_path.range)
+            for n in 0u64..to_i - from_i {
+                charge_steps(mut cx, 1u64)?
+                let ri = if jp.drive_path.desc { to_i - 1u64 - n } else { from_i + n }
+                let rec: view RowRecord = drows[ri]
+                let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+                if ver == NOT_VISIBLE { continue }
+                let dcols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+                if jp.drive_filter.code.len() > 0u64 && !row_passes(st, env, mut cx, drive_cond, jp.drive_filter, dcols)? { continue }
+                drive_hits = drive_hits + 1u64
+                i10_probe_one_drive(jp, core, dcols, other_cond, other_ix_cols, settled, st, env, mut cx, want, mut other_hits, mut out)?
+                if out.len() >= want { break }
+            }
+        } else {
+            let ix: view IndexDef = st.indexes[jp.drive_path.at]
+            let si: view SecondaryIndex = ix.sec_index
+            let d_ix_cols = searchable_columns(st, ti_drive, jp.drive_path.at) ?? []
+            let walk = index_walk(ix, jp.drive_path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
+            let walks: Vec<IndexWalk> = []
+            if jp.drive_path.i10_nulls_flip {
+                if i10_index_split_null(ix, jp.drive_path.range, walk) is .Some((nn, nl)) {
+                    if jp.drive_path.desc { walks.push(nn); walks.push(nl) }
+                    else { walks.push(nl); walks.push(nn) }
+                } else {
+                    walks.push(walk)
+                }
+            } else {
+                walks.push(walk)
+            }
+            let done = false
+            for w in mut walks {
+                if done { break }
+                while !done && index_next_run(si, mut w, jp.drive_path.run, jp.drive_path.desc) is .Some(next) {
+                    let run = next
+                    while !done && index_step(si, mut run) is .Some(at) {
+                        charge_steps(mut cx, 1u64)?
+                        let entry: view SecIndexEntry = si.leaves[at.0].entries[at.1]
+                        let ri = lower_bound_row_id(drows, entry.row_id)
+                        while ri < drows.len() && drows[ri].row_id == entry.row_id {
+                            let rec: view RowRecord = drows[ri]
+                            let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+                            if ver != NOT_VISIBLE {
+                                let dcols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+                                if entry_is_current(st, si, d_ix_cols, entry.key, dcols)? && (jp.drive_filter.code.len() == 0u64 || row_passes(st, env, mut cx, drive_cond, jp.drive_filter, dcols)?) {
+                                    drive_hits = drive_hits + 1u64
+                                    i10_probe_one_drive(jp, core, dcols, other_cond, other_ix_cols, settled, st, env, mut cx, want, mut other_hits, mut out)?
+                                    if out.len() >= want { done = true; break }
+                                }
+                            }
+                            ri = ri + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        let d_oid = st.tables[ti_drive].oid
+        let d_ix_oid = if jp.drive_path.kind == ACCESS_PK { primary_index(st, d_oid) } else { st.indexes[jp.drive_path.at].oid }
+        note_scan(mut cx, d_oid, COUNT_IDX_SCAN, drive_hits)
+        note_scan(mut cx, d_ix_oid, COUNT_IDX_SCAN, drive_hits)
+    } else {
+        // Strategy 2: Top-N heap over `drive`, then join only those `<= want` rows with `other`.
+        let drows: view Vec<RowRecord> = st.tables[ti_drive].rows
+        let scan = row_scan_start(st, env, mut cx, ti_drive, jp.drive_path, jp.drive_filter)?
+        let heap: Vec<(u64, u64)> = Vec.with_capacity(if want < 256u64 { want } else { 256u64 })
+        while row_scan_next(st, env, mut cx, mut scan, jp.drive_filter)? is .Some(item) {
+            drive_hits = drive_hits + 1u64
+            let at = heap.len()
+            if at < want {
+                heap.push(item)
+                while at > 0u64 {
+                    let parent = (at - 1u64) / 2u64
+                    if !i10_rec_after(drows, heap[at], heap[parent], jp.drive_order) { break }
+                    heap.swap(at, parent)
+                    at = parent
+                }
+                continue
+            }
+            if !i10_rec_after(drows, heap[0u64], item, jp.drive_order) { continue }
+            heap[0u64] = item
+            at = 0u64
+            while true {
+                let worst = at
+                let left = 2u64 * at + 1u64
+                if left < want && i10_rec_after(drows, heap[left], heap[worst], jp.drive_order) { worst = left }
+                let right = left + 1u64
+                if right < want && i10_rec_after(drows, heap[right], heap[worst], jp.drive_order) { worst = right }
+                if worst == at { break }
+                heap.swap(at, worst)
+                at = worst
+            }
+        }
+        let order = merge_order(heap.len()) { a, b => i10_rec_after(drows, heap[b], heap[a], jp.drive_order) }
+        for idx in order {
+            let (ri, ver) = heap[idx]
+            let dcols: view Vec<Val> = if ver == 0u64 { drows[ri].cols } else { drows[ri].undo[ver - 1u64].cols }
+            i10_probe_one_drive(jp, core, dcols, other_cond, other_ix_cols, settled, st, env, mut cx, want, mut other_hits, mut out)?
+            if out.len() >= want { break }
+        }
+    }
+
+    let o_oid = st.tables[ti_other].oid
+    if jp.probe_kind == I10_PROBE_PK {
+        note_scan(mut cx, o_oid, COUNT_IDX_SCAN, other_hits)
+        note_scan(mut cx, primary_index(st, o_oid), COUNT_IDX_SCAN, other_hits)
+    } else if jp.probe_kind == I10_PROBE_IDX {
+        note_scan(mut cx, o_oid, COUNT_IDX_SCAN, other_hits)
+        note_scan(mut cx, st.indexes[jp.probe_ix].oid, COUNT_IDX_SCAN, other_hits)
+    } else {
+        note_scan(mut cx, o_oid, COUNT_SEQ_SCAN, other_hits)
+    }
+    trace_node(mut cx, TRACE_ITEM + jp.drive, drive_hits, began, 0u8)
+    trace_node(mut cx, TRACE_ITEM + jp.other, other_hits, began, 0u8)
+    trace_node(mut cx, TRACE_JOIN + 1u64, out.len(), began, HOW_LOOP)
+    .Some(move out)
+}
+
+/// EXPLAIN plan node matching `i10_join_ordered_rows`, in PostgreSQL format.
+@overflow(wrap)
+pub fn i10_explain_join_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, want: u64, traced: bool) -> Option<PlanNode> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if want == 0u64 { return .None }
+    let .Some(jp) = i10_plan_join_order(plan, st, env, mut cx, want)? else { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    let ti_drive = core.from[jp.drive].index
+    let ti_other = core.from[jp.other].index
+    let drive_node = access_node(st, env, mut cx, ti_drive, jp.drive_filter, jp.drive_path, [])?
+    if traced { add_actual(mut drive_node, cx, TRACE_ITEM + jp.drive, false) }
+    if jp.strategy == I10_JOIN_TOPN {
+        drive_node = blocking("Sort", move drive_node, sort_cost(want.to_f64()))
+        drive_node.rows = want.to_f64()
+        drive_node = over("Limit", move drive_node)
+    }
+    let other_node = plan_node(if jp.probe_kind == I10_PROBE_NONE { "Seq Scan" } else { "Index Scan" })
+    other_node.relation = st.tables[ti_other].name.clone()
+    if jp.probe_kind == I10_PROBE_PK {
+        other_node.index = pkey_name(st, ti_other)
+    } else if jp.probe_kind == I10_PROBE_IDX {
+        other_node.index = st.indexes[jp.probe_ix].name.clone()
+    }
+    other_node.rows = 1.0f64
+    other_node.startup = COST_PROBE
+    other_node.total = COST_PROBE + COST_FETCH + COST_ROW
+    for c in 0u64..st.tables[ti_other].cols.len() { other_node.width = other_node.width + estimate_width(st, env.snap.self_xid, ti_other, c) }
+    if traced { add_actual(mut other_node, cx, TRACE_ITEM + jp.other, false) }
+    let jkind = core.from[1u64].join
+    let jn = plan_node("Nested Loop")
+    jn.join = if jkind == JOIN_LEFT { "Left" } else if jkind == JOIN_RIGHT { "Right" } else { "Inner" }
+    jn.rows = want.to_f64()
+    jn.width = drive_node.width + other_node.width
+    jn.startup = drive_node.startup + other_node.startup
+    jn.total = jp.stream_cost
+    jn.kids.push(move drive_node)
+    jn.kids.push(move other_node)
+    if traced { add_actual(mut jn, cx, TRACE_JOIN + 1u64, false) }
+    .Some(move jn)
+}
