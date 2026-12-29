@@ -12,13 +12,14 @@
 //!   `tls-server-end-point` channel binding.
 //! - Local `0700` Unix domain socket (on Unix) with peer-trust authentication.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,21 @@ const WRITE_STEP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum time a session may make zero write progress to a stalled peer before disconnecting it
 /// to reclaim its session slot and prevent unbounded notification mailbox buildup.
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
+/// Maximum idle session worker threads kept warm per listener for connection reuse.
+/// Reusing Blood-registered worker threads across short-lived connections avoids allocating a new
+/// Blood generational slab and glibc malloc arena on every connect.
+const MAX_IDLE_WORKERS: usize = 16;
+/// How long an idle pooled session worker waits for another connection before exiting and
+/// releasing its stack and Blood thread-local arena.
+const IDLE_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Brief grace window when a new connection arrives while all existing workers are busy:
+/// if a worker about to return to idle picks up the queued job within this window, we avoid
+/// spawning an extra OS thread, Blood generational slab, and glibc malloc arena.
+const WORKER_REUSE_GRACE: Duration = Duration::from_millis(2);
+/// Extended grace window used only while at least one worker has already observed EOF/Terminate
+/// and is actively running session teardown (`drop_session_box`, e.g. rolling back a large
+/// uncommitted batch after an abrupt client disconnect).
+const WORKER_CLOSING_GRACE: Duration = Duration::from_millis(30);
 
 /// Persisted per-directory 256-bit mock salt secret filename (created mode `0600` only when a
 /// disk-backed server runs with SCRAM authentication enabled).
@@ -1611,26 +1627,207 @@ struct AdmittedClient {
     mode: ClientMode,
 }
 
-/// The session threads of one accept loop.
+type SessionJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct WaitingWorker {
+    id: usize,
+    wake: Arc<Condvar>,
+    job: Option<SessionJob>,
+}
+
+struct SessionPool<S> {
+    jobs: VecDeque<SessionJob>,
+    waiters: Vec<WaitingWorker>,
+    used_ids: Vec<bool>,
+    // Weak: a finished session must close its socket so the client sees EOF.
+    streams: Vec<Weak<S>>,
+    busy: usize,
+    closed: bool,
+}
+
+impl<S> SessionPool<S> {
+    fn alloc_worker_id(&mut self) -> usize {
+        if let Some(pos) = self.used_ids.iter().position(|used| !*used) {
+            self.used_ids[pos] = true;
+            pos
+        } else {
+            let id = self.used_ids.len();
+            self.used_ids.push(true);
+            id
+        }
+    }
+
+    fn release_worker_id(&mut self, id: usize) {
+        if let Some(slot) = self.used_ids.get_mut(id) {
+            *slot = false;
+        }
+    }
+
+    #[cfg(test)]
+    fn ready_waiters(&self) -> usize {
+        self.waiters.iter().filter(|w| w.job.is_none()).count()
+    }
+}
+
+struct BusyGuard<S> {
+    pool: Arc<(Mutex<SessionPool<S>>, Condvar)>,
+}
+
+impl<S> Drop for BusyGuard<S> {
+    fn drop(&mut self) {
+        let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.busy = state.busy.saturating_sub(1);
+    }
+}
+
+/// Tracks whether the current worker is tearing down a closed session (`drop_session_box`), so
+/// `Sessions::spawn` knows a worker is about to become idle instead of spawning a burst thread.
+struct ClosingSlot {
+    count: Arc<AtomicUsize>,
+    marked: bool,
+}
+
+impl ClosingSlot {
+    fn mark(&mut self) {
+        if !self.marked {
+            self.marked = true;
+            self.count.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ClosingSlot {
+    fn drop(&mut self) {
+        if self.marked {
+            self.count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+struct WorkerIdGuard<S> {
+    pool: Arc<(Mutex<SessionPool<S>>, Condvar)>,
+    id: usize,
+}
+
+impl<S> Drop for WorkerIdGuard<S> {
+    fn drop(&mut self) {
+        let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.waiters.retain(|w| w.id != self.id);
+        state.release_worker_id(self.id);
+    }
+}
+
+fn session_worker_loop<S>(
+    pool: Arc<(Mutex<SessionPool<S>>, Condvar)>,
+    worker_id: usize,
+    max_idle: usize,
+) {
+    let _id_guard = WorkerIdGuard {
+        pool: Arc::clone(&pool),
+        id: worker_id,
+    };
+    let my_wake = Arc::new(Condvar::new());
+    loop {
+        let job = {
+            let mut state = pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                break;
+            }
+            if let Some(job) = state.jobs.pop_front() {
+                pool.1.notify_one();
+                Some(job)
+            } else if state.waiters.len() >= max_idle {
+                None
+            } else {
+                state.waiters.push(WaitingWorker {
+                    id: worker_id,
+                    wake: Arc::clone(&my_wake),
+                    job: None,
+                });
+                let deadline = Instant::now() + IDLE_WORKER_TIMEOUT;
+                loop {
+                    let Some(pos) = state.waiters.iter().position(|w| w.id == worker_id) else {
+                        break None;
+                    };
+                    if state.closed {
+                        state.waiters.swap_remove(pos);
+                        break None;
+                    }
+                    if let Some(job) = state.waiters[pos].job.take() {
+                        state.waiters.swap_remove(pos);
+                        break Some(job);
+                    }
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        state.waiters.swap_remove(pos);
+                        break None;
+                    };
+                    if left.is_zero() {
+                        state.waiters.swap_remove(pos);
+                        break None;
+                    }
+                    let (next_state, wait_res) = my_wake
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = next_state;
+                    if wait_res.timed_out() {
+                        if let Some(pos) = state.waiters.iter().position(|w| w.id == worker_id) {
+                            if !state.closed
+                                && let Some(job) = state.waiters[pos].job.take()
+                            {
+                                state.waiters.swap_remove(pos);
+                                break Some(job);
+                            }
+                            state.waiters.swap_remove(pos);
+                        }
+                        break None;
+                    }
+                }
+            }
+        };
+        let Some(job) = job else {
+            break;
+        };
+        job();
+    }
+}
+
+/// The pooled session worker threads of one accept loop.
 struct Sessions<S> {
-    // Weak: a finished session thread must close its socket so the client sees EOF.
-    live: Vec<(Weak<S>, thread::JoinHandle<()>)>,
+    pool: Arc<(Mutex<SessionPool<S>>, Condvar)>,
+    workers: Vec<thread::JoinHandle<()>>,
     active: Arc<AtomicUsize>,
+    closing: Arc<AtomicUsize>,
     max_sessions: usize,
+    #[cfg(test)]
+    spawned_workers: usize,
 }
 
 impl<S: HangUp> Sessions<S> {
     fn new(max_sessions: usize) -> Self {
         Self {
-            live: Vec::new(),
+            pool: Arc::new((
+                Mutex::new(SessionPool {
+                    jobs: VecDeque::new(),
+                    waiters: Vec::new(),
+                    used_ids: Vec::new(),
+                    streams: Vec::new(),
+                    busy: 0,
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            workers: Vec::new(),
             active: Arc::new(AtomicUsize::new(0)),
+            closing: Arc::new(AtomicUsize::new(0)),
             max_sessions,
+            #[cfg(test)]
+            spawned_workers: 0,
         }
     }
 
-    /// Serve `stream` on its own thread. `admit` runs there first, before any Blood session
-    /// exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy), optional
-    /// TLS 1.3 upgrade, authentication, and replication privilege checks, returning an
+    /// Serve `stream` on a pooled session worker thread. `admit` runs there first, before any Blood
+    /// session exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy),
+    /// optional TLS 1.3 upgrade, authentication, and replication privilege checks, returning an
     /// [`AdmittedClient`] or `None` to close.
     fn spawn<A>(
         &mut self,
@@ -1650,8 +1847,13 @@ impl<S: HangUp> Sessions<S> {
             + Send
             + 'static,
     {
-        self.live.retain(|(_, handle)| !handle.is_finished());
-        if self.live.len() >= self.max_sessions.saturating_add(CANCEL_HEADROOM) {
+        self.workers.retain(|handle| !handle.is_finished());
+        let limit = self.max_sessions.saturating_add(CANCEL_HEADROOM);
+        let at_limit = {
+            let state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.busy >= limit
+        };
+        if at_limit {
             let refusal = fatal_error("53300", "sorry, too many clients already");
             stream.write_refusal(&refusal);
             return;
@@ -1660,50 +1862,146 @@ impl<S: HangUp> Sessions<S> {
         let weak = Arc::downgrade(&stream);
         let active = Arc::clone(&self.active);
         let max_sessions = self.max_sessions;
-        let spawned = thread::Builder::new()
-            .name("bloodgres-session".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || {
-                if let Some(AdmittedClient {
-                    mut transport,
-                    startup,
-                    slot,
-                    mode,
-                }) = admit(stream, &engine, &shutdown, &active, max_sessions)
-                {
-                    match mode {
-                        ClientMode::Sql => {
-                            run_session(&mut transport, engine, &shutdown, &startup);
-                        }
-                        ClientMode::Replication {
-                            mode,
-                            user,
-                            database,
-                        } => {
-                            repl::run_walsender(
-                                &mut transport,
-                                engine,
-                                &shutdown,
-                                &repl_ctx,
-                                mode,
-                                &user,
-                                &database,
-                            );
-                        }
+        let pool_for_guard = Arc::clone(&self.pool);
+        let closing_for_job = Arc::clone(&self.closing);
+        let job: SessionJob = Box::new(move || {
+            let _busy = BusyGuard {
+                pool: pool_for_guard,
+            };
+            let mut closing = ClosingSlot {
+                count: closing_for_job,
+                marked: false,
+            };
+            if let Some(AdmittedClient {
+                mut transport,
+                startup,
+                slot,
+                mode,
+            }) = admit(stream, &engine, &shutdown, &active, max_sessions)
+            {
+                match mode {
+                    ClientMode::Sql => {
+                        run_session(&mut transport, engine, &shutdown, &startup, &mut closing);
                     }
-                    drop(transport);
-                    drop(slot);
+                    ClientMode::Replication {
+                        mode,
+                        user,
+                        database,
+                    } => {
+                        repl::run_walsender(
+                            &mut transport,
+                            engine,
+                            &shutdown,
+                            &repl_ctx,
+                            mode,
+                            &user,
+                            &database,
+                        );
+                    }
                 }
-            });
-        match spawned {
-            Ok(handle) => self.live.push((weak, handle)),
-            Err(e) => eprintln!("bloodgres: failed to spawn session thread: {e}"),
+                drop(transport);
+                drop(slot);
+            }
+        });
+
+        // Prefer waking the lowest-ID idle worker so steady-state traffic stays concentrated on a
+        // minimal set of threads instead of rotating through burst workers and warming extra glibc
+        // malloc arenas and Blood generational slabs.
+        let spawn_id = {
+            let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.streams.retain(|w| w.strong_count() > 0);
+            state.streams.push(weak);
+            state.busy += 1;
+            if let Some(best) = state
+                .waiters
+                .iter_mut()
+                .filter(|w| w.job.is_none())
+                .min_by_key(|w| w.id)
+            {
+                best.job = Some(job);
+                best.wake.notify_one();
+                None
+            } else {
+                state.jobs.push_back(job);
+                if !self.workers.is_empty() && state.busy < self.max_sessions {
+                    let start = Instant::now();
+                    let mut deadline = start
+                        + if self.closing.load(Ordering::Acquire) > 0 {
+                            WORKER_CLOSING_GRACE
+                        } else {
+                            WORKER_REUSE_GRACE
+                        };
+                    while !state.jobs.is_empty() && !state.closed {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            let closing_deadline = start + WORKER_CLOSING_GRACE;
+                            if self.closing.load(Ordering::Acquire) > 0 && now < closing_deadline {
+                                deadline = closing_deadline;
+                            } else {
+                                break;
+                            }
+                        }
+                        let left = deadline.saturating_duration_since(now);
+                        if left.is_zero() {
+                            break;
+                        }
+                        let (next_state, _) = self
+                            .pool
+                            .1
+                            .wait_timeout(state, left)
+                            .unwrap_or_else(|e| e.into_inner());
+                        state = next_state;
+                    }
+                }
+                if !state.closed && !state.jobs.is_empty() {
+                    Some(state.alloc_worker_id())
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some(worker_id) = spawn_id {
+            let pool = Arc::clone(&self.pool);
+            let max_idle = self.max_sessions.min(MAX_IDLE_WORKERS);
+            let spawned = thread::Builder::new()
+                .name("bloodgres-session".into())
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || session_worker_loop(pool, worker_id, max_idle));
+            match spawned {
+                Ok(handle) => {
+                    self.workers.push(handle);
+                    #[cfg(test)]
+                    {
+                        self.spawned_workers += 1;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("bloodgres: failed to spawn session thread: {e}");
+                    let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+                    state.release_worker_id(worker_id);
+                    if state.jobs.pop_back().is_some() {
+                        state.busy = state.busy.saturating_sub(1);
+                    }
+                }
+            }
         }
     }
 
     /// Unblock every session's socket I/O, re-signal query cancellation, and join every thread.
     fn close(self, engine: &Engine) {
-        for (stream, _) in &self.live {
+        let streams = {
+            let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.jobs.clear();
+            for w in &mut state.waiters {
+                w.job = None;
+                w.wake.notify_one();
+            }
+            std::mem::take(&mut state.streams)
+        };
+        self.pool.1.notify_all();
+        for stream in &streams {
             if let Some(stream) = stream.upgrade() {
                 stream.hang_up();
             }
@@ -1711,7 +2009,7 @@ impl<S: HangUp> Sessions<S> {
         if !engine.is_poisoned() {
             let _ = engine.cancel_all();
         }
-        for (_, handle) in self.live {
+        for handle in self.workers {
             let mut re_signals = 0u32;
             while !handle.is_finished() && re_signals < 100 && !engine.is_poisoned() {
                 if re_signals < 3 {
@@ -2563,6 +2861,7 @@ fn run_session(
     engine: Engine,
     shutdown: &AtomicBool,
     startup: &[u8],
+    closing: &mut ClosingSlot,
 ) {
     if shutdown.load(Ordering::Acquire) {
         return;
@@ -2654,6 +2953,8 @@ fn run_session(
     if clean_close && !shutdown.load(Ordering::Acquire) {
         transport.shutdown_write();
     }
+    closing.mark();
+    drop(session);
 }
 
 /// Write all of `data` to `stream`, aborting promptly on `shutdown` or if the peer makes
@@ -3221,5 +3522,236 @@ mod tests {
 
         drop(u1);
         drop(srv);
+    }
+
+    #[test]
+    fn issue8_session_pool_reuses_worker_threads_across_sequential_connections() {
+        struct DummyStream;
+        impl HangUp for DummyStream {
+            fn hang_up(&self) {}
+            fn write_refusal(&self, _bytes: &[u8]) {}
+        }
+
+        let engine = Engine::in_memory().expect("in-memory engine");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let repl_ctx = Arc::new(WalsenderContext {
+            system_id: Arc::from("1"),
+            timeline: Arc::new(AtomicU32::new(1)),
+            was_standby: Arc::new(AtomicBool::new(false)),
+        });
+        let mut sessions = Sessions::<DummyStream>::new(8);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let done_signal = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        for expected in 1..=40usize {
+            let ran_c = Arc::clone(&ran);
+            let sig_c = Arc::clone(&done_signal);
+            sessions.spawn(
+                DummyStream,
+                engine.clone(),
+                Arc::clone(&shutdown),
+                Arc::clone(&repl_ctx),
+                move |_s, _e, _stop, _active, _max| {
+                    ran_c.fetch_add(1, Ordering::AcqRel);
+                    let mut n = sig_c.0.lock().unwrap();
+                    *n += 1;
+                    sig_c.1.notify_one();
+                    None
+                },
+            );
+            let mut n = done_signal.0.lock().unwrap();
+            while *n < expected {
+                n = done_signal.1.wait(n).unwrap();
+            }
+            // Wait until the worker returns to idle before dispatching the next sequential job.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let st = sessions.pool.0.lock().unwrap();
+                if st.busy == 0 && st.ready_waiters() >= 1 {
+                    break;
+                }
+                drop(st);
+                assert!(Instant::now() < deadline, "pooled worker did not return to idle");
+                thread::yield_now();
+            }
+        }
+
+        assert_eq!(ran.load(Ordering::Acquire), 40);
+        assert!(
+            sessions.spawned_workers <= 2,
+            "expected pooled worker reuse across 40 sequential connections, spawned {}",
+            sessions.spawned_workers
+        );
+        sessions.close(&engine);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue8_sequential_indexed_rollbacks_do_not_leak_1m_vmas() {
+        fn count_1m_anon_vmas() -> usize {
+            let text = fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+            let mut count = 0usize;
+            for line in text.lines() {
+                if !line.contains('-') || (!line.contains("rw") && !line.contains("r-")) {
+                    continue;
+                }
+                let mut parts = line.split_whitespace();
+                let Some(range) = parts.next() else { continue };
+                let Some((a, b)) = range.split_once('-') else { continue };
+                let (Ok(start), Ok(end)) = (u64::from_str_radix(a, 16), u64::from_str_radix(b, 16))
+                else {
+                    continue;
+                };
+                let name = parts.nth(4).unwrap_or("");
+                if name.is_empty() && (end.saturating_sub(start)) == 1024 * 1024 {
+                    count += 1;
+                }
+            }
+            count
+        }
+
+        let srv = Server::in_memory().expect("in-memory server");
+        let sock_path = srv.socket_dir().join(format!(".s.PGSQL.{}", srv.port()));
+
+        let run_simple = |sql: &str, clean: bool| {
+            let mut s = UnixStream::connect(&sock_path).expect("connect uds");
+            s.write_all(&pg_startup_packet()).unwrap();
+            loop {
+                let (tag, _) = read_pg_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            s.write_all(&pg_query_packet(sql)).unwrap();
+            loop {
+                let (tag, _) = read_pg_frame(&mut s);
+                if tag == b'Z' {
+                    break;
+                }
+            }
+            if clean {
+                s.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+            }
+        };
+
+        run_simple(
+            "CREATE TABLE i8_vma (id bigserial PRIMARY KEY, email text UNIQUE); \
+             INSERT INTO i8_vma (email) SELECT 'seed' || g FROM generate_series(1, 200) g;",
+            true,
+        );
+        thread::sleep(Duration::from_millis(20));
+        let before = count_1m_anon_vmas();
+
+        for i in 0..60u32 {
+            let sql = format!("BEGIN; INSERT INTO i8_vma (email) VALUES ('u{i}'); ROLLBACK;");
+            run_simple(&sql, i % 5 != 0);
+        }
+        thread::sleep(Duration::from_millis(50));
+        let after = count_1m_anon_vmas();
+
+        assert!(
+            after <= before + 8,
+            "60 sequential indexed rollbacks grew 1 MiB anon VMAs from {before} to {after}"
+        );
+        drop(srv);
+    }
+
+    #[test]
+    fn issue8_session_pool_prefers_lowest_worker_id() {
+        struct DummyStream;
+        impl HangUp for DummyStream {
+            fn hang_up(&self) {}
+            fn write_refusal(&self, _frame: &[u8]) {}
+        }
+
+        let engine = Engine::in_memory().expect("in-memory engine");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let repl_ctx = Arc::new(WalsenderContext {
+            system_id: Arc::from("1"),
+            timeline: Arc::new(AtomicU32::new(1)),
+            was_standby: Arc::new(AtomicBool::new(false)),
+        });
+        let mut sessions = Sessions::<DummyStream>::new(8);
+
+        // Create two concurrent jobs so workers 0 and 1 both exist and enter the idle pool.
+        let gate = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        for _ in 0..2 {
+            let g = Arc::clone(&gate);
+            sessions.spawn(
+                DummyStream,
+                engine.clone(),
+                Arc::clone(&shutdown),
+                Arc::clone(&repl_ctx),
+                move |_s, _e, _stop, _active, _max| {
+                    let mut st = g.0.lock().unwrap();
+                    st.0 += 1;
+                    g.1.notify_all();
+                    while !st.1 {
+                        st = g.1.wait(st).unwrap();
+                    }
+                    None
+                },
+            );
+        }
+        {
+            let mut st = gate.0.lock().unwrap();
+            while st.0 < 2 {
+                st = gate.1.wait(st).unwrap();
+            }
+            st.1 = true;
+            gate.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let st = sessions.pool.0.lock().unwrap();
+            if st.busy == 0 && st.ready_waiters() == 2 {
+                break;
+            }
+            drop(st);
+            assert!(Instant::now() < deadline, "both workers did not return to idle");
+            thread::yield_now();
+        }
+
+        // Subsequent sequential jobs must always wake the same lowest-ID worker rather than
+        // rotating across both workers.
+        let seen = Arc::new((Mutex::new(Vec::<thread::ThreadId>::new()), Condvar::new()));
+        for expected in 1..=10usize {
+            let s = Arc::clone(&seen);
+            sessions.spawn(
+                DummyStream,
+                engine.clone(),
+                Arc::clone(&shutdown),
+                Arc::clone(&repl_ctx),
+                move |_s, _e, _stop, _active, _max| {
+                    let mut list = s.0.lock().unwrap();
+                    list.push(thread::current().id());
+                    s.1.notify_one();
+                    None
+                },
+            );
+            let mut list = seen.0.lock().unwrap();
+            while list.len() < expected {
+                list = seen.1.wait(list).unwrap();
+            }
+            drop(list);
+            let dl = Instant::now() + Duration::from_secs(2);
+            loop {
+                let st = sessions.pool.0.lock().unwrap();
+                if st.busy == 0 && st.ready_waiters() == 2 {
+                    break;
+                }
+                drop(st);
+                assert!(Instant::now() < dl, "worker did not return to idle");
+                thread::yield_now();
+            }
+        }
+
+        let ids = seen.0.lock().unwrap().clone();
+        assert_eq!(ids.len(), 10);
+        assert!(
+            ids.iter().all(|id| *id == ids[0]),
+            "expected all sequential jobs to reuse the lowest-ID worker, got {ids:?}"
+        );
+        sessions.close(&engine);
     }
 }
