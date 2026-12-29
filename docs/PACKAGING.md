@@ -114,11 +114,11 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 ## Size budgets
 
-| Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.5.0) |
+| Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.5.1) |
 |---|---|---|---|
-| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 8,868,506 bytes (8.46 MiB, compacted) |
-| Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | about 2.1 MB |
-| `bloodgres.oz.wasm`, gzipped | ≤ 1.25 MiB (`1310720` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,027.4 KiB (1,052,107 B; `bloodgres.oz.wasm` 2,473,774 B, zero imports) |
+| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 10,435,642 bytes (9.95 MiB, compacted) |
+| Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | ~2.9 MB |
+| `bloodgres.oz.wasm`, gzipped | ≤ 1.25 MiB (`1310720` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,236.0 KiB (1,265,690 B; `bloodgres.oz.wasm` 2,970,621 B, zero imports) |
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
 it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1310720`,
