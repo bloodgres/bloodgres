@@ -58,6 +58,8 @@ struct AccessPath {
     desc: bool = false          // backwards,
     run: u64 = 0u64             // which this many key columns make up
     pass: f64 = 1.0f64          // the part of the proposed rows that match (ordered only)
+    i10_nulls_flip: bool = false // split non-null / null walks for DESC NULLS LAST or ASC NULLS FIRST
+    i10_walk: Option<IndexWalk> = .None // cached walk from count_entries to avoid re-seeking
     or_paths: Vec<AccessPath> = [] // ACCESS_OR: branch paths to union
     known: bool = false         // `terms` is what index_terms says of the filter
     terms: Vec<IndexTerm> = []
@@ -145,6 +147,7 @@ fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
         col = term.col
         // `value < column` is `column > value`.
         if term.flipped && op != OP_EQ { op = if op == OP_LT { OP_GT } else if op == OP_LE { OP_GE } else if op == OP_GT { OP_LT } else { OP_LE } }
+        if term.value.subs.len() > 0u64 && (cx.plan_only || !cx.allow_sub_cache || cx.call_depth > 0u64 || st.call_depth > 0u64) { return .Some(.None) }
         let .Some(v) = gin_eval_rhs(term.value, st, env, mut cx)? else { return .None }
         vals.push(move v)
     } else if op == OP_ANY_SUB && ins.aux == OP_EQ {
@@ -163,6 +166,7 @@ fn extract_index_term(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, f
             tick_cx(mut cx)?
             let .Some(mid) = operand_start(filter, from) else { simple = false; break }
             let .Some(value) = row_independent(filter, mid, from) else { simple = false; break }
+            if value.subs.len() > 0u64 && (cx.plan_only || !cx.allow_sub_cache || cx.call_depth > 0u64 || st.call_depth > 0u64) { simple = false; break }
             let .Some(v) = gin_eval_rhs(value, st, env, mut cx)? else { return .None }
             vals.push(move v)
             from = mid
@@ -422,6 +426,7 @@ fn count_entries(st: EngineState, ti: u64, mut path: AccessPath) -> bool {
     if path.vals.len() == 0u64 {
         let .Some(walk) = index_walk(ix, path.range) else { return false }
         path.entries = index_walk_len(ix.sec_index, walk).to_f64()
+        path.i10_walk = .Some(walk)
         return true
     }
     let asked = if path.vals.len() > IN_DIVES { IN_DIVES } else { path.vals.len() }
@@ -591,8 +596,13 @@ fn path_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: Acce
         }
     } else {
         let ix: view IndexDef = st.indexes[path.at]
-        let found = if path.vals.len() > 0u64 { index_lookup_in(ix, path.range.eq, path.vals, cx.deadline_ns)? }
-            else { index_lookup_range(ix, path.range, cx.deadline_ns)? }
+        let found: Option<Vec<i64>> = if path.vals.len() > 0u64 {
+            index_lookup_in(ix, path.range.eq, path.vals, cx.deadline_ns)?
+        } else if path.i10_walk is .Some(w) {
+            .Some(i10_walk_row_ids(ix.sec_index, w, cx.deadline_ns)?)
+        } else {
+            index_lookup_range(ix, path.range, cx.deadline_ns)?
+        }
         let .Some(hits) = move found else { return .None }
         ids = move hits
         if use_gin && ids.len() > 1u64 && gin_candidate_ids(st, env, mut cx, ti, filter)? is .Some(also) {
@@ -680,32 +690,36 @@ fn order_columns(plan: QueryPlan, st: EngineState) -> Option<Vec<SortKey>> {
 }
 
 /// How many leading columns of an index, read in the direction of the first key, put the rows in the
-/// order `keys`. Entries ascend with NULLs last; `path` is what the conditions make of the index.
+/// order `keys`, and whether the first sort key needs its NULLs split out (DESC NULLS LAST or ASC NULLS FIRST).
 @overflow(wrap)
-fn order_run(st: EngineState, ti: u64, terms: Vec<IndexTerm>, cols: Vec<u64>, path: AccessPath, keys: Vec<SortKey>) -> Option<u64> {
+fn i10_order_run(st: EngineState, ti: u64, terms: Vec<IndexTerm>, cols: Vec<u64>, path: AccessPath, keys: Vec<SortKey>) -> Option<(u64, bool)> {
     let i = path.cols.len()
+    let nulls_flip = false
     for k in 0u64..keys.len() {
         while i < cols.len() && cols[i] != keys[k].col && term_of(terms, cols[i], OP_EQ) is .Some(_) { i = i + 1u64 }
         if i == cols.len() || cols[i] != keys[k].col || keys[k].desc != keys[0u64].desc { return .None }
         let no_nulls = st.tables[ti].cols[cols[i]].not_null || (k == 0u64 && cols[i] == path.next && path_is_bounded(path))
-        if keys[k].nulls_first != keys[k].desc && !no_nulls { return .None }
+        if keys[k].nulls_first != keys[k].desc && !no_nulls {
+            if k == 0u64 && path.kind == ACCESS_INDEX && !path_is_bounded(path) && !table_is_paged(st, ti) && i == path.cols.len() {
+                nulls_flip = true
+            } else {
+                return .None
+            }
+        }
         i = i + 1u64
     }
-    .Some(i)
+    .Some((i, nulls_flip))
 }
 
-/// A path that yields the rows in the order `plan` wants, if that is cheaper than sorting them.
-/// `want` is how many rows will do, 0 for all.
+/// Ordered index path on table `ti` for `order` under `filter`. If `must_beat_sort` is true, only
+/// returns a path cheaper than the best unordered scan + sort.
 @overflow(wrap)
-fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, want: u64) -> Option<AccessPath> needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let .Some(order) = order_columns(plan, st) else { return .None }
-    let core: view CorePlan = plan.body.core[0u64]
-    let ti = core.from[0u64].index
+fn i10_choose_ordered_table(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, order: Vec<SortKey>, want: u64, must_beat_sort: bool) -> Option<AccessPath> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     // A table rewrite (e.g. ALTER COLUMN TYPE) invisible to `env.snap` may have rebuilt indexes in a
     // different column order/type than this snapshot sees.
     if st.tables[ti].rewrite_xid != 0u64 && !xid_visible(st, env.snap, st.tables[ti].rewrite_xid) { return .None }
-    let terms = index_terms(st, env, mut cx, ti, core.where_prog)? ?? []
-    let quals = if core.where_prog.code.len() > 0u64 { and_conjuncts(core.where_prog).len() } else { 0u64 }
+    let terms = index_terms(st, env, mut cx, ti, filter)? ?? []
+    let quals = if filter.code.len() > 0u64 { and_conjuncts(filter).len() } else { 0u64 }
     let flags = planner_flags(st, mut cx)
     if (flags & PLAN_NO_INDEXSCAN) != 0u8 { return .None }
     // A column with one value only, or named before, orders nothing.
@@ -717,13 +731,29 @@ fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
     }
     if keys.len() == 0u64 { return .None }
 
-    let plain = access_for_terms(st, mut cx, ti, terms, quals)
-    if core.where_prog.code.len() > 0u64 { plain = choose_or_access(st, env, mut cx, ti, core.where_prog, terms, quals, move plain)? }
-    if plain.kind == ACCESS_NONE { return .None }
-    if (flags & PLAN_NO_SEQSCAN) != 0u8 && terms.len() == 0u64 { plain.cost = plain.cost + COST_DISABLED }
-    let matching = estimate_table_rows(st, env.snap.self_xid, ti) * filter_selectivity(st, env, mut cx, ti, core.where_prog)?
-    if matching > plain.entries { matching = plain.entries }
-    let limit = plain.cost + sort_cost(matching)
+    let matching: f64 = 0.0f64
+    let limit: f64 = 1000000000000.0f64
+    if must_beat_sort {
+        if filter.code.len() == 0u64 {
+            let base_cost = scan_cost(st, ti, 0u64) + (if (flags & PLAN_NO_SEQSCAN) != 0u8 { COST_DISABLED } else { 0.0f64 })
+            matching = estimate_table_rows(st, env.snap.self_xid, ti)
+            limit = base_cost + sort_cost(matching)
+        } else {
+            let plain = access_for_terms(st, mut cx, ti, terms, quals)
+            plain = choose_or_access(st, env, mut cx, ti, filter, terms, quals, move plain)?
+            if plain.kind == ACCESS_NONE { return .None }
+            if (flags & PLAN_NO_SEQSCAN) != 0u8 && terms.len() == 0u64 { plain.cost = plain.cost + COST_DISABLED }
+            matching = estimate_table_rows(st, env.snap.self_xid, ti) * filter_selectivity(st, env, mut cx, ti, filter)?
+            if matching > plain.entries { matching = plain.entries }
+            limit = plain.cost + sort_cost(matching)
+        }
+    } else if filter.code.len() == 0u64 {
+        matching = table_row_count_est(st, ti).to_f64()
+    } else if terms.len() == quals {
+        matching = 1000000000000.0f64
+    } else {
+        matching = estimate_table_rows(st, env.snap.self_xid, ti) * filter_selectivity(st, env, mut cx, ti, filter)?
+    }
     let best: Option<AccessPath> = .None
 
     let pk = st.tables[ti].pk_col
@@ -744,14 +774,17 @@ fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
         }
         let path = path_start(terms, cols, if n == 0u64 { ACCESS_PK } else { ACCESS_INDEX }, if n == 0u64 { 0u64 } else { n - 1u64 }, true)
         let run: u64 = 1u64
+        let nulls_flip = false
         if n > 0u64 {
-            let .Some(width) = order_run(st, ti, terms, cols, path, keys) else { continue }
-            run = width
+            let .Some(found_run) = i10_order_run(st, ti, terms, cols, path, keys) else { continue }
+            run = found_run.0
+            nulls_flip = found_run.1
         }
         if !count_entries(st, ti, mut path) { continue }
         path.ordered = true
         path.desc = keys[0u64].desc
         path.run = run
+        path.i10_nulls_flip = nulls_flip
         if path.entries > 0.0f64 { path.pass = stats_unit(matching / path.entries) }
         // Matching rows are taken to be spread evenly.
         let visited = path.entries
@@ -762,7 +795,21 @@ fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
             best = .Some(move path)
         }
     }
-    move best
+    if best is .Some(p) {
+        p.known = true
+        p.terms = move terms
+        return .Some(move p)
+    }
+    .None
+}
+
+/// A path that yields the rows in the order `plan` wants, if that is cheaper than sorting them.
+/// `want` is how many rows will do, 0 for all.
+@overflow(wrap)
+fn choose_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, want: u64) -> Option<AccessPath> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let .Some(order) = order_columns(plan, st) else { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    i10_choose_ordered_table(st, env, mut cx, core.from[0u64].index, core.where_prog, order, want, true)?
 }
 
 /// Is `key`, an index entry's, the key of a row with these columns? An UPDATE leaves the entry for
@@ -812,21 +859,45 @@ fn ordered_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: A
     let ix: view IndexDef = st.indexes[path.at]
     let si: view SecondaryIndex = ix.sec_index
     let cols = searchable_columns(st, ti, path.at) ?? []
-    let walk = index_walk(ix, path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
-    while index_next_run(si, mut walk, path.run, path.desc) is .Some(next) {
-        let run = next
-        while index_step(si, mut run) is .Some(at) {
-            charge_steps(mut cx, 1u64)?
-            let entry: view SecIndexEntry = si.leaves[at.0].entries[at.1]
-            let ri = lower_bound_row_id(rows, entry.row_id)
-            while ri < rows.len() && rows[ri].row_id == entry.row_id {
-                if visible_part(st, env.snap, rows[ri], width, keys) is .Some(row) {
-                    if entry_is_current(st, si, cols, entry.key, row)? && eval_pred(filter, row, st, env, mut cx)? {
-                        out.push(move row)
-                        if out.len() == want { return move out }
+    let walk = if path.i10_walk is .Some(w) { w } else { index_walk(ix, path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 } }
+    let walks: Vec<IndexWalk> = []
+    if path.i10_nulls_flip {
+        if i10_index_split_null(ix, path.range, walk) is .Some((nn, nl)) {
+            if path.desc { walks.push(nn); walks.push(nl) }
+            else { walks.push(nl); walks.push(nn) }
+        } else {
+            walks.push(walk)
+        }
+    } else {
+        walks.push(walk)
+    }
+    let settled = settled_before(st, env.snap)
+    let clean_idx = si.i10_all_live && si.stale == 0u64 && st.tables[ti].page_max_xid > 0u64 && st.tables[ti].page_max_xid < settled
+    for w in mut walks {
+        while index_next_run(si, mut w, path.run, path.desc) is .Some(next) {
+            let run = next
+            while index_step(si, mut run) is .Some(at) {
+                charge_steps(mut cx, 1u64)?
+                let entry: view SecIndexEntry = si.leaves[at.0].entries[at.1]
+                let ri = lower_bound_row_id(rows, entry.row_id)
+                while ri < rows.len() && rows[ri].row_id == entry.row_id {
+                    let rec: view RowRecord = rows[ri]
+                    let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+                    if ver != NOT_VISIBLE {
+                        let rcols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+                        if (clean_idx || entry_is_current(st, si, cols, entry.key, rcols)?) && (filter.code.len() == 0u64 || eval_pred(filter, rcols, st, env, mut cx)?) {
+                            if keys.len() == 0u64 {
+                                out.push(rcols.to_owned())
+                            } else {
+                                let part = null_row(width)
+                                for c in keys { if c < rcols.len() { part[c] = rcols[c].clone() } }
+                                out.push(move part)
+                            }
+                            if out.len() == want { return move out }
+                        }
                     }
+                    ri = ri + 1u64
                 }
-                ri = ri + 1u64
             }
         }
     }

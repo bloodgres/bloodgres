@@ -1,0 +1,187 @@
+namespace bloodgres
+
+// Issue #10: tests for DESC NULLS LAST / ASC NULLS FIRST ordered index scans, bounded top-N sort,
+// index-order streaming joins, and top-N pushdown before joins.
+
+priv fn i10_order_rows_str(mut st: EngineState, mut tx: Option<TxnState>, sql: str, params: Vec<Val>) -> str needs { std.sys.Fs } fails { PgError } {
+    let out = execute_sql_in_db(mut st, mut tx, sql, params, "postgres")?
+    let b = std.bytes.Bytes.new()
+    for r in out.rows {
+        for i in 0u64..r.len() {
+            if i > 0u64 { b.push_byte('|') }
+            if val_is_null(r[i]) { b.push_str("<NULL>") } else { b.push_str(val_to_str(r[i])) }
+        }
+        b.push_byte('\n')
+    }
+    b.to_str() catch { std.Malformed { .. } => "" }
+}
+
+priv fn i10_order_setup(mut st: EngineState, mut tx: Option<TxnState>) needs { std.sys.Fs } fails { PgError } {
+    p1_ok(mut st, mut tx, [
+        "create table users (id bigint primary key, email text not null unique, name text not null, active bool not null default true)",
+        "create table posts (id bigint primary key, user_id bigint not null references users (id) on delete cascade, status text not null, published_at int, views int not null default 0, title text not null)",
+        "create index posts_status_pub_idx on posts (status, published_at)",
+        "create index posts_pub_id_idx on posts (published_at, id)",
+        "create index posts_user_idx on posts (user_id)",
+        "create index posts_partial_idx on posts (published_at) where status = 'published'",
+        "create index posts_expr_idx on posts (lower(title))",
+        "create table loose_posts (id bigint primary key, user_id bigint, status text not null, published_at int, title text not null)",
+        "create index loose_status_pub_idx on loose_posts (status, published_at)",
+        "create table tags (id bigint primary key, post_id bigint not null, label text not null)",
+        "create index tags_post_idx on tags (post_id)",
+        "insert into users select g, 'u' || g || '@x', 'User ' || g, g % 2 = 0 from generate_series(1, 100) g",
+        "insert into posts select g, 1 + (g % 100), case when g % 3 = 0 then 'published' else 'draft' end, case when g % 5 = 0 then null else g * 10 end, (g * 37) % 500, 'Post ' || g from generate_series(1, 300) g",
+        "insert into loose_posts select g, case when g % 4 = 0 then 9999 when g % 7 = 0 then null else 1 + (g % 100) end, case when g % 2 = 0 then 'published' else 'draft' end, case when g % 3 = 0 then null else g * 5 end, 'Loose ' || g from generate_series(1, 200) g",
+        "insert into tags select g, 1 + (g % 300), 'tag' || (g % 7) from generate_series(1, 600) g",
+        "analyze",
+    ])?
+}
+
+test "i10: DESC NULLS LAST and ASC NULLS FIRST ordered index scans" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    i10_order_setup(mut st, mut tx)?
+
+    // Single-table DESC NULLS LAST with total order (tie-break by id DESC on posts_pub_id_idx).
+    let q_desc_nl = "select id, published_at from posts order by published_at desc nulls last, id desc limit 8"
+    let q_desc_nl_ref = "select id, published_at from posts order by published_at + 0 desc nulls last, id + 0 desc limit 8"
+    assert i10_order_rows_str(mut st, mut tx, q_desc_nl, [])? == i10_order_rows_str(mut st, mut tx, q_desc_nl_ref, [])?
+
+    // Single-table ASC NULLS FIRST with NULLs coming first.
+    let q_asc_nf = "select id, published_at from posts order by published_at asc nulls first, id asc limit 12"
+    let q_asc_nf_ref = "select id, published_at from posts order by published_at + 0 asc nulls first, id + 0 asc limit 12"
+    assert i10_order_rows_str(mut st, mut tx, q_asc_nf, [])? == i10_order_rows_str(mut st, mut tx, q_asc_nf_ref, [])?
+    // First row must have NULL published_at.
+    let first_nf = execute_sql_in_db(mut st, mut tx, q_asc_nf, [], "postgres")?
+    assert first_nf.rows.len() == 12u64 && val_is_null(first_nf.rows[0u64][1u64])
+
+    // DESC NULLS LAST spanning across non-nulls into nulls (offset past all non-nulls).
+    let q_span = "select id, published_at from posts order by published_at desc nulls last, id desc offset 235 limit 10"
+    let q_span_ref = "select id, published_at from posts order by published_at + 0 desc nulls last, id + 0 desc offset 235 limit 10"
+    assert i10_order_rows_str(mut st, mut tx, q_span, [])? == i10_order_rows_str(mut st, mut tx, q_span_ref, [])?
+
+    // LIMIT 0, OFFSET > rows, LIMIT > rows.
+    assert i10_order_rows_str(mut st, mut tx, "select id from posts where status = 'published' order by published_at desc nulls last limit 0", [])? == ""
+    assert i10_order_rows_str(mut st, mut tx, "select id from posts where status = 'published' order by published_at desc nulls last offset 500 limit 5", [])? == ""
+    let all_pub = execute_sql_in_db(mut st, mut tx, "select id, published_at from posts where status = 'published' order by published_at desc nulls last limit 500", [], "postgres")?
+    assert all_pub.rows.len() == 100u64
+    // Last rows must be NULL, first must be non-NULL.
+    assert !val_is_null(all_pub.rows[0u64][1u64])
+    assert val_is_null(all_pub.rows[99u64][1u64])
+
+    // EXPLAIN confirms backward index scan on posts_status_pub_idx for DESC NULLS LAST.
+    let plan_txt = i10_order_rows_str(mut st, mut tx, "explain select id from posts where status = 'published' order by published_at desc nulls last limit 5", [])?
+    assert plan_txt.contains("Index Scan Backward using posts_status_pub_idx")
+} }
+
+test "i10: join ORDER BY LIMIT (streaming, top-N pushdown, dropping/multiplying/outer joins)" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    i10_order_setup(mut st, mut tx)?
+
+    // 1. Streaming join with DESC NULLS LAST (matches test-txn hero query shape; unique published_at among non-nulls).
+    let hero = "select p.id, u.name, p.published_at from posts p join users u on u.id = p.user_id where p.status = 'published' order by p.published_at desc nulls last limit 10"
+    let hero_ref = "select p.id, u.name, p.published_at from posts p join users u on u.id = p.user_id where p.status = 'published' order by p.published_at + 0 desc nulls last limit 10"
+    assert i10_order_rows_str(mut st, mut tx, hero, [])? == i10_order_rows_str(mut st, mut tx, hero_ref, [])?
+    let hero_exp = i10_order_rows_str(mut st, mut tx, "explain ${hero}", [])?
+    assert hero_exp.contains("Nested Loop") && hero_exp.contains("posts_status_pub_idx")
+
+    // 2. Same with OFFSET spanning non-nulls into nulls (using posts_pub_id_idx for total order).
+    let span_j = "select p.id, u.name, p.published_at from posts p join users u on u.id = p.user_id order by p.published_at desc nulls last, p.id desc offset 237 limit 8"
+    let span_j_ref = "select p.id, u.name, p.published_at from posts p join users u on u.id = p.user_id order by p.published_at + 0 desc nulls last, p.id + 0 desc offset 237 limit 8"
+    assert i10_order_rows_str(mut st, mut tx, span_j, [])? == i10_order_rows_str(mut st, mut tx, span_j_ref, [])?
+
+    // 3. Top-N pushdown before join (no index on views, NOT NULL FK to users PK).
+    let topn = "select p.id, u.name, p.views from posts p join users u on u.id = p.user_id order by p.views desc, p.id asc limit 10 offset 3"
+    let topn_ref = "select p.id, u.name, p.views from posts p join users u on u.id = p.user_id order by p.views + 0 desc, p.id + 0 asc limit 10 offset 3"
+    assert i10_order_rows_str(mut st, mut tx, topn, [])? == i10_order_rows_str(mut st, mut tx, topn_ref, [])?
+
+    // 4. LEFT JOIN to unique/PK key with no WHERE on other (preserves rows, top-N pushdown + streaming).
+    let lj1 = "select l.id, u.name, l.published_at from loose_posts l left join users u on u.id = l.user_id order by l.id desc limit 15"
+    let lj1_ref = "select l.id, u.name, l.published_at from loose_posts l left join users u on u.id = l.user_id order by l.id + 0 desc limit 15"
+    assert i10_order_rows_str(mut st, mut tx, lj1, [])? == i10_order_rows_str(mut st, mut tx, lj1_ref, [])?
+
+    // 5. LEFT JOIN with WHERE filtering on right table (u.id IS NULL) — must NOT drop-skip or wrongly push down!
+    let lj2 = "select l.id, u.name from loose_posts l left join users u on u.id = l.user_id where u.id is null order by l.id asc limit 10"
+    let lj2_ref = "select l.id, u.name from loose_posts l left join users u on u.id = l.user_id where u.id is null order by l.id + 0 asc limit 10"
+    assert i10_order_rows_str(mut st, mut tx, lj2, [])? == i10_order_rows_str(mut st, mut tx, lj2_ref, [])?
+
+    // 6. LEFT JOIN with ON filter on right table (u.active = true).
+    let lj3 = "select l.id, u.name from loose_posts l left join users u on u.id = l.user_id and u.active = true order by l.id desc limit 15"
+    let lj3_ref = "select l.id, u.name from loose_posts l left join users u on u.id = l.user_id and u.active = true order by l.id + 0 desc limit 15"
+    assert i10_order_rows_str(mut st, mut tx, lj3, [])? == i10_order_rows_str(mut st, mut tx, lj3_ref, [])?
+
+    // 7. RIGHT JOIN driven by right table.
+    let rj = "select p.id, u.name from users u right join loose_posts p on u.id = p.user_id where p.status = 'published' order by p.id desc limit 10"
+    let rj_ref = "select p.id, u.name from users u right join loose_posts p on u.id = p.user_id where p.status = 'published' order by p.id + 0 desc limit 10"
+    assert i10_order_rows_str(mut st, mut tx, rj, [])? == i10_order_rows_str(mut st, mut tx, rj_ref, [])?
+
+    // 8. Dropping INNER JOIN (no FK; user_id = 9999 or NULL drops rows, plus WHERE u.active = true).
+    let drop_j = "select l.id, u.name from loose_posts l join users u on u.id = l.user_id where u.active = true order by l.id desc limit 12"
+    let drop_j_ref = "select l.id, u.name from loose_posts l join users u on u.id = l.user_id where u.active = true order by l.id + 0 desc limit 12"
+    assert i10_order_rows_str(mut st, mut tx, drop_j, [])? == i10_order_rows_str(mut st, mut tx, drop_j_ref, [])?
+
+    // 9. Multiplying 1-to-many INNER JOIN via secondary index (posts -> tags; each post has 2 tags).
+    let mult_j = "select p.id, t.label from posts p join tags t on t.post_id = p.id order by p.id desc limit 11"
+    let mult_rows = execute_sql_in_db(mut st, mut tx, mult_j, [], "postgres")?
+    let mult_ref = execute_sql_in_db(mut st, mut tx, "select p.id, t.label from posts p join tags t on t.post_id = p.id order by p.id + 0 desc limit 11", [], "postgres")?
+    assert mult_rows.rows.len() == 11u64 && mult_ref.rows.len() == 11u64
+    // Check sorted p.id values match exactly (tie order among tags of same post may vary).
+    for i in 0u64..11u64 { assert val_cmp(mult_rows.rows[i][0u64], mult_ref.rows[i][0u64]) == 0i32 }
+
+    // 10. FULL JOIN (must not take driving shortcut, uses bounded top-N).
+    let fj = "select l.id, u.id from loose_posts l full join users u on u.id = l.user_id order by l.id asc nulls last, u.id asc nulls last limit 10"
+    let fj_ref = "select l.id, u.id from loose_posts l full join users u on u.id = l.user_id order by l.id + 0 asc nulls last, u.id + 0 asc nulls last limit 10"
+    assert i10_order_rows_str(mut st, mut tx, fj, [])? == i10_order_rows_str(mut st, mut tx, fj_ref, [])?
+
+    // 11. Parameterized query with LIMIT and filter parameter.
+    let pq = "select p.id, u.name from posts p join users u on u.id = p.user_id where p.status = $1 order by p.published_at desc nulls last, p.id desc limit $2"
+    let pq_ref = "select p.id, u.name from posts p join users u on u.id = p.user_id where p.status = $1 order by p.published_at + 0 desc nulls last, p.id + 0 desc limit $2"
+    assert i10_order_rows_str(mut st, mut tx, pq, [Val.Text("published"), Val.Int(7i64)])? == i10_order_rows_str(mut st, mut tx, pq_ref, [Val.Text("published"), Val.Int(7i64)])?
+} }
+
+test "i10: MVCC, same-txn updates/inserts/deletes, savepoints, and concurrent session isolation" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    i10_order_setup(mut st, mut tx)?
+
+    let q = "select p.id, p.published_at, u.name from posts p join users u on u.id = p.user_id where p.status = 'published' order by p.published_at desc nulls last, p.id desc limit 10"
+    let q_ref = "select p.id, p.published_at, u.name from posts p join users u on u.id = p.user_id where p.status = 'published' order by p.published_at + 0 desc nulls last, p.id + 0 desc limit 10"
+    let baseline = i10_order_rows_str(mut st, mut tx, q, [])?
+
+    // Open txn 1: insert new top published post, update an existing NULL published_at to huge value,
+    // update an existing non-NULL published_at to NULL, and delete another top post.
+    let t1: Option<TxnState> = .None
+    let t2: Option<TxnState> = .None
+    p1_ok(mut st, mut t1, [
+        "begin",
+        "insert into posts values (9001, 1, 'published', 999999, 10, 'New Top')",
+        "update posts set published_at = 888888 where id = 15",
+        "update posts set published_at = null where id = 297",
+        "delete from posts where id = 294",
+    ])?
+
+    // Inside t1: must see new key, NOT old key, no duplicates, matching reference!
+    let in_t1 = i10_order_rows_str(mut st, mut t1, q, [])?
+    assert in_t1 == i10_order_rows_str(mut st, mut t1, q_ref, [])?
+    assert in_t1.contains("9001|999999|User 1")
+    assert in_t1.contains("15|888888|User 16")
+    assert !in_t1.contains("294|")
+
+    // Another session t2 must NOT see t1's uncommitted writes!
+    p1_ok(mut st, mut t2, ["begin"])?
+    assert i10_order_rows_str(mut st, mut t2, q, [])? == baseline
+
+    // Savepoint inside t1: insert an even higher post, verify visible, rollback to savepoint, verify gone.
+    p1_ok(mut st, mut t1, [
+        "savepoint sp1",
+        "insert into posts values (9002, 2, 'published', 1000000, 1, 'Temp Top')",
+    ])?
+    assert i10_order_rows_str(mut st, mut t1, q, [])?.contains("9002|1000000|User 2")
+    p1_ok(mut st, mut t1, ["rollback to savepoint sp1"])?
+    assert i10_order_rows_str(mut st, mut t1, q, [])? == in_t1
+
+    p1_ok(mut st, mut t1, ["rollback"])?
+    p1_ok(mut st, mut t2, ["rollback"])?
+    assert i10_order_rows_str(mut st, mut tx, q, [])? == baseline
+} }

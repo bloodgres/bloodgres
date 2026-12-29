@@ -545,6 +545,9 @@ pub struct PreparedMeta {
     pub has_rows: bool
     pub toks: Vec<Token>            // of `sql`; empty while it runs, and until the next run if it failed
     pub point: Option<PointPlan>
+    pub i10_sec_point: Option<i10_SecPointPlan> = .None
+    pub i10_fast_ctrl: u8 = 0u8
+    pub i10_cache: i10_PlanCache = i10_PlanCache {}
 }
 
 /// Analyze a statement for Parse/Describe without side effects. Uses the same planner
@@ -574,6 +577,8 @@ pub fn analyze_tokens(st: EngineState, snap: Snapshot, move toks: Vec<Token>, hi
     let rcols: Vec<ColDesc> = Vec.new()
     let has_rows = false
     let point: Option<PointPlan> = .None
+    let sec_point: Option<i10_SecPointPlan> = .None
+    let fast_ctrl = i10_detect_fast_ctrl(toks)
     let advisory_label = advisory_column_name(toks, advisory)
     let p = Parser { toks: move toks, pos: 0u64 }
     if advisory.len() > 0u64 {
@@ -611,6 +616,7 @@ pub fn analyze_tokens(st: EngineState, snap: Snapshot, move toks: Vec<Token>, hi
         expect_statement_end(p)?
         rcols = plan.cols.clone()
         point = point_plan(st, plan)
+        if point is .None { sec_point = i10_sec_point_plan(st, snap, plan) }
     } else if text_is(head, "explain") {
         // The parameters are those of the statement explained.
         p.pos = 1u64
@@ -664,6 +670,9 @@ pub fn analyze_tokens(st: EngineState, snap: Snapshot, move toks: Vec<Token>, hi
         has_rows,
         toks: std.mem.take(mut p.toks),
         point: move point,
+        i10_sec_point: move sec_point,
+        i10_fast_ctrl: fast_ctrl,
+        i10_cache: i10_PlanCache { active: true },
     }
 }
 
@@ -992,6 +1001,19 @@ pub fn execute_tokens_watched(
     db_name: str,
     session_id: u32,
 ) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let none_cache = i10_PlanCache {}
+    i10_execute_tokens_cached(mut st, mut txn, mut toks, params, db_name, session_id, mut none_cache)?
+}
+
+pub fn i10_execute_tokens_cached(
+    mut st: EngineState,
+    mut txn: Option<TxnState>,
+    mut toks: Vec<Token>,
+    params: Vec<Val>,
+    db_name: str,
+    session_id: u32,
+    mut cache: i10_PlanCache,
+) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if toks.len() == 0u64 || toks[0u64].kind == TOK_EOF { return exec_tag_only("") }
     next_statement(mut st)
     st.notices.truncate(0u64)
@@ -1010,6 +1032,7 @@ pub fn execute_tokens_watched(
         if p_eat_kw(mut p, "to") {
             let _ = p_eat_kw(mut p, "savepoint")
             let sp_name = p_expect_ident(mut p)?
+            std.mem.swap(mut toks, mut p.toks)
             match std.mem.take(mut txn) {
                 .Some(tx) => {
                     let res: Result<(), PgError> = try {
@@ -1035,6 +1058,7 @@ pub fn execute_tokens_watched(
             }
         }
         let chain = parse_chain(mut p)?
+        std.mem.swap(mut toks, mut p.toks)
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let iso = tx.iso
@@ -1056,6 +1080,7 @@ pub fn execute_tokens_watched(
         if p_eat_kw(mut p, "prepared") { fail pg_err(SqlState.FeatureNotSupported, "prepared transactions are not supported") }
         let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
         let chain = parse_chain(mut p)?
+        std.mem.swap(mut toks, mut p.toks)
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let iso = tx.iso
@@ -1125,6 +1150,7 @@ pub fn execute_tokens_watched(
         let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
         let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
         let modes = parse_transaction_modes(mut p)?
+        std.mem.swap(mut toks, mut p.toks)
         if txn is .Some(_) { return exec_tag_only("BEGIN") }
         if !has_database(st, db_name) { fail pg_err_of(SqlState.InvalidCatalogName, "database \"%\" does not exist", db_name) }
         if modes.1 is .Some(false) && st.standby { fail pg_err(SqlState.FeatureNotSupported, "cannot set transaction read-write mode during recovery") }
@@ -1139,6 +1165,7 @@ pub fn execute_tokens_watched(
         let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
         if text_is(first, "release") { let _ = p_eat_kw(mut p, "savepoint") }
         let sp_name = p_expect_ident(mut p)?
+        std.mem.swap(mut toks, mut p.toks)
         match std.mem.take(mut txn) {
             .Some(tx) => {
                 let res: Result<(), PgError> = try {
@@ -1293,7 +1320,7 @@ pub fn execute_tokens_watched(
             fail pg_err(SqlState.SerializationFailure, "canceling statement due to conflict with recovery")
         }
         ssi_check(st, tx.xid)?
-        let out = if oids_low(st) { exec_would_block(CLUSTER_WAIT_OIDS) } else { waiting_output(try dispatch_statement_at(mut st, mut tx, mut toks, params, implicit, session_id, stmt_clock))? }
+        let out = if oids_low(st) { exec_would_block(CLUSTER_WAIT_OIDS) } else { waiting_output(try i10_dispatch_statement_at(mut st, mut tx, mut toks, params, implicit, session_id, stmt_clock, mut cache))? }
         // An autocommit statement ends its transaction: deferred constraints are due.
         if implicit && !out.would_block {
             let wait = finish_deferred(mut st, mut tx, true)?
@@ -1587,17 +1614,44 @@ fn dispatch_statement_at(
     session_id: u32,
     stmt_clock: i64,
 ) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let none_cache = i10_PlanCache {}
+    i10_dispatch_statement_at(mut st, mut tx, mut toks, params, implicit_tx, session_id, stmt_clock, mut none_cache)?
+}
+
+fn i10_dispatch_statement_at(
+    mut st: EngineState,
+    mut tx: TxnState,
+    mut toks: Vec<Token>,
+    params: Vec<Val>,
+    implicit_tx: bool,
+    session_id: u32,
+    stmt_clock: i64,
+    mut cache: i10_PlanCache,
+) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if cache.active {
+        if cache.query is .Some(cq) {
+            if i10_cached_query_valid(st, tx.snapshot, cq, st.running_db, tx.xid) {
+                return i10_run_cached_select(mut st, mut tx, cq, params, stmt_clock)?
+            }
+            cache.query = .None
+        } else if cache.dml is .Some(cd) {
+            if !st.running_ro && !st.standby && i10_cached_dml_valid(st, tx.snapshot, cd, st.running_db, tx.xid) {
+                return i10_run_cached_dml(mut st, mut tx, cd, params, stmt_clock)?
+            }
+            cache.dml = .None
+        }
+    }
     let first = statement_head(toks)
     let altering = altered_table_holder(st, tx.snapshot, toks, params, Vec.new())
     if altering != 0u64 { return exec_would_block(altering) }
     let main = main_head(toks)
-    if is_dml_head(main) { return exec_dml_at(mut st, mut tx, mut toks, params, stmt_clock)? }
+    if is_dml_head(main) { return i10_exec_dml_at(mut st, mut tx, mut toks, params, stmt_clock, mut cache)? }
     if is_query_head(first) {
         let advisory = advisory_call_name(toks)
         if advisory.len() > 0u64 {
             return exec_advisory_at(mut st, mut tx, std.mem.take(mut toks), params, advisory, session_id, stmt_clock)?
         }
-        return exec_select_at(mut st, mut tx, mut toks, params, stmt_clock)?
+        return i10_exec_select_at(mut st, mut tx, mut toks, params, stmt_clock, mut cache)?
     }
     if text_is(first, "show") { return exec_show(st, toks, tx.iso, session_isolation(st, session_id), false, tx.snapshot)? }
     if text_is(first, "explain") { return exec_explain(mut st, mut tx, toks, params)? }
@@ -2652,7 +2706,7 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
         let _ = store_row(mut st, mut tx, ti, move new_cols)?
         return
     }
-    index_insert_row(mut st, ti, rid, new_cols)?
+    index_update_row(mut st, ti, rid, new_cols)?
     if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
         tx.sp_undo.push(SpRowUndo { table_oid, created_xid: st.tables[ti].created_xid, row_id: rid, is_delete: false, prior: .Some(st.tables[ti].rows[ri].clone()) })
     }
@@ -2848,6 +2902,7 @@ struct RowUndo {
 fn undo_rows(mut st: EngineState, move done: Vec<RowUndo>) {
     while true {
         let RowUndo { ti, at, prior } = done.pop() catch { NotFound => break }
+        index_mark_stale_table(mut st, st.tables[ti].oid, 1u64)
         match move prior {
             .Some(r) => {
                 let now = bp_row_est_bytes(st.tables[ti].rows[at].cols)

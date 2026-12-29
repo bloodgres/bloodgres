@@ -1,0 +1,147 @@
+namespace bloodgres
+
+// v0.5.1 Step 1 regression tests: P0 correctness fixes from merging Issue #8 and Issue #10.
+
+test "v051: UPDATE indexed column invalidates i10_all_live and marks stale" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table u_idx (id bigint primary key, status int not null, score int not null)",
+        "insert into u_idx select g, g % 2, g * 10 from generate_series(1, 40) g",
+        "create index u_idx_status_score on u_idx (status, score)",
+        "create table u_ref (id bigint primary key, label text not null)",
+        "insert into u_ref select g, 'r' || g from generate_series(1, 40) g",
+    ])?
+
+    // Before update, status=1 has 20 rows and clean_idx / i10_all_live is active.
+    assert i10_order_rows_str(mut st, mut tx, "select count(*) from u_idx where status = 1", [])? == "20\n"
+
+    // Move all status=1 rows with id <= 10 to status=2.
+    p1_ok(mut st, mut tx, [
+        "update u_idx set status = 2 where status = 1 and id <= 10",
+    ])?
+
+    // COUNT(*) (i10_count_direct), WHERE scan (access9), and streaming join (i10_order) must all agree!
+    assert i10_order_rows_str(mut st, mut tx, "select count(*) from u_idx where status = 1", [])? == "15\n"
+    assert i10_order_rows_str(mut st, mut tx, "select count(*) from u_idx where status = 2", [])? == "5\n"
+    let sel = execute_sql_in_db(mut st, mut tx, "select id, status from u_idx where status = 1 order by score desc limit 20", [], "postgres")?
+    assert sel.rows.len() == 15u64
+    for r in sel.rows { assert val_as_i64(r[1u64]) == 1i64 }
+
+    let j = execute_sql_in_db(mut st, mut tx, "select a.id, a.status, b.label from u_idx a join u_ref b on b.id = a.id where a.status = 1 order by a.score desc limit 20", [], "postgres")?
+    assert j.rows.len() == 15u64
+    for r in j.rows { assert val_as_i64(r[1u64]) == 1i64 }
+} }
+
+test "v051: subquery flatten preserves correlated outer scope and skips volatile subqueries" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table fa (id int primary key, k int not null)",
+        "create table fb (id int primary key, k int not null)",
+        "insert into fa values (1, 10), (2, 20), (3, 30)",
+        "insert into fb values (1, 10), (2, 30)",
+        "create sequence fseq start 1",
+    ])?
+
+    // Depth-2 correlated subquery inside FROM subquery: flattening would shift OP_LOAD_OUTER scope.
+    let res = i10_order_rows_str(mut st, mut tx,
+        "select fa.id from fa where exists (select 1 from (select id, k from fb where fb.k = fa.k) s) order by fa.id",
+        [])?
+    assert res == "1\n3\n"
+
+    // Volatile function inside FROM subquery must not be flattened into an outer query that drops or reorders it.
+    let vres = execute_sql_in_db(mut st, mut tx,
+        "select id, n from (select id, nextval('fseq') as n from fa order by id) s where s.id = 2",
+        [], "postgres")?
+    assert vres.rows.len() == 1u64 && val_as_i64(vres.rows[0u64][0u64]) == 2i64
+} }
+
+test "v051: I10_JOIN_TOPN detoasts external TOAST sort keys cleanly" { provide { std.sys.MemFs } {
+    let st = engine_state_open("/data/v051_toast_topn")?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table tb_big (id int primary key, ref_id int not null, body text not null)",
+        "create table tb_ref (id int primary key, tag text not null)",
+        "insert into tb_ref select g, 't' || g from generate_series(1, 30) g",
+    ])?
+    for g in 1u64..31u64 {
+        let prefix = if g < 10u64 { "00${g}" } else { "0${g}" }
+        let body = "${prefix}${t12_noise(g, 3000u64)}"
+        let _ = execute_sql_in_db(mut st, mut tx, "insert into tb_big values ($1, $1, $2)", [Val.Int(g.to_i64()), Val.Text(move body)], "postgres")?
+    }
+    // Verify at least one row is actually externally toasted in toast.bg.
+    let ext_seen = false
+    for r in st.tables[0u64].rows {
+        if r.cols[2u64] is Val.Toast(flags, _) && (flags & TOAST_EXTERNAL) != 0u8 { ext_seen = true; break }
+    }
+    assert ext_seen
+
+    // Force top-N pushdown on unindexed externally-TOASTed text column `body` joined to `tb_ref`.
+    let q = "select b.id, r.tag from tb_big b join tb_ref r on r.id = b.ref_id order by b.body desc limit 5"
+    let q_ref = "select b.id, r.tag from tb_big b join tb_ref r on r.id = b.ref_id order by b.body || '' desc limit 5"
+    let got = i10_order_rows_str(mut st, mut tx, q, [])?
+    let want = i10_order_rows_str(mut st, mut tx, q_ref, [])?
+    assert got == want
+    assert got == "30|t30\n29|t29\n28|t28\n27|t27\n26|t26\n"
+} }
+
+test "v051: lazy EXISTS short-circuits AND and avoids phantom throwing inner predicates" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "create table ea (id int primary key, active bool not null)",
+        "create table eb (id int primary key, a_id int not null, denom int not null)",
+        "insert into ea select g, false from generate_series(1, 40) g",
+        "insert into eb select g, g, 0 from generate_series(1, 40) g",
+    ])?
+
+    // Earlier conjunct `active = true` rejects every outer row; EXISTS must stay lazy and never fail 22012.
+    let res = execute_sql_in_db(mut st, mut tx,
+        "select id from ea where active = true and exists (select 1 from eb where eb.a_id = ea.id and 10 / eb.denom > 0)",
+        [], "postgres")?
+    assert res.rows.len() == 0u64
+
+    // Non-matching inner row with denom = 0 must not throw when a matching row has denom = 2.
+    p1_ok(mut st, mut tx, [
+        "update ea set active = true where id = 1",
+        "update eb set denom = 2 where a_id = 1",
+    ])?
+    let res2 = execute_sql_in_db(mut st, mut tx,
+        "select id from ea where active = true and exists (select 1 from eb where eb.a_id = ea.id and 10 / eb.denom > 0)",
+        [], "postgres")?
+    assert res2.rows.len() == 1u64 && val_as_i64(res2.rows[0u64][0u64]) == 1i64
+} }
+
+test "v051: unnamed statement Bind revalidates on DDL and session GUC timezone applies on cached RO path" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s1, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s1, "CREATE TABLE guc_t (id INT PRIMARY KEY, v INT NOT NULL)")
+        let _ = p7_exec_ok(s1, "INSERT INTO guc_t VALUES (1, 10), (2, 20)")
+
+        // 1. Unnamed "" statement must revalidate after ALTER TABLE changes result type (0A000).
+        let _ = p7_feed_raw(s1, i10_wire_parse("", "SELECT * FROM guc_t WHERE id = $1"))
+        let (_, r1) = p7_feed_raw(s1, i10_wire_bind_exec("", [.Some("1")]))
+        assert p7_first_row(r1.view_of()) == "1|10"
+        let _ = p7_exec_ok(s1, "ALTER TABLE guc_t ADD COLUMN extra TEXT DEFAULT 'z'")
+        let (_, r2) = p7_feed_raw(s1, i10_wire_bind_exec("", [.Some("1")]))
+        assert i10_wire_has_err(r2.view_of(), "0A000")
+
+        // 2. Non-default TimeZone must take effect on cached RO prepared statement AND allow fast BEGIN/ROLLBACK.
+        let _ = p7_exec_ok(s1, "SET TimeZone = 'UTC'")
+        let _ = p7_feed_raw(s1, i10_wire_parse("tz_q", "SELECT current_setting('TimeZone') FROM guc_t WHERE id = $1"))
+        let (_, tz1) = p7_feed_raw(s1, i10_wire_bind_exec("tz_q", [.Some("1")]))
+        assert p7_first_row(tz1.view_of()) == "UTC"
+
+        let _ = p7_exec_ok(s1, "SET TimeZone = 'America/Sao_Paulo'")
+        let (_, tz2) = p7_feed_raw(s1, i10_wire_bind_exec("tz_q", [.Some("1")]))
+        assert p7_first_row(tz2.view_of()) == "America/Sao_Paulo"
+
+        // BEGIN / ROLLBACK inside a session with TimeZone GUC set works cleanly.
+        let _ = p7_exec_ok(s1, "BEGIN")
+        let (_, tz3) = p7_feed_raw(s1, i10_wire_bind_exec("tz_q", [.Some("2")]))
+        assert p7_first_row(tz3.view_of()) == "America/Sao_Paulo"
+        let _ = p7_exec_ok(s1, "ROLLBACK")
+    }
+}

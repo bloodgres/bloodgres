@@ -250,6 +250,7 @@ pub struct ExecCx {
     pub bp_gen: u64 = 0u64
     pub notices: Vec<str> = []       // raised by the functions it called (plpgsql.blood)
     pub repl_ops: Vec<ReplExecOp> = []       // queued replication slot / switch_wal mutations (repl13.blood)
+    pub i10_stack: Vec<Val> = []     // reusable VM operand stack across eval_prog calls
 }
 
 /// Concrete evaluated LIMIT and OFFSET for a query, evaluated once.
@@ -440,6 +441,7 @@ pub fn builtin_return_oid(fn_id: u32) -> u32 {
 }
 
 /// Evaluate a compiled bytecode expression against a row slice.
+@overflow(wrap)
 pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
     tick_cx(mut cx)?
     if prog.code.len() == 1u64 && prog.code[0u64].op == OP_LOAD_COL {
@@ -447,7 +449,8 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
         if idx >= row.len() { return Val.Null }
         if !is_toast(row[idx]) { return row[idx].clone() }
     }
-    let stack: Vec<Val> = Vec.with_capacity(8u64)
+    let stack = std.mem.take(mut cx.i10_stack)
+    if stack.len() > 0u64 { stack.truncate(0u64) }
     let pc: u64 = 0u64
     while pc < prog.code.len() {
         let ins = prog.code[pc]
@@ -467,6 +470,37 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
                 stack.push(env.params[idx].clone())
             } else {
                 stack.push(Val.Null)
+            }
+        } else if ins.op >= OP_EQ && ins.op <= OP_GE {
+            let slen = stack.len()
+            if slen >= 2u64 && stack[slen - 2u64] is Val.Int(ia) && stack[slen - 1u64] is Val.Int(ib) {
+                let hit = if ins.op == OP_EQ { ia == ib } else if ins.op == OP_NE { ia != ib } else if ins.op == OP_LT { ia < ib } else if ins.op == OP_LE { ia <= ib } else if ins.op == OP_GT { ia > ib } else { ia >= ib }
+                stack[slen - 2u64] = Val.Bool(hit)
+                stack.truncate(slen - 1u64)
+            } else {
+                let b = pop_val(mut stack)?
+                let a = pop_val(mut stack)?
+                stack.push(eval_compare(ins.op, a, b))
+            }
+        } else if ins.op == OP_ADD || ins.op == OP_SUB || ins.op == OP_MUL || ins.op == OP_DIV || ins.op == OP_MOD {
+            let slen = stack.len()
+            if slen >= 2u64 && ins.aux <= ARITH_INT4 && ins.op <= OP_MUL && stack[slen - 2u64] is Val.Int(ia) && stack[slen - 1u64] is Val.Int(ib) {
+                let r = if ins.op == OP_ADD { checked_i64_add(ia, ib)? } else if ins.op == OP_SUB { checked_i64_sub(ia, ib)? } else { checked_i64_mul(ia, ib)? }
+                if ins.aux == ARITH_INT4 && (r > 2147483647i64 || r < -2147483648i64) { fail pg_err(SqlState.NumericOverflow, "integer out of range") }
+                stack[slen - 2u64] = Val.Int(r)
+                stack.truncate(slen - 1u64)
+            } else {
+                let b = pop_val(mut stack)?
+                let a = pop_val(mut stack)?
+                if val_is_null(a) || val_is_null(b) {
+                    stack.push(Val.Null)
+                } else if ins.op == OP_MOD && ins.aux == ARITH_TRGM {
+                    stack.push(Val.Bool(trgm_similarity(val_to_str(a), val_to_str(b)) >= 0.3f32.to_f64()))
+                } else {
+                    let r = eval_arith(ins.op, a, b, ins.aux)?
+                    if ins.aux == ARITH_INT4 { check_int4(r)? }
+                    stack.push(move r)
+                }
             }
         } else if ins.op == OP_LOAD_OUTER {
             let depth = ins.aux.to_u64()
@@ -527,27 +561,11 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
             let b = pop_val(mut stack)?
             let a = pop_val(mut stack)?
             stack.push(eval_or(a, b))
-        } else if ins.op >= OP_EQ && ins.op <= OP_GE {
-            let b = pop_val(mut stack)?
-            let a = pop_val(mut stack)?
-            stack.push(eval_compare(ins.op, a, b))
         } else if ins.op == OP_DISTINCT {
             let b = pop_val(mut stack)?
             let a = pop_val(mut stack)?
             let distinct = val_cmp_nullable(a, b) != 0i32
             stack.push(Val.Bool(if ins.aux == 1u8 { !distinct } else { distinct }))
-        } else if ins.op == OP_ADD || ins.op == OP_SUB || ins.op == OP_MUL || ins.op == OP_DIV || ins.op == OP_MOD {
-            let b = pop_val(mut stack)?
-            let a = pop_val(mut stack)?
-            if val_is_null(a) || val_is_null(b) {
-                stack.push(Val.Null)
-            } else if ins.op == OP_MOD && ins.aux == ARITH_TRGM {
-                stack.push(Val.Bool(trgm_similarity(val_to_str(a), val_to_str(b)) >= 0.3f32.to_f64()))
-            } else {
-                let r = eval_arith(ins.op, a, b, ins.aux)?
-                if ins.aux == ARITH_INT4 { check_int4(r)? }
-                stack.push(move r)
-            }
         } else if ins.op == OP_CONCAT {
             let b = pop_val(mut stack)?
             let a = pop_val(mut stack)?
@@ -710,14 +728,27 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
             stack.push(row_any(lhs, rows))
         } else if ins.op == OP_ROW_SUB {
             let lhs = row_items(pop_val(mut stack)?)
-            cx.outer.push(row.clone())
-            let sub_res = try run_subquery(prog.subs[ins.arg.to_u64()], st, env, mut cx, 0u64)
-            let _ = try cx.outer.pop()
-            let rows = match move sub_res {
-                .Ok(rs) => move rs,
-                .Err(PgError { state, message }) => fail PgError { state, message: move message },
+            let sub_idx = ins.arg.to_u64()
+            let sid = if cx.allow_sub_cache && cx.call_depth == 0u64 && st.call_depth == 0u64 { prog.subs[sub_idx].cache_id } else { 0u64 }
+            let cached_at: i64 = -1i64
+            if sid != 0u64 {
+                for ci in 0u64..cx.sub_cache.len() {
+                    if cx.sub_cache[ci].0 == sid && cx.sub_cache[ci].1 == 0u64 { cached_at = ci.to_i64(); break }
+                }
             }
-            stack.push(row_any(lhs, rows))
+            if cached_at >= 0i64 {
+                stack.push(row_any(lhs, cx.sub_cache[cached_at.to_u64()].2))
+            } else {
+                cx.outer.push(row.clone())
+                let sub_res = try run_subquery(prog.subs[sub_idx], st, env, mut cx, 0u64)
+                let _ = try cx.outer.pop()
+                let rows = match move sub_res {
+                    .Ok(rs) => move rs,
+                    .Err(PgError { state, message }) => fail PgError { state, message: move message },
+                }
+                if sid != 0u64 { cx.sub_cache.push((sid, 0u64, rows.clone())) }
+                stack.push(row_any(lhs, rows))
+            }
         } else if ins.op == OP_JSON_ROW {
             let pairs = pop_n(mut stack, 2u64 * ins.arg.to_u64())?
             pairs.reverse()
@@ -731,10 +762,10 @@ pub fn eval_prog(prog: ExprProg, row: Vec<Val>, st: EngineState, env: QueryEnv, 
         }
         pc = next_pc
     }
-    if stack.len() == 0u64 {
-        return Val.Null
-    }
-    pop_val(mut stack)?
+    let res = if stack.len() == 0u64 { Val.Null } else { pop_val(mut stack)? }
+    stack.truncate(0u64)
+    cx.i10_stack = move stack
+    move res
 }
 
 /// Evaluate a boolean predicate; an empty program is TRUE, NULL is FALSE.
@@ -779,6 +810,16 @@ pub fn val_cmp_nullable(a: Val, b: Val) -> i32 {
 }
 
 fn eval_compare(op: u8, a: Val, b: Val) -> Val {
+    if a is Val.Int(x) && b is Val.Int(y) {
+        let res = if op == OP_EQ { x == y }
+            else if op == OP_NE { x != y }
+            else if op == OP_LT { x < y }
+            else if op == OP_LE { x <= y }
+            else if op == OP_GT { x > y }
+            else { x >= y }
+        return Val.Bool(res)
+    }
+    if op == OP_EQ && a is Val.Text(x) && b is Val.Text(y) { return Val.Bool(x == y) }
     if val_is_null(a) || val_is_null(b) { return Val.Null }
     let c = val_cmp(a, b)
     let res = if op == OP_EQ { c == 0i32 }
@@ -1285,17 +1326,51 @@ fn like_lower_pattern(pat: str, esc: str) -> str {
     out.to_str() catch { std.Malformed { .. } => "" }
 }
 
+/// Classify a case-sensitive LIKE pattern into `(kind, needle)`:
+/// 1 = exact, 2 = prefix `needle%`, 3 = suffix `%needle`, 4 = contains `%needle%`, 0 = general.
+@overflow(wrap)
+pub fn i10_classify_like(pat: str, esc: str) -> (u8, str) {
+    let has_esc = esc.len() == 1u64
+    let esc_b: u8 = if has_esc { esc.byte(0u64) } else { 0u8 }
+    let n = pat.len()
+    if n == 0u64 { return (1u8, "") }
+    let lead = pat.byte(0u64) == 37u8
+    let trail = n > 1u64 && pat.byte(n - 1u64) == 37u8
+    let start: u64 = if lead { 1u64 } else { 0u64 }
+    let end: u64 = if trail { n - 1u64 } else { n }
+    for i in start..end {
+        let b = pat.byte(i)
+        if b == 37u8 || b == 95u8 || (has_esc && b == esc_b) { return (0u8, pat.clone()) }
+    }
+    let kind: u8 = if !lead && !trail { 1u8 } else if !lead && trail { 2u8 } else if lead && !trail { 3u8 } else { 4u8 }
+    if n == 1u64 && lead { return (2u8, "") }
+    (kind, pat[start..end].clone())
+}
+
+@overflow(wrap)
+fn i10_like_eval_str(mut cx: ExecCx, s: str, p: str, esc: str, flags: u8) -> bool needs { QueryWatch } fails { PgError } {
+    if (flags & LIKE_CASELESS) != 0u8 {
+        return like_match_watched(mut cx, unicode_lower(s), like_lower_pattern(p, esc), "\\")?
+    }
+    let (kind, needle) = i10_classify_like(p, esc)
+    if kind == 1u8 { return s == needle }
+    if kind == 2u8 { return s.starts_with(needle) }
+    if kind == 3u8 { return s.ends_with(needle) }
+    if kind == 4u8 { return s.contains(needle) }
+    like_match_watched(mut cx, s, p, esc)?
+}
+
 fn eval_like(mut cx: ExecCx, subject: Val, pat: Val, esc: str, flags: u8) -> Val needs { QueryWatch } fails { PgError } {
     if val_is_null(subject) || val_is_null(pat) { return Val.Null }
     if esc.len() > 1u64 {
         fail pg_err(SqlState.InvalidArgument, "ESCAPE string must be empty or one character")
     }
-    let s = val_to_str(subject)
-    let p = val_to_str(pat)
-    let hit = if (flags & LIKE_CASELESS) != 0u8 {
-        like_match_watched(mut cx, unicode_lower(s), like_lower_pattern(p, esc), "\\")?
-    } else {
-        like_match_watched(mut cx, s, p, esc)?
+    let hit = match subject {
+        Val.Text(sv) => match pat {
+            Val.Text(pv) => i10_like_eval_str(mut cx, sv, pv, esc, flags)?,
+            _ => i10_like_eval_str(mut cx, sv, val_to_str(pat), esc, flags)?,
+        },
+        _ => i10_like_eval_str(mut cx, val_to_str(subject), val_to_str(pat), esc, flags)?,
     }
     Val.Bool(if (flags & LIKE_NEGATE) != 0u8 { !hit } else { hit })
 }
@@ -1341,6 +1416,7 @@ pub fn like_match(s: str, pat: str, esc: str) -> bool {
     pi == pat.len()
 }
 
+@overflow(wrap)
 fn like_match_watched(mut cx: ExecCx, s: str, pat: str, esc: str) -> bool needs { QueryWatch } fails { PgError } {
     let has_esc = esc.len() == 1u64
     let esc_byte: u8 = if has_esc { esc.byte(0u64) } else { 0u8 }
@@ -1348,8 +1424,10 @@ fn like_match_watched(mut cx: ExecCx, s: str, pat: str, esc: str) -> bool needs 
     let pi: u64 = 0u64
     let star_pi: i64 = -1i64
     let star_si: u64 = 0u64
+    let steps: u64 = 0u64
     while si < s.len() {
-        tick_cx(mut cx)?
+        steps = steps + 1u64
+        if (steps & 63u64) == 0u64 { tick_cx(mut cx)? }
         if pi < pat.len() {
             let c = pat.byte(pi)
             if has_esc && c == esc_byte && pi + 1u64 < pat.len() {

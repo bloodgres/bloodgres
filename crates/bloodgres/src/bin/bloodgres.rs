@@ -104,7 +104,22 @@ const O_NONBLOCK: i32 = 0;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn tune_glibc_allocator() {
+    // Cap glibc ptmalloc2 arenas before worker threads start so multi-connection bursts do not
+    // fan out across `8 * cores` separate 64 MiB arenas, while preserving `std.mem.trim_heap()`.
+    const M_ARENA_MAX: std::ffi::c_int = -8;
+    unsafe extern "C" {
+        fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `mallopt(M_ARENA_MAX, 2)` is a documented glibc allocator tuning call invoked
+    // single-threaded at process startup before spawning worker threads.
+    let _ = unsafe { mallopt(M_ARENA_MAX, 2) };
+}
+
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    tune_glibc_allocator();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

@@ -1,0 +1,181 @@
+namespace bloodgres
+
+// Issue #10: tests for unique secondary-index point lookup, prepared plan reuse (SELECT/DML),
+// fast BEGIN/ROLLBACK, DDL invalidation (0A000), search_path invalidation, and READ ONLY DML.
+
+priv fn i10_wire_parse(stmt: str, sql: str) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    w_cstr(mut body, stmt)
+    w_cstr(mut body, sql)
+    body.push_u16_be(0u16)
+    let out = std.bytes.Bytes.new()
+    w_frame(mut out, 80u8, body)
+    let sync = std.bytes.Bytes.new()
+    w_frame(mut out, 83u8, sync)
+    move out
+}
+
+priv fn i10_wire_bind_exec(stmt: str, params: Vec<Option<str>>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let bind = std.bytes.Bytes.new()
+    w_cstr(mut bind, "")
+    w_cstr(mut bind, stmt)
+    bind.push_u16_be(0u16)
+    bind.push_u16_be(params.len().to_u16())
+    for p in params {
+        match p {
+            .Some(v) => {
+                bind.push_u32_be(v.len().to_u32())
+                bind.push_str(v)
+            },
+            .None => bind.push_u32_be(4294967295u32),
+        }
+    }
+    bind.push_u16_be(0u16)
+    w_frame(mut out, 66u8, bind)
+    let exec = std.bytes.Bytes.new()
+    w_cstr(mut exec, "")
+    exec.push_u32_be(0u32)
+    w_frame(mut out, 69u8, exec)
+    let sync = std.bytes.Bytes.new()
+    w_frame(mut out, 83u8, sync)
+    move out
+}
+
+priv fn i10_wire_has_err(wire: [u8], code: str) -> bool {
+    let s = std.text.from_utf8_slice(wire) catch { std.Malformed { .. } => "" }
+    s.contains(code)
+}
+
+test "i10: unique secondary-index point lookup over wire protocol" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s1, _, _) = p7_open_started(eng)
+        let (s2, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s1, "CREATE TABLE u_items (id BIGINT PRIMARY KEY, firm_id INT NOT NULL, code TEXT NOT NULL, email TEXT UNIQUE, name TEXT NOT NULL, UNIQUE (firm_id, code))")
+        let _ = p7_exec_ok(s1, "INSERT INTO u_items VALUES (1, 1, 'c1', 't1@x.test', 'One'), (2, 1, 'c2', 't2@x.test', 'Two'), (3, 2, 'c1', NULL, 'Three')")
+
+        let _ = p7_feed_raw(s1, i10_wire_parse("q_comp", "SELECT id, name FROM u_items WHERE firm_id = 1 AND code = 'c' || $1"))
+        let _ = p7_feed_raw(s1, i10_wire_parse("q_email", "SELECT id, name FROM u_items WHERE email = 't' || $1 || '@x.test'"))
+        let _ = p7_feed_raw(s2, i10_wire_parse("q_email2", "SELECT id, name FROM u_items WHERE email = 't' || $1 || '@x.test'"))
+
+        // Hits, misses, and NULL parameter.
+        let (_, r1) = p7_feed_raw(s1, i10_wire_bind_exec("q_comp", [.Some("2")]))
+        assert p7_first_row(r1.view_of()) == "2|Two"
+        let (_, r_miss) = p7_feed_raw(s1, i10_wire_bind_exec("q_comp", [.Some("99")]))
+        assert p7_first_row(r_miss.view_of()) == ""
+        let (_, r_null) = p7_feed_raw(s1, i10_wire_bind_exec("q_email", [.None]))
+        assert p7_first_row(r_null.view_of()) == ""
+
+        // Same-txn insert + update (leaving stale index entry) + isolation from s2 + rollback.
+        let _ = p7_exec_ok(s1, "BEGIN")
+        let _ = p7_exec_ok(s1, "INSERT INTO u_items VALUES (4, 1, 'c4', 't4@x.test', 'Four')")
+        let _ = p7_exec_ok(s1, "UPDATE u_items SET email = 't20@x.test' WHERE id = 2")
+
+        let (_, in_new) = p7_feed_raw(s1, i10_wire_bind_exec("q_email", [.Some("4")]))
+        assert p7_first_row(in_new.view_of()) == "4|Four"
+        let (_, in_moved) = p7_feed_raw(s1, i10_wire_bind_exec("q_email", [.Some("20")]))
+        assert p7_first_row(in_moved.view_of()) == "2|Two"
+        let (_, in_stale) = p7_feed_raw(s1, i10_wire_bind_exec("q_email", [.Some("2")]))
+        assert p7_first_row(in_stale.view_of()) == ""
+
+        // Concurrent s2 must still see old key 't2@x.test' and NOT uncommitted 't4@x.test' or 't20@x.test'.
+        let (_, s2_old) = p7_feed_raw(s2, i10_wire_bind_exec("q_email2", [.Some("2")]))
+        assert p7_first_row(s2_old.view_of()) == "2|Two"
+        let (_, s2_new) = p7_feed_raw(s2, i10_wire_bind_exec("q_email2", [.Some("4")]))
+        assert p7_first_row(s2_new.view_of()) == ""
+
+        let _ = p7_exec_ok(s1, "ROLLBACK")
+        let (_, after_rb) = p7_feed_raw(s1, i10_wire_bind_exec("q_email", [.Some("2")]))
+        assert p7_first_row(after_rb.view_of()) == "2|Two"
+        let (_, gone_rb) = p7_feed_raw(s1, i10_wire_bind_exec("q_email", [.Some("4")]))
+        assert p7_first_row(gone_rb.view_of()) == ""
+
+        assert session_close_handle(s1)
+        assert session_close_handle(s2)
+        assert engine_close_handle(eng)
+    }
+}
+
+test "i10: prepared plan cache reuse, DDL 0A000 invalidation, search_path, and READ ONLY" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let eng = engine_open_handle([])
+        let (s, _, _) = p7_open_started(eng)
+        let _ = p7_exec_ok(s, "CREATE TABLE pc_t (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL, val INT NOT NULL DEFAULT 0)")
+
+        // Prepare SELECT 1, BEGIN, ROLLBACK, INSERT RETURNING, UPDATE, SELECT, DELETE.
+        let _ = p7_feed_raw(s, i10_wire_parse("st_one", "SELECT 1"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_beg", "BEGIN"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_rb", "ROLLBACK"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_ins", "INSERT INTO pc_t (name, val) VALUES ($1, $2) RETURNING id"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_upd", "UPDATE pc_t SET val = val + $1 WHERE id = $2"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_sel", "SELECT val FROM pc_t WHERE id = $1"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_cnt", "SELECT count(*) FROM pc_t WHERE val >= $1"))
+        let _ = p7_feed_raw(s, i10_wire_parse("st_del", "DELETE FROM pc_t WHERE id = $1"))
+
+        // Run multiple rounds (round 1 caches plans, rounds 2-4 reuse cached plans).
+        for round in 1i64..5i64 {
+            let (_, one) = p7_feed_raw(s, i10_wire_bind_exec("st_one", []))
+            assert p7_first_row(one.view_of()) == "1"
+
+            let (_, b) = p7_feed_raw(s, i10_wire_bind_exec("st_beg", []))
+            assert p7_ready_status(b.view_of()) == 84u8 // 'T'
+
+            let (_, ins) = p7_feed_raw(s, i10_wire_bind_exec("st_ins", [.Some("r${round}"), .Some("10")]))
+            let uid = p7_first_row(ins.view_of())
+            assert uid.len() > 0u64
+
+            let _ = p7_feed_raw(s, i10_wire_bind_exec("st_upd", [.Some("5"), .Some(uid.clone())]))
+            let (_, v) = p7_feed_raw(s, i10_wire_bind_exec("st_sel", [.Some(uid.clone())]))
+            assert p7_first_row(v.view_of()) == "15"
+            let (_, cnt) = p7_feed_raw(s, i10_wire_bind_exec("st_cnt", [.Some("15")]))
+            assert p7_first_row(cnt.view_of()) == "1"
+
+            let _ = p7_feed_raw(s, i10_wire_bind_exec("st_del", [.Some(uid.clone())]))
+            let (_, cnt2) = p7_feed_raw(s, i10_wire_bind_exec("st_cnt", [.Some("0")]))
+            assert p7_first_row(cnt2.view_of()) == "0"
+
+            let (_, rb) = p7_feed_raw(s, i10_wire_bind_exec("st_rb", []))
+            assert p7_ready_status(rb.view_of()) == 73u8 // 'I'
+        }
+
+        // READ ONLY transaction MUST reject cached DML plan (25006).
+        let _ = p7_exec_ok(s, "BEGIN READ ONLY")
+        let (_, ro_err) = p7_feed_raw(s, i10_wire_bind_exec("st_ins", [.Some("bad"), .Some("1")]))
+        assert i10_wire_has_err(ro_err.view_of(), "25006")
+        let _ = p7_exec_ok(s, "ROLLBACK")
+
+        // Stale-plan DDL contract: changing a column's type MUST raise 0A000 on named statement Bind!
+        let _ = p7_exec_ok(s, "INSERT INTO pc_t (name, val) VALUES ('keep', 7)")
+        let _ = p7_feed_raw(s, i10_wire_parse("st_shape", "SELECT val FROM pc_t WHERE name = $1"))
+        let (_, s_ok) = p7_feed_raw(s, i10_wire_bind_exec("st_shape", [.Some("keep")]))
+        assert p7_first_row(s_ok.view_of()) == "7"
+        let _ = p7_exec_ok(s, "ALTER TABLE pc_t ALTER COLUMN val TYPE text")
+        let (_, stale_err) = p7_feed_raw(s, i10_wire_bind_exec("st_shape", [.Some("keep")]))
+        assert i10_wire_has_err(stale_err.view_of(), "0A000")
+
+        // Non-shape-changing DDL (ADD COLUMN) MUST revalidate and keep serving updated data.
+        let _ = p7_feed_raw(s, i10_wire_parse("st_name", "SELECT name FROM pc_t WHERE name = $1"))
+        let (_, n1) = p7_feed_raw(s, i10_wire_bind_exec("st_name", [.Some("keep")]))
+        assert p7_first_row(n1.view_of()) == "keep"
+        let _ = p7_exec_ok(s, "ALTER TABLE pc_t ADD COLUMN extra int DEFAULT 99")
+        let (_, n2) = p7_feed_raw(s, i10_wire_bind_exec("st_name", [.Some("keep")]))
+        assert p7_first_row(n2.view_of()) == "keep"
+
+        // search_path change MUST invalidate cached query plan!
+        let _ = p7_exec_ok(s, "CREATE SCHEMA s_two")
+        let _ = p7_exec_ok(s, "CREATE TABLE sp_t (x INT)")
+        let _ = p7_exec_ok(s, "CREATE TABLE s_two.sp_t (x INT)")
+        let _ = p7_exec_ok(s, "INSERT INTO sp_t VALUES (111)")
+        let _ = p7_exec_ok(s, "INSERT INTO s_two.sp_t VALUES (222)")
+        let _ = p7_feed_raw(s, i10_wire_parse("st_sp", "SELECT x FROM sp_t"))
+        let (_, sp1) = p7_feed_raw(s, i10_wire_bind_exec("st_sp", []))
+        assert p7_first_row(sp1.view_of()) == "111"
+        let _ = p7_exec_ok(s, "SET search_path TO s_two")
+        let (_, sp2) = p7_feed_raw(s, i10_wire_bind_exec("st_sp", []))
+        assert p7_first_row(sp2.view_of()) == "222"
+
+        assert session_close_handle(s)
+        assert engine_close_handle(eng)
+    }
+}

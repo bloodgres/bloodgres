@@ -626,12 +626,10 @@ fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool need
     let (portal_name, pos1) = read_cstr(body, 0u64)
     let (stmt_name, pos2) = read_cstr(body, pos1)
     let .Some(at) = find_stmt(sess.stmts, stmt_name) else { return no_such(mut sess, mut st, "prepared statement", stmt_name) }
-    if stmt_name.len() > 0u64 {
-        match revalidate(mut sess, mut st, at) {
-            PlanWait.Ready => {},
-            PlanWait.Wait => return true,
-            PlanWait.Failed => return false,
-        }
+    match revalidate(mut sess, mut st, at) {
+        PlanWait.Ready => {},
+        PlanWait.Wait => return true,
+        PlanWait.Failed => return false,
     }
     let plan = sess.stmts[at].plan
     let bound: Result<BoundPortal, PgError> = try {
@@ -728,7 +726,12 @@ fn stmt_deadline_expired(sess: Session) -> bool needs { QueryWatch } {
 
 /// Run portal `at`, whose plan and parameters are `meta` and `params`. Returns true to wait.
 fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } {
-    if !QueryWatch.is_canceled() && !stmt_deadline_expired(sess) && execute_point(mut sess, mut st, at, meta, params) { return false }
+    if !QueryWatch.is_canceled() && !stmt_deadline_expired(sess) {
+        if execute_point(mut sess, mut st, at, meta, params) { return false }
+        if i10_execute_sec_point(mut sess, mut st, at, meta, params) { return false }
+        if i10_execute_fast_ctrl(mut sess, mut st, meta) { return false }
+        if i10_execute_cached_ro(mut sess, mut st, at, meta, params) { return false }
+    }
     match run_prepared(mut sess, mut st, mut meta, params) {
         .Ok(out) => {
             if out.would_block { return true }
@@ -819,6 +822,168 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
     if sess.active_txn is .None { count_in_database(mut st, sess.database, COUNT_COMMIT) }
     show_activity(sess, mut st, sess_activity(sess), meta.sql)
     true
+}
+
+/// Fast path for plain `BEGIN;` and `ROLLBACK;` prepared statements.
+fn i10_execute_fast_ctrl(mut sess: Session, mut st: EngineState, meta: PreparedMeta) -> bool needs { std.sys.Fs, QueryWatch } {
+    if meta.i10_fast_ctrl == I10_CTRL_NONE || sess.copy_state != COPY_IDLE { return false }
+    if meta.i10_fast_ctrl == I10_CTRL_BEGIN {
+        if sess.active_txn is .Some(_) || !has_database(st, sess.database) { return false }
+        next_statement(mut st)
+        end_wait(mut st, 0u64, sess.id)
+        let next = new_txn(mut st, session_isolation(st, sess.id), sess.database)
+        next.read_only = session_read_only(st, sess.id)
+        sess.active_txn = .Some(move next)
+        write_command_complete(mut sess.tx_buf, "BEGIN")
+        show_activity(sess, mut st, ACTIVITY_IN_TXN, meta.sql)
+        return true
+    }
+    if meta.i10_fast_ctrl == I10_CTRL_ROLLBACK {
+        next_statement(mut st)
+        let waiter = if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 }
+        end_wait(mut st, waiter, sess.id)
+        if move std.mem.take(mut sess.active_txn) is .Some(tx) {
+            engine_rollback_txn_watched(mut st, move tx)
+        }
+        write_command_complete(mut sess.tx_buf, "ROLLBACK")
+        show_activity(sess, mut st, ACTIVITY_IDLE, meta.sql)
+        return true
+    }
+    false
+}
+
+/// Fast path for `SELECT cols FROM table WHERE k1 = expr1 [AND ...]` over a unique btree index.
+fn i10_execute_sec_point(mut sess: Session, mut st: EngineState, at: u64, meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs } {
+    let .Some(plan) = meta.i10_sec_point else { return false }
+    if meta.catalog_epoch != st.catalog_epoch || sess.copy_state != COPY_IDLE || !has_database(st, sess.database) { return false }
+    let xid: u64 = 0u64
+    let iso = if sess.active_txn is .Some(tx) { tx.iso } else { session_isolation(st, sess.id) }
+    if iso == IsolationLevel.Serializable { return false }
+    if sess.active_txn is .Some(tx) {
+        if tx.aborted { return false }
+        xid = tx.xid
+    }
+    let ti: i64 = -1i64
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].oid == plan.table_oid { ti = i.to_i64(); break }
+    }
+    if ti < 0i64 { return false }
+    let t_idx = ti.to_u64()
+    if st.tables[t_idx].relkind != REL_TABLE || st.tables[t_idx].alters != plan.alters || table_altered_by_other(st, t_idx, xid) != 0u64 || table_is_paged(st, t_idx) { return false }
+    if check_table_lock(st, plan.table_oid, xid, TLOCK_ACCESS_SHARE) != 0u64 { return false }
+    let ix_at: i64 = -1i64
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].oid == plan.index_oid { ix_at = i.to_i64(); break }
+    }
+    if ix_at < 0i64 { return false }
+    let i_idx = ix_at.to_u64()
+    if !st.indexes[i_idx].sec_index.built || st.indexes[i_idx].dropped_xid != 0u64 { return false }
+
+    let key: Vec<Val> = Vec.with_capacity(plan.key_progs.len())
+    let has_null = false
+    for k in 0u64..plan.key_progs.len() {
+        let .Some(v) = i10_eval_simple_key(plan.key_progs[k], params) else { return false }
+        if val_is_null(v) { has_null = true; break }
+        if k >= st.indexes[i_idx].sec_index.key_oids.len() { return false }
+        let .Some(coerced) = sidx_want(st.indexes[i_idx].sec_index.key_oids[k], v) else { return false }
+        key.push(move coerced)
+    }
+
+    end_wait(mut st, xid, sess.id)
+    let snap = current_session_snapshot(sess, st)
+    if !relation_visible(st, snap, st.tables[t_idx]) || !index_visible(st, snap, st.indexes[i_idx]) || !reads_freely(st, sess, snap, plan.table_oid) { return false }
+
+    let hit: Option<(u64, u64)> = if has_null { .None } else {
+        i10_sec_point_lookup(st, snap, t_idx, i_idx, plan.index_cols, key) catch { PgError { .. } => return false }
+    }
+    if hit is .Some(found) {
+        let row: view RowRecord = st.tables[t_idx].rows[found.0]
+        let vals: view Vec<Val> = if found.1 == 0u64 { row.cols } else { row.undo[found.1 - 1u64].cols }
+        let toasted = false
+        for c in plan.cols { if is_toast(vals[c]) { toasted = true } }
+        if toasted {
+            let plain: Vec<Val> = if found.1 == 0u64 { row.cols.clone() } else { row.undo[found.1 - 1u64].cols.clone() }
+            for c in plan.cols { plain[c] = detoast_val(st, plain[c]) catch { PgError { .. } => return false } }
+            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
+        } else {
+            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, vals, sess.portals[at].result_formats)
+        }
+        write_command_complete(mut sess.tx_buf, "SELECT 1")
+    } else {
+        write_command_complete(mut sess.tx_buf, "SELECT 0")
+    }
+    match std.mem.take(mut sess.active_txn) {
+        .Some(tx) => {
+            tx.snapshot = move snap
+            tx.queried = true
+            sess.active_txn = .Some(move tx)
+        },
+        .None => {},
+    }
+    count_point(mut st, plan.table_oid, hit is .Some(_))
+    if sess.active_txn is .None { count_in_database(mut st, sess.database, COUNT_COMMIT) }
+    show_activity(sess, mut st, sess_activity(sess), meta.sql)
+    true
+}
+
+/// Fast zero-XID / zero-replan execution for cached pure read-only queries.
+fn i10_execute_cached_ro(mut sess: Session, mut st: EngineState, at: u64, meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } {
+    let .Some(cq) = meta.i10_cache.query else { return false }
+    if !cq.pure_ro || meta.catalog_epoch != st.catalog_epoch || cq.catalog_epoch != st.catalog_epoch || st.standby || sess.copy_state != COPY_IDLE { return false }
+    if st.db_gucs.len() > 0u64 || cq.search_path.len() > 0u64 || cq.db_name != sess.database { return false }
+    for g in sess.gucs {
+        if is_role_setting(g.0) || text_is(g.0, "search_path") || text_is(g.0, "row_security") { return false }
+    }
+    if !has_database(st, sess.database) { return false }
+    let xid: u64 = 0u64
+    let iso = if sess.active_txn is .Some(tx) { tx.iso } else { session_isolation(st, sess.id) }
+    if iso == IsolationLevel.Serializable { return false }
+    let now_us = st.now_pg_us
+    let stmt_clock = st.now_pg_us
+    if sess.active_txn is .Some(tx) {
+        if tx.aborted || tx.local_gucs.len() > 0u64 { return false }
+        xid = tx.xid
+        now_us = tx.now_us
+        if tx.now_us > stmt_clock { stmt_clock = tx.now_us }
+    }
+    let snap = current_session_snapshot(sess, st)
+    if sess.login_role != cq.role || !is_superuser(st, snap, sess.login_role) { return false }
+    if !i10_deps_valid(st, snap, cq.tables, 0u32, xid) { return false }
+
+    next_statement(mut st)
+    end_wait(mut st, xid, sess.id)
+    st.session_gucs = std.mem.take(mut sess.gucs)
+    let env = QueryEnv { snap: snap.clone(), now_pg_us: now_us, clock_pg_us: stmt_clock, params: params.clone(), param_oids: [], vrels: [] }
+    let cx = exec_cx_for(st)
+    cx.allow_sub_cache = true
+    let res = try run_query(cq.plan, st, env, mut cx, 0u64)
+    sess.gucs = std.mem.take(mut st.session_gucs)
+    if cx.clock_bump > 0i64 { st.stmt_seq = st.stmt_seq + cx.clock_bump.to_u64() }
+    match move res {
+        .Ok(rows) => {
+            bp_flush_cx(mut st, mut cx)
+            let cnt = rows.len()
+            let rcols: view Vec<ColDesc> = if meta.result_cols.len() == cq.plan.cols.len() { meta.result_cols } else { cq.plan.cols }
+            write_data_rows(mut sess.tx_buf, rcols, rows, sess.portals[at].result_formats)
+            write_command_complete(mut sess.tx_buf, "SELECT ${cnt}")
+            sess.commit_mark = sess.tx_buf.len()
+            match std.mem.take(mut sess.active_txn) {
+                .Some(tx) => {
+                    tx.snapshot = move snap
+                    tx.queried = true
+                    sess.active_txn = .Some(move tx)
+                },
+                .None => count_in_database(mut st, sess.database, COUNT_COMMIT),
+            }
+            show_activity(sess, mut st, sess_activity(sess), meta.sql)
+            true
+        },
+        .Err(PgError { state, message }) => {
+            if state is SqlState.WouldBlock(_) { return false }
+            extended_error(mut sess, mut st, state, message)
+            true
+        },
+    }
 }
 
 /// Is the session's role a superuser, whatever it was SET to, on a table without row security? Anyone else
@@ -1093,7 +1258,7 @@ fn send_notices(mut sess: Session, mut st: EngineState, res: Result<ExecOutput, 
 fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
     let xid = lend_to_statement(mut sess, mut st, meta.sql)
-    let res = try execute_tokens_watched(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id)
+    let res = try i10_execute_tokens_cached(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id, mut meta.i10_cache)
     take_from_statement(mut sess, mut st, xid, res is .Err(_))
     send_notices(mut sess, mut st, res)
     if res is .Ok(out) { discard_wire_plans(mut sess, out.tag) }
