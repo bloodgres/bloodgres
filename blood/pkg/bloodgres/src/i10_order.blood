@@ -737,3 +737,156 @@ pub fn i10_explain_join_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv,
     if traced { add_actual(mut jn, cx, TRACE_JOIN + 1u64, false) }
     .Some(move jn)
 }
+
+// --- Self-Join Elimination (PostgreSQL 18 SJE) ---
+
+/// Fast check before cloning `core` for self-join elimination.
+pub fn i10_may_eliminate_self_join(core: CorePlan) -> bool {
+    core.from.len() == 2u64 && core.const_rows.len() == 0u64 && core.post.len() == 0u64
+        && is_inner(core.from[1u64].join)
+        && core.from[0u64].src == SRC_TABLE && core.from[1u64].src == SRC_TABLE
+        && core.from[0u64].index == core.from[1u64].index
+        && core.from[0u64].lock == 0u8 && core.from[1u64].lock == 0u8
+        && core.from[0u64].sys_cols == 0u8 && core.from[1u64].sys_cols == 0u8
+        && !core.from[0u64].guarded && !core.from[1u64].guarded
+        && !reads_left(core.from[0u64]) && !reads_left(core.from[1u64])
+}
+
+@overflow(wrap)
+fn i10_sje_prog_ok(prog: ExprProg, max_col: u64) -> bool {
+    if prog.subs.len() > 0u64 { return false }
+    for ins in prog.code {
+        if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB || ins.op == OP_ROW_SUB || ins.op == OP_ARRAY_SUB { return false }
+        if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= max_col { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+fn i10_sje_jumps_local(prog: ExprProg) -> bool {
+    for (start, end) in and_conjuncts(prog) {
+        for i in start..end {
+            let ins = prog.code[i]
+            if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < start || ins.arg.to_u64() > end) { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+fn i10_sje_remap(mut prog: ExprProg, w: u64, shift_aggs: bool) {
+    for i in 0u64..prog.code.len() {
+        if prog.code[i].op == OP_LOAD_COL {
+            let c = prog.code[i].arg.to_u64()
+            if c >= w && c < w * 2u64 {
+                prog.code[i].arg = (c - w).to_u32()
+            } else if shift_aggs && c >= w * 2u64 {
+                prog.code[i].arg = (c - w).to_u32()
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+fn i10_sje_oid_reflexive(oid: u32) -> bool {
+    is_int_oid(oid) || is_text_oid(oid) || oid == OID_UUID || oid == OID_DATE || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ || oid == OID_BOOL
+}
+
+/// Find a committed, non-deferrable, non-partial PK or UNIQUE key of `ti` covered by `self_cols`.
+@overflow(wrap)
+fn i10_sje_unique_key(st: EngineState, snap: Snapshot, ti: u64, self_cols: Vec<u64>) -> Vec<u64> {
+    let t: view TableDef = st.tables[ti]
+    if t.pk_col >= 0i32 && self_cols.contains(t.pk_col.to_u64()) { return [t.pk_col.to_u64()] }
+    for ix in st.indexes {
+        if ix.table_oid != t.oid || !ix.unique || ix.deferrable || ix.where_toks.len() > 0u64 || ix.expr_toks.len() > 0u64 || ix.dropped_xid != 0u64 || ix.dropped_horizon != 0u64 { continue }
+        if !index_visible(st, snap, ix) || ix.col_names.len() == 0u64 { continue }
+        let out: Vec<u64> = Vec.with_capacity(ix.col_names.len())
+        let ok = true
+        for name in ix.col_names {
+            let ci = find_col_idx(t.cols, name)
+            if ci < 0i64 || !self_cols.contains(ci.to_u64()) { ok = false; break }
+            out.push(ci.to_u64())
+        }
+        if ok { return move out }
+    }
+    []
+}
+
+@overflow(wrap)
+fn i10_sje_append_filter(mut out: ExprProg, prog: ExprProg, w: u64, uk_cols: Vec<u64>, place: Vec<u64>) {
+    if prog.code.len() == 0u64 { return }
+    for (start, end) in and_conjuncts(prog) {
+        if end - start == 3u64 && prog.code[end - 1u64].op == OP_EQ && prog.code[start].op == OP_LOAD_COL && prog.code[start + 1u64].op == OP_LOAD_COL {
+            let a = prog.code[start].arg.to_u64()
+            let b = prog.code[start + 1u64].arg.to_u64()
+            if (a < w && b == w + a && uk_cols.contains(a)) || (b < w && a == w + b && uk_cols.contains(b)) { continue }
+        }
+        and_term(mut out, prog, start, end, place)
+    }
+}
+
+/// Remove a redundant inner self-join on a unique key (PK or UNIQUE), rewriting `core` in place.
+@overflow(wrap)
+pub fn i10_eliminate_self_join(mut core: CorePlan, st: EngineState, snap: Snapshot) -> bool {
+    if !i10_may_eliminate_self_join(core) { return false }
+    let w = core.from[0u64].width
+    if core.from[1u64].width != w || core.from[0u64].offset != 0u64 || core.from[1u64].offset != w || core.input_width != w * 2u64 { return false }
+    let ti = core.from[0u64].index
+    let t: view TableDef = st.tables[ti]
+    if t.relkind != REL_TABLE { return false }
+    if t.altered_xid != 0u64 && t.altered_xid != snap.self_xid && st.active_xids.contains(t.altered_xid) { return false }
+    if t.rewrite_xid != 0u64 && !xid_visible(st, snap, t.rewrite_xid) { return false }
+
+    let max_in = w * 2u64
+    let max_out = max_in + core.aggs.len()
+    if !i10_sje_prog_ok(core.from[1u64].on, max_in) || !i10_sje_prog_ok(core.where_prog, max_in) { return false }
+    if !i10_sje_jumps_local(core.from[1u64].on) || !i10_sje_jumps_local(core.where_prog) { return false }
+    if !i10_sje_prog_ok(core.having, max_out) { return false }
+    for prog in core.targets { if !i10_sje_prog_ok(prog, max_out) { return false } }
+    for g in core.group { if !i10_sje_prog_ok(g.prog, max_in) { return false } }
+    for a in core.aggs {
+        if !i10_sje_prog_ok(a.filter, max_in) { return false }
+        for e in a.args { if !i10_sje_prog_ok(e, max_in) { return false } }
+        for e in a.order { if !i10_sje_prog_ok(e, max_in) { return false } }
+    }
+
+    let self_cols: Vec<u64> = []
+    for (a, b) in equijoin_pairs(core.from[1u64].on, w, w) {
+        if a == b && a < t.cols.len() && i10_sje_oid_reflexive(t.cols[a].oid) && !self_cols.contains(a) { self_cols.push(a) }
+    }
+    for (a, b) in equijoin_pairs(core.where_prog, w, w) {
+        if a == b && a < t.cols.len() && i10_sje_oid_reflexive(t.cols[a].oid) && !self_cols.contains(a) { self_cols.push(a) }
+    }
+    if self_cols.len() == 0u64 { return false }
+    let uk_cols = i10_sje_unique_key(st, snap, ti, self_cols)
+    if uk_cols.len() == 0u64 { return false }
+
+    let place: Vec<u64> = Vec.with_capacity(max_in)
+    for i in 0u64..max_in { place.push(if i < w { i } else { i - w }) }
+
+    let new_where = empty_prog()
+    for c in uk_cols {
+        if !t.cols[c].not_null {
+            let had = new_where.code.len() > 0u64
+            emit_op(mut new_where, OP_LOAD_COL, 0u8, c.to_u32())
+            emit_op(mut new_where, OP_IS_NOT_NULL, 0u8, 0u32)
+            if had { emit_op(mut new_where, OP_AND, 0u8, 0u32) }
+            new_where.result_oid = OID_BOOL
+        }
+    }
+    i10_sje_append_filter(mut new_where, core.from[1u64].on, w, uk_cols, place)
+    i10_sje_append_filter(mut new_where, core.where_prog, w, uk_cols, place)
+
+    core.where_prog = move new_where
+    let _ = try core.from.pop()
+    core.input_width = w
+    for i in 0u64..core.targets.len() { i10_sje_remap(mut core.targets[i], w, true) }
+    i10_sje_remap(mut core.having, w, true)
+    for i in 0u64..core.group.len() { i10_sje_remap(mut core.group[i].prog, w, false) }
+    for i in 0u64..core.aggs.len() {
+        i10_sje_remap(mut core.aggs[i].filter, w, false)
+        for j in 0u64..core.aggs[i].args.len() { i10_sje_remap(mut core.aggs[i].args[j], w, false) }
+        for j in 0u64..core.aggs[i].order.len() { i10_sje_remap(mut core.aggs[i].order[j], w, false) }
+    }
+    true
+}

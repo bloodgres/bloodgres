@@ -36,6 +36,7 @@ pub struct SecondaryIndex {
     pub leaves: Vec<SecIndexLeaf> = []
     pub entries: u64 = 0u64
     pub stale: u64 = 0u64               // deletes since the last vacuum
+    pub i10_all_live: bool = false      // true while every entry is a current live row (no stale/old versions)
     pub hnsw: HnswIndex = HnswIndex {}
     pub gin: GinIndex = GinIndex {}
 }
@@ -52,11 +53,18 @@ pub struct IndexConflict {
 // --- Sorted key tree --------------------------------------------------------------------------
 
 /// Compare an entry's leading columns with `key`, which may be a prefix. NULL sorts last.
+@overflow(wrap)
 priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
     let i: u64 = 0u64
     while i < key.len() {
         if entry[i] is Val.Int(x) && key[i] is Val.Int(y) {
             if x != y { return if x < y { -1i32 } else { 1i32 } }
+            i += 1u64
+            continue
+        }
+        if entry[i] is Val.Text(x) && key[i] is Val.Text(y) {
+            let c = cmp_str_collated(x, y)
+            if c != 0i32 { return c }
             i += 1u64
             continue
         }
@@ -141,6 +149,12 @@ priv fn sidx_lookup(si: SecondaryIndex, key: Vec<Val>) -> Vec<i64> {
 
 @overflow(wrap)
 priv fn sidx_unique_ids(move ids: Vec<i64>) -> Vec<i64> {
+    if ids.len() <= 1u64 { return move ids }
+    let asc = true
+    for i in 1u64..ids.len() {
+        if ids[i] <= ids[i - 1u64] { asc = false; break }
+    }
+    if asc { return move ids }
     let out: Vec<i64> = Vec.with_capacity(ids.len())
     for i in (merge_order(ids.len()) { a, b => ids[a] < ids[b] }) {
         if out.len() == 0u64 || out[out.len() - 1u64] != ids[i] { out.push(ids[i]) }
@@ -403,6 +417,7 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         }
     }
     r = 0u64
+    let added_old = false
     // Even with `live_only`, a row that an open transaction has written keeps its last committed version:
     // everybody else still sees that, and it is all there is if the transaction rolls back.
     while (!live_only || st.active_xids.len() > 0u64) && r < st.tables[t].rows.len() {
@@ -410,6 +425,7 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         if live_only && !is_xid_active(st, st.tables[t].rows[r].xmin) && !is_xid_active(st, st.tables[t].rows[r].xmax) { r += 1u64; continue }
         let row_id = st.tables[t].rows[r].row_id
         if st.tables[t].rows[r].xmax != 0u64 {
+            added_old = true
             sidx_add_old(mut st, index_idx, plan, row_id, t, r, -1i64)?
         }
         // From the newest on.
@@ -417,11 +433,13 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         let u = st.tables[t].rows[r].undo.len()
         while u > 0u64 && (!live_only || open) {
             u -= 1u64
+            added_old = true
             sidx_add_old(mut st, index_idx, plan, row_id, t, r, u.to_i64())?
             open = is_xid_active(st, st.tables[t].rows[r].undo[u].xmin)
         }
         r += 1u64
     }
+    st.indexes[index_idx].sec_index.i10_all_live = !sorted && !table_is_paged(st, t) && plan.filter.len() == 0u64 && sidx_is_tree(st.indexes[index_idx].method) && !added_old
     st.indexes[index_idx].sec_index.built = true
 }
 
@@ -653,7 +671,10 @@ pub fn index_delete_row(mut st: EngineState, table_idx: u64) {
 /// Mark `count` row versions on `table_oid` stale in its secondary indexes (e.g. on DELETE or ROLLBACK).
 pub fn index_mark_stale_table(mut st: EngineState, table_oid: u32, count: u64) {
     for ix in mut st.indexes {
-        if ix.table_oid == table_oid { ix.sec_index.stale += count }
+        if ix.table_oid == table_oid {
+            ix.sec_index.stale += count
+            ix.sec_index.i10_all_live = false
+        }
     }
 }
 
@@ -845,11 +866,41 @@ pub fn index_scan_ordered(ix: IndexDef, range: KeyRange, desc: bool, limit: Opti
     .Some(move out)
 }
 
+/// Collect ascending unique row ids from an already-computed `IndexWalk`.
+@overflow(wrap)
+pub fn i10_walk_row_ids(si: SecondaryIndex, w: IndexWalk, deadline_ns: u64) -> Vec<i64> needs { QueryWatch } fails { PgError } {
+    if w.leaf == w.end_leaf && w.slot == w.end_slot { return [] }
+    let cap = index_walk_len(si, w)
+    let ids: Vec<i64> = Vec.with_capacity(if cap < 4096u64 { cap } else { 4096u64 })
+    let lf = w.leaf
+    let sl = w.slot
+    let ticks: u64 = 0u64
+    while lf < w.end_leaf {
+        let entries: view Vec<SecIndexEntry> = si.leaves[lf].entries
+        let n = entries.len()
+        while sl < n {
+            ids.push(entries[sl].row_id)
+            sl += 1u64
+        }
+        tick_interrupt(mut ticks, deadline_ns)?
+        lf += 1u64
+        sl = 0u64
+    }
+    if lf < si.leaves.len() && sl < w.end_slot {
+        let entries: view Vec<SecIndexEntry> = si.leaves[lf].entries
+        while sl < w.end_slot {
+            ids.push(entries[sl].row_id)
+            sl += 1u64
+        }
+    }
+    check_interrupt(deadline_ns)?
+    sidx_unique_ids(move ids)
+}
+
 /// Candidate row ids in `range`, ascending and unique, as for index_lookup_eq.
 pub fn index_lookup_range(ix: IndexDef, range: KeyRange, deadline_ns: u64) -> Option<Vec<i64>> needs { QueryWatch } fails { PgError } {
-    let .Some(ids) = index_scan_ordered(ix, range, false, .None, deadline_ns)? else { return .None }
-    check_interrupt(deadline_ns)?
-    .Some(sidx_unique_ids(move ids))
+    let .Some(walk) = index_walk(ix, range) else { return .None }
+    .Some(i10_walk_row_ids(ix.sec_index, walk, deadline_ns)?)
 }
 
 /// Candidate row ids whose leading columns equal `eq` and whose next one equals any of `vals`,

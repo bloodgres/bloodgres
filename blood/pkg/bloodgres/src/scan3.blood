@@ -13,11 +13,29 @@ const KEYED_MIN_ROWS: u64 = 256u64          // smaller tables are read whole
 const SKIP_VALUES: u64 = 32u64              // values of a first index column that are looked up one by one
 const SKIP_MIN_ROWS: u64 = 2048u64          // a smaller table is scanned as fast
 
+/// Pre-classified `col [NOT] [I]LIKE const_pat` predicate evaluated directly on a row column.
+struct i10_LikeTest {
+    col: u64
+    kind: u8            // 0 = general, 1 = exact, 2 = prefix, 3 = suffix, 4 = contains
+    needle: str
+    esc: str
+    negate: bool
+    caseless: bool
+}
+
+/// One remaining AND conjunct of a scan filter: either a prepared LIKE test or a short-circuiting ExprProg.
+struct i10_RestTest {
+    like_idx: i64 = -1i64
+    prog: ExprProg
+}
+
 /// The condition of a scan. Unless `ready`, it is evaluated as written.
 struct RowTests {
     ready: bool = false
     tests: Vec<IndexTerm> = []
-    rest: ExprProg              // what else must hold: nothing if it has no code
+    rest: ExprProg              // unused when i10_rests is populated; kept for empty default
+    i10_likes: Vec<i10_LikeTest> = []
+    i10_rests: Vec<i10_RestTest> = []
 }
 
 /// The rows of a table that a condition lets through, one after the other.
@@ -31,20 +49,58 @@ struct RowScan {
     cond: RowTests
 }
 
+/// Try to extract a prepared `col [NOT] [I]LIKE <row_independent>` test from `[start, end)`.
+@overflow(wrap)
+fn i10_extract_like_test(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, filter: ExprProg, start: u64, end: u64) -> Option<i10_LikeTest> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if end - start < 3u64 || filter.code[end - 1u64].op != OP_LIKE { return .None }
+    let ins = filter.code[end - 1u64]
+    let esc = "\\"
+    let pat_end = end - 1u64
+    if ins.arg == 1u32 {
+        let .Some(esc_start) = operand_start(filter, pat_end) else { return .None }
+        if esc_start <= start { return .None }
+        let .Some(ep) = row_independent(filter, esc_start, pat_end) else { return .None }
+        if ep.subs.len() > 0u64 { return .None }
+        let .Some(ev) = gin_eval_rhs(ep, st, env, mut cx)? else { return .None }
+        if val_is_null(ev) { return .None }
+        esc = val_to_str(ev)
+        if esc.len() > 1u64 { return .None }
+        pat_end = esc_start
+    }
+    let .Some(pat_start) = operand_start(filter, pat_end) else { return .None }
+    if pat_start != start + 1u64 || filter.code[start].op != OP_LOAD_COL { return .None }
+    let col = filter.code[start].arg.to_u64()
+    if col >= st.tables[ti].cols.len() || !is_text_oid(st.tables[ti].cols[col].oid) { return .None }
+    let .Some(pp) = row_independent(filter, pat_start, pat_end) else { return .None }
+    if pp.subs.len() > 0u64 { return .None }
+    let .Some(pv) = gin_eval_rhs(pp, st, env, mut cx)? else { return .None }
+    if val_is_null(pv) { return .None }
+    let pat = val_to_str(pv)
+    let caseless = (ins.aux & LIKE_CASELESS) != 0u8
+    let negate = (ins.aux & LIKE_NEGATE) != 0u8
+    if caseless {
+        return .Some(i10_LikeTest { col, kind: 0u8, needle: like_lower_pattern(pat, esc), esc: "\\", negate, caseless: true })
+    }
+    let (kind, needle) = i10_classify_like(pat, esc)
+    .Some(i10_LikeTest { col, kind, needle: move needle, esc: move esc, negate, caseless: false })
+}
+
 /// Prepare `filter` for `count` rows of table `ti`, which `path` was chosen for.
 fn row_tests(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: AccessPath, filter: ExprProg, count: u64) -> RowTests needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let out = RowTests { rest: empty_prog() }
-    if filter.code.len() == 0u64 || count < ROW_TESTS_MIN { return move out }
+    if filter.code.len() == 0u64 || count == 0u64 { return move out }
+    if count < ROW_TESTS_MIN && filter.code[filter.code.len() - 1u64].op != OP_AND { return move out }
     let terms: Vec<IndexTerm> = []
-    if path.known { terms = path.terms.clone() }
-    else { let .Some(found) = index_terms(st, env, mut cx, ti, filter)? else { return move out }; terms = move found }
+    if count >= ROW_TESTS_MIN {
+        if path.known { terms = path.terms.clone() }
+        else { let .Some(found) = index_terms(st, env, mut cx, ti, filter)? else { return move out }; terms = move found }
+    }
     // A term may be of something other than a column: that condition is evaluated.
     let width = st.tables[ti].cols.len()
     terms.retain { t => t.col < width }
-    if terms.len() == 0u64 { return move out }
-    let place: Vec<u64> = []
-    for c in 0u64..st.tables[ti].cols.len() { place.push(c) }
     let spans = and_conjuncts(filter)
+    let place: Vec<u64> = []
+    for c in 0u64..width { place.push(c) }
     for i in 0u64..spans.len() {
         let known = false
         for t in terms { if t.conjunct == i { known = true } }
@@ -53,12 +109,21 @@ fn row_tests(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: Acce
         let (start, end) = spans[i]
         for k in start..end {
             let ins = filter.code[k]
-            if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= place.len() { return move out }
-            if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < start || ins.arg.to_u64() > end) { return move out }
+            if ins.op == OP_LOAD_COL && ins.arg.to_u64() >= place.len() { return RowTests { rest: empty_prog() } }
+            if (ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE) && (ins.arg.to_u64() < start || ins.arg.to_u64() > end) { return RowTests { rest: empty_prog() } }
         }
-        if out.rest.code.len() == 0u64 { out.rest.subs = filter.subs.clone() }
-        and_term(mut out.rest, filter, start, end, place)
+        if i10_extract_like_test(st, env, mut cx, ti, filter, start, end)? is .Some(lt) {
+            let idx = out.i10_likes.len().to_i64()
+            out.i10_likes.push(move lt)
+            out.i10_rests.push(i10_RestTest { like_idx: idx, prog: empty_prog() })
+        } else {
+            let sub = empty_prog()
+            if filter.subs.len() > 0u64 { sub.subs = filter.subs.clone() }
+            and_term(mut sub, filter, start, end, place)
+            out.i10_rests.push(i10_RestTest { like_idx: -1i64, prog: move sub })
+        }
     }
+    if terms.len() == 0u64 && out.i10_likes.len() == 0u64 && out.i10_rests.len() <= 1u64 { return RowTests { rest: empty_prog() } }
     out.tests = move terms
     out.ready = true
     move out
@@ -84,6 +149,33 @@ fn value_passes(t: IndexTerm, v: Val) -> bool {
     if t.op == OP_EQ { c == 0i32 } else if t.op == OP_LT { c < 0i32 } else if t.op == OP_LE { c <= 0i32 } else if t.op == OP_GT { c > 0i32 } else { c >= 0i32 }
 }
 
+@overflow(wrap)
+fn i10_like_test_passes(st: EngineState, mut cx: ExecCx, lt: i10_LikeTest, cols: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if lt.col >= cols.len() || val_is_null(cols[lt.col]) { return false }
+    let held = if is_toast(cols[lt.col]) { detoast_val(st, cols[lt.col])? } else { Val.Null }
+    let v: view Val = if is_toast(cols[lt.col]) { held } else { cols[lt.col] }
+    let hit = match v {
+        Val.Text(s) => {
+            if lt.kind == 1u8 { s == lt.needle }
+            else if lt.kind == 2u8 { s.starts_with(lt.needle) }
+            else if lt.kind == 3u8 { s.ends_with(lt.needle) }
+            else if lt.kind == 4u8 { s.contains(lt.needle) }
+            else if lt.caseless { like_match_watched(mut cx, unicode_lower(s), lt.needle, "\\")? }
+            else { like_match_watched(mut cx, s, lt.needle, lt.esc)? }
+        },
+        _ => {
+            let s = val_to_str(v)
+            if lt.kind == 1u8 { s == lt.needle }
+            else if lt.kind == 2u8 { s.starts_with(lt.needle) }
+            else if lt.kind == 3u8 { s.ends_with(lt.needle) }
+            else if lt.kind == 4u8 { s.contains(lt.needle) }
+            else if lt.caseless { like_match_watched(mut cx, unicode_lower(s), lt.needle, "\\")? }
+            else { like_match_watched(mut cx, s, lt.needle, lt.esc)? }
+        },
+    }
+    if lt.negate { !hit } else { hit }
+}
+
 /// Does a row with these columns satisfy `filter`, which `cond` was prepared from?
 @overflow(wrap)
 fn row_passes(st: EngineState, env: QueryEnv, mut cx: ExecCx, cond: RowTests, filter: ExprProg, cols: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -95,7 +187,14 @@ fn row_passes(st: EngineState, env: QueryEnv, mut cx: ExecCx, cond: RowTests, fi
             if !value_passes(t, whole) { return false }
         } else if !value_passes(t, cols[t.col]) { return false }
     }
-    cond.rest.code.len() == 0u64 || eval_pred(cond.rest, cols, st, env, mut cx)?
+    for r in cond.i10_rests {
+        if r.like_idx >= 0i64 {
+            if !i10_like_test_passes(st, mut cx, cond.i10_likes[r.like_idx.to_u64()], cols)? { return false }
+        } else {
+            if !eval_pred(r.prog, cols, st, env, mut cx)? { return false }
+        }
+    }
+    true
 }
 
 /// Every version written by a transaction before this one is visible to `snap`, if nobody deleted it.
@@ -183,7 +282,7 @@ fn join_by_id(item: FromItem, filter: ExprProg, on: ExprProg, mut rows: Vec<Vec<
     if item.src != SRC_TABLE || (!is_inner(item.join) && item.join != JOIN_LEFT) || on.code.len() == 0u64 || cx.plan_only || cx.tracing || item.lock != 0u8 || item.sys_cols != 0u8 { return .None }
     let ti = item.index
     let t: view TableDef = st.tables[ti]
-    if t.relkind != REL_TABLE || t.pk_col < 0i32 || t.rows.len() < KEYED_MIN_ROWS || rows.len() > t.rows.len() / 4u64 || table_is_paged(st, ti) || (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) != 0u8 { return .None }
+    if t.relkind != REL_TABLE || t.pk_col < 0i32 || t.rows.len() < 16u64 || rows.len() > t.rows.len() || table_is_paged(st, ti) || (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) != 0u8 { return .None }
     let pairs = equijoin_pairs(on, width, item.width)
     let by = std.u64.MAX
     for p in pairs { if p.1 == t.pk_col.to_u64() { by = p.0 } }
@@ -282,6 +381,11 @@ fn skip_path(st: EngineState, ti: u64, terms: Vec<IndexTerm>, cols: Vec<u64>, at
         out.cost = out.cost + index_cost(st, ti, false, 1.0f64 + part.vals.len().to_f64(), part.entries, quals)
         if out.cost >= limit { return .None }
         out.or_paths.push(move part)
+    }
+    if out.or_paths.len() == 1u64 {
+        let single = out.or_paths.pop() catch { NotFound => return .None }
+        single.cost = out.cost
+        return .Some(move single)
     }
     .Some(move out)
 }
@@ -756,6 +860,117 @@ priv fn count_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: RowSca
     n
 }
 
+/// True when every AND conjunct of `filter` is an exact integer equality/range enforced by `path.range`.
+@overflow(wrap)
+fn i10_index_walk_covers_filter(st: EngineState, ti: u64, path: AccessPath, filter: ExprProg) -> bool {
+    if filter.code.len() == 0u64 { return true }
+    if !path.known || path.vals.len() > 0u64 || filter.subs.len() > 0u64 { return false }
+    let t: view TableDef = st.tables[ti]
+    let spans = and_conjuncts(filter)
+    for ci in 0u64..spans.len() {
+        let covered = false
+        for term in path.terms {
+            if term.conjunct != ci || term.col >= t.cols.len() || !is_int_oid(t.cols[term.col].oid) || term.vals.len() != 1u64 { continue }
+            let Val.Int(tv) = term.vals[0u64] else { continue }
+            if term.op == OP_EQ {
+                for k in 0u64..path.cols.len() {
+                    if path.cols[k] == term.col && k < path.range.eq.len() && path.range.eq[k] is Val.Int(ev) && ev == tv {
+                        covered = true
+                        break
+                    }
+                }
+            } else if term.col == path.next {
+                if (term.op == OP_GE || term.op == OP_GT) && path.range.lo is .Some(Val.Int(lv)) && lv == tv && path.range.lo_inclusive == (term.op == OP_GE) {
+                    covered = true
+                } else if (term.op == OP_LE || term.op == OP_LT) && path.range.hi is .Some(Val.Int(hv)) && hv == tv && path.range.hi_inclusive == (term.op == OP_LE) {
+                    covered = true
+                }
+            }
+            if covered { break }
+        }
+        if !covered { return false }
+    }
+    true
+}
+
+/// Count matching visible rows directly from an index walk or PK span without allocating row_id/position Vecs.
+@overflow(wrap)
+fn i10_count_direct(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: AccessPath, filter: ExprProg) -> Option<i64> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if path.vals.len() > 0u64 { return .None }
+    let rows: view Vec<RowRecord> = st.tables[ti].rows
+    let settled = settled_before(st, env.snap)
+    if path.kind == ACCESS_PK {
+        ssi_note_read(st, env, mut cx, ti, filter)?
+        let (from_i, to_i) = pk_span(rows, path.range)
+        let span = to_i - from_i
+        let cond = row_tests(st, env, mut cx, ti, path, filter, span)?
+        let n: i64 = 0i64
+        let at = from_i
+        while at < to_i {
+            let end = if to_i - at > SCAN_BLOCK { at + SCAN_BLOCK } else { to_i }
+            charge_steps(mut cx, end - at)?
+            for ri in at..end {
+                let rec: view RowRecord = rows[ri]
+                let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+                if ver == NOT_VISIBLE { continue }
+                let cols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+                if filter.code.len() == 0u64 || row_passes(st, env, mut cx, cond, filter, cols)? { n = n + 1i64 }
+            }
+            at = end
+        }
+        note_scan(mut cx, st.tables[ti].oid, COUNT_IDX_SCAN, span)
+        note_scan(mut cx, primary_index(st, st.tables[ti].oid), COUNT_IDX_SCAN, span)
+        return .Some(n)
+    }
+    if path.kind != ACCESS_INDEX { return .None }
+    let ix: view IndexDef = st.indexes[path.at]
+    let si: view SecondaryIndex = ix.sec_index
+    let .Some(ix_cols) = searchable_columns(st, ti, path.at) else { return .None }
+    for c in ix_cols { if c >= EXPR_COL { return .None } }
+    let walk = if path.i10_walk is .Some(w) { w } else { let .Some(w2) = index_walk(ix, path.range) else { return .None }; w2 }
+    ssi_note_read(st, env, mut cx, ti, filter)?
+    let tbl: view TableDef = st.tables[ti]
+    if si.i10_all_live && si.stale == 0u64 && !table_is_paged(st, ti) && tbl.page_max_xid > 0u64 && tbl.page_max_xid < settled && i10_index_walk_covers_filter(st, ti, path, filter) {
+        let exact = index_walk_len(si, walk)
+        charge_steps(mut cx, 1u64)?
+        note_scan(mut cx, tbl.oid, COUNT_IDX_SCAN, exact)
+        note_scan(mut cx, ix.oid, COUNT_IDX_SCAN, exact)
+        return .Some(exact.to_i64())
+    }
+    let est = index_walk_len(si, walk)
+    let cond = row_tests(st, env, mut cx, ti, path, filter, est)?
+    let n: i64 = 0i64
+    let visited: u64 = 0u64
+    let lf = walk.leaf
+    let sl = walk.slot
+    while lf < walk.end_leaf || (lf == walk.end_leaf && sl < walk.end_slot) {
+        let entries: view Vec<SecIndexEntry> = si.leaves[lf].entries
+        let end_sl = if lf == walk.end_leaf { walk.end_slot } else { entries.len() }
+        charge_steps(mut cx, end_sl - sl)?
+        visited = visited + (end_sl - sl)
+        while sl < end_sl {
+            let entry: view SecIndexEntry = entries[sl]
+            let ri = lower_bound_row_id(rows, entry.row_id)
+            while ri < rows.len() && rows[ri].row_id == entry.row_id {
+                let rec: view RowRecord = rows[ri]
+                let ver = if rec.xmax == 0u64 && rec.xmin != 0u64 && rec.xmin < settled { 0u64 } else { visible_version(st, env.snap, rec) }
+                if ver != NOT_VISIBLE {
+                    let cols: view Vec<Val> = if ver == 0u64 { rec.cols } else { rec.undo[ver - 1u64].cols }
+                    let ok = entry_is_current(st, si, ix_cols, entry.key, cols)?
+                    if ok && (filter.code.len() == 0u64 || row_passes(st, env, mut cx, cond, filter, cols)?) { n = n + 1i64 }
+                }
+                ri = ri + 1u64
+            }
+            sl += 1u64
+        }
+        lf += 1u64
+        sl = 0u64
+    }
+    note_scan(mut cx, st.tables[ti].oid, COUNT_IDX_SCAN, visited)
+    note_scan(mut cx, ix.oid, COUNT_IDX_SCAN, visited)
+    .Some(n)
+}
+
 /// The groups of `core` with their aggregates, read straight from its table, or .None if it is not
 /// that kind of query.
 fn scan_groups(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -763,15 +978,24 @@ fn scan_groups(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
     let .Some(t) = group_table_new(core, st, env, cx) else { return .None }
     let ti = core.from[0u64].index
     let path = choose_access(st, env, mut cx, ti, core.where_prog)?
-    let scan = row_scan_start(st, env, mut cx, ti, path, core.where_prog)?
+    let counted_direct = false
     if counts_rows(core, t) {
-        let n = count_rows(st, env, mut cx, mut scan, core.where_prog)?
-        for i in 0u64..core.aggs.len() { t.groups[0u64].aggs[i].n = n }
+        if i10_count_direct(st, env, mut cx, ti, path, core.where_prog)? is .Some(n) {
+            for i in 0u64..core.aggs.len() { t.groups[0u64].aggs[i].n = n }
+            counted_direct = true
+        }
     }
-    while row_scan_next(st, env, mut cx, mut scan, core.where_prog)? is .Some((ri, ver)) {
-        let row: view RowRecord = st.tables[ti].rows[ri]
-        let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
-        if !group_table_add(core, mut t, cols, ri, ver, st, env, mut cx)? { return .None }
+    if !counted_direct {
+        let scan = row_scan_start(st, env, mut cx, ti, path, core.where_prog)?
+        if counts_rows(core, t) {
+            let n = count_rows(st, env, mut cx, mut scan, core.where_prog)?
+            for i in 0u64..core.aggs.len() { t.groups[0u64].aggs[i].n = n }
+        }
+        while row_scan_next(st, env, mut cx, mut scan, core.where_prog)? is .Some((ri, ver)) {
+            let row: view RowRecord = st.tables[ti].rows[ri]
+            let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+            if !group_table_add(core, mut t, cols, ri, ver, st, env, mut cx)? { return .None }
+        }
     }
     let keys = needed_columns(core, st, 0u64)
     let out: Vec<Vec<Val>> = Vec.with_capacity(t.groups.len())
