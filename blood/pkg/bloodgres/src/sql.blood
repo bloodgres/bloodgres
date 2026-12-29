@@ -2574,26 +2574,10 @@ fn advance_sequence(mut st: EngineState, ti: u64, row: Vec<Val>) fails { PgError
 /// Append a new row version. The integer primary key (or a hidden sequence) is its row id.
 fn store_row(mut st: EngineState, mut tx: TxnState, ti: u64, move row: Vec<Val>) -> i64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let pk = st.tables[ti].pk_col
-    let row_id: i64 = 0i64
-    if pk >= 0i32 {
-        row_id = val_as_i64(row[pk.to_u64()])
-    } else {
-        row_id = next_sequence_value(mut st, ti)?
-        // Row ids stay unique when the sequence was set back, or the rows had a primary key before.
-        let n = st.tables[ti].rows.len()
-        if n > 0u64 && st.tables[ti].rows[n - 1u64].row_id >= row_id { row_id = checked_i64_add(st.tables[ti].rows[n - 1u64].row_id, 1i64)? }
-        if bp_max_row_id(st, ti) is .Some(cmax) && cmax >= row_id { row_id = checked_i64_add(cmax, 1i64)? }
-    }
+    let row_id: i64 = if pk >= 0i32 { val_as_i64(row[pk.to_u64()]) } else { next_row_id(mut st, ti, .None)? }
     index_insert_row(mut st, ti, row_id, row)?
-    repl_record_dml(st, mut tx, ti, 73u8, row)
-    toast_table_row(mut st, mut tx, ti, mut row)
-    wal_insert(mut tx, st.tables[ti].oid, row_id, row)?
-    note_unique_checks(st, mut tx, ti, row)?
-    note_exclude_checks(st, mut tx, ti, row_id)
+    note_new_row(mut st, mut tx, ti, row_id, mut row)?
     let row_bytes = bp_row_est_bytes(row)
-    if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
-        tx.sp_undo.push(SpRowUndo { table_oid: st.tables[ti].oid, created_xid: st.tables[ti].created_xid, row_id, is_delete: false, prior: .None })
-    }
     insert_clustered_row(mut st.tables[ti].rows, RowRecord {
         row_id,
         xmin: tx.xid,
@@ -2642,6 +2626,7 @@ fn rewrite_row(mut st: EngineState, mut tx: TxnState, ti: u64, ri: u64, move new
         let old_cols = st.tables[ti].rows[ri].cols.clone()
         st.tables[ti].rows[ri].undo.push(UndoVersion { xmin: old_xmin, display_xmin: old_display, xmax: tx.xid, cols: move old_cols })
         st.tables[ti].dead_tuples = st.tables[ti].dead_tuples + 1u64
+        prune_busy_row(mut st, ti, ri)
     }
     let old_bytes = bp_row_est_bytes(st.tables[ti].rows[ri].cols)
     let new_bytes = bp_row_est_bytes(new_cols)
@@ -2757,14 +2742,15 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
     start_dml_part(mut st, mut tx, mut run, ti, ON_INSERT, merged, merges)?
     let sets = unique_sets(st, ti, tx.xid)
     let holder: u64 = 0u64
+    let fresh = false
     if run.set.before_row.len() == 0u64 {
         for row in mut new_rows {
             tick_cx(mut cx)?
             advance_sequence(mut st, ti, row)?
             apply_generated(st, ti, mut row, env, mut cx)?
         }
-        holder = check_insert(st, tx, plan, new_rows, sets, env, mut cx)?
-        if holder == 0u64 { holder = apply_insert(mut st, mut tx, plan, new_rows, sets, env, mut cx, mut run)? }
+        holder = check_insert(st, tx, plan, new_rows, sets, env, mut cx, mut fresh)?
+        if holder == 0u64 { holder = apply_insert(mut st, mut tx, plan, move new_rows, sets, fresh, env, mut cx, mut run)? }
     } else {
         // Each row is stored before the triggers of the next one run.
         for row in move new_rows {
@@ -2774,17 +2760,19 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
             advance_sequence(mut st, ti, left)?
             apply_generated(st, ti, mut left, env, mut cx)?
             let one: Vec<Vec<Val>> = [move left]
-            holder = check_insert(st, tx, plan, one, sets, env, mut cx)?
-            if holder == 0u64 { holder = apply_insert(mut st, mut tx, plan, one, sets, env, mut cx, mut run)? }
+            holder = check_insert(st, tx, plan, one, sets, env, mut cx, mut fresh)?
+            if holder == 0u64 { holder = apply_insert(mut st, mut tx, plan, move one, sets, fresh, env, mut cx, mut run)? }
             if holder != 0u64 { break }
         }
     }
     holder
 }
 
-/// Check rows about to be inserted. Returns 0, or whom to wait for.
-fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<Val>>, sets: Vec<UniqueSet>, env: QueryEnv, mut cx: ExecCx) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+/// Check rows about to be inserted. Returns 0, or whom to wait for. `fresh` tells whether no unique
+/// index has any of their keys, nor do two of them share one, so they need not be looked up again.
+fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<Val>>, sets: Vec<UniqueSet>, env: QueryEnv, mut cx: ExecCx, mut fresh: bool) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let ti = plan.ti
+    fresh = plan.conflict.len() == 0u64
     for row in rows {
         tick_cx(mut cx)?
         hold_row(plan.guards, GUARD_INSERT, row, st, ti, env, mut cx)?
@@ -2794,12 +2782,14 @@ fn check_insert(st: EngineState, tx: TxnState, plan: InsertPlan, rows: Vec<Vec<V
         for s in sets {
             let .Some(found) = index_find_conflict(st, s.ix, row, .None, tx.xid)? else { continue }
             if found.wait_xid != 0u64 { return found.wait_xid }
+            fresh = false
             if plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update {
                 let holder = row_lock_holder(st, st.tables[ti].oid, found.row_id, tx.xid)
                 if holder != 0u64 { return holder }
             }
         }
     }
+    if rows.len() > 1u64 { for s in sets { if fresh { fresh = index_rows_differ(st, s.ix, rows, mut cx)? } } }
     0u64
 }
 
@@ -2833,14 +2823,15 @@ fn undo_rows(mut st: EngineState, move done: Vec<RowUndo>) {
     }
 }
 
-/// Insert or merge `new_rows`, noting in `run` what a wait must undo. Returns 0, or whom to wait
-/// for.
+/// Insert or merge `new_rows`, noting in `run` what a wait must undo. `fresh` is what check_insert
+/// says. Returns 0, or whom to wait for.
 fn apply_insert(
     mut st: EngineState,
     mut tx: TxnState,
     plan: InsertPlan,
-    new_rows: Vec<Vec<Val>>,
+    move new_rows: Vec<Vec<Val>>,
     sets: Vec<UniqueSet>,
+    fresh: bool,
     env: QueryEnv,
     mut cx: ExecCx,
     mut run: DmlRun,
@@ -2848,13 +2839,16 @@ fn apply_insert(
     let ti = plan.ti
     // Keep what it takes to undo the rows, if anything can make the statement wait after writing.
     let can_wait = run.journal || (plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update) || checked_at_end(st, ti, tx.xid)
+    let at_once = fresh && stores_at_once(st, ti, new_rows.len())
     for row in new_rows {
         tick_cx(mut cx)?
         let arbiter_hit: Option<u64> = .None
         let arbiter_rid: i64 = 0i64
+        let looked_up = fresh
         if plan.conflict.len() > 0u64 {
+            looked_up = true
             for s in sets {
-                if plan.conflict[0u64].has_target && !plan.conflict[0u64].arbiter.contains(st.indexes[s.ix].oid) { continue }
+                if plan.conflict[0u64].has_target && !plan.conflict[0u64].arbiter.contains(st.indexes[s.ix].oid) { looked_up = false; continue }
                 ssi_note_key(st, mut cx, ti, s.ix, row)
                 if index_find_conflict(st, s.ix, row, .None, tx.xid)? is .Some(found) {
                     arbiter_hit = .Some(found.row)
@@ -2872,7 +2866,8 @@ fn apply_insert(
                 ri = faulted
             }
             let rid = st.tables[ti].rows[ri].row_id
-            if plan.conflict[0u64].do_update && run.touched.contains(rid) {
+            // What this statement stored carries its transaction, which spares most rows the search.
+            if plan.conflict[0u64].do_update && st.tables[ti].rows[ri].xmin == tx.xid && run.touched.contains(rid) {
                 fail pg_err(SqlState.CardinalityViolation, "ON CONFLICT DO UPDATE command cannot affect row a second time")
             }
             if tx.iso != IsolationLevel.ReadCommitted && concurrently_changed(st, tx.snapshot, st.tables[ti].rows[ri], tx.xid) {
@@ -2938,19 +2933,28 @@ fn apply_insert(
             continue
         }
 
-        let rival = index_check_unique(st, ti, row, .None, tx.xid)?
-        if rival != 0u64 { return rival }
+        if !looked_up {
+            let rival = index_check_unique(st, ti, row, .None, tx.xid)?
+            if rival != 0u64 { return rival }
+        }
         let ex_w = check_exclude_constraints(st, ti, row, .None, tx.xid, [])?
         if ex_w != 0u64 { return ex_w }
         if plan.returning.len() > 0u64 {
             run.ret_rows.push(project_row(plan.returning, returned_row(row, tx_display_xmin(tx).to_i64()), st, env, mut cx)?)
         }
         if run.record { run.changes.push(RowChange { ti, old: .None, new: .Some(row.clone()) }) }
+        if at_once { continue }
         let id = store_row(mut st, mut tx, ti, row.clone())?
         if can_wait { run.done.push(RowUndo { ti, at: own_row_at(st.tables[ti].rows, id, tx.xid), prior: .None }) }
         run.touched.push(id)
         note_use(mut cx, st.tables[ti].oid, COUNT_INSERT, 1u64)
         run.affected = run.affected + 1u64
+    }
+    if at_once {
+        let count = new_rows.len()
+        store_rows(mut st, mut tx, ti, move new_rows, can_wait, mut run.touched, mut run.done, mut cx)?
+        note_use(mut cx, st.tables[ti].oid, COUNT_INSERT, count)
+        run.affected = run.affected + count
     }
     0u64
 }
@@ -3057,6 +3061,28 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
     holder
 }
 
+/// Which of `keys` equal one before them?
+fn repeated_keys(keys: Vec<Option<Vec<Val>>>) -> Vec<bool> {
+    let out = Vec.filled(keys.len(), false)
+    let some: Vec<u64> = []
+    for i in 0u64..keys.len() { if keys[i] is .Some(_) { some.push(i) } }
+    let order = merge_order(some.len()) { a, b => keys[some[a]] is .Some(x) && keys[some[b]] is .Some(y) && index_key_before(x, y) }
+    for n in 1u64..order.len() {
+        if keys[some[order[n - 1u64]]] is .Some(x) && keys[some[order[n]]] is .Some(y) && index_keys_equal(x, y) { out[some[order[n]]] = true }
+    }
+    move out
+}
+
+fn sorted_has(sorted: Vec<i64>, x: i64) -> bool {
+    let lo: u64 = 0u64
+    let hi = sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if sorted[mid] < x { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo < sorted.len() && sorted[lo] == x
+}
+
 /// Compute (or accept `pre_rows` when non-empty) and store the new versions of the rows at `matched`,
 /// which are locked. Returns 0, or whom to wait for.
 pub fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matched: Vec<u64>, extras: Vec<Vec<Val>>, pre_rows: Vec<Vec<Val>>, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -3115,6 +3141,7 @@ pub fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matc
         if plan.returning.len() > 0u64 { kept_extras.push(extras[m].clone()) }
     }
     // Uniqueness, only for constraints whose columns are being assigned.
+    let rewritten: Vec<i64> = []        // old_ids in order, once needed
     let sets = unique_sets(st, ti, tx.xid)
     for s in sets {
         let col_assigned = false
@@ -3125,19 +3152,16 @@ pub fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matc
             tick_cx(mut cx)?
             keys.push(index_row_key(st, s.ix, row)?)
         }
+        let taken = repeated_keys(keys)
         for i in 0u64..new_rows.len() {
             tick_cx(mut cx)?
             if index_find_conflict(st, s.ix, new_rows[i], .Some(old_ids[i].to_u64()), tx.xid)? is .Some(found) {
                 if found.wait_xid != 0u64 { return found.wait_xid }
                 // A collision with a row this statement is also rewriting is judged on new values.
-                if !old_ids.contains(found.row.to_i64()) { fail unique_violation(st.indexes[s.ix]) }
+                if rewritten.len() == 0u64 { for o in (merge_order(old_ids.len()) { a, b => old_ids[a] < old_ids[b] }) { rewritten.push(old_ids[o]) } }
+                if !sorted_has(rewritten, found.row.to_i64()) { fail unique_violation(st.indexes[s.ix]) }
             }
-            if keys[i] is .Some(mine) {
-                for j in 0u64..i {
-                    tick_cx(mut cx)?
-                    if keys[j] is .Some(other) && index_keys_equal(mine, other) { fail unique_violation(st.indexes[s.ix]) }
-                }
-            }
+            if taken[i] { fail unique_violation(st.indexes[s.ix]) }
         }
     }
     let ex_w = check_exclude_batch(st, ti, new_rows, old_ids, tx.xid)?

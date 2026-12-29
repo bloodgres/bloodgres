@@ -1,0 +1,117 @@
+namespace bloodgres
+
+// Storing many rows at once, and clearing away what no snapshot can read any more (#3).
+
+const STORE_BATCH_MIN: u64 = 4u64       // fewer rows are stored one by one
+const UNDO_PRUNE_FROM: u64 = 32u64      // versions a row collects before an UPDATE clears old ones away
+
+/// Can `rows`, which are known not to collide, be stored by store_rows? A row that may exclude another
+/// of the same statement must be in the table when that one is checked.
+fn stores_at_once(st: EngineState, ti: u64, rows: u64) -> bool {
+    rows >= STORE_BATCH_MIN && st.tables[ti].excludes.len() == 0u64
+}
+
+/// What store_row does for each of `rows`, except that they go into the indexes and the row store
+/// together. `ids` gets their row ids and `done` how to undo them, if `journal`.
+fn store_rows(mut st: EngineState, mut tx: TxnState, ti: u64, move rows: Vec<Vec<Val>>, journal: bool, mut ids: Vec<i64>, mut done: Vec<RowUndo>, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let pk = st.tables[ti].pk_col
+    for row in rows { ids.push(if pk >= 0i32 { val_as_i64(row[pk.to_u64()]) } else { next_row_id(mut st, ti, if ids.len() > 0u64 { .Some(ids[ids.len() - 1u64]) } else { .None })? }) }
+    index_insert_rows(mut st, ti, ids, rows)?
+    let recs: Vec<RowRecord> = Vec.with_capacity(rows.len())
+    let bytes: u64 = 0u64
+    let shown = tx_display_xmin(tx)
+    for row in move rows {
+        tick_cx(mut cx)?
+        let row_id = ids[recs.len()]
+        note_new_row(mut st, mut tx, ti, row_id, mut row)?
+        bytes = sat_add_u64(bytes, bp_row_est_bytes(row))
+        recs.push(RowRecord { row_id, xmin: tx.xid, display_xmin: shown, xmax: 0u64, cols: move row, undo: [] })
+    }
+    // Nothing fails from here on.
+    let order = merge_order(recs.len()) { a, b => recs[a].row_id < recs[b].row_id }
+    let n = st.tables[ti].rows.len()
+    let before = if n == 0u64 { 0u64 } else { lower_bound_row_id(st.tables[ti].rows, recs[order[0u64]].row_id) }
+    // The rows behind the first new one move once, not once for each new row.
+    let tail: Vec<RowRecord> = Vec.with_capacity(n - before)
+    while st.tables[ti].rows.len() > before { tail.push(st.tables[ti].rows.pop() catch { NotFound => break }) }
+    for o in order {
+        let rec = std.mem.replace(mut recs[o], RowRecord { row_id: 0i64, xmin: 0u64, xmax: 0u64, cols: [], undo: [] })
+        // Like insert_clustered_row, ahead of older records with its id.
+        while tail.len() > 0u64 && tail[tail.len() - 1u64].row_id < rec.row_id { st.tables[ti].rows.push(tail.pop() catch { NotFound => break }) }
+        // Undone last first, so that the positions of the others hold.
+        if journal { done.push(RowUndo { ti, at: st.tables[ti].rows.len(), prior: .None }) }
+        st.tables[ti].rows.push(move rec)
+    }
+    while tail.len() > 0u64 { st.tables[ti].rows.push(tail.pop() catch { NotFound => break }) }
+    st.tables[ti].est_bytes = sat_add_u64(st.tables[ti].est_bytes, bytes)
+    st.tables[ti].page_max_xid = tx.xid
+}
+
+/// Everything about storing `row` but the indexes and the row store.
+fn note_new_row(mut st: EngineState, mut tx: TxnState, ti: u64, row_id: i64, mut row: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    repl_record_dml(st, mut tx, ti, 73u8, row)
+    toast_table_row(mut st, mut tx, ti, mut row)
+    wal_insert(mut tx, st.tables[ti].oid, row_id, row)?
+    note_unique_checks(st, mut tx, ti, row)?
+    note_exclude_checks(st, mut tx, ti, row_id)
+    if tx.savepoints.len() > 0u64 && tx.ddl_backup is .None {
+        tx.sp_undo.push(SpRowUndo { table_oid: st.tables[ti].oid, created_xid: st.tables[ti].created_xid, row_id, is_delete: false, prior: .None })
+    }
+}
+
+/// The id of a new row in a table without a primary key; `last` was given out just before.
+fn next_row_id(mut st: EngineState, ti: u64, last: Option<i64>) -> i64 fails { PgError } {
+    let id = next_sequence_value(mut st, ti)?
+    // Row ids stay unique when the sequence was set back, or the rows had a primary key before.
+    let n = st.tables[ti].rows.len()
+    if n > 0u64 && st.tables[ti].rows[n - 1u64].row_id >= id { id = checked_i64_add(st.tables[ti].rows[n - 1u64].row_id, 1i64)? }
+    if bp_max_row_id(st, ti) is .Some(cmax) && cmax >= id { id = checked_i64_add(cmax, 1i64)? }
+    if last is .Some(l) && l >= id { id = checked_i64_add(l, 1i64)? }
+    id
+}
+
+/// Clear away versions of row `ri` that nobody can read, when it has collected twice as many as the
+/// last time: a row that is updated over and over must not wait for its table to be vacuumed.
+fn prune_busy_row(mut st: EngineState, ti: u64, ri: u64) {
+    let n = st.tables[ti].rows[ri].undo.len()
+    if n < UNDO_PRUNE_FROM || n & (n - 1u64) != 0u64 { return }
+    let none: Vec<TxnGuc> = []
+    if !active_autovacuum(st, none) { return }
+    let r = std.mem.replace(mut st.tables[ti].rows[ri], RowRecord { row_id: 0i64, xmin: 0u64, xmax: 0u64, cols: [], undo: [] })
+    let (_, gone) = bp_prune_row(st, mut r, bp_oldest_active_xid(st))
+    st.tables[ti].rows[ri] = move r
+    if gone > 0u64 { fewer_dead_tuples(mut st.tables[ti], gone) }
+}
+
+/// Take up to `budget` versions that nobody can read out of table `ti`, which is not paged. Returns
+/// how many were taken out, how many dead ones remain, and whether the budget ended it.
+fn prune_table(mut st: EngineState, ti: u64, oldest: u64, budget: u64) -> (u64, u64, bool) {
+    let pruned: u64 = 0u64
+    let remain: u64 = 0u64
+    let less: u64 = 0u64
+    let gone: Vec<u64> = []
+    let ended = false
+    for at in 0u64..st.tables[ti].rows.len() {
+        let r: view RowRecord = st.tables[ti].rows[at]
+        if r.xmax == 0u64 && r.undo.len() == 0u64 { continue }
+        if pruned < budget {
+            let own = std.mem.replace(mut st.tables[ti].rows[at], RowRecord { row_id: 0i64, xmin: 0u64, xmax: 0u64, cols: [], undo: [] })
+            let (dead, n) = bp_prune_row(st, mut own, oldest)
+            pruned = pruned + n
+            if dead {
+                pruned = pruned + 1u64
+                less = less + bp_row_est_bytes(own.cols)
+                gone.push(at)
+                continue
+            }
+            remain = remain + own.undo.len() + (if own.xmax != 0u64 { 1u64 } else { 0u64 })
+            st.tables[ti].rows[at] = move own
+        } else {
+            ended = true
+            remain = remain + st.tables[ti].rows[at].undo.len() + (if st.tables[ti].rows[at].xmax != 0u64 { 1u64 } else { 0u64 })
+        }
+    }
+    remove_rows_at(mut st.tables[ti].rows, gone)
+    st.tables[ti].est_bytes = if st.tables[ti].est_bytes > less { st.tables[ti].est_bytes - less } else { 0u64 }
+    (pruned, remain, ended)
+}
