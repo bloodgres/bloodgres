@@ -609,14 +609,14 @@ def main():
     ap.add_argument("--extensions", default="vector,unaccent,pg_trgm", help="Comma-separated extensions")
     ap.add_argument("--reset", choices=["none", "truncate", "drop-tables", "drop-db"], default="none")
     ap.add_argument("--runs", type=int, default=5)
-    ap.add_argument("--tests-per-db", type=int, default=80)
+    ap.add_argument("--tests-per-db", type=int, default=200)
     ap.add_argument("--bulk-every", type=int, default=40)
     ap.add_argument("--bulk-rows", type=int, default=5000)
     ap.add_argument("--ddl-every", type=int, default=10)
     ap.add_argument("--abrupt-every", type=int, default=12)
     ap.add_argument("--max-slowdown-pct", type=float, default=15.0)
     ap.add_argument("--max-rss-growth-pct", type=float, default=15.0)
-    ap.add_argument("--rss-slack-mib", type=float, default=3.0)
+    ap.add_argument("--rss-slack-mib", type=float, default=4.0)
     ap.add_argument("--no-fail", action="store_true", help="Report only; always exit 0 unless SQL/protocol error")
     args = ap.parse_args()
 
@@ -711,7 +711,7 @@ def main():
     if slowdown_pct > args.max_slowdown_pct:
         print(f"FAIL: last run slowed by {slowdown_pct:.1f}% (limit {args.max_slowdown_pct:.1f}%)", file=sys.stderr)
         failed = True
-    # Check memory did not keep climbing significantly beyond run 1
+    # Check memory did not keep climbing significantly beyond run 1 (or steadily after run 2)
     rss_limit = max(run_rss[0] * (1.0 + args.max_rss_growth_pct / 100.0), run_rss[0] + args.rss_slack_mib)
     if run_rss[-1] > rss_limit:
         print(
@@ -720,6 +720,15 @@ def main():
             file=sys.stderr,
         )
         failed = True
+    elif len(run_rss) >= 4:
+        late_limit = max(run_rss[1] * (1.0 + args.max_rss_growth_pct / 100.0), run_rss[1] + 3.0)
+        if run_rss[-1] > late_limit:
+            print(
+                f"FAIL: RSS kept climbing from run 2 ({run_rss[1]:.1f} MiB) to run {len(run_rss)} "
+                f"({run_rss[-1]:.1f} MiB, limit {late_limit:.1f} MiB)",
+                file=sys.stderr,
+            )
+            failed = True
     if failed:
         sys.exit(1)
 
