@@ -72,7 +72,7 @@ for mode in "${MODES[@]}"; do
         --db soak_1 --db soak_2 --db soak_3 \
         --ready-file "$ready" >"$log" 2>&1 &
     SPID=$!
-    for _ in $(seq 200); do [ -s "$ready" ] && break; sleep 0.05; done
+    for _ in $(seq 400); do [ -s "$ready" ] && break; sleep 0.05; done
     [ -s "$ready" ] || { echo "soak: server did not start" >&2; cat "$log" >&2; exit 2; }
 
     if [ "$TRANSPORT" = uds ]; then

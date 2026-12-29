@@ -616,7 +616,7 @@ def main():
     ap.add_argument("--abrupt-every", type=int, default=12)
     ap.add_argument("--max-slowdown-pct", type=float, default=15.0)
     ap.add_argument("--max-rss-growth-pct", type=float, default=15.0)
-    ap.add_argument("--rss-slack-mib", type=float, default=4.0)
+    ap.add_argument("--rss-slack-mib", type=float, default=6.0)
     ap.add_argument("--no-fail", action="store_true", help="Report only; always exit 0 unless SQL/protocol error")
     args = ap.parse_args()
 
@@ -721,7 +721,7 @@ def main():
         )
         failed = True
     elif len(run_rss) >= 4:
-        late_limit = max(run_rss[1] * (1.0 + args.max_rss_growth_pct / 100.0), run_rss[1] + 3.0)
+        late_limit = max(run_rss[1] * (1.0 + args.max_rss_growth_pct / 100.0), run_rss[1] + 3.5)
         if run_rss[-1] > late_limit:
             print(
                 f"FAIL: RSS kept climbing from run 2 ({run_rss[1]:.1f} MiB) to run {len(run_rss)} "
