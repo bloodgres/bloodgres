@@ -123,6 +123,21 @@ async fn issue4_extended_protocol_types_and_binary_values() {
     assert_eq!(row.get::<_, Raw>(3).0, b"[1 , \"two\"]");
     assert_eq!(row.get::<_, &str>(4), r#"[1 , "two"]"#);
 
+    // json stays json on the wire, also when the parameter that makes it one is NULL.
+    let stmt = client
+        .prepare_typed(
+            r#"SELECT coalesce($1, '{"a":[1,2]}') #> '{a}'"#,
+            &[Type::JSON],
+        )
+        .await
+        .expect("prepare json");
+    assert_eq!(stmt.columns()[0].type_(), &Type::JSON);
+    for (doc, want) in [(None, json!([1, 2])), (Some(json!({"a": [3]})), json!([3]))] {
+        let row = client.query_one(&stmt, &[&doc]).await.expect("json");
+        assert_eq!(row.get::<_, Value>(0), want);
+        assert_eq!(row.get::<_, Raw>(0).0[0], b'[');
+    }
+
     // No path, a NULL in the path, a missing key.
     for path in [
         None,
