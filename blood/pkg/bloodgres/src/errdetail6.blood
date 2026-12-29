@@ -1,0 +1,207 @@
+namespace bloodgres
+
+// What an error about a constraint says besides its text: DETAIL and the names of what it is about.
+// Like PostgreSQL, DETAIL holds no value that the current role may not read: none at all of a table
+// whose row-level security applies to it, and without SELECT on the table only those it gave itself.
+
+/// Longest value in a failing row, in bytes.
+const DETAIL_VALUE_MAX: u64 = 64u64
+
+/// May the current role be told what is in table `ti`? With `own` it need not have SELECT.
+fn may_tell(st: EngineState, ti: u64, own: bool) -> bool {
+    if st.running_role == ROLE_POSTGRES { return true }
+    let snap = engine_take_snapshot_in(st, st.running_xid, st.tables[ti].db_name)
+    if row_security_record(st, snap, st.tables[ti].oid) is .Some(_) { return false }
+    own || (rights_of(st, snap, st.running_role, SEC_RELATION, st.tables[ti].oid, false) & PRIV_SELECT) != 0u32
+}
+
+/// A value as a client gets it, cut after `max` bytes unless that is 0.
+@overflow(wrap)
+fn detail_value(v: Val, oid: u32, max: u64) -> str {
+    if val_is_null(v) { return "null" }
+    let b = std.bytes.Bytes.new()
+    encode_pg_cell(v, oid, 0u16, mut b)
+    let s = std.text.from_utf8_lossy(b.view_of()[4u64..])
+    if max > 0u64 && s.len() > max { "${utf8_prefix(s, max)}..." } else { move s }
+}
+
+/// `(a, b)=(1, 2)`
+@overflow(wrap)
+fn key_text(names: Vec<str>, key: Vec<Val>, oids: Vec<u32>, eq: str, max: u64) -> str {
+    let vals: Vec<str> = []
+    for i in 0u64..key.len() { vals.push(detail_value(key[i], if i < oids.len() { oids[i] } else { OID_TEXT }, max)) }
+    "(${std.text.join(names, ", ")})${eq}(${std.text.join(vals, ", ")})"
+}
+
+/// (tag 0: neither.) `state` and `message` with DETAIL and the names of table `ti` and constraint or column.
+fn table_error(st: EngineState, ti: u64, state: SqlState, move message: str, detail: str, tag: u8, name: str) -> PgError {
+    let m = with_field(with_field(move message, F_DETAIL, detail), F_SCHEMA, table_schema(st.tables[ti]))
+    PgError { state, message: with_field(with_field(move m, F_TABLE, st.tables[ti].name), tag, name) }
+}
+
+/// Note which columns a statement gives values, for row_detail.
+fn note_dml_cols(mut st: EngineState, plan: DmlPlan) {
+    let cols: Vec<u64> = []
+    for i in plan.insert {
+        let given = if i.values.len() > 0u64 { i.values[0u64].len() } else if i.query.len() > 0u64 { i.query[0u64].cols.len() } else { i.targets.len() }
+        for k in 0u64..i.targets.len() { if k < given { cols.push(i.targets[k]) } }
+        for on in i.conflict { for a in on.assigns { cols.push(a.col_idx) } }
+    }
+    for u in plan.update { for a in u.assigns { cols.push(a.col_idx) } }
+    for m in plan.merge { for w in m.whens { for a in w.assigns { cols.push(a.col_idx) }; for c in w.insert_targets { cols.push(c) } } }
+    st.dml_cols = move cols
+}
+
+/// DETAIL on a row that table `ti` does not take, or "".
+@overflow(wrap)
+fn row_detail(st: EngineState, ti: u64, row: Vec<Val>) -> str {
+    if !may_tell(st, ti, true) { return "" }
+    let all = may_tell(st, ti, false)
+    let names: Vec<str> = []
+    let vals: Vec<str> = []
+    for i in 0u64..st.tables[ti].cols.len() {
+        if i >= row.len() || (!all && !st.dml_cols.contains(i)) { continue }
+        names.push(st.tables[ti].cols[i].name.clone())
+        vals.push(detail_value(row[i], st.tables[ti].cols[i].oid, DETAIL_VALUE_MAX))
+    }
+    if vals.len() == 0u64 { return "" }
+    "Failing row contains ${if all { "" } else { "(${std.text.join(names, ", ")}) = " }}(${std.text.join(vals, ", ")})."
+}
+
+/// An error about `row`, which is for table `ti`.
+fn row_error(st: EngineState, ti: u64, state: SqlState, move message: str, row: Vec<Val>, tag: u8, name: str) -> PgError {
+    row_error_as(st, ti, ti, state, move message, row, tag, name)
+}
+
+/// The same for a statement on `root`, a table of which `ti` is a partition: what may be told is up to `root`.
+fn row_error_as(st: EngineState, ti: u64, root: u64, state: SqlState, move message: str, row: Vec<Val>, tag: u8, name: str) -> PgError {
+    table_error(st, ti, state, move message, row_detail(st, root, row), tag, name)
+}
+
+/// The expression at place `i` of an index or constraint as its definition has it: a call as it is,
+/// anything else in parentheses.
+@overflow(wrap)
+fn key_expression_text(toks: Vec<Token>) -> str {
+    let n = toks.len()
+    while n > 0u64 && toks[n - 1u64].kind == TOK_EOF { n = n - 1u64 }
+    let from: u64 = 0u64
+    while n > from + 2u64 && closing_paren(toks, from) == n - 1u64 { from = from + 1u64; n = n - 1u64 }
+    let inner: Vec<Token> = []
+    for i in from..n { inner.push(toks[i].clone()) }
+    let text = tokens_text(inner, true)
+    if n > from + 1u64 && toks[from].kind == TOK_IDENT && closing_paren(toks, from + 1u64) == n - 1u64 { move text } else { "(${text})" }
+}
+
+/// Where the parenthesis at `at` ends, or 0 if there is none.
+@overflow(wrap)
+fn closing_paren(toks: Vec<Token>, at: u64) -> u64 {
+    if !is_sym_token(toks[at], "(") { return 0u64 }
+    let depth: u64 = 0u64
+    for i in at..toks.len() {
+        if is_sym_token(toks[i], "(") { depth = depth + 1u64 }
+        if is_sym_token(toks[i], ")") { depth = depth - 1u64; if depth == 0u64 { return i } }
+    }
+    0u64
+}
+
+/// What an index is on, as in its definition, and the types.
+fn index_items(st: EngineState, ti: u64, ix: IndexDef) -> (Vec<str>, Vec<u32>) {
+    let names: Vec<str> = []
+    let oids: Vec<u32> = []
+    for i in 0u64..ix.col_names.len() {
+        names.push(if ix.col_names[i].len() > 0u64 { ddl_ident(ix.col_names[i]) } else { key_expression_text(ix.expr_toks[i]) })
+        let ci = resolve_col(st.tables[ti].cols, ix.col_names[i])
+        oids.push(if ci >= 0i64 { st.tables[ti].cols[ci.to_u64()].oid } else { 0u32 })
+    }
+    (move names, move oids)
+}
+
+/// Two rows have the same `key` in unique index number `at`, which `building` is just being made.
+pub fn unique_violation(st: EngineState, at: u64, key: Vec<Val>, building: bool) -> PgError {
+    let ix: view IndexDef = st.indexes[at]
+    let state = SqlState.UniqueViolation
+    let text = if building { "could not create unique index \"${ix.name}\"" } else { "duplicate key value violates unique constraint \"${ix.name}\"" }
+    let ti = table_with_oid(st, ix.table_oid)
+    if ti >= st.tables.len() { return pg_err(state, move text) }
+    let detail = if building { "Duplicate keys exist." } else { "" }
+    if may_tell(st, ti, false) {
+        let (names, oids) = index_items(st, ti, ix)
+        detail = "Key ${key_text(names, key, oids, "=", 0u64)} ${if building { "is duplicated" } else { "already exists" }}."
+    }
+    table_error(st, ti, state, move text, detail, F_CONSTRAINT, ix.name)
+}
+
+/// The same about `row` of the index's table.
+pub fn unique_violation_by(st: EngineState, at: u64, row: Vec<Val>, building: bool) -> PgError needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    unique_violation(st, at, index_row_key(st, at, row)? ?? [], building)
+}
+
+/// A row of table `c` has the key `key` of `fk`, which table `p` does not. With `from_parent` it is `p` that
+/// was changed, and with `restrict` a RESTRICT action that says so.
+pub fn fk_violation(st: EngineState, c: u64, fk: ForeignKeyDef, p: u64, key: Vec<Val>, from_parent: bool, restrict: bool) -> PgError {
+    let table = st.tables[c].name.clone()
+    let parent = st.tables[p].name.clone()
+    let text = if from_parent { "update or delete on table \"${parent}\" violates ${if restrict { "RESTRICT setting of " } else { "" }}foreign key constraint \"${fk.name}\" on table \"${table}\"" }
+        else { "insert or update on table \"${table}\" violates foreign key constraint \"${fk.name}\"" }
+    let shown = "Key"
+    let of = if from_parent { p } else { c }
+    if may_tell(st, of, false) {
+        let names = if from_parent { fk.ref_cols.clone() } else { fk.cols.clone() }
+        let oids: Vec<u32> = []
+        for name in names { let ci = resolve_col(st.tables[of].cols, name); oids.push(if ci >= 0i64 { st.tables[of].cols[ci.to_u64()].oid } else { OID_TEXT }) }
+        shown = "Key ${key_text(names, key, oids, "=", 0u64)}"
+    }
+    let detail = if from_parent { "${shown} is ${if restrict { "" } else { "still " }}referenced from table \"${table}\"." } else { "${shown} is not present in table \"${parent}\"." }
+    table_error(st, c, if restrict { custom_state("23001") } else { SqlState.ForeignKeyViolation }, move text, detail, F_CONSTRAINT, fk.name)
+}
+
+/// `key` conflicts with `other` under the constraint `ex` of table `t`, which is being added if `building`.
+pub fn exclude_violation(st: EngineState, t: TableDef, ex: ExcludeDef, key: Vec<Val>, other: Vec<Val>, building: bool) -> PgError {
+    let state = SqlState.ExclusionViolation
+    let text = if building { "could not create exclusion constraint \"${ex.name}\"" } else { "conflicting key value violates exclusion constraint \"${ex.name}\"" }
+    let ti = table_with_oid(st, t.oid)
+    if ti >= st.tables.len() { return pg_err(state, move text) }
+    let detail = if building { "Key conflicts exist." } else { "Key conflicts with existing key." }
+    if may_tell(st, ti, false) {
+        let names: Vec<str> = []
+        let oids: Vec<u32> = []
+        for i in 0u64..ex.elems.len() {
+            let e: view ExcludeElem = ex.elems[i]
+            names.push(if e.expr_toks.len() > 0u64 { key_expression_text(e.expr_toks) } else { ddl_ident(e.col_name) })
+            let ci = resolve_col(t.cols, e.col_name)
+            oids.push(if ci >= 0i64 { t.cols[ci.to_u64()].oid } else { val_default_oid(key[i]) })
+        }
+        detail = "Key ${key_text(names, key, oids, "=", 0u64)} conflicts with ${if building { "" } else { "existing " }}key ${key_text(names, other, oids, "=", 0u64)}."
+    }
+    table_error(st, ti, state, move text, detail, F_CONSTRAINT, ex.name)
+}
+
+/// `cannot insert ...` or `can only be updated ...`, about a column whose values are the database's own.
+pub fn generated_error(col: ColumnDef, insert: bool) -> PgError {
+    let text = if insert { "cannot insert a non-DEFAULT value into column \"${col.name}\"" } else { "column \"${col.name}\" can only be updated to DEFAULT" }
+    let identity = col.generated_toks.len() == 0u64
+    let detail = if identity { "Column \"${col.name}\" is an identity column defined as GENERATED ALWAYS." } else { "Column \"${col.name}\" is a generated column." }
+    let e = with_field(move text, F_DETAIL, detail)
+    PgError { state: custom_state("428C9"), message: with_field(move e, F_HINT, if identity && insert { "Use OVERRIDING SYSTEM VALUE to override." } else { "" }) }
+}
+
+/// Partitioned table `ti`, partitioned as `spec` says, has no place for a row with the partition key `key`.
+fn no_partition(st: EngineState, ti: u64, spec: PartitionRec, key: Vec<Val>) -> PgError {
+    let detail = ""
+    if may_tell(st, ti, false) {
+        let names: Vec<str> = []
+        let oids: Vec<u32> = []
+        for k in 0u64..spec.key_cols.len() {
+            let ci = spec.key_cols[k]
+            names.push(if ci >= 0i64 { ddl_ident(st.tables[ti].cols[ci.to_u64()].name) } else { key_expression_text(spec.key_exprs[k]) })
+            oids.push(if ci >= 0i64 { st.tables[ti].cols[ci.to_u64()].oid } else { val_default_oid(key[k]) })
+        }
+        detail = "Partition key of the failing row contains ${key_text(names, key, oids, " = ", DETAIL_VALUE_MAX)}."
+    }
+    table_error(st, ti, SqlState.CheckViolation, "no partition of relation \"${st.tables[ti].name}\" found for row", detail, 0u8, "")
+}
+
+/// Column `col` of table `ti` cannot become NOT NULL.
+fn null_values_error(st: EngineState, ti: u64, col: str) -> PgError {
+    table_error(st, ti, SqlState.NotNullViolation, "column \"${col}\" of relation \"${st.tables[ti].name}\" contains null values", "", F_COLUMN, col)
+}

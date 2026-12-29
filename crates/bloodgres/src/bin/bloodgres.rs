@@ -295,6 +295,8 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
         );
     }
 
+    check_extensions(&extensions)?;
+
     let mut config = ServerConfig::new()
         .with_auth_mode(auth_mode)
         .with_require_tls(require_tls);
@@ -440,6 +442,21 @@ fn parse_name(flag: &str, val: OsString) -> Result<String, Box<dyn std::error::E
         return Err(format!("{flag} name must be non-empty and must not contain NUL").into());
     }
     Ok(name)
+}
+
+/// Reject an `--extension` the engine does not have before any data directory or port is opened.
+/// The engine itself is asked, on a throwaway database.
+fn check_extensions(extensions: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if extensions.is_empty() {
+        return Ok(());
+    }
+    let engine = Engine::in_memory()?;
+    let mut session = LocalSession::connect(&engine, "postgres", "postgres")?;
+    for ext in extensions {
+        let create = format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext));
+        run_setup(&mut session, &create, &format!("--extension {ext}"), None)?;
+    }
+    Ok(())
 }
 
 /// Create the `--user` role, then grant it `public` and install the `--extension`s in each
@@ -3878,6 +3895,12 @@ fn dump_database_sql(
         // 1. Extensions
         for r in &ext_rows {
             let ext = cell_req(r, 0)?;
+            // Earlier versions recorded extensions they did not have. Restoring one would fail.
+            if check_extensions(&[ext.to_owned()]).is_err() {
+                eprintln!("bloodgres: warning: extension {ext:?} is not available and was left out");
+                writeln!(out, "-- Extension {ext:?} is not available and was left out")?;
+                continue;
+            }
             writeln!(out, "CREATE EXTENSION IF NOT EXISTS {};", quote_ident(ext))?;
         }
         if !ext_rows.is_empty() {
@@ -4148,7 +4171,10 @@ fn dump_database_sql(
             let pk_order = meta
                 .indexes
                 .values()
-                .find(|ix| ix.table_oid == rel.oid && ix.unique && ix.name.ends_with("_pkey"))
+                .find(|ix| {
+                    let name = ix.name.trim_end_matches(|c: char| c.is_ascii_digit());
+                    ix.table_oid == rel.oid && ix.unique && name.ends_with("_pkey")
+                })
                 .map(|ix| {
                     ix.col_names
                         .iter()

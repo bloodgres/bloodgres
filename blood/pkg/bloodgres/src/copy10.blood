@@ -275,11 +275,76 @@ fn copy_response(mut out: std.bytes.Bytes, tag: u8, o: CopyOptions, ncols: u64) 
 // --- COPY FROM ---
 
 fn copy_from(mut st: EngineState, mut tx: TxnState, ti: u64, move cols: Vec<u64>, o: CopyOptions, move given: CopyInput, stmt_clock: i64) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let rows: Vec<Vec<Val>> = []
-    if o.format == COPY_BINARY { read_binary_rows(st, ti, cols, given.data.view_of(), mut rows)? }
-    else { read_text_rows(st, ti, cols, o, given.data.view_of(), mut rows)? }
     // Should it have to wait, it runs again.
     st.copy_in = .Some(move given)
+    let to = cols.clone()
+    let res = try copy_rows(mut st, mut tx, ti, move cols, o, stmt_clock)
+    match move res {
+        .Ok(out) => move out,
+        .Err(PgError { state, message }) => {
+            if o.format != COPY_BINARY && st.copy_in is .Some(input) && sqlstate_code(state).starts_with("22") {
+                find_bad_line(st, ti, to, o, input.data.view_of())?
+            }
+            fail PgError { state, message: move message }
+        },
+    }
+}
+
+/// Look for the value or line that made COPY fail, the way PostgreSQL goes through them: line by line.
+/// Fails with the first error there is, and where it is as CONTEXT.
+@overflow(wrap)
+fn find_bad_line(st: EngineState, ti: u64, cols: Vec<u64>, o: CopyOptions, data: [u8]) needs { QueryWatch } fails { PgError } {
+    let table: view str = st.tables[ti].name
+    let at: u64 = 0u64
+    let eol: u8 = 0u8
+    let ticks: u64 = 0u64
+    let line: u64 = 0u64
+    while true {
+        line = line + 1u64
+        let from = at
+        let ended = eol
+        let row: Vec<Val> = []
+        let res = try read_text_row(data, mut at, mut eol, o, mut row, mut ticks, st.stmt_deadline_ns)
+        match move res {
+            .Ok(more) => { if !more { return } },
+            .Err(PgError { state, message }) => {
+                let shown = if message.starts_with("unterminated") { ": \"${copy_excerpt(data[from..])}\"" } else { "" }
+                fail PgError { state, message: with_context(move message, "COPY ${table}, line ${line}${shown}") }
+            },
+        }
+        if line == 1u64 && o.header == 1u8 { continue }
+        let end = at
+        while end > from && (data[end - 1u64] == 10u8 || data[end - 1u64] == 13u8) && at - end < (if eol == 3u8 { 2u64 } else { 1u64 }) { end = end - 1u64 }
+        if ended == 0u8 && from == end && cols.len() == 0u64 { continue }
+        let one: Vec<Vec<Val>> = [move row]
+        let names = line == 1u64 && o.header == HEADER_MATCH
+        let bad = try check_text_row(st, ti, cols, names, o, one[0u64])
+        let given = if names || one[0u64].len() > cols.len() { 0u64 } else { one[0u64].len() }
+        for c in 0u64..given {
+            let col: view ColumnDef = st.tables[ti].cols[cols[c]]
+            let made = try coerce_to_column(st, one[0u64][c], col)
+            if move made is .Err(PgError { state, message }) { fail PgError { state, message: with_context(move message, "COPY ${table}, line ${line}, column ${col.name}: \"${copy_excerpt(std.bytes.of_str(val_to_str(one[0u64][c])))}\"") } }
+        }
+        // That a field is missing shows only after those before it.
+        if move bad is .Err(PgError { state, message }) { fail PgError { state, message: with_context(move message, "COPY ${table}, line ${line}: \"${copy_excerpt(data[from..end])}\"") } }
+    }
+}
+
+/// At most 100 bytes of a line or value.
+@overflow(wrap)
+fn copy_excerpt(b: [u8]) -> str {
+    if b.len() <= 100u64 { return std.text.from_utf8_lossy(b) }
+    let end: u64 = 100u64
+    while end > 0u64 && (b[end] & 192u8) == 128u8 { end = end - 1u64 }
+    "${std.text.from_utf8_lossy(b[0u64..end])}..."
+}
+
+fn copy_rows(mut st: EngineState, mut tx: TxnState, ti: u64, move cols: Vec<u64>, o: CopyOptions, stmt_clock: i64) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let rows: Vec<Vec<Val>> = []
+    if st.copy_in is .Some(given) {
+        if o.format == COPY_BINARY { read_binary_rows(st, ti, cols, given.data.view_of(), mut rows)? }
+        else { read_text_rows(st, ti, cols, o, given.data.view_of(), mut rows)? }
+    }
 
     let pl = planner_new(st, tx.snapshot, [], false)
     pl.env.clock_pg_us = stmt_clock
@@ -324,17 +389,27 @@ fn read_text_rows(st: EngineState, ti: u64, cols: Vec<u64>, o: CopyOptions, data
         // Of no columns an empty line is all there is.
         if blank && cols.len() == 0u64 { row.truncate(0u64) }
         if header == 1u8 { header = 0u8; continue }
-        if row.len() > cols.len() { fail bad_copy("extra data after last expected column") }
-        if row.len() < cols.len() { fail pg_err_of(custom_state("22P04"), "missing data for column \"%\"", st.tables[ti].cols[cols[row.len()]].name) }
-        if header == HEADER_MATCH {
-            header = 0u8
-            for i in 0u64..cols.len() {
-                if val_is_null(row[i]) || val_to_str(row[i]) != st.tables[ti].cols[cols[i]].name { fail bad_copy("column name mismatch in header line field ${i + 1u64}") }
-            }
-            continue
-        }
+        let names = header == HEADER_MATCH
+        header = 0u8
+        check_text_row(st, ti, cols, names, o, row)?
+        if names { continue }
         rows.push(move row)
     }
+}
+
+/// Has a line as many fields as there are columns, or if it is a header their `names`?
+fn check_text_row(st: EngineState, ti: u64, cols: Vec<u64>, names: bool, o: CopyOptions, row: Vec<Val>) fails { PgError } {
+    if names {
+        if row.len() != cols.len() { fail bad_copy("wrong number of fields in header line: got ${row.len()}, expected ${cols.len()}") }
+        for i in 0u64..cols.len() {
+            let want: view str = st.tables[ti].cols[cols[i]].name
+            if val_is_null(row[i]) { fail bad_copy("column name mismatch in header line field ${i + 1u64}: got null value (\"${std.text.from_utf8_lossy(o.null.view_of())}\"), expected \"${want}\"") }
+            if val_to_str(row[i]) != want { fail bad_copy("column name mismatch in header line field ${i + 1u64}: got \"${val_to_str(row[i])}\", expected \"${want}\"") }
+        }
+        return
+    }
+    if row.len() > cols.len() { fail bad_copy("extra data after last expected column") }
+    if row.len() < cols.len() { fail pg_err_of(custom_state("22P04"), "missing data for column \"%\"", st.tables[ti].cols[cols[row.len()]].name) }
 }
 
 /// How the line ends at `at`, if it does: 1 newline, 2 carriage return, 3 both.
@@ -345,14 +420,15 @@ fn line_end(data: [u8], at: u64) -> u8 {
     if at + 1u64 < data.len() && data[at + 1u64] == 10u8 { 3u8 } else { 2u8 }
 }
 
-/// Read the line at `at`. False at the end of the data, or at the end marker `\.`. All lines must end
+/// Read the line at `at`. False at the end of the data, or at the end marker `\.`, which in CSV is data
+/// like any other. All lines must end
 /// as the first does (`eol`).
 @overflow(wrap)
 fn read_text_row(data: [u8], mut at: u64, mut eol: u8, o: CopyOptions, mut row: Vec<Val>, mut ticks: u64, deadline_ns: u64) -> bool needs { QueryWatch } fails { PgError } {
     let n = data.len()
     let csv = o.format == COPY_CSV
     if at >= n { return false }
-    if n - at >= 2u64 && data[at] == 92u8 && data[at + 1u64] == 46u8 && (at + 2u64 == n || line_end(data, at + 2u64) != 0u8) { return false }
+    if !csv && n - at >= 2u64 && data[at] == 92u8 && data[at + 1u64] == 46u8 && (at + 2u64 == n || line_end(data, at + 2u64) != 0u8) { return false }
     let buf = std.bytes.Bytes.new()
     let i = at
     while true {
@@ -370,7 +446,8 @@ fn read_text_row(data: [u8], mut at: u64, mut eol: u8, o: CopyOptions, mut row: 
                 ending = line_end(data, i)
                 if eol == 0u8 { eol = ending }
                 if ending == eol { break }
-                fail bad_copy(if c == 10u8 { "unquoted newline found in data" } else { "unquoted carriage return found in data" })
+                let what = if c == 10u8 { "newline" } else { "carriage return" }
+                fail bad_copy(with_field("${if csv { "unquoted" } else { "literal" }} ${what} found in data", F_HINT, if csv { "Use quoted CSV field to represent ${what}." } else { "Use \"\\${if c == 10u8 { "n" } else { "r" }}\" to represent ${what}." }))
             }
             if csv && c == o.quote {
                 quoted = true
@@ -401,7 +478,7 @@ fn read_text_row(data: [u8], mut at: u64, mut eol: u8, o: CopyOptions, mut row: 
                 if i >= n { fail bad_copy("unexpected end of COPY data after a backslash") }
                 i = i + 1u64
                 let e = data[from]
-                if e == 46u8 { fail bad_copy("end-of-copy marker corrupt") }
+                if e == 46u8 { fail bad_copy("end-of-copy marker is not alone on its line") }
                 let plain: u8 = if e == 98u8 { 8u8 } else if e == 102u8 { 12u8 } else if e == 110u8 { 10u8 } else if e == 114u8 { 13u8 } else if e == 116u8 { 9u8 } else if e == 118u8 { 11u8 } else { 0u8 }
                 if plain != 0u8 { buf.push_byte(plain); from = i; continue }
                 // \123 and \x7F
