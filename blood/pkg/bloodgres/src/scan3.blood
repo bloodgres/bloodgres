@@ -8,6 +8,7 @@ namespace bloodgres
 
 const ROW_TESTS_MIN: u64 = 16u64            // fewer rows are not worth preparing the condition for
 
+const SCAN_BLOCK: u64 = 256u64              // rows between two looks at the clock
 const KEYED_MIN_ROWS: u64 = 256u64          // smaller tables are read whole
 const SKIP_VALUES: u64 = 32u64              // values of a first index column that are looked up one by one
 const SKIP_MIN_ROWS: u64 = 2048u64          // a smaller table is scanned as fast
@@ -26,6 +27,7 @@ struct RowScan {
     count: u64
     picked: Option<Vec<u64>>    // positions to look at, or .None for all
     settled: u64                // whatever a transaction before this one wrote is visible
+    owed: u64 = 0u64            // rows looked at but not charged yet: see row_scan_stop
     cond: RowTests
 }
 
@@ -113,6 +115,12 @@ fn row_scan_start(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path:
     RowScan { ti, count, picked: move picked, settled: settled_before(st, env.snap), cond: move cond }
 }
 
+/// Charge for the rows looked at last. Whoever leaves a scan before its end calls this.
+fn row_scan_stop(mut cx: ExecCx, mut s: RowScan) needs { QueryWatch } fails { PgError } {
+    let n = std.mem.take(mut s.owed)
+    charge_steps(mut cx, n)?
+}
+
 /// The next row that is visible and satisfies `filter`: its position and what visible_version says.
 @overflow(wrap)
 fn row_scan_next(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: RowScan, filter: ExprProg) -> Option<(u64, u64)> needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -120,13 +128,15 @@ fn row_scan_next(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: RowScan,
     while s.at < s.count {
         let ri = if s.picked is .Some(ps) { ps[s.at] } else { s.at }
         s.at = s.at + 1u64
-        charge_steps(mut cx, 1u64)?
+        s.owed = s.owed + 1u64
+        if s.owed >= SCAN_BLOCK { row_scan_stop(mut cx, mut s)? }
         let row: view RowRecord = rows[ri]
         let ver = if row.xmax == 0u64 && row.xmin != 0u64 && row.xmin < s.settled { 0u64 } else { visible_version(st, env.snap, row) }
         if ver == NOT_VISIBLE { continue }
         let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
-        if row_passes(st, env, mut cx, s.cond, filter, cols)? { return .Some((ri, ver)) }
+        if filter.code.len() == 0u64 || row_passes(st, env, mut cx, s.cond, filter, cols)? { return .Some((ri, ver)) }
     }
+    row_scan_stop(mut cx, mut s)?
     .None
 }
 
@@ -167,6 +177,62 @@ fn keyed_source(item: FromItem, filter: ExprProg, on: ExprProg, rows: Vec<Vec<Va
         return .Some(move found)
     }
     .None
+}
+
+/// `rows` joined to a table by its primary key: each finds its row there, if it has one, and takes
+/// the columns `keys` of it. .None if the join is not like that or reading the table is cheaper.
+@overflow(wrap)
+fn join_by_id(item: FromItem, filter: ExprProg, on: ExprProg, mut rows: Vec<Vec<Val>>, width: u64, keys: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if item.src != SRC_TABLE || (!is_inner(item.join) && item.join != JOIN_LEFT) || on.code.len() == 0u64 || cx.plan_only || cx.tracing || item.lock != 0u8 || item.sys_cols != 0u8 { return .None }
+    let ti = item.index
+    let t: view TableDef = st.tables[ti]
+    if t.relkind != REL_TABLE || t.pk_col < 0i32 || t.rows.len() < KEYED_MIN_ROWS || rows.len() > t.rows.len() / 4u64 || table_is_paged(st, ti) || (planner_flags(st, mut cx) & PLAN_NO_INDEXSCAN) != 0u8 { return .None }
+    let pairs = equijoin_pairs(on, width, item.width)
+    let by = std.u64.MAX
+    for p in pairs { if p.1 == t.pk_col.to_u64() { by = p.0 } }
+    if by == std.u64.MAX || !is_int_oid(t.cols[t.pk_col.to_u64()].oid) { return .None }
+    for r in rows { if r.len() != width || (!val_is_null(r[by]) && !(r[by] is Val.Int(_))) { return .None } }
+    ssi_note_read(st, env, mut cx, ti, filter)?
+    let whole = pairs.len() == 1u64 && and_conjuncts(on).len() == 1u64
+    let settled = settled_before(st, env.snap)
+    let cond = row_tests(st, env, mut cx, ti, AccessPath {}, filter, rows.len())?
+    let out: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
+    let found: u64 = 0u64
+    for r in move std.mem.take(mut rows) {
+        charge_steps(mut cx, 2u64)?
+        let hit = NOT_VISIBLE
+        let ver: u64 = 0u64
+        if r[by] is Val.Int(id) {
+            let at = lower_bound_row_id(t.rows, id)
+            while at < t.rows.len() && t.rows[at].row_id == id {
+                ver = if t.rows[at].xmax == 0u64 && t.rows[at].xmin != 0u64 && t.rows[at].xmin < settled { 0u64 } else { visible_version(st, env.snap, t.rows[at]) }
+                if ver != NOT_VISIBLE { hit = at; break }
+                at = at + 1u64
+            }
+        }
+        let own = move r
+        if hit != NOT_VISIBLE {
+            let cols: view Vec<Val> = if ver == 0u64 { t.rows[hit].cols } else { t.rows[hit].undo[ver - 1u64].cols }
+            if filter.code.len() == 0u64 || row_passes(st, env, mut cx, cond, filter, cols)? {
+                found = found + 1u64
+                own.reserve(item.width)
+                if keys.len() == 0u64 { for c in 0u64..cols.len() { own.push(cols[c].clone()) } }
+                else {
+                    for _ in 0u64..item.width { own.push(Val.Null) }
+                    for c in keys { if c < cols.len() { own[width + c] = cols[c].clone() } }
+                }
+                if whole || eval_pred(on, own, st, env, mut cx)? { out.push(move own); continue }
+                own.truncate(width)
+            }
+        }
+        if item.join == JOIN_LEFT {
+            for _ in 0u64..item.width { own.push(Val.Null) }
+            out.push(move own)
+        }
+    }
+    note_scan(mut cx, t.oid, COUNT_IDX_SCAN, found)
+    note_scan(mut cx, primary_index(st, t.oid), COUNT_IDX_SCAN, found)
+    .Some(move out)
 }
 
 /// Is column `col` of table `ti` its primary key or the first column of an index that can be searched?
@@ -270,7 +336,7 @@ fn scan_project(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, 
         let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
         charge_steps(mut cx, 1u64)?
         out.push(project_row(core.targets, cols, st, env, mut cx)?)
-        if most > 0u64 && out.len() >= most { break }
+        if most > 0u64 && out.len() >= most { row_scan_stop(mut cx, mut scan)?; break }
     }
     .Some(move out)
 }
@@ -303,7 +369,29 @@ struct GroupSoFar {
     aggs: Vec<AggSoFar>
 }
 
+/// How an aggregate takes a row in.
+struct AggStep {
+    how: u8                     // STEP_*
+    col: u64 = 0u64
+}
+
+const STEP_ANY: u8 = 0u8        // by agg_add
+const STEP_ROWS: u8 = 1u8       // count(*)
+const STEP_COUNT: u8 = 2u8      // count(column)
+const STEP_INTS: u8 = 3u8       // sum(column) of integers, in a bigint
+
+/// The different values that an aggregate with DISTINCT has seen, by group.
+struct ValuesSeen {
+    heads: Vec<u64> = []        // empty for the other aggregates
+    vals: Vec<Val> = []
+    of: Vec<(u64, u64, u64)> = []       // group, hash and the next value of the bucket, + 1
+    kind: u8 = 0u8
+}
+
 struct GroupTable {
+    steps: Vec<AggStep>
+    seen: Vec<ValuesSeen>
+    key_cols: Vec<u64>          // the column that a key column is, or NOT_VISIBLE
     heads: Vec<u64>
     groups: Vec<GroupSoFar> = []
     kinds: Vec<u8>              // of the key columns, see join_key_hash
@@ -399,7 +487,8 @@ priv fn add_numeric(mut a: AggSoFar, v: Val) fails { PgError } {
 priv fn agg_is_simple(spec: AggSpec) -> bool {
     for prog in spec.args { if !is_movable(prog, 0u64, prog.code.len()) { return false } }
     if !is_movable(spec.filter, 0u64, spec.filter.code.len()) { return false }
-    !spec.distinct && spec.order.len() == 0u64 && spec.kind >= AGG_COUNT_STAR && spec.kind <= AGG_BOOL_OR
+    if spec.distinct && spec.args.len() != 1u64 { return false }
+    spec.order.len() == 0u64 && spec.kind >= AGG_COUNT_STAR && spec.kind <= AGG_BOOL_OR
 }
 
 priv fn agg_add(spec: AggSpec, mut a: AggSoFar, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -410,7 +499,11 @@ priv fn agg_add(spec: AggSpec, mut a: AggSoFar, row: Vec<Val>, st: EngineState, 
     let here = col < row.len() && !is_toast(row[col])
     let held = if here { Val.Null } else { eval_prog(prog, row, st, env, mut cx)? }
     let v: view Val = if here { row[col] } else { held }
-    if val_is_null(v) { return }
+    if !val_is_null(v) { agg_take(spec, mut a, v)? }
+}
+
+/// Take in a value that is not NULL.
+priv fn agg_take(spec: AggSpec, mut a: AggSoFar, v: Val) fails { PgError } {
     a.n = a.n + 1i64
     if spec.kind == AGG_SUM || spec.kind == AGG_AVG {
         if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 { a.whole = checked_i64_add(a.whole, val_as_i64(v))? }
@@ -418,7 +511,7 @@ priv fn agg_add(spec: AggSpec, mut a: AggSoFar, row: Vec<Val>, st: EngineState, 
         else { a.real = a.real + val_as_f64(v) }
     } else if spec.kind == AGG_MIN || spec.kind == AGG_MAX {
         let c = if a.n == 1i64 { 0i32 } else if v is Val.Int(x) && a.best is Val.Int(y) { cmp_i64(x, y) } else { val_cmp(v, a.best) }
-        if a.n == 1i64 || (spec.kind == AGG_MIN && c < 0i32) || (spec.kind == AGG_MAX && c > 0i32) { a.best = v.to_owned() }
+        if a.n == 1i64 || (spec.kind == AGG_MIN && c < 0i32) || (spec.kind == AGG_MAX && c > 0i32) { a.best = v.clone() }
     } else if spec.kind == AGG_BOOL_AND || spec.kind == AGG_BOOL_OR {
         let b = val_is_true(v)
         if a.n > 1i64 { b = if spec.kind == AGG_BOOL_AND { b && val_is_true(a.best) } else { b || val_is_true(a.best) } }
@@ -447,10 +540,76 @@ fn group_table_new(core: CorePlan, st: EngineState, env: QueryEnv, cx: ExecCx) -
         if !is_movable(prog, 0u64, prog.code.len()) { return .None }
     }
     let seed = fnv_mix_u64(fnv_mix_u64(2166136261u64, st.wal_salt ^ st.wal_seed), st.stmt_seq ^ st.next_xid)
-    let t = GroupTable { heads: Vec.filled(64u64, 0u64), kinds: Vec.filled(core.group.len(), 0u8), seed, room: spill_room(st, cx) ?? std.u64.MAX }
+    let steps: Vec<AggStep> = []
+    let seen: Vec<ValuesSeen> = []
+    for a in core.aggs {
+        steps.push(agg_step(a))
+        seen.push(if a.distinct && a.kind != AGG_MIN && a.kind != AGG_MAX { ValuesSeen { heads: Vec.filled(64u64, 0u64) } } else { ValuesSeen {} })
+    }
+    let key_cols: Vec<u64> = []
+    for g in core.group { key_cols.push(plain_column(if g.target >= 0i64 { core.targets[g.target.to_u64()] } else { g.prog })) }
+    let t = GroupTable { steps: move steps, seen: move seen, key_cols: move key_cols, heads: Vec.filled(64u64, 0u64), kinds: Vec.filled(core.group.len(), 0u8), seed, room: spill_room(st, cx) ?? std.u64.MAX }
     // Without GROUP BY there is a group even of no rows.
     if core.group.len() == 0u64 { t.groups.push(GroupSoFar { at: std.u64.MAX, ver: 0u64, hash: 0u64, key: [], aggs: agg_starts(core) }) }
     .Some(move t)
+}
+
+/// The column that `prog` reads and does nothing else with, or NOT_VISIBLE.
+priv fn plain_column(prog: ExprProg) -> u64 {
+    if prog.code.len() == 1u64 && prog.code[0u64].op == OP_LOAD_COL { prog.code[0u64].arg.to_u64() } else { NOT_VISIBLE }
+}
+
+priv fn agg_step(spec: AggSpec) -> AggStep {
+    if spec.filter.code.len() > 0u64 || spec.distinct { return AggStep { how: STEP_ANY } }
+    if spec.args.len() == 0u64 { return AggStep { how: STEP_ROWS } }
+    let col = plain_column(spec.args[0u64])
+    if col == NOT_VISIBLE { return AggStep { how: STEP_ANY } }
+    if spec.kind == AGG_COUNT { return AggStep { how: STEP_COUNT, col } }
+    if spec.kind == AGG_SUM && spec.result_oid == OID_INT8 { return AggStep { how: STEP_INTS, col } }
+    AggStep { how: STEP_ANY }
+}
+
+/// Is `v` the first such value of aggregate `a` in group `g`? .None if that cannot be told by a hash.
+@overflow(wrap)
+priv fn first_seen(mut t: GroupTable, a: u64, g: u64, v: Val) -> Option<bool> {
+    let (tag, h) = join_key_hash(v, fnv_mix_u64(t.seed, g))
+    if tag == 255u8 || (t.seen[a].kind != 0u8 && t.seen[a].kind != tag) { return .None }
+    t.seen[a].kind = tag
+    // Values met before count too, so that sorting in files takes over where it always did.
+    if t.room != std.u64.MAX { t.held = t.held + bp_row_est_bytes([v.clone()]) }
+    h = fnv_mix_u32(h, t.seed)
+    let n = t.seen[a].vals.len()
+    if n >= t.seen[a].heads.len() {
+        let size = n * 4u64
+        let heads = Vec.filled(size, 0u64)
+        for i in 0u64..n {
+            let old = t.seen[a].of[i]
+            let b = (old.1 ^ (old.1 >> 15u64)) & (size - 1u64)
+            t.seen[a].of[i] = (old.0, old.1, heads[b])
+            heads[b] = i + 1u64
+        }
+        t.seen[a].heads = move heads
+    }
+    let b = (h ^ (h >> 15u64)) & (t.seen[a].heads.len() - 1u64)
+    let at = t.seen[a].heads[b]
+    while at != 0u64 {
+        let of = t.seen[a].of[at - 1u64]
+        if of.0 == g && of.1 == h && same_value(t.seen[a].vals[at - 1u64], v) { return .Some(false) }
+        at = of.2
+    }
+    t.seen[a].of.push((g, h, t.seen[a].heads[b]))
+    t.seen[a].vals.push(v.clone())
+    t.seen[a].heads[b] = n + 1u64
+    .Some(true)
+}
+
+@overflow(wrap)
+priv fn same_value(a: Val, b: Val) -> bool {
+    match a {
+        Val.Int(x) => b is Val.Int(y) && x == y,
+        Val.Text(x) => b is Val.Text(y) && x == y,
+        _ => val_cmp_nullable(a, b) == 0i32,
+    }
 }
 
 priv fn agg_starts(core: CorePlan) -> Vec<AggSoFar> {
@@ -469,7 +628,7 @@ fn group_table_add(core: CorePlan, mut t: GroupTable, row: Vec<Val>, at: u64, ve
         let held: Vec<Val> = []
         let h = t.seed
         for k in 0u64..core.group.len() {
-            let col = group_column(core, k, row)
+            let col = group_column(t.key_cols, k, row)
             if col == NOT_VISIBLE { held.push(eval_prog(if core.group[k].target >= 0i64 { core.targets[core.group[k].target.to_u64()] } else { core.group[k].prog }, row, st, env, mut cx)?) }
             let v: view Val = if col == NOT_VISIBLE { held[held.len() - 1u64] } else { row[col] }
             let (tag, nh) = join_key_hash(v, h)
@@ -481,14 +640,14 @@ fn group_table_add(core: CorePlan, mut t: GroupTable, row: Vec<Val>, at: u64, ve
         let b = (h ^ (h >> 15u64)) & (t.heads.len() - 1u64)
         g = t.heads[b]
         while g != 0u64 {
-            if t.groups[g - 1u64].hash == h && same_group(core, t.groups[g - 1u64].key, row, held) { break }
+            if t.groups[g - 1u64].hash == h && same_group(t.key_cols, t.groups[g - 1u64].key, row, held) { break }
             g = t.groups[g - 1u64].next
         }
         if g == 0u64 {
             let key: Vec<Val> = Vec.with_capacity(core.group.len())
             let next_held: u64 = 0u64
             for k in 0u64..core.group.len() {
-                let col = group_column(core, k, row)
+                let col = group_column(t.key_cols, k, row)
                 if col == NOT_VISIBLE { key.push(held[next_held].clone()); next_held = next_held + 1u64 } else { key.push(row[col].clone()) }
             }
             t.held = t.held + bp_row_est_bytes(key) + 128u64 * (core.aggs.len() + 1u64)
@@ -503,31 +662,48 @@ fn group_table_add(core: CorePlan, mut t: GroupTable, row: Vec<Val>, at: u64, ve
         t.groups[0u64].at = at
         t.groups[0u64].ver = ver
     }
-    for i in 0u64..core.aggs.len() { agg_add(core.aggs[i], mut t.groups[g].aggs[i], row, st, env, mut cx)? }
+    for i in 0u64..t.steps.len() {
+        let how = t.steps[i].how
+        if how == STEP_ROWS { t.groups[g].aggs[i].n = t.groups[g].aggs[i].n + 1i64; continue }
+        if how != STEP_ANY && t.steps[i].col < row.len() {
+            let v: view Val = row[t.steps[i].col]
+            if val_is_null(v) { continue }
+            if how == STEP_COUNT { t.groups[g].aggs[i].n = t.groups[g].aggs[i].n + 1i64; continue }
+            if v is Val.Int(x) {
+                t.groups[g].aggs[i].n = t.groups[g].aggs[i].n + 1i64
+                t.groups[g].aggs[i].whole = checked_i64_add(t.groups[g].aggs[i].whole, x)?
+                continue
+            }
+        }
+        if t.seen[i].heads.len() > 0u64 {
+            let spec: view AggSpec = core.aggs[i]
+            if spec.filter.code.len() > 0u64 && !eval_pred(spec.filter, row, st, env, mut cx)? { continue }
+            let v = eval_prog(spec.args[0u64], row, st, env, mut cx)?
+            if val_is_null(v) { continue }
+            let .Some(new) = first_seen(mut t, i, g, v) else { return false }
+            if t.held > t.room { return false }
+            if new { agg_take(spec, mut t.groups[g].aggs[i], v)? }
+            continue
+        }
+        agg_add(core.aggs[i], mut t.groups[g].aggs[i], row, st, env, mut cx)?
+    }
     true
 }
 
 /// The column of `row` that is key column `k` as it is, or NOT_VISIBLE if it has to be worked out.
-priv fn group_column(core: CorePlan, k: u64, row: Vec<Val>) -> u64 {
-    let prog: view ExprProg = if core.group[k].target >= 0i64 { core.targets[core.group[k].target.to_u64()] } else { core.group[k].prog }
-    if prog.code.len() != 1u64 || prog.code[0u64].op != OP_LOAD_COL { return NOT_VISIBLE }
-    let col = prog.code[0u64].arg.to_u64()
+priv fn group_column(key_cols: Vec<u64>, k: u64, row: Vec<Val>) -> u64 {
+    let col = key_cols[k]
     if col < row.len() && !is_toast(row[col]) { col } else { NOT_VISIBLE }
 }
 
 @overflow(wrap)
-priv fn same_group(core: CorePlan, key: Vec<Val>, row: Vec<Val>, held: Vec<Val>) -> bool {
+priv fn same_group(key_cols: Vec<u64>, key: Vec<Val>, row: Vec<Val>, held: Vec<Val>) -> bool {
     let next_held: u64 = 0u64
     for k in 0u64..key.len() {
-        let col = group_column(core, k, row)
+        let col = group_column(key_cols, k, row)
         let v: view Val = if col == NOT_VISIBLE { held[next_held] } else { row[col] }
         if col == NOT_VISIBLE { next_held = next_held + 1u64 }
-        let same = match v {
-            Val.Int(x) => key[k] is Val.Int(y) && x == y,
-            Val.Text(x) => key[k] is Val.Text(y) && x == y,
-            _ => val_cmp_nullable(v, key[k]) == 0i32,
-        }
-        if !same { return false }
+        if !same_value(v, key[k]) { return false }
     }
     true
 }
@@ -550,6 +726,39 @@ fn group_table_row(core: CorePlan, g: GroupSoFar, move row: Vec<Val>, st: Engine
     if eval_pred(core.having, row, st, env, mut cx)? { .Some(move row) } else { .None }
 }
 
+/// Is `core` about nothing but how many rows there are?
+priv fn counts_rows(core: CorePlan, t: GroupTable) -> bool {
+    if core.group.len() > 0u64 { return false }
+    for s in t.steps { if s.how != STEP_ROWS { return false } }
+    // Some row stands for the group where a query reads a column that does not matter.
+    let used = Vec.filled(core.input_width + core.aggs.len(), false)
+    if !mark_columns(core.having, mut used) { return false }
+    for prog in core.targets { if !mark_columns(prog, mut used) { return false } }
+    for c in 0u64..core.input_width { if used[c] { return false } }
+    true
+}
+
+/// How many rows a scan finds.
+@overflow(wrap)
+priv fn count_rows(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut s: RowScan, filter: ExprProg) -> i64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let n: i64 = 0i64
+    if filter.code.len() > 0u64 || s.picked is .Some(_) {
+        while row_scan_next(st, env, mut cx, mut s, filter)? is .Some(_) { n = n + 1i64 }
+        return n
+    }
+    let rows: view Vec<RowRecord> = st.tables[s.ti].rows
+    while s.at < s.count {
+        let end = if s.count - s.at > SCAN_BLOCK { s.at + SCAN_BLOCK } else { s.count }
+        charge_steps(mut cx, end - s.at)?
+        for ri in s.at..end {
+            let row: view RowRecord = rows[ri]
+            if (row.xmax == 0u64 && row.xmin != 0u64 && row.xmin < s.settled) || visible_version(st, env.snap, row) != NOT_VISIBLE { n = n + 1i64 }
+        }
+        s.at = end
+    }
+    n
+}
+
 /// The groups of `core` with their aggregates, read straight from its table, or .None if it is not
 /// that kind of query.
 fn scan_groups(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -558,6 +767,10 @@ fn scan_groups(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
     let ti = core.from[0u64].index
     let path = choose_access(st, env, mut cx, ti, core.where_prog)?
     let scan = row_scan_start(st, env, mut cx, ti, path, core.where_prog)?
+    if counts_rows(core, t) {
+        let n = count_rows(st, env, mut cx, mut scan, core.where_prog)?
+        for i in 0u64..core.aggs.len() { t.groups[0u64].aggs[i].n = n }
+    }
     while row_scan_next(st, env, mut cx, mut scan, core.where_prog)? is .Some((ri, ver)) {
         let row: view RowRecord = st.tables[ti].rows[ri]
         let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
