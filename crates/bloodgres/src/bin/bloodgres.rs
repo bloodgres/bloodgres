@@ -3406,6 +3406,9 @@ fn parse_image_meta(
                     } else if kind == BOUND_HASH {
                         modulus = r.iv()?;
                         remainder = r.iv()?;
+                    } else if kind == 6 {
+                        let _inhseqno = r.iv()?;
+                        continue;
                     }
                     if db_name == target_db {
                         if kind == PART_IDX_LINK {

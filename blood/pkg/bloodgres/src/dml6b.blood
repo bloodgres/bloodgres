@@ -513,3 +513,145 @@ fn match_rows(
     }
     0u64
 }
+
+// --- Phase 14: Rules execution helpers ---
+
+const MAX_RULE_DEPTH: u64 = 16u64
+
+pub fn find_select_rule_sql(st: EngineState, snap: Snapshot, table_oid: u32) -> str {
+    if st.rules.len() == 0u64 { return "" }
+    for r in st.rules {
+        if r.typelem == table_oid && r.db_name == snap.db_name && r.typtype.len() >= 2u64 && r.typtype.byte(0u64) == 49u8 && r.typtype.byte(1u64) == 73u8 && r.labels.len() == 1u64 && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
+            return r.labels[0u64].clone()
+        }
+    }
+    ""
+}
+
+@overflow(wrap)
+pub fn visible_dml_rules(st: EngineState, snap: Snapshot, table_oid: u32, ev: u8) -> Vec<PgTypeEntry> {
+    let out: Vec<PgTypeEntry> = []
+    if st.rules.len() == 0u64 { return move out }
+    for r in st.rules {
+        if r.typelem == table_oid && r.db_name == snap.db_name && r.typtype.len() >= 2u64 && r.typtype.byte(0u64) == ev && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
+            out.push(r.clone())
+        }
+    }
+    if out.len() > 1u64 {
+        let ord = merge_order(out.len()) { a, b => out[a].typname < out[b].typname }
+        let sorted: Vec<PgTypeEntry> = Vec.with_capacity(ord.len())
+        for i in ord { sorted.push(out[i].clone()) }
+        return move sorted
+    }
+    move out
+}
+
+pub fn has_uncond_instead_rule(st: EngineState, snap: Snapshot, table_oid: u32, ev: u8) -> bool {
+    for r in visible_dml_rules(st, snap, table_oid, ev) {
+        if r.typtype.byte(1u64) == 73u8 && r.nspname.len() == 0u64 { return true }
+    }
+    false
+}
+
+pub fn check_rule_returning(rules: Vec<PgTypeEntry>, has_returning: bool) fails { PgError } {
+    if !has_returning { return }
+    for r in rules {
+        if r.typtype.byte(1u64) == 73u8 {
+            fail pg_err(SqlState.FeatureNotSupported, "cannot perform DML RETURNING on relation with DO INSTEAD rule")
+        }
+    }
+}
+
+/// Rewrite unshadowed `OLD.col` / `NEW.col` tokens in `sql` into `$k` params. Returns `(new_sql, used_row_ref)`.
+@overflow(wrap)
+fn subst_rule_row(sql: str, cols: Vec<ColumnDef>, old_row: Option<Vec<Val>>, new_row: Option<Vec<Val>>, mut params: Vec<Val>) -> (str, bool) fails { PgError } {
+    let toks = lex_sql(sql)?
+    let shadow_old = false
+    let shadow_new = false
+    for i in 1u64..toks.len() {
+        if toks[i].kind == TOK_IDENT && toks[i - 1u64].kind == TOK_IDENT && toks[i - 1u64].num == 0i64 && text_is(toks[i - 1u64].text, "as") {
+            if text_is(toks[i].text, "old") { shadow_old = true }
+            if text_is(toks[i].text, "new") { shadow_new = true }
+        }
+    }
+    let out: Vec<Token> = Vec.with_capacity(toks.len())
+    let used = false
+    let i: u64 = 0u64
+    while i < toks.len() && toks[i].kind != TOK_EOF {
+        let is_ref = toks[i].kind == TOK_IDENT && i + 2u64 < toks.len() && is_sym_token(toks[i + 1u64], ".") && toks[i + 2u64].kind == TOK_IDENT && !(i > 0u64 && is_sym_token(toks[i - 1u64], "."))
+        let is_old = is_ref && !shadow_old && text_is(toks[i].text, "old")
+        let is_new = is_ref && !shadow_new && text_is(toks[i].text, "new")
+        if is_old || is_new {
+            let ci = find_col_idx(cols, toks[i + 2u64].text)
+            if ci >= 0i64 {
+                used = true
+                let val = if is_old {
+                    match old_row { .Some(rv) => rv[ci.to_u64()].clone(), .None => Val.Null }
+                } else {
+                    match new_row { .Some(rv) => rv[ci.to_u64()].clone(), .None => Val.Null }
+                }
+                params.push(move val)
+                let pnum = params.len().to_i64()
+                push_tok(mut out, TOK_PARAM, "$$${pnum}", pnum)
+                i = i + 3u64
+                continue
+            }
+        }
+        out.push(toks[i].clone())
+        i = i + 1u64
+    }
+    (view_definition(out), used)
+}
+
+@overflow(wrap)
+pub fn eval_rule_where(st: EngineState, snap: Snapshot, qual: str, cols: Vec<ColumnDef>, old_row: Option<Vec<Val>>, new_row: Option<Vec<Val>>, mut cx: ExecCx) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if qual.len() == 0u64 { return true }
+    let params: Vec<Val> = []
+    let (sql, _) = subst_rule_row(qual, cols, old_row, new_row, mut params)?
+    let toks = lex_sql(sql)?
+    let pl = planner_new(st, snap, params, false)
+    pl.scopes.push(scope_new())
+    let p = Parser { toks: move toks, pos: 0u64 }
+    let prog = compile_bool_expr(mut p, mut pl, st, "WHERE")?
+    eval_pred(prog, [], st, pl.env, mut cx)?
+}
+
+/// Run a rule's action statements for one row (when `row_only`) or once per statement (`!row_only`).
+@overflow(wrap)
+pub fn fire_rule_actions(mut st: EngineState, mut tx: TxnState, r: PgTypeEntry, cols: Vec<ColumnDef>, old_row: Option<Vec<Val>>, new_row: Option<Vec<Val>>, row_only: bool, stmt_clock: i64) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if r.labels.len() == 0u64 { return 0u64 }
+    if st.nest >= MAX_RULE_DEPTH {
+        fail pg_err_of(SqlState.ProgramLimitExceeded, "infinite recursion detected in rules for relation \"%\"" , visible_table_name_by_oid(st, tx.snapshot, r.typelem))
+    }
+    guard_statement(mut st, mut tx)?
+    st.nest = st.nest + 1u64
+    let res: Result<u64, PgError> = try {
+        let holder: u64 = 0u64
+        for act in r.labels {
+            let params: Vec<Val> = []
+            let (sql, used) = subst_rule_row(act, cols, old_row, new_row, mut params)?
+            if used != row_only { continue }
+            let atoks = lex_sql(sql)?
+            let out = dispatch_statement_at(mut st, mut tx, mut atoks, params, false, st.running_session, stmt_clock)?
+            if out.would_block { holder = out.wait_xid; break }
+        }
+        Result.Ok(holder)
+    } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
+    st.nest = st.nest - 1u64
+    match move res {
+        .Ok(h) => h,
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
+}
+
+/// Run non-row-referencing (`!used_row_ref`) actions of `rules` once per statement (for `instead_only` or `also`).
+@overflow(wrap)
+pub fn fire_stmt_rules(mut st: EngineState, mut tx: TxnState, rules: Vec<PgTypeEntry>, cols: Vec<ColumnDef>, want_instead: bool, stmt_clock: i64) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    for r in rules {
+        let inst = r.typtype.byte(1u64) == 73u8
+        if inst != want_instead || r.nspname.len() > 0u64 { continue }
+        let h = fire_rule_actions(mut st, mut tx, r, cols, .None, .None, false, stmt_clock)?
+        if h != 0u64 { return h }
+    }
+    0u64
+}

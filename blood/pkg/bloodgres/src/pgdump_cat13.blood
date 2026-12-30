@@ -364,11 +364,88 @@ pub fn pgdump_comment_aux_oid(st: EngineState, snap: Snapshot, tag: u8, oname: s
     (1262u32, database_oid(st, oname).to_u32())
 }
 
-/// Unified maintenance on `st.comments` (mode 0 = undo, 1 = prune, 2 = tidy dropped DBs).
+pub const RULE_MAGIC: str = "BGRL"
+pub const RULE_SECTION_VER: u8 = 1u8
+pub const OP_RULES: u8 = 18u8
+
+pub fn table_has_any_rule(st: EngineState, snap: Snapshot, table_oid: u32) -> bool {
+    for r in st.rules {
+        if r.typelem == table_oid && r.db_name == snap.db_name && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) { return true }
+    }
+    false
+}
+
+pub fn rules_changed(st: EngineState, xid: u64) -> bool {
+    for r in st.rules { if r.created_xid == xid || r.dropped_xid == xid { return true } }
+    false
+}
+
+pub fn has_rules_section(st: EngineState, self_xid: u64) -> bool {
+    for r in st.rules { if object_live(st, r.created_xid, r.dropped_xid, self_xid) { return true } }
+    false
+}
+
 @overflow(wrap)
-pub fn maintain_comments(mut st: EngineState, mode: u8, xid: u64, mark: u64) {
+pub fn put_rules_payload(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64) {
+    out.push_byte(RULE_SECTION_VER)
+    let live: Vec<u64> = []
+    for i in 0u64..st.rules.len() {
+        let r: view PgTypeEntry = st.rules[i]
+        if object_live(st, r.created_xid, r.dropped_xid, self_xid) && live_table(st, r.typelem, self_xid) >= 0i64 { live.push(i) }
+    }
+    put_uv(mut out, live.len())
+    for i in live {
+        let r: view PgTypeEntry = st.rules[i]
+        out.push_u32_le(r.oid); out.push_u32_le(r.typelem)
+        put_str(mut out, r.typname); put_str(mut out, r.typtype); put_str(mut out, r.db_name); put_str(mut out, r.nspname)
+        put_strs(mut out, r.labels)
+    }
+}
+
+@overflow(wrap)
+pub fn apply_rules_payload(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let ver = get_u8(mut r)?
+    if ver != RULE_SECTION_VER { fail pg_err(SqlState.FeatureNotSupported, "unsupported rules section version") }
+    let n = get_uv(mut r)?
+    if n > 65536u64 || n > r.remaining() / 12u64 { fail corrupted("too many rules in BGRL section") }
+    let out: Vec<PgTypeEntry> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        let oid = get_u32(mut r)?; let toid = get_u32(mut r)?
+        let rname = get_str(mut r)?; let flags = get_str(mut r)?; let db = get_str(mut r)?; let qual = get_str(mut r)?
+        let acts = get_strs(mut r)?
+        if oid == 0u32 || toid == 0u32 || flags.len() != 3u64 || acts.len() > 256u64 || live_table(st, toid, 0u64) < 0i64 { fail corrupted("invalid rule in BGRL section") }
+        out.push(PgTypeEntry { oid, typname: move rname, typtype: move flags, typelem: toid, typbasetype: 0u32, nspname: move qual, typrelid: 0u32, created_xid: 1u64, db_name: move db, labels: move acts })
+    }
+    st.rules = move out
+}
+
+pub fn format_rule_def(st: EngineState, snap: Snapshot, r: PgTypeEntry) -> str {
+    let ev = if r.typtype.len() > 0u64 { r.typtype.byte(0u64) } else { 49u8 }
+    let ev_name = if ev == 49u8 { "SELECT" } else if ev == 50u8 { "INSERT" } else if ev == 51u8 { "UPDATE" } else { "DELETE" }
+    let instead = r.typtype.len() > 1u64 && r.typtype.byte(1u64) == 73u8
+    let sc = visible_table_schema_by_oid(st, snap, r.typelem)
+    let tn = visible_table_name_by_oid(st, snap, r.typelem)
+    let b = std.bytes.Bytes.new()
+    b.push_str("CREATE RULE "); bp(mut b, ddl_ident(r.typname))
+    b.push_str(" AS\n    ON "); b.push_str(ev_name); b.push_str(" TO ")
+    bp(mut b, ddl_ident(sc)); b.push_byte(46u8); bp(mut b, ddl_ident(tn))
+    if r.nspname.len() > 0u64 { b.push_str("\n   WHERE ("); b.push_str(r.nspname); b.push_byte(41u8) }
+    b.push_str(" DO "); if instead { b.push_str("INSTEAD ") }
+    if r.labels.len() == 0u64 { b.push_str("NOTHING;") }
+    else if r.labels.len() == 1u64 { b.push_str(r.labels[0u64]); b.push_byte(59u8) }
+    else {
+        b.push_byte(40u8)
+        for i in 0u64..r.labels.len() { if i > 0u64 { b.push_str("; ") }; b.push_str(r.labels[i]) }
+        b.push_str(");")
+    }
+    bs(b)
+}
+
+/// Unified maintenance on MVCC `Vec<PgTypeEntry>` (`st.comments` and `st.rules`).
+@overflow(wrap)
+pub fn maintain_pg_entries(mut list: Vec<PgTypeEntry>, dbs: Vec<str>, mode: u8, xid: u64, mark: u64) {
     let kept: Vec<PgTypeEntry> = []
-    for raw in st.comments {
+    for raw in list {
         if mode == 0u8 {
             if raw.created_xid == xid && raw.typrelid.to_u64() > mark { continue }
             if raw.dropped_xid == xid && raw.dropped_horizon > mark {
@@ -380,11 +457,19 @@ pub fn maintain_comments(mut st: EngineState, mode: u8, xid: u64, mark: u64) {
         } else if mode == 1u8 {
             if raw.dropped_xid == xid { continue }
         } else {
-            if raw.db_name.len() > 0u64 && !st.databases.contains(raw.db_name) { continue }
+            if raw.db_name.len() > 0u64 && !dbs.contains(raw.db_name) { continue }
         }
         kept.push(raw.clone())
     }
-    st.comments = move kept
+    list = move kept
+}
+
+/// Unified maintenance on `st.comments` and `st.rules` (mode 0 = undo, 1 = prune, 2 = tidy dropped DBs).
+@overflow(wrap)
+pub fn maintain_comments(mut st: EngineState, mode: u8, xid: u64, mark: u64) {
+    let dbs = st.databases.clone()
+    maintain_pg_entries(mut st.comments, dbs, mode, xid, mark)
+    maintain_pg_entries(mut st.rules, dbs, mode, xid, mark)
 }
 
 @overflow(wrap)
@@ -652,7 +737,7 @@ pub fn pgdump_catalog_oid(name: str) -> u32 {
 }
 
 // Tag suffix before `|`: B=pg_database, E=pg_extension, R=pg_rewrite, S=pg_sequence, D=pg_description, H=pg_shdescription.
-const PGDUMP_CAT_SPECS: str = "pg_database=1262B|oid:o datname:n datdba:o encoding:4 datistemplate:b datallowconn:b datcollate:t datctype:t datfrozenxid:o datminmxid:o datacl:T datconnlimit:4 dattablespace:o datlocprovider:c daticulocale:t daticurules:t datcollversion:t\npg_extension=3079E|oid:o extname:n extnamespace:o extversion:t extowner:o extrelocatable:b extconfig:O extcondition:T\npg_rewrite=2618R|oid:o rulename:n ev_class:o ev_type:c ev_enabled:c is_instead:b ev_qual:t ev_action:t\npg_sequence=2224S|seqrelid:o seqtypid:o seqstart:8 seqincrement:8 seqmax:8 seqmin:8 seqcache:8 seqcycle:b\npg_description=2609D|objoid:o classoid:o objsubid:4 description:t\npg_shdescription=2396H|objoid:o classoid:o description:t\npg_range=3541|rngtypid:o rngsubtype:o rngmultitypid:o rngcollation:o rngsubopc:o rngcanonical:t rngsubdiff:t|3904,23,0,0,0,-,-;3906,1700,0,0,0,-,-;3910,1184,0,0,0,-,-;3912,1082,0,0,0,-,-;3926,20,0,0,0,-,-\npg_am=2601|oid:o amname:n amhandler:t amtype:c|2,heap,heap_tableam_handler,t;403,btree,bthandler,i;405,hash,hashhandler,i;2742,gin,ginhandler,i;783,hnsw,hnswhandler,i\npg_language=2612|oid:o lanname:n lanowner:o lanispl:b lanpltrusted:b lanplcallfoid:o laninline:o lanvalidator:o lanacl:T|12,internal,10,f,f,0,0,0,~;13,c,10,f,f,0,0,0,~;14,sql,10,f,t,0,0,0,~;13542,plpgsql,10,t,t,0,0,0,~\npg_tablespace=1213|oid:o spcname:n spcowner:o spcacl:T spcoptions:T|1663,pg_default,10,~,~;1664,pg_global,10,~,~\npg_collation=3456|oid:o collname:n collnamespace:o collowner:o collprovider:c collisdeterministic:b collencoding:4 collcollate:t collctype:t colliculocale:t collicurules:t collversion:t|100,default,11,10,d,t,-1,,,~,~,~;950,C,11,10,c,t,-1,C,C,~,~,~;951,POSIX,11,10,c,t,-1,POSIX,POSIX,~,~,~\npg_opclass=2616|oid:o opcmethod:o opcname:n opcnamespace:o opcowner:o opcfamily:o opcintype:o opcdefault:b opckeytype:o\npg_opfamily=2753|oid:o opfmethod:o opfname:n opfnamespace:o opfowner:o\npg_amop=2602|oid:o amopfamily:o amoplefttype:o amoprighttype:o amopstrategy:2 amoppurpose:c amopopr:o amopmethod:o amopsortfamily:o\npg_amproc=2603|oid:o amprocfamily:o amproclefttype:o amprocrighttype:o amprocnum:2 amproc:t\npg_shdepend=1214|dbid:o classid:o objid:o objsubid:4 refclassid:o refobjid:o deptype:c\npg_shseclabel=3592|objoid:o classoid:o provider:t label:t\npg_seclabel=3596|objoid:o classoid:o objsubid:4 provider:t label:t\npg_seclabels=3597|objoid:o classoid:o objsubid:4 objtype:t objnamespace:o objname:t provider:t label:t\npg_event_trigger=3466|oid:o evtname:n evtevent:n evtowner:o evtfoid:o evtenabled:c evttags:T\npg_publication=6104|oid:o pubname:n pubowner:o puballtables:b pubinsert:b pubupdate:b pubdelete:b pubtruncate:b pubviaroot:b\npg_publication_rel=6106|oid:o prpubid:o prrelid:o prqual:t prattrs:v\npg_publication_tables=6119|pubname:n schemaname:n tablename:n attnames:T rowfilter:t\npg_publication_namespace=6237|oid:o pnpubid:o pnnspid:o\npg_subscription=6100|oid:o subdbid:o subskiplsn:t subname:n subowner:o subenabled:b subbinary:b substream:c subtwophasestate:c subdisableonerr:b subpasswordrequired:b subrunasowner:b subconninfo:t subslotname:n subsynccommit:t subpublications:T suborigin:t\npg_default_acl=826|oid:o defaclrole:o defaclnamespace:o defaclobjtype:c defaclacl:T\npg_init_privs=3394|objoid:o classoid:o objsubid:4 privtype:c initprivs:T\npg_cast=2605|oid:o castsource:o casttarget:o castfunc:o castcontext:c castmethod:c\npg_operator=2617|oid:o oprname:n oprnamespace:o oprowner:o oprkind:c oprcanmerge:b oprcanhash:b oprleft:o oprright:o oprresult:o oprcom:o oprnegate:o oprcode:t oprrest:t oprjoin:t\npg_aggregate=2600|aggfnoid:o aggkind:c aggnumdirectargs:2 aggtransfn:t aggfinalfn:t aggcombinefn:t aggserialfn:t aggdeserialfn:t aggmtransfn:t aggminvtransfn:t aggmfinalfn:t aggfinalextra:b aggmfinalextra:b aggfinalmodify:c aggmfinalmodify:c aggsortop:o aggtranstype:o aggtransspace:4 aggmtranstype:o aggmtransspace:4 agginitval:t aggminitval:t\npg_conversion=2607|oid:o conname:n connamespace:o conowner:o conforencoding:4 contoencoding:4 conproc:t condefault:b\npg_ts_config=3602|oid:o cfgname:n cfgnamespace:o cfgowner:o cfgparser:o\npg_ts_config_map=3603|mapcfg:o maptokentype:4 mapseqno:4 mapdict:o\npg_ts_dict=3600|oid:o dictname:n dictnamespace:o dictowner:o dicttemplate:o dictinitoption:t\npg_ts_parser=3601|oid:o prsname:n prsnamespace:o prsstart:t prstoken:t prsend:t prsheadline:t prslextype:t\npg_ts_template=3764|oid:o tmplname:n tmplnamespace:o tmplinit:t tmpllexize:t\npg_foreign_data_wrapper=2328|oid:o fdwname:n fdwowner:o fdwhandler:t fdwvalidator:t fdwacl:T fdwoptions:T\npg_foreign_server=1417|oid:o srvname:n srvowner:o srvfdw:o srvtype:t srvversion:t srvacl:T srvoptions:T\npg_foreign_table=3118|ftrelid:o ftserver:o ftoptions:T\npg_user_mappings=1418|umid:o srvid:o srvname:n umuser:o usename:n umoptions:T\npg_statistic_ext=3381|oid:o stxrelid:o stxname:n stxnamespace:o stxowner:o stxstattarget:4 stxkeys:v stxkind:T stxexprs:t\npg_largeobject_metadata=2995|oid:o lomowner:o lomacl:T\npg_largeobject=2613|loid:o pageno:4 data:t\npg_transform=3576|oid:o trftype:o trflang:o trffromsql:o trftosql:o\npg_db_role_setting=2964|setdatabase:o setrole:o setconfig:T\npg_settings=12000|name:t setting:t unit:t category:t short_desc:t extra_desc:t context:t vartype:t source:t min_val:t max_val:t enumvals:T boot_val:t reset_val:t sourcefile:t sourceline:4 pending_restart:b"
+const PGDUMP_CAT_SPECS: str = "pg_database=1262B|oid:o datname:n datdba:o encoding:4 datistemplate:b datallowconn:b datcollate:t datctype:t datfrozenxid:o datminmxid:o datacl:T datconnlimit:4 dattablespace:o datlocprovider:c daticulocale:t daticurules:t datcollversion:t\npg_extension=3079E|oid:o extname:n extnamespace:o extversion:t extowner:o extrelocatable:b extconfig:O extcondition:T\npg_rewrite=2618R|oid:o rulename:n ev_class:o ev_type:c ev_enabled:c is_instead:b ev_qual:t ev_action:t\npg_rules=12006U|schemaname:n tablename:n rulename:n definition:t\npg_sequence=2224S|seqrelid:o seqtypid:o seqstart:8 seqincrement:8 seqmax:8 seqmin:8 seqcache:8 seqcycle:b\npg_description=2609D|objoid:o classoid:o objsubid:4 description:t\npg_shdescription=2396H|objoid:o classoid:o description:t\npg_range=3541|rngtypid:o rngsubtype:o rngmultitypid:o rngcollation:o rngsubopc:o rngcanonical:t rngsubdiff:t|3904,23,0,0,0,-,-;3906,1700,0,0,0,-,-;3910,1184,0,0,0,-,-;3912,1082,0,0,0,-,-;3926,20,0,0,0,-,-\npg_am=2601|oid:o amname:n amhandler:t amtype:c|2,heap,heap_tableam_handler,t;403,btree,bthandler,i;405,hash,hashhandler,i;2742,gin,ginhandler,i;783,hnsw,hnswhandler,i\npg_language=2612|oid:o lanname:n lanowner:o lanispl:b lanpltrusted:b lanplcallfoid:o laninline:o lanvalidator:o lanacl:T|12,internal,10,f,f,0,0,0,~;13,c,10,f,f,0,0,0,~;14,sql,10,f,t,0,0,0,~;13542,plpgsql,10,t,t,0,0,0,~\npg_tablespace=1213|oid:o spcname:n spcowner:o spcacl:T spcoptions:T|1663,pg_default,10,~,~;1664,pg_global,10,~,~\npg_collation=3456|oid:o collname:n collnamespace:o collowner:o collprovider:c collisdeterministic:b collencoding:4 collcollate:t collctype:t colliculocale:t collicurules:t collversion:t|100,default,11,10,d,t,-1,,,~,~,~;950,C,11,10,c,t,-1,C,C,~,~,~;951,POSIX,11,10,c,t,-1,POSIX,POSIX,~,~,~\npg_opclass=2616|oid:o opcmethod:o opcname:n opcnamespace:o opcowner:o opcfamily:o opcintype:o opcdefault:b opckeytype:o\npg_opfamily=2753|oid:o opfmethod:o opfname:n opfnamespace:o opfowner:o\npg_amop=2602|oid:o amopfamily:o amoplefttype:o amoprighttype:o amopstrategy:2 amoppurpose:c amopopr:o amopmethod:o amopsortfamily:o\npg_amproc=2603|oid:o amprocfamily:o amproclefttype:o amprocrighttype:o amprocnum:2 amproc:t\npg_shdepend=1214|dbid:o classid:o objid:o objsubid:4 refclassid:o refobjid:o deptype:c\npg_shseclabel=3592|objoid:o classoid:o provider:t label:t\npg_seclabel=3596|objoid:o classoid:o objsubid:4 provider:t label:t\npg_seclabels=3597|objoid:o classoid:o objsubid:4 objtype:t objnamespace:o objname:t provider:t label:t\npg_event_trigger=3466|oid:o evtname:n evtevent:n evtowner:o evtfoid:o evtenabled:c evttags:T\npg_publication=6104|oid:o pubname:n pubowner:o puballtables:b pubinsert:b pubupdate:b pubdelete:b pubtruncate:b pubviaroot:b\npg_publication_rel=6106|oid:o prpubid:o prrelid:o prqual:t prattrs:v\npg_publication_tables=6119|pubname:n schemaname:n tablename:n attnames:T rowfilter:t\npg_publication_namespace=6237|oid:o pnpubid:o pnnspid:o\npg_subscription=6100|oid:o subdbid:o subskiplsn:t subname:n subowner:o subenabled:b subbinary:b substream:c subtwophasestate:c subdisableonerr:b subpasswordrequired:b subrunasowner:b subconninfo:t subslotname:n subsynccommit:t subpublications:T suborigin:t\npg_default_acl=826|oid:o defaclrole:o defaclnamespace:o defaclobjtype:c defaclacl:T\npg_init_privs=3394|objoid:o classoid:o objsubid:4 privtype:c initprivs:T\npg_cast=2605|oid:o castsource:o casttarget:o castfunc:o castcontext:c castmethod:c\npg_operator=2617|oid:o oprname:n oprnamespace:o oprowner:o oprkind:c oprcanmerge:b oprcanhash:b oprleft:o oprright:o oprresult:o oprcom:o oprnegate:o oprcode:t oprrest:t oprjoin:t\npg_aggregate=2600|aggfnoid:o aggkind:c aggnumdirectargs:2 aggtransfn:t aggfinalfn:t aggcombinefn:t aggserialfn:t aggdeserialfn:t aggmtransfn:t aggminvtransfn:t aggmfinalfn:t aggfinalextra:b aggmfinalextra:b aggfinalmodify:c aggmfinalmodify:c aggsortop:o aggtranstype:o aggtransspace:4 aggmtranstype:o aggmtransspace:4 agginitval:t aggminitval:t\npg_conversion=2607|oid:o conname:n connamespace:o conowner:o conforencoding:4 contoencoding:4 conproc:t condefault:b\npg_ts_config=3602|oid:o cfgname:n cfgnamespace:o cfgowner:o cfgparser:o\npg_ts_config_map=3603|mapcfg:o maptokentype:4 mapseqno:4 mapdict:o\npg_ts_dict=3600|oid:o dictname:n dictnamespace:o dictowner:o dicttemplate:o dictinitoption:t\npg_ts_parser=3601|oid:o prsname:n prsnamespace:o prsstart:t prstoken:t prsend:t prsheadline:t prslextype:t\npg_ts_template=3764|oid:o tmplname:n tmplnamespace:o tmplinit:t tmpllexize:t\npg_foreign_data_wrapper=2328|oid:o fdwname:n fdwowner:o fdwhandler:t fdwvalidator:t fdwacl:T fdwoptions:T\npg_foreign_server=1417|oid:o srvname:n srvowner:o srvfdw:o srvtype:t srvversion:t srvacl:T srvoptions:T\npg_foreign_table=3118|ftrelid:o ftserver:o ftoptions:T\npg_user_mappings=1418|umid:o srvid:o srvname:n umuser:o usename:n umoptions:T\npg_statistic_ext=3381|oid:o stxrelid:o stxname:n stxnamespace:o stxowner:o stxstattarget:4 stxkeys:v stxkind:T stxexprs:t\npg_largeobject_metadata=2995|oid:o lomowner:o lomacl:T\npg_largeobject=2613|loid:o pageno:4 data:t\npg_transform=3576|oid:o trftype:o trflang:o trffromsql:o trftosql:o\npg_db_role_setting=2964|setdatabase:o setrole:o setconfig:T\npg_settings=12000|name:t setting:t unit:t category:t short_desc:t extra_desc:t context:t vartype:t source:t min_val:t max_val:t enumvals:T boot_val:t reset_val:t sourcefile:t sourceline:4 pending_restart:b"
 
 /// Compact pattern-driven value appender (`0`=0, `1`=1, `m`=-1, `D`=1663, `F`=726, `L`="en_US.UTF-8", `t`=true, `f`=false, `~`=NULL, `e`="", other=1-char str).
 @overflow(wrap)
@@ -731,7 +816,30 @@ pub fn pgdump_virtual_table(st: EngineState, snap: Snapshot, db_name: str, name:
                 rows.push(move r)
             }
         }
+    } else if tag == 85u8 {
+        for r in st.rules {
+            if r.db_name == db_name && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
+                let tn = visible_table_name_by_oid(st, snap, r.typelem)
+                if tn.len() == 0u64 { continue }
+                rows.push([vstr(visible_table_schema_by_oid(st, snap, r.typelem)), vstr(move tn), vstr(r.typname.clone()), vstr(format_rule_def(st, snap, r))])
+            }
+        }
     } else if tag == 82u8 || tag == 83u8 {
+        if tag == 82u8 {
+            for r in st.rules {
+                if r.db_name == db_name && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
+                    let ev = if r.typtype.len() > 0u64 { r.typtype[0u64..1u64].clone() } else { "1" }
+                    let inst = r.typtype.len() > 1u64 && r.typtype.byte(1u64) == 73u8
+                    let en = if r.typtype.len() > 2u64 { r.typtype[2u64..3u64].clone() } else { "O" }
+                    let qv = if r.nspname.len() > 0u64 { Val.Text(r.nspname.clone()) } else { Val.Null }
+                    let ab = std.bytes.Bytes.new()
+                    if r.labels.len() == 0u64 { ab.push_str("NOTHING") } else {
+                        for k in 0u64..r.labels.len() { if k > 0u64 { ab.push_str("; ") }; ab.push_str(r.labels[k]) }
+                    }
+                    rows.push([vint(r.oid.to_i64()), vstr(r.typname.clone()), vint(r.typelem.to_i64()), vstr(move ev), vstr(move en), vbool(inst), move qv, vstr(bs(ab))])
+                }
+            }
+        }
         for ti in visible_relations(st, snap, db_name) {
             let t: view TableDef = st.tables[ti]
             if tag == 82u8 && (t.relkind == REL_VIEW || t.relkind == REL_MATVIEW) {
@@ -865,19 +973,20 @@ pub fn pgdump_finish_class_row(st: EngineState, snap: Snapshot, mut row: Vec<Val
         }
     }
     let has_kids = false
-    if rk == REL_PARTITIONED_TABLE {
+    if rk == REL_PARTITIONED_TABLE || rk == REL_TABLE {
         for r in st.partitions { if r.kind != PART_IDX_LINK && r.child_oid != 0u32 && r.parent_oid == oid && rec_vis(st, snap, r) { has_kids = true; break } }
     }
+    let has_rules = rk == REL_VIEW || rk == REL_MATVIEW || table_has_any_rule(st, snap, oid)
     let pop = if rk == REL_MATVIEW { if t.altered_xid != snap.self_xid && st.active_xids.contains(t.altered_xid) { t.prior_populated } else { t.populated } } else { true }
     append_vals(mut row, [
-        vint(tcon.checks.len().to_i64()), vbool(false), vint(if heap { 1i64 } else { 0i64 }), vbool(has_trigs),
+        vint(tcon.checks.len().to_i64()), vbool(has_rules), vint(if heap { 1i64 } else { 0i64 }), vbool(has_trigs),
         vint(0i64), pgdump_obj_acl(st, snap, SEC_RELATION, oid, rk), vint(if heap { 726i64 } else { 0i64 }), vint(if heap { 1i64 } else { 0i64 }),
         vint(0i64), Val.Null, vint(0i64), vint(if heap { 2i64 } else { 0i64 }), vstr("d"), vbool(pop), relpartbound(st, snap, oid), vint(oid.to_i64()), vbool(has_kids),
     ])
 }
 
 @overflow(wrap)
-pub fn pgdump_push_type_tail(mut row: Vec<Val>, oid: u32, is_attr: bool, is_part: bool, typtype: str, owner: u32, acl: Val) {
+pub fn pgdump_push_type_tail(mut row: Vec<Val>, oid: u32, is_attr: bool, inh_cnt: i64, typtype: str, owner: u32, acl: Val) {
     let tl = oid_typlen(oid)
     let align = if tl == 1i16 { "c" } else if tl == 2i16 { "s" } else if tl == 8i16 || tl == 16i16 { "d" } else { "i" }
     let coll = if oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_NAME || oid == OID_CHAR || oid == OID_TEXT_ARR || oid == OID_VARCHAR_ARR { 100i64 } else { 0i64 }
@@ -886,7 +995,7 @@ pub fn pgdump_push_type_tail(mut row: Vec<Val>, oid: u32, is_attr: bool, is_part
     let is_arr = array_elem_oid(oid) != 0u32
     if is_attr {
         append_vals(mut row, [
-            vint(-1i64), vstr(storage), vstr(align), vbool(!is_part), vint(if is_part { 1i64 } else { 0i64 }),
+            vint(-1i64), vstr(storage), vstr(align), vbool(inh_cnt == 0i64), vint(inh_cnt),
             vint(coll), vstr(""), Val.Null, Val.Null, acl.clone(), vint(if is_arr { 1i64 } else { 0i64 }),
             vbool(false), Val.Null, vbool(byval),
         ])
@@ -912,7 +1021,7 @@ const PGDUMP_PSEUDO_TYPES: str = "16385,vector;2279,trigger;2278,void;2249,recor
 @overflow(wrap)
 pub fn pgdump_push_extra_type(mut rows: Vec<Vec<Val>>, oid: u32, name: str, ns: i64, typlen: i64, typtype: str, elem: u32, inp: str, outp: str) {
     let row: Vec<Val> = [vint(oid.to_i64()), vstr(name.clone()), vint(ns), vint(typlen), vstr(typtype.clone()), vint(elem.to_i64()), vint(0i64), vint(0i64), vint(0i64), vbool(false), vstr(inp.clone()), vstr(outp.clone())]
-    pgdump_push_type_tail(mut row, oid, false, false, typtype, ROLE_POSTGRES, Val.Null)
+    pgdump_push_type_tail(mut row, oid, false, 0i64, typtype, ROLE_POSTGRES, Val.Null)
     rows.push(move row)
 }
 
@@ -1286,7 +1395,15 @@ pub fn eval_fn13b(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv) ->
         let colno: i64 = if fn_id == FN_PG_GET_INDEXDEF && args.len() >= 2u64 { val_as_i64(args[1u64]) } else { 0i64 }
         return match pgdump_def_text(st, env.snap, fn_id, oid, colno) { .Some(v) => Val.Text(move v), .None => Val.Null }
     }
-    if fn_id == FN_PG_GET_FUNC_SQLBODY || fn_id == FN_PG_GET_RULEDEF || fn_id == FN_PG_GET_STATSOBJDEF { return Val.Null }
+    if fn_id == FN_PG_GET_RULEDEF {
+        for r in st.rules {
+            if r.oid == oid_u32 && r.db_name == env.snap.db_name && xid_visible(st, env.snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, env.snap, r.dropped_xid)) {
+                return Val.Text(format_rule_def(st, env.snap, r))
+            }
+        }
+        return Val.Null
+    }
+    if fn_id == FN_PG_GET_FUNC_SQLBODY || fn_id == FN_PG_GET_STATSOBJDEF { return Val.Null }
     if fn_id == FN_PG_GET_USERBYID {
         if oid > 0i64 && oid <= 4294967295i64 {
             if oid_u32 == ROLE_POSTGRES || find_role(st, env.snap.self_xid, oid_u32, "") is .Some(_) {
