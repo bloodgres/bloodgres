@@ -53,6 +53,7 @@ pub struct FromItem {
     pub guarded: bool = false    // SRC_SUB: what policies let through of table `index`
     pub priv_ti: i64 = -1i64     // >= 0: relation index needing deferred column-level SELECT check
     pub only: bool = false       // FROM ONLY tbl (skip INHERITS children)
+    pub paren_join: bool = false // SRC_SUB synthesized from `(a JOIN b ...)` (shares caller's cx.outer depth)
 }
 
 pub struct GroupKey {
@@ -123,7 +124,11 @@ fn core_is_cacheable(core: CorePlan, outer_depth: u64) -> bool {
     for item in core.from {
         if item.lock != 0u8 || item.locked_sub || item.src == SRC_FUNC || item.src == SRC_CTE || item.lateral { return false }
         if !prog_is_cacheable(item.on, outer_depth) { return false }
-        for sub in item.sub { if !plan_is_cacheable(sub, outer_depth) { return false } }
+        for sub in item.sub {
+            if item.paren_join && sub.body.core.len() > 0u64 {
+                if !core_is_cacheable(sub.body.core[0u64], outer_depth) { return false }
+            } else if !plan_is_cacheable(sub, outer_depth) { return false }
+        }
     }
     if !prog_is_cacheable(core.where_prog, outer_depth) { return false }
     for g in core.group { if !prog_is_cacheable(g.prog, outer_depth) { return false } }
@@ -696,8 +701,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     if !pl.describe && pl.env.snap.role != ROLE_POSTGRES {
         for fi in 0u64..core.from.len() {
             let item: view FromItem = core.from[fi]
-            if item.priv_ti < 0i64 { continue }
-            let ti = item.priv_ti.to_u64()
+            if item.priv_ti < 0i64 && !item.paren_join { continue }
             let lo = item.offset
             let hi = lo + item.width
             let used: Vec<u64> = []
@@ -728,11 +732,40 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
                 }
                 for call in op.srf { for e in call.args { collect_prog_loads(e, 0u64, lo, hi, mut used) } }
             }
-            need_cols(st, pl.env.snap, ti, PRIV_SELECT, used)?
-            if item.lock != 0u8 { need_cols(st, pl.env.snap, ti, PRIV_UPDATE, [])? }
+            check_from_item_privs(st, pl.env.snap, item, used)?
         }
     }
     move core
+}
+
+/// Enforce deferred column-level SELECT (and optional UPDATE lock) privileges on a `FromItem`,
+/// recursing cleanly through synthesized `paren_join` subplans without false 42501 on untouched cols.
+@overflow(wrap)
+pub fn check_from_item_privs(st: EngineState, snap: Snapshot, item: FromItem, used: Vec<u64>) fails { PgError } {
+    if item.priv_ti >= 0i64 {
+        let ti = item.priv_ti.to_u64()
+        need_cols(st, snap, ti, PRIV_SELECT, used)?
+        if item.lock != 0u8 { need_cols(st, snap, ti, PRIV_UPDATE, [])? }
+        return
+    }
+    if !item.paren_join || item.sub.len() == 0u64 || item.sub[0u64].body.core.len() == 0u64 { return }
+    let inner: view CorePlan = item.sub[0u64].body.core[0u64]
+    for si in 0u64..inner.from.len() {
+        let sub_it: view FromItem = inner.from[si]
+        if sub_it.priv_ti < 0i64 && !sub_it.paren_join { continue }
+        let slo = sub_it.offset
+        let shi = slo + sub_it.width
+        let sub_used: Vec<u64> = []
+        for sj in 0u64..inner.from.len() {
+            collect_prog_loads(inner.from[sj].on, 0u64, slo, shi, mut sub_used)
+            for call in inner.from[sj].call { for a in call.args { collect_prog_loads(a, 0u64, slo, shi, mut sub_used) } }
+            if sj != si { for sub in inner.from[sj].sub { collect_plan_loads(sub, 0u64, slo, shi, mut sub_used) } }
+        }
+        for u in used {
+            if u < inner.targets.len() { collect_prog_loads(inner.targets[u], 0u64, slo, shi, mut sub_used) }
+        }
+        check_from_item_privs(st, snap, sub_it, sub_used)?
+    }
 }
 
 /// A bare output column name or 1-based position (ORDER BY / GROUP BY shorthand); -1 otherwise.
@@ -978,7 +1011,7 @@ fn parse_target(mut p: Parser, mut pl: Planner, st: EngineState, mut targets: Ve
             let wanted = !c.hidden && (if star_rel.len() == 0u64 { !c.qualified_only } else { c.rel == star_rel })
             if wanted {
                 let prog = empty_prog()
-                emit_column(mut prog, 0u64, i, if star_rel.len() == 0u64 { c.also } else { -1i64 })?
+                emit_scope_col(mut prog, pl.scopes[level].cols, 0u64, i, star_rel.len() == 0u64)?
                 prog.result_oid = c.oid
                 targets.push(move prog)
                 cols.push(col_desc_new(c.label.clone(), c.oid))
@@ -1065,19 +1098,27 @@ fn parse_row_count(mut p: Parser, mut pl: Planner, st: EngineState) -> ExprProg 
     move prog
 }
 
+/// Does `(` at `p.pos` start a subquery (`SELECT`/`WITH`/`VALUES`, possibly extra-parenthesized)?
+pub fn p_is_subquery_paren(p: Parser) -> bool {
+    let at = p.pos
+    while p_sym_at(p, at, "(") { at = at + 1u64 }
+    p_kw_at(p, at, "select") || p_kw_at(p, at, "with") || p_kw_at(p, at, "values")
+}
+
 fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Vec<FromItem>) fails { PgError } {
     parse_from_item(mut p, mut pl, st, mut from, JOIN_CROSS)?
     let saw_comma = false
     while true {
         let join = JOIN_CROSS
         let needs_on = false
+        let natural = false
         if p_eat_sym(mut p, ",") {
             saw_comma = true
         } else if p_eat_kw(mut p, "cross") {
             if !p_eat_kw(mut p, "join") { fail pg_err(SqlState.SyntaxError, "expected JOIN") }
-        } else if p_is_kw(p, "natural") {
-            fail pg_err(SqlState.FeatureNotSupported, "NATURAL JOIN is not supported")
-        } else if p_is_kw(p, "join") || p_is_kw(p, "inner") || p_is_kw(p, "left") || p_is_kw(p, "right") || p_is_kw(p, "full") {
+        } else if p_is_kw(p, "natural") || p_is_kw(p, "join") || p_is_kw(p, "inner") || p_is_kw(p, "left") || p_is_kw(p, "right") || p_is_kw(p, "full") {
+            natural = p_eat_kw(mut p, "natural")
+            if natural && p_is_kw(p, "cross") { fail pg_err(SqlState.SyntaxError, "syntax error at or near \"cross\"") }
             join = JOIN_INNER
             if p_eat_kw(mut p, "left") { join = JOIN_LEFT }
             else if p_eat_kw(mut p, "right") { join = JOIN_RIGHT }
@@ -1085,7 +1126,7 @@ fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: 
             else { let _ = p_eat_kw(mut p, "inner") }
             if join != JOIN_INNER { let _ = p_eat_kw(mut p, "outer") }
             if !p_eat_kw(mut p, "join") { fail pg_err(SqlState.SyntaxError, "expected JOIN") }
-            needs_on = true
+            needs_on = !natural
             if saw_comma && (join == JOIN_RIGHT || join == JOIN_FULL) {
                 fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN after a comma join is not supported")
             }
@@ -1093,9 +1134,35 @@ fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: 
             break
         }
         parse_from_item(mut p, mut pl, st, mut from, join)?
-        if needs_on {
+        if natural {
+            if p_is_kw(p, "on") || p_is_kw(p, "using") { fail pg_err(SqlState.SyntaxError, "NATURAL JOIN cannot have ON or USING") }
+            let item: view FromItem = from[from.len() - 1u64]
+            let level = pl.scopes.len() - 1u64
+            let common: Vec<str> = Vec.new()
+            for i in pl.from_floor..item.offset {
+                let c: view ScopeCol = pl.scopes[level].cols[i]
+                if c.hidden || c.qualified_only { continue }
+                let hit = false
+                for j in item.offset..item.offset + item.width {
+                    let r: view ScopeCol = pl.scopes[level].cols[j]
+                    if !r.hidden && !r.qualified_only && r.name == c.name { hit = true; break }
+                }
+                if hit && !common.contains(c.name) { common.push(c.name.clone()) }
+            }
+            if common.len() > 0u64 {
+                let cond = apply_using_cols(mut pl, from[from.len() - 1u64], common)?
+                from[from.len() - 1u64].on = move cond
+            }
+        } else if needs_on {
             if p_eat_kw(mut p, "using") {
-                let cond = parse_using(mut p, mut pl, from[from.len() - 1u64])?
+                let names: Vec<str> = Vec.new()
+                p_require_sym(mut p, "(")?
+                while true {
+                    names.push(ascii_lower(p_expect_ident(mut p)?))
+                    if !p_eat_sym(mut p, ",") { break }
+                }
+                p_require_sym(mut p, ")")?
+                let cond = apply_using_cols(mut pl, from[from.len() - 1u64], names)?
                 from[from.len() - 1u64].on = move cond
                 continue
             }
@@ -1106,41 +1173,48 @@ fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: 
     }
 }
 
-/// `USING (col, ...)` of the join that added `item`: its condition. The two columns of a name become
-/// one, which `*` shows first and an unqualified name means.
+/// Apply `USING (names...)` or `NATURAL JOIN` common columns to `item`.
 @overflow(wrap)
-fn parse_using(mut p: Parser, mut pl: Planner, item: FromItem) -> ExprProg fails { PgError } {
+fn apply_using_cols(mut pl: Planner, item: FromItem, names: Vec<str>) -> ExprProg fails { PgError } {
     let cond = empty_prog()
     let level = pl.scopes.len() - 1u64
     let merged: Vec<u64> = Vec.new()
-    p_require_sym(mut p, "(")?
-    while true {
-        let name = ascii_lower(p_expect_ident(mut p)?)
+    for name in names {
         let left: i64 = -1i64
         for i in pl.from_floor..item.offset {
-            if pl.scopes[level].cols[i].name != name || pl.scopes[level].cols[i].qualified_only { continue }
+            let c: view ScopeCol = pl.scopes[level].cols[i]
+            if c.name != name || c.qualified_only || c.hidden { continue }
             if left >= 0i64 { fail pg_err_of(SqlState.AmbiguousColumn, "common column name '%' appears more than once in left table", name) }
             left = i.to_i64()
         }
         let right: i64 = -1i64
         for i in item.offset..item.offset + item.width {
-            if pl.scopes[level].cols[i].name == name && right < 0i64 { right = i.to_i64() }
+            let r: view ScopeCol = pl.scopes[level].cols[i]
+            if r.name != name || r.qualified_only || r.hidden { continue }
+            if right >= 0i64 { fail pg_err_of(SqlState.AmbiguousColumn, "common column name '%' appears more than once in right table", name) }
+            right = i.to_i64()
         }
         if left < 0i64 || right < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' specified in USING clause does not exist", name) }
         let l = left.to_u64()
         let r = right.to_u64()
+        check_cmp_types(false, false, pl.scopes[level].cols[l].oid, pl.scopes[level].cols[r].oid, "=")?
         let first = cond.code.len() == 0u64
-        emit_column(mut cond, 0u64, l, pl.scopes[level].cols[l].also)?
+        emit_scope_col(mut cond, pl.scopes[level].cols, 0u64, l, true)?
         emit_op(mut cond, OP_LOAD_COL, 0u8, r.to_u32())
         emit_op(mut cond, OP_EQ, 0u8, 0u32)
         if !first { emit_op(mut cond, OP_AND, 0u8, 0u32) }
         pl.scopes[level].cols[r].qualified_only = true
-        // The unmatched rows of the right side have only its value.
-        if item.join == JOIN_RIGHT || item.join == JOIN_FULL { pl.scopes[level].cols[l].also = right }
+        if item.join == JOIN_RIGHT || item.join == JOIN_FULL {
+            let tail = l
+            let hops: u64 = 0u64
+            while pl.scopes[level].cols[tail].also >= 0i64 && hops < 64u64 {
+                tail = pl.scopes[level].cols[tail].also.to_u64()
+                hops = hops + 1u64
+            }
+            pl.scopes[level].cols[tail].also = right
+        }
         merged.push(l)
-        if !p_eat_sym(mut p, ",") { break }
     }
-    p_require_sym(mut p, ")")?
     for c in pl.scopes[level].first { if !merged.contains(c) { merged.push(c) } }
     pl.scopes[level].first = move merged
     cond.result_oid = OID_BOOL
@@ -1162,39 +1236,115 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     let ordinality = false
     let locked_sub = false
     let priv_ti: i64 = -1i64
+    let paren_join = false
 
     if p_is_sym(p, "(") {
-        if !(p_kw_at(p, p.pos + 1u64, "select") || p_kw_at(p, p.pos + 1u64, "with") || p_kw_at(p, p.pos + 1u64, "values") || p_sym_at(p, p.pos + 1u64, "(")) {
-            fail pg_err(SqlState.FeatureNotSupported, "parenthesized join trees are not supported")
-        }
-        p.pos = p.pos + 1u64
-        if lateral && (join == JOIN_RIGHT || join == JOIN_FULL) { fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN LATERAL is not supported") }
-        // Not LATERAL: hide sibling FROM columns while keeping the scope depth.
-        let siblings = scope_new()
-        if !lateral {
-            siblings = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+        if !p_is_subquery_paren(p) {
+            if lateral { fail pg_err(SqlState.SyntaxError, "LATERAL is not allowed on a parenthesized join") }
+            if pl.lock_clauses.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE on parenthesized join trees is not supported") }
+            if pl.nesting >= MAX_NESTING { fail pg_err(SqlState.ProgramLimitExceeded, "statement is too deeply nested") }
+            p.pos = p.pos + 1u64
+            pl.nesting = pl.nesting + 1u64
+            let outer_scope = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+            let saved_floor = pl.from_floor
             pl.scopes.push(scope_new())
-        }
-        let plan = plan_nested(mut p, mut pl, st)?
-        if !lateral {
-            let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
-            pl.scopes.push(move siblings)
-        }
-        if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing subquery in FROM") }
-        defs = column_defs_of(plan.cols)
-        if plan.for_update {
-            // Locking changes the engine, so the statement runs this first and reads its rows as
-            // those of a CTE.
-            if lateral || pl.scopes.len() != 1u64 || pl.ctes.len() > 0u64 {
-                fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not supported in this subquery")
+            pl.from_floor = 0u64
+            let inner_from: Vec<FromItem> = Vec.new()
+            let inner_res: Result<u8, PgError> = try {
+                parse_from_clause(mut p, mut pl, st, mut inner_from)?
+                if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing parenthesized join") }
+                Result.Ok(0u8)
+            } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
+            let inner_scope = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+            pl.scopes.push(move outer_scope)
+            pl.from_floor = saved_floor
+            pl.nesting = pl.nesting - 1u64
+            match move inner_res { .Ok(_) => {}, .Err(PgError { state, message }) => fail PgError { state, message: move message } }
+            let has_alias = p_is_kw(p, "as") || (p.toks[p.pos].kind == TOK_IDENT && (p.toks[p.pos].num == 1i64 || !is_clause_kw(ascii_lower(p.toks[p.pos].text))))
+            let inner_targets: Vec<ExprProg> = Vec.new()
+            let inner_cols: Vec<ColDesc> = Vec.new()
+            if has_alias {
+                let order: Vec<u64> = Vec.new()
+                for i in inner_scope.first { order.push(i) }
+                for i in 0u64..inner_scope.cols.len() { if !order.contains(i) { order.push(i) } }
+                for i in order {
+                    let c: view ScopeCol = inner_scope.cols[i]
+                    if c.hidden || c.qualified_only { continue }
+                    let tp = empty_prog()
+                    emit_scope_col(mut tp, inner_scope.cols, 0u64, i, true)?
+                    tp.result_oid = c.oid
+                    inner_targets.push(move tp)
+                    inner_cols.push(col_desc_new(c.label.clone(), c.oid))
+                    defs.push(output_column(c.label.clone(), c.oid))
+                }
+            } else {
+                for i in 0u64..inner_scope.cols.len() {
+                    let c: view ScopeCol = inner_scope.cols[i]
+                    let tp = empty_prog()
+                    emit_op(mut tp, OP_LOAD_COL, 0u8, i.to_u32())
+                    tp.result_oid = c.oid
+                    inner_targets.push(move tp)
+                    inner_cols.push(col_desc_new(c.label.clone(), c.oid))
+                }
             }
-            src = SRC_CTE
-            index = pl.cte_count
-            locked_sub = true
-            pl.cte_count = pl.cte_count + 1u64
-            pl.hoisted.push(CtePlan { slot: index, base: [move plan], recursive: Vec.new(), union_all: false })
+            let icore = CorePlan {
+                from: move inner_from, where_prog: empty_prog(), has_agg: false, input_width: inner_scope.cols.len(),
+                group: Vec.new(), aggs: Vec.new(), having: empty_prog(), targets: move inner_targets, cols: inner_cols.clone(),
+                distinct: DISTINCT_NONE, distinct_on: Vec.new(), const_rows: Vec.new(), post: Vec.new(),
+            }
+            let iplan = QueryPlan {
+                ctes: Vec.new(), body: SetNode { op: SET_LEAF, all: false, core: [move icore], query: Vec.new(), kids: Vec.new() },
+                cols: move inner_cols, order: Vec.new(), limit: empty_prog(), offset: empty_prog(), for_update: false, skip_locked: false, nowait: false,
+            }
+            paren_join = true
+            sub.push(move iplan)
+            if !has_alias {
+                let offset = current_width(pl)
+                let level = pl.scopes.len() - 1u64
+                let right_nullable = join == JOIN_LEFT || join == JOIN_FULL
+                if join == JOIN_RIGHT || join == JOIN_FULL {
+                    for ci in pl.from_floor..offset { pl.scopes[level].cols[ci].nullable_join = true }
+                }
+                for c in inner_scope.cols {
+                    let nc = c.clone()
+                    if nc.also >= 0i64 { nc.also = nc.also + offset.to_i64() }
+                    if right_nullable { nc.nullable_join = true }
+                    pl.scopes[level].cols.push(move nc)
+                }
+                for fi_c in inner_scope.first { pl.scopes[level].first.push(fi_c + offset) }
+                from.push(FromItem { join, on: empty_prog(), src: SRC_SUB, index: 0u64, sub: move sub, width: inner_scope.cols.len(), offset, call: Vec.new(), ordinality: false, lateral: false, lock: 0u8, locked_sub: false, sys_cols: 0u8, guarded: false, priv_ti: -1i64, only: false, paren_join: true })
+                return
+            }
         } else {
-            sub.push(move plan)
+            p.pos = p.pos + 1u64
+            if lateral && (join == JOIN_RIGHT || join == JOIN_FULL) { fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN LATERAL is not supported") }
+            // Not LATERAL: hide sibling FROM columns while keeping the scope depth.
+            let siblings = scope_new()
+            if !lateral {
+                siblings = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+                pl.scopes.push(scope_new())
+            }
+            let plan = plan_nested(mut p, mut pl, st)?
+            if !lateral {
+                let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+                pl.scopes.push(move siblings)
+            }
+            if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing subquery in FROM") }
+            defs = column_defs_of(plan.cols)
+            if plan.for_update {
+                // Locking changes the engine, so the statement runs this first and reads its rows as
+                // those of a CTE.
+                if lateral || pl.scopes.len() != 1u64 || pl.ctes.len() > 0u64 {
+                    fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE is not supported in this subquery")
+                }
+                src = SRC_CTE
+                index = pl.cte_count
+                locked_sub = true
+                pl.cte_count = pl.cte_count + 1u64
+                pl.hoisted.push(CtePlan { slot: index, base: [move plan], recursive: Vec.new(), union_all: false })
+            } else {
+                sub.push(move plan)
+            }
         }
     } else {
         let schema = ""
@@ -1350,7 +1500,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         guarded = sub.len() > 0u64
         if guarded { src = SRC_SUB }
     }
-    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width, offset, call: move call, ordinality, lateral, lock, locked_sub, sys_cols, guarded, priv_ti, only })
+    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width, offset, call: move call, ordinality, lateral, lock, locked_sub, sys_cols, guarded, priv_ti, only, paren_join })
 }
 
 pub fn refuse_table_lock(mut pl: Planner, st: EngineState, ti: u64, mode: u8) fails { PgError } {
@@ -2183,7 +2333,10 @@ fn scan_source(item: FromItem, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
         charge_steps(mut cx, cx.ctes[item.index].len())?
         return cx.ctes[item.index].clone()
     }
-    // Derived table / view: one scope level below, with no sibling row.
+    // Derived table / view: one scope level below, with no sibling row (unless paren_join shares depth).
+    if item.paren_join {
+        return run_subquery(item.sub[0u64], st, env, mut cx, 0u64)?
+    }
     cx.outer.push(Vec.new())
     let res = try run_subquery(item.sub[0u64], st, env, mut cx, 0u64)
     let _ = try cx.outer.pop()

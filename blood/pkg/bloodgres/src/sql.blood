@@ -1932,7 +1932,39 @@ fn exec_advisory_at(
 
 struct SetAssign {
     col_idx: u64
-    prog: ExprProg     // empty = DEFAULT
+    prog: ExprProg     // empty = DEFAULT (or follower when row_elem > 0)
+    row_elem: i32 = -1i32 // -1: single/DEFAULT; 0: eval OP_SCALAR_SUB(aux=1) into cache; >0: cache[row_elem]
+}
+
+/// Evaluate one `SetAssign` against `row`, sharing `row_vals` across a multi-column sub-select group.
+pub fn eval_set_assign(
+    mut st: EngineState,
+    ti: u64,
+    dest_col: u64,
+    a: SetAssign,
+    row: Vec<Val>,
+    mut row_vals: Vec<Val>,
+    use_default: bool,
+    env: QueryEnv,
+    mut cx: ExecCx,
+) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if a.row_elem == 0i32 {
+        match eval_prog(a.prog, row, st, env, mut cx)? {
+            Val.Array(_, items) => row_vals = move items,
+            _ => row_vals = Vec.new(),
+        }
+        let raw = if row_vals.len() > 0u64 { row_vals[0u64].clone() } else { Val.Null }
+        return coerce_to_column(st, raw, st.tables[ti].cols[dest_col])?
+    }
+    if a.row_elem > 0i32 {
+        let k = a.row_elem.to_u64()
+        let raw = if k < row_vals.len() { row_vals[k].clone() } else { Val.Null }
+        return coerce_to_column(st, raw, st.tables[ti].cols[dest_col])?
+    }
+    if a.prog.code.len() == 0u64 {
+        return if use_default { column_default(mut st, ti, dest_col, env, mut cx)? } else { Val.Null }
+    }
+    coerce_to_column(st, eval_prog(a.prog, row, st, env, mut cx)?, st.tables[ti].cols[dest_col])?
 }
 
 struct ConflictPlan {
@@ -2086,24 +2118,78 @@ fn parse_returning(mut p: Parser, mut pl: Planner, st: EngineState, mut targets:
     }
 }
 
-/// `col = expr | DEFAULT, ...` with column references resolved in the planner's scope.
+fn check_assign_writable(col: ColumnDef) fails { PgError } {
+    if col.generated_toks.len() > 0u64 || col.identity == 97u8 { fail generated_error(col, false) }
+}
+
+/// `col = expr | DEFAULT` or `(col1, ...) = [ROW](e1, ...) | (SELECT ...)`.
 fn parse_assignments(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, mut assigns: Vec<SetAssign>) fails { PgError } {
+    let seen: Vec<u64> = Vec.new()
     while true {
-        if p_is_sym(p, "(") { fail pg_err(SqlState.FeatureNotSupported, "multi-column SET is not supported") }
-        let cname = p_expect_ident(mut p)?
-        // `table.col = ...` qualification
-        if p_eat_sym(mut p, ".") { cname = p_expect_ident(mut p)? }
-        let ci = find_col_idx(st.tables[ti].cols, cname)
-        if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cname) }
-        p_require_sym(mut p, "=")?
-        if p_eat_kw(mut p, "default") {
-            assigns.push(SetAssign { col_idx: ci.to_u64(), prog: empty_prog() })
+        if p_eat_sym(mut p, "(") {
+            let cols: Vec<u64> = Vec.new()
+            while true {
+                let cname = p_expect_ident(mut p)?
+                if p_is_sym(p, ".") { fail pg_err(SqlState.SyntaxError, "column name cannot be qualified in multi-column SET") }
+                let ci = find_col_idx(st.tables[ti].cols, cname)
+                if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cname) }
+                let cu = ci.to_u64()
+                if seen.contains(cu) { fail pg_err_of(SqlState.SyntaxError, "multiple assignments to same column '%'", cname) }
+                seen.push(cu); cols.push(cu)
+                if !p_eat_sym(mut p, ",") { break }
+            }
+            p_require_sym(mut p, ")")?
+            p_require_sym(mut p, "=")?
+            if p_is_sym(p, "(") && p_is_subquery_paren(p) {
+                for cu in cols { check_assign_writable(st.tables[ti].cols[cu])? }
+                p.pos = p.pos + 1u64
+                let sub = plan_nested(mut p, mut pl, st)?
+                p_require_sym(mut p, ")")?
+                if sub.cols.len() != cols.len() { fail pg_err(SqlState.SyntaxError, "number of columns does not match number of values") }
+                let prog = empty_prog()
+                prog.subs.push(move sub)
+                emit_op(mut prog, OP_SCALAR_SUB, 1u8, 0u32)
+                assigns.push(SetAssign { col_idx: cols[0u64], prog: move prog, row_elem: 0i32 })
+                for k in 1u64..cols.len() { assigns.push(SetAssign { col_idx: cols[k], prog: empty_prog(), row_elem: k.to_i32() }) }
+            } else {
+                let _ = p_eat_kw(mut p, "row")
+                p_require_sym(mut p, "(")?
+                let vi: u64 = 0u64
+                while true {
+                    if vi >= cols.len() { fail pg_err(SqlState.SyntaxError, "number of columns does not match number of values") }
+                    let cu = cols[vi]
+                    if p_eat_kw(mut p, "default") {
+                        assigns.push(SetAssign { col_idx: cu, prog: empty_prog(), row_elem: -1i32 })
+                    } else {
+                        check_assign_writable(st.tables[ti].cols[cu])?
+                        let prog = compile_expr(mut p, mut pl, st)?
+                        infer_param(mut pl, mut prog, 0u64, prog.code.len(), st.tables[ti].cols[cu].oid)
+                        assigns.push(SetAssign { col_idx: cu, prog: move prog, row_elem: -1i32 })
+                    }
+                    vi = vi + 1u64
+                    if !p_eat_sym(mut p, ",") { break }
+                }
+                p_require_sym(mut p, ")")?
+                if vi != cols.len() { fail pg_err(SqlState.SyntaxError, "number of columns does not match number of values") }
+            }
         } else {
-            if st.tables[ti].cols[ci.to_u64()].generated_toks.len() > 0u64 { fail generated_error(st.tables[ti].cols[ci.to_u64()], false) }
-            if st.tables[ti].cols[ci.to_u64()].identity == 97u8 { fail generated_error(st.tables[ti].cols[ci.to_u64()], false) }
-            let prog = compile_expr(mut p, mut pl, st)?
-            infer_param(mut pl, mut prog, 0u64, prog.code.len(), st.tables[ti].cols[ci.to_u64()].oid)
-            assigns.push(SetAssign { col_idx: ci.to_u64(), prog: move prog })
+            let cname = p_expect_ident(mut p)?
+            // `table.col = ...` qualification
+            if p_eat_sym(mut p, ".") { cname = p_expect_ident(mut p)? }
+            let ci = find_col_idx(st.tables[ti].cols, cname)
+            if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cname) }
+            let cu = ci.to_u64()
+            if seen.contains(cu) { fail pg_err_of(SqlState.SyntaxError, "multiple assignments to same column '%'", cname) }
+            seen.push(cu)
+            p_require_sym(mut p, "=")?
+            if p_eat_kw(mut p, "default") {
+                assigns.push(SetAssign { col_idx: cu, prog: empty_prog(), row_elem: -1i32 })
+            } else {
+                check_assign_writable(st.tables[ti].cols[cu])?
+                let prog = compile_expr(mut p, mut pl, st)?
+                infer_param(mut pl, mut prog, 0u64, prog.code.len(), st.tables[ti].cols[cu].oid)
+                assigns.push(SetAssign { col_idx: cu, prog: move prog, row_elem: -1i32 })
+            }
         }
         if !p_eat_sym(mut p, ",") { break }
     }
@@ -2337,7 +2423,7 @@ fn plan_update(mut p: Parser, mut pl: Planner, st: EngineState) -> UpdatePlan fa
         if pl.env.snap.role != ROLE_POSTGRES {
             for fi in 0u64..from.len() {
                 let item: view FromItem = from[fi]
-                if item.priv_ti < 0i64 { continue }
+                if item.priv_ti < 0i64 && !item.paren_join { continue }
                 let lo = item.offset
                 let hi = lo + item.width
                 let used: Vec<u64> = []
@@ -2349,7 +2435,7 @@ fn plan_update(mut p: Parser, mut pl: Planner, st: EngineState) -> UpdatePlan fa
                 for a in assigns { collect_prog_loads(a.prog, 0u64, lo, hi, mut used) }
                 collect_prog_loads(where_prog, 0u64, lo, hi, mut used)
                 for r in returning { collect_prog_loads(r, 0u64, lo, hi, mut used) }
-                need_cols(st, pl.env.snap, item.priv_ti.to_u64(), PRIV_SELECT, used)?
+                check_from_item_privs(st, pl.env.snap, item, used)?
             }
         }
     }
@@ -2384,7 +2470,7 @@ fn plan_delete(mut p: Parser, mut pl: Planner, st: EngineState) -> DeletePlan fa
         if pl.env.snap.role != ROLE_POSTGRES {
             for fi in 0u64..from.len() {
                 let item: view FromItem = from[fi]
-                if item.priv_ti < 0i64 { continue }
+                if item.priv_ti < 0i64 && !item.paren_join { continue }
                 let lo = item.offset
                 let hi = lo + item.width
                 let used: Vec<u64> = []
@@ -2395,7 +2481,7 @@ fn plan_delete(mut p: Parser, mut pl: Planner, st: EngineState) -> DeletePlan fa
                 }
                 collect_prog_loads(where_prog, 0u64, lo, hi, mut used)
                 for r in returning { collect_prog_loads(r, 0u64, lo, hi, mut used) }
-                need_cols(st, pl.env.snap, item.priv_ti.to_u64(), PRIV_SELECT, used)?
+                check_from_item_privs(st, pl.env.snap, item, used)?
             }
         }
     }
@@ -3194,17 +3280,10 @@ fn apply_insert(
             let updated = joined.clone()
             updated.truncate(width)
             let changed: Vec<u64> = Vec.new()
-            let ai: u64 = 0u64
-            while ai < plan.conflict[0u64].assigns.len() {
-                let cidx = plan.conflict[0u64].assigns[ai].col_idx
-                let value = if plan.conflict[0u64].assigns[ai].prog.code.len() == 0u64 {
-                    column_default(mut st, ti, cidx, env, mut cx)?
-                } else {
-                    coerce_to_column(st, eval_prog(plan.conflict[0u64].assigns[ai].prog, joined, st, env, mut cx)?, st.tables[ti].cols[cidx])?
-                }
-                changed.push(cidx)
-                updated[cidx] = move value
-                ai = ai + 1u64
+            let row_vals: Vec<Val> = Vec.new()
+            for a in plan.conflict[0u64].assigns {
+                changed.push(a.col_idx)
+                updated[a.col_idx] = eval_set_assign(mut st, ti, a.col_idx, a, joined, mut row_vals, true, env, mut cx)?
             }
             let old = st.tables[ti].rows[ri].cols.clone()
             let old_xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
@@ -3350,8 +3429,9 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
                 let eval_r = vr.clone()
                 if plan.where_prog.code.len() > 0u64 && !eval_pred(plan.where_prog, eval_r, st, env, mut cx)? { continue }
                 let cand = vr.clone()
+                let row_vals: Vec<Val> = Vec.new()
                 for a in plan.assigns {
-                    cand[a.col_idx] = if a.prog.code.len() == 0u64 { Val.Null } else { coerce_to_column(st, eval_prog(a.prog, eval_r, st, env, mut cx)?, tcols[a.col_idx])? }
+                    cand[a.col_idx] = eval_set_assign(mut st, ti, a.col_idx, a, eval_r, mut row_vals, false, env, mut cx)?
                 }
                 for r in rules {
                     let hr = fire_rule_actions(mut st, mut tx, r, tcols, .Some(vr.clone()), .Some(cand.clone()), true, env.clock_pg_us)?
@@ -3385,8 +3465,9 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
             if plan.with_xmin { eval_r.push(Val.Int(seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri]))) }
             if plan.with_tableoid { eval_r.push(Val.Int(st.tables[ti].oid.to_i64())) }
             for v in extras[m] { eval_r.push(v.clone()) }
+            let row_vals: Vec<Val> = Vec.new()
             for a in plan.assigns {
-                cand[a.col_idx] = if a.prog.code.len() == 0u64 { column_default(mut st, ti, a.col_idx, env, mut cx)? } else { coerce_to_column(st, eval_prog(a.prog, eval_r, st, env, mut cx)?, tcols[a.col_idx])? }
+                cand[a.col_idx] = eval_set_assign(mut st, ti, a.col_idx, a, eval_r, mut row_vals, true, env, mut cx)?
             }
             let suppressed = has_uncond_inst
             for r in rules {
@@ -3490,9 +3571,10 @@ fn run_inherit_child_update(mut st: EngineState, mut tx: TxnState, pti: u64, dti
             continue
         }
         let cand = full.clone()
+        let row_vals: Vec<Val> = Vec.new()
         for a in plan.assigns {
             let ci = cmap[a.col_idx].to_u64()
-            cand[ci] = if a.prog.code.len() == 0u64 { column_default(mut st, dti, ci, env, mut cx)? } else { coerce_to_column(st, eval_prog(a.prog, prow, st, env, mut cx)?, st.tables[dti].cols[ci])? }
+            cand[ci] = eval_set_assign(mut st, dti, ci, a, prow, mut row_vals, true, env, mut cx)?
         }
         if run.set.before_row.len() > 0u64 {
             flush_gucs(mut st, mut cx)
@@ -3580,16 +3662,9 @@ pub fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matc
             if plan.with_xmin { cur.push(Val.Int(seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri]))) }
             if plan.with_tableoid { cur.push(Val.Int(st.tables[ti].oid.to_i64())) }
             for v in extras[m] { cur.push(v.clone()) }
-            let ai: u64 = 0u64
-            while ai < plan.assigns.len() {
-                let cidx = plan.assigns[ai].col_idx
-                let value = if plan.assigns[ai].prog.code.len() == 0u64 {
-                    column_default(mut st, ti, cidx, env, mut cx)?
-                } else {
-                    coerce_to_column(st, eval_prog(plan.assigns[ai].prog, cur, st, env, mut cx)?, st.tables[ti].cols[cidx])?
-                }
-                cand[cidx] = move value
-                ai = ai + 1u64
+            let row_vals: Vec<Val> = Vec.new()
+            for a in plan.assigns {
+                cand[a.col_idx] = eval_set_assign(mut st, ti, a.col_idx, a, cur, mut row_vals, true, env, mut cx)?
             }
             if run.set.before_row.len() > 0u64 {
                 flush_gucs(mut st, mut cx)

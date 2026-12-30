@@ -148,6 +148,22 @@ pub fn emit_column(mut prog: ExprProg, depth: u64, idx: u64, also: i64) fails { 
     }
 }
 
+/// Emit a column load walking any chained `USING`/`NATURAL` `also` links (for 3+ way outer joins).
+pub fn emit_scope_col(mut prog: ExprProg, cols: Vec<ScopeCol>, depth: u64, idx: u64, use_also: bool) fails { PgError } {
+    if depth > 255u64 { fail pg_err(SqlState.ProgramLimitExceeded, "statement is too deeply nested") }
+    let op = if depth == 0u64 { OP_LOAD_COL } else { OP_LOAD_OUTER }
+    emit_op(mut prog, op, depth.to_u8(), idx.to_u32())
+    if !use_also { return }
+    let cur = cols[idx].also
+    let hops: u64 = 0u64
+    while cur >= 0i64 && hops < 64u64 {
+        emit_op(mut prog, op, depth.to_u8(), cur.to_u64().to_u32())
+        emit_op(mut prog, OP_CALL_FN, 2u8, FN_COALESCE)
+        cur = cols[cur.to_u64()].also
+        hops = hops + 1u64
+    }
+}
+
 fn resolve_column(pl: Planner, qual: str, name: str) -> ColRef fails { PgError } {
     let saw_rel = false
     let depth: u64 = 0u64
@@ -171,7 +187,7 @@ fn resolve_column(pl: Planner, qual: str, name: str) -> ColRef fails { PgError }
         }
         if found >= 0i64 {
             let idx = found.to_u64()
-            return ColRef { depth, idx, oid: pl.scopes[level].cols[idx].oid, also: pl.scopes[level].cols[idx].also }
+            return ColRef { depth, idx, oid: pl.scopes[level].cols[idx].oid, also: if qual.len() > 0u64 { -1i64 } else { pl.scopes[level].cols[idx].also } }
         }
         depth = depth + 1u64
     }
@@ -587,13 +603,38 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         return
     }
     if p_eat_kw(mut p, "between") {
-        if p_eat_kw(mut p, "symmetric") { fail pg_err(SqlState.FeatureNotSupported, "BETWEEN SYMMETRIC is not supported") }
+        let sym = p_eat_kw(mut p, "symmetric")
+        if !sym { let _ = p_eat_kw(mut p, "asymmetric") }
+        let lhs_col_c = prog.collate_c
         compile_other(mut p, mut pl, st, mut prog)?
         let low_end = prog.code.len()
-        let lo_u = operand_untyped(prog, mid, low_end, prog.result_oid)
-        check_cmp_types(l_u, lo_u, lhs_oid, prog.result_oid, ">=")?
+        let lo_oid = prog.result_oid
+        let lo_col_c = prog.collate_c
+        let lo_u = operand_untyped(prog, mid, low_end, lo_oid)
+        check_cmp_types(l_u, lo_u, lhs_oid, lo_oid, ">=")?
+        if sym {
+            if !p_eat_kw(mut p, "and") { fail pg_err(SqlState.SyntaxError, "expected AND in BETWEEN") }
+            let hs = prog.code.len()
+            compile_other(mut p, mut pl, st, mut prog)?
+            let hi_end = prog.code.len()
+            let hi_oid = prog.result_oid
+            let hi_u = operand_untyped(prog, hs, hi_end, hi_oid)
+            check_cmp_types(l_u, hi_u, lhs_oid, hi_oid, "<=")?
+            check_cmp_types(lo_u, hi_u, lo_oid, hi_oid, ">=")?
+            let tgt = if !l_u && lhs_oid != OID_UNSPECIFIED { lhs_oid } else if !lo_u && lo_oid != OID_UNSPECIFIED { lo_oid } else if !hi_u && hi_oid != OID_UNSPECIFIED { hi_oid } else { OID_TEXT }
+            infer_param(mut pl, mut prog, start, mid, tgt)
+            infer_param(mut pl, mut prog, mid, low_end, tgt)
+            infer_param(mut pl, mut prog, hs, hi_end, tgt)
+            coerce_literal(mut prog, start, mid, tgt)?
+            coerce_literal(mut prog, mid, low_end, tgt)?
+            coerce_literal(mut prog, hs, hi_end, tgt)?
+            let flags = (if negated { 1u8 } else { 0u8 }) | (if lhs_col_c || lo_col_c || prog.collate_c { 2u8 } else { 0u8 })
+            emit_op(mut prog, OP_BETWEEN_SYM, flags, 0u32)
+            prog.result_oid = OID_BOOL
+            return
+        }
         infer_param(mut pl, mut prog, mid, low_end, lhs_oid)
-        infer_param(mut pl, mut prog, start, mid, prog.result_oid)
+        infer_param(mut pl, mut prog, start, mid, lo_oid)
         coerce_literal(mut prog, mid, low_end, lhs_oid)?
         emit_op(mut prog, OP_GE, 0u8, 0u32)
         if !p_eat_kw(mut p, "and") { fail pg_err(SqlState.SyntaxError, "expected AND in BETWEEN") }
@@ -1245,7 +1286,8 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
             fail PgError { state, message: move message }
         },
     }
-    emit_column(mut prog, cref.depth, cref.idx, if qual.len() == 0u64 { cref.also } else { -1i64 })?
+    let clevel = pl.scopes.len() - 1u64 - cref.depth
+    emit_scope_col(mut prog, pl.scopes[clevel].cols, cref.depth, cref.idx, qual.len() == 0u64)?
     prog.result_oid = cref.oid
 }
 
@@ -1377,7 +1419,10 @@ fn parse_cast_type(mut p: Parser, pl: Planner, st: EngineState) -> (u32, bool, i
         }
     }
     let is_array = false
-    if p_eat_sym(mut p, "[") {
+    let adims: u64 = 0u64
+    while p_eat_sym(mut p, "[") {
+        adims += 1u64
+        if adims > ARR_MAX_DIM { fail pg_err(SqlState.FeatureNotSupported, "number of array dimensions exceeds the maximum allowed (6)") }
         if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']'") }
         is_array = true
     }
@@ -1464,32 +1509,101 @@ fn compile_postfix_casts(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
                 prog.result_oid = OID_TEXT
             }
         } else if p_eat_sym(mut p, "[") {
-            // value[index]: an array element counted from 1, or a jsonb member.
             let base = prog.result_oid
-            let at = prog.code.len()
-            compile_or(mut p, mut pl, st, mut prog)?
-            let index_oid = prog.result_oid
-            if p_is_sym(p, ":") { fail pg_err(SqlState.FeatureNotSupported, "array slices are not supported") }
-            if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']' closing subscript") }
-            if base == OID_JSONB || base == OID_JSON {
-                if !is_int_oid(index_oid) { infer_param(mut pl, mut prog, at, prog.code.len(), OID_TEXT) }
-                emit_op(mut prog, OP_JSON_GET, 0u8, 0u32)
-                prog.result_oid = OID_JSONB
-            } else if base == OID_NAME || base == OID_INT2VECTOR {
-                infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
-                coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
-                emit_op(mut prog, OP_SUBSCRIPT, if base == OID_NAME { 1u8 } else { 2u8 }, 0u32)
-                prog.result_oid = if base == OID_NAME { OID_CHAR } else { OID_INT2 }
+            if base == OID_JSONB || base == OID_JSON || base == OID_NAME || base == OID_INT2VECTOR {
+                let at = prog.code.len()
+                compile_or(mut p, mut pl, st, mut prog)?
+                let index_oid = prog.result_oid
+                if p_is_sym(p, ":") { fail pg_err(SqlState.FeatureNotSupported, "array slices are not supported on this type") }
+                if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']' closing subscript") }
+                if base == OID_JSONB || base == OID_JSON {
+                    if !is_int_oid(index_oid) { infer_param(mut pl, mut prog, at, prog.code.len(), OID_TEXT) }
+                    emit_op(mut prog, OP_JSON_GET, 0u8, 0u32)
+                    prog.result_oid = OID_JSONB
+                } else {
+                    infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
+                    coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
+                    emit_op(mut prog, OP_SUBSCRIPT, if base == OID_NAME { 1u8 } else { 2u8 }, 0u32)
+                    prog.result_oid = if base == OID_NAME { OID_CHAR } else { OID_INT2 }
+                }
             } else {
                 let elem = array_elem_oid(base)
                 if elem == 0u32 {
                     fail pg_err(SqlState.WrongObjectType, "cannot subscript type ${pg_type_display_name(base)} because it does not support subscripting")
                 }
-                infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
-                coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
-                emit_op(mut prog, OP_SUBSCRIPT, 0u8, 0u32)
-                emit_op(mut prog, OP_CAST, 0u8, elem)
-                prog.result_oid = elem
+                // Look ahead across all consecutive `[...]` brackets to see whether any bracket is a slice.
+                let any_slice = false
+                let scan = p.pos - 1u64
+                while scan < p.toks.len() && p_sym_at(p, scan, "[") {
+                    scan += 1u64
+                    let d: u64 = 1u64
+                    while scan < p.toks.len() && d > 0u64 {
+                        if p_sym_at(p, scan, "[") || p_sym_at(p, scan, "(") { d += 1u64 }
+                        else if p_sym_at(p, scan, "]") || p_sym_at(p, scan, ")") { d -= 1u64 }
+                        else if d == 1u64 && p_sym_at(p, scan, ":") { any_slice = true }
+                        scan += 1u64
+                    }
+                }
+                let nb: u32 = 0u32
+                let mask: u32 = 0u32
+                while true {
+                    if nb.to_u64() >= ARR_MAX_DIM { fail pg_err(SqlState.ProgramLimitExceeded, "number of array dimensions exceeds the maximum allowed (6)") }
+                    if !any_slice {
+                        let at = prog.code.len()
+                        compile_or(mut p, mut pl, st, mut prog)?
+                        infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
+                        coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
+                        if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']' closing subscript") }
+                    } else {
+                        let fl: u32 = 0u32
+                        if p_eat_sym(mut p, ":") {
+                            fl = 1u32
+                            emit_const(mut prog, Val.Int(0i64))
+                            if !p_is_sym(p, "]") {
+                                let at = prog.code.len()
+                                compile_or(mut p, mut pl, st, mut prog)?
+                                infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
+                                coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
+                                fl = fl | 4u32
+                            } else {
+                                emit_const(mut prog, Val.Int(0i64))
+                            }
+                        } else {
+                            let at = prog.code.len()
+                            compile_or(mut p, mut pl, st, mut prog)?
+                            infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
+                            coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
+                            if p_eat_sym(mut p, ":") {
+                                fl = 3u32 // is_slice | has_lo
+                                if !p_is_sym(p, "]") {
+                                    let at2 = prog.code.len()
+                                    compile_or(mut p, mut pl, st, mut prog)?
+                                    infer_param(mut pl, mut prog, at2, prog.code.len(), OID_INT4)
+                                    coerce_literal(mut prog, at2, prog.code.len(), OID_INT4)?
+                                    fl = fl | 4u32
+                                } else {
+                                    emit_const(mut prog, Val.Int(0i64))
+                                }
+                            } else {
+                                // Single index `k` inside a slice expression acts as `1:k`.
+                                fl = 2u32 // !is_slice, value is in first slot
+                                emit_const(mut prog, Val.Int(0i64))
+                            }
+                        }
+                        if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']' closing subscript") }
+                        mask = mask | (fl << (nb * 3u32))
+                    }
+                    nb += 1u32
+                    if !p_eat_sym(mut p, "[") { break }
+                }
+                if any_slice {
+                    emit_op(mut prog, OP_SLICE, nb.to_u8(), mask)
+                    prog.result_oid = base
+                } else {
+                    emit_op(mut prog, OP_SUBSCRIPT, 0u8, nb)
+                    emit_op(mut prog, OP_CAST, 0u8, elem)
+                    prog.result_oid = elem
+                }
             }
         } else if p_eat_kw(mut p, "collate") {
             let cname = ascii_lower(p_parse_qualified_name(mut p)?)
@@ -1526,13 +1640,21 @@ fn int_const_fits(prog: ExprProg, start: u64, oid: u32) -> bool {
 }
 
 @overflow(wrap)
-fn compile_array(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
+fn compile_array_inner(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, depth: u64) -> u32 fails { PgError } {
+    if depth > ARR_MAX_DIM { fail pg_err(SqlState.ProgramLimitExceeded, "number of array dimensions exceeds the maximum allowed (6)") }
     let count: u32 = 0u32
     let elem: u32 = OID_UNSPECIFIED
     while !p_is_sym(p, "]") && p.toks[p.pos].kind != TOK_EOF {
         let s = prog.code.len()
-        compile_or(mut p, mut pl, st, mut prog)?
-        let of = prog.result_oid
+        let of: u32 = OID_UNSPECIFIED
+        if p_eat_sym(mut p, "[") {
+            of = compile_array_inner(mut p, mut pl, st, mut prog, depth + 1u64)?
+        } else {
+            compile_or(mut p, mut pl, st, mut prog)?
+            of = prog.result_oid
+            let sub_e = array_elem_oid(of)
+            if sub_e != 0u32 { of = sub_e }
+        }
         // The first typed element decides, except that a fraction among integers widens them, and
         // so does an integer the element type cannot hold.
         if elem == OID_UNSPECIFIED || (is_int_oid(elem) && (of == OID_NUMERIC || of == OID_FLOAT8 || of == OID_FLOAT4)) { elem = of }
@@ -1542,6 +1664,12 @@ fn compile_array(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
     }
     if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']' closing ARRAY") }
     emit_op(mut prog, OP_MAKE_ARRAY, 0u8, count)
+    elem
+}
+
+@overflow(wrap)
+fn compile_array(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
+    let elem = compile_array_inner(mut p, mut pl, st, mut prog, 1u64)?
     emit_op(mut prog, OP_CAST, 0u8, array_oid_of(elem))
     prog.result_oid = array_oid_of(elem)
 }
