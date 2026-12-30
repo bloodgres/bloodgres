@@ -112,12 +112,27 @@ fn clear_wait_timing(mut sess: Session) {
     sess.sleep_ready = false
 }
 
-fn session_timeout_ns(sess: Session, name: str) -> u64 {
+fn session_timeout_ns(sess: Session, st: EngineState, name: str) -> u64 {
+    let xid: u64 = 0u64
+    let has_tx_override = false
     if sess.active_txn is .Some(tx) {
-        return session_guc_timeout_ns(sess.gucs, tx.local_gucs, name)
+        xid = tx.xid
+        if layer_setting(tx.local_gucs, name) is .Some(v) {
+            if v is .Some(s) { return parse_pg_duration_ns(name, s) catch { PgError { .. } => 0u64 } }
+            has_tx_override = true
+        }
     }
-    let none: Vec<TxnGuc> = []
-    session_guc_timeout_ns(sess.gucs, none, name)
+    if !has_tx_override {
+        for g in sess.gucs {
+            if g.0 == name { return parse_pg_duration_ns(name, g.1) catch { PgError { .. } => 0u64 } }
+        }
+    }
+    if role_db_default(st, xid, sess.login_role, sess.database, name) is .Some(rv) {
+        return parse_pg_duration_ns(name, rv) catch { PgError { .. } => 0u64 }
+    }
+    for dg in st.db_gucs { if dg.0 == sess.database && dg.1 == name { return parse_pg_duration_ns(name, dg.2) catch { PgError { .. } => 0u64 } } }
+    for dg in st.db_gucs { if dg.0.len() == 0u64 && dg.1 == name { return parse_pg_duration_ns(name, dg.2) catch { PgError { .. } => 0u64 } } }
+    0u64
 }
 
 /// Process any newly arrived bytes in `input` against `st`, appending PostgreSQL v3.0
@@ -276,7 +291,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             }
             if QueryWatch.has_clock() {
                 let now_ns = QueryWatch.now_ns()
-                let stmt_ns = session_timeout_ns(sess, "statement_timeout")
+                let stmt_ns = session_timeout_ns(sess, st, "statement_timeout")
                 let stmt_dl = if stmt_ns > 0u64 { sat_add_u64(sess.stmt_start_ns, stmt_ns) } else { 0u64 }
                 let stmt_hit = stmt_dl != 0u64 && now_ns >= stmt_dl
                 if sess.sleep_until_ns != 0u64 {
@@ -289,7 +304,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                     sess.sleep_until_ns = 0u64
                     sess.sleep_ready = true
                 } else {
-                    let lock_ns = session_timeout_ns(sess, "lock_timeout")
+                    let lock_ns = session_timeout_ns(sess, st, "lock_timeout")
                     let lock_dl = if lock_ns > 0u64 { sat_add_u64(sess.lock_wait_start_ns, lock_ns) } else { 0u64 }
                     let lock_hit = lock_dl != 0u64 && now_ns >= lock_dl
                     if stmt_hit || lock_hit {
@@ -404,7 +419,7 @@ fn copy_failed(mut sess: Session, mut st: EngineState, state: SqlState, message:
 fn copy_expired(mut sess: Session, mut st: EngineState) -> bool needs { std.sys.Fs, QueryWatch } {
     if sess.copy_state != COPY_RECEIVING { return false }
     let canceled = QueryWatch.is_canceled()
-    let limit = if QueryWatch.has_clock() { session_timeout_ns(sess, "statement_timeout") } else { 0u64 }
+    let limit = if QueryWatch.has_clock() { session_timeout_ns(sess, st, "statement_timeout") } else { 0u64 }
     if !canceled && (limit == 0u64 || QueryWatch.now_ns() < sat_add_u64(sess.copy_start_ns, limit)) { return false }
     copy_failed(mut sess, mut st, SqlState.QueryCanceled, if canceled { "canceling statement due to user request" } else { "canceling statement due to statement timeout" })
     true
@@ -622,7 +637,7 @@ fn execute_message(mut sess: Session, mut st: EngineState, at: u64) -> bool need
 }
 
 /// Handle a Bind message. Returns true to wait.
-fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool needs { QueryWatch } {
+fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } {
     let (portal_name, pos1) = read_cstr(body, 0u64)
     let (stmt_name, pos2) = read_cstr(body, pos1)
     let .Some(at) = find_stmt(sess.stmts, stmt_name) else { return no_such(mut sess, mut st, "prepared statement", stmt_name) }
@@ -636,9 +651,10 @@ fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool need
         PlanWait.Failed => return false,
     }
     let plan = sess.stmts[at].plan
+    let snap = current_session_snapshot(sess, st)
     let bound: Result<BoundPortal, PgError> = try {
         let .Some(meta) = sess.plans[plan] else { fail bad_bind() }
-        Result.Ok(read_bind(body, pos2, move portal_name, plan, meta.param_oids)?)
+        Result.Ok(read_bind(st, snap, body, pos2, move portal_name, plan, meta.param_oids)?)
     } catch {
         PgError { state, message } => Result.Err(PgError { state, message: move message }),
     }
@@ -688,7 +704,7 @@ fn revalidate(mut sess: Session, mut st: EngineState, at: u64) -> PlanWait needs
 }
 
 /// The rest of a Bind message from `off` on: parameter formats, parameters and result formats.
-fn read_bind(body: [u8], off: u64, move name: str, plan: u64, param_oids: Vec<u32>) -> BoundPortal fails { PgError } {
+fn read_bind(st: EngineState, snap: Snapshot, body: [u8], off: u64, move name: str, plan: u64, param_oids: Vec<u32>) -> BoundPortal needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let at = off
     let pfmts = read_formats(body, mut at)?
     if !has_bytes(body, at, 2u64) { fail bad_bind() }
@@ -702,7 +718,7 @@ fn read_bind(body: [u8], off: u64, move name: str, plan: u64, param_oids: Vec<u3
         if len < 0i32 { params.push(Val.Null); continue }
         if !has_bytes(body, at, len.to_u64()) { fail bad_bind() }
         let oid = if i < param_oids.len() { param_oids[i] } else { OID_TEXT }
-        params.push(decode_pg_param(oid, col_format(pfmts, i), body[at..at + len.to_u64()])?)
+        params.push(decode_pg_param_st(st, snap, oid, col_format(pfmts, i), body[at..at + len.to_u64()])?)
         at = at + len.to_u64()
     }
     // Clients have been known to leave the result formats out.
@@ -721,16 +737,16 @@ fn read_formats(body: [u8], mut at: u64) -> Vec<u16> fails { PgError } {
     move out
 }
 
-fn stmt_deadline_expired(sess: Session) -> bool needs { QueryWatch } {
+fn stmt_deadline_expired(sess: Session, st: EngineState) -> bool needs { QueryWatch } {
     if !sess.has_stmt_start || !QueryWatch.has_clock() { return false }
-    let stmt_ns = session_timeout_ns(sess, "statement_timeout")
+    let stmt_ns = session_timeout_ns(sess, st, "statement_timeout")
     if stmt_ns == 0u64 { return false }
     QueryWatch.now_ns() >= sat_add_u64(sess.stmt_start_ns, stmt_ns)
 }
 
 /// Run portal `at`, whose plan and parameters are `meta` and `params`. Returns true to wait.
 fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } {
-    if !QueryWatch.is_canceled() && !stmt_deadline_expired(sess) {
+    if !QueryWatch.is_canceled() && !stmt_deadline_expired(sess, st) {
         if execute_point(mut sess, mut st, at, meta, params) { return false }
         if i10_execute_sec_point(mut sess, mut st, at, meta, params) { return false }
         if i10_execute_fast_ctrl(mut sess, mut st, meta) { return false }
@@ -742,7 +758,7 @@ fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: Pre
             sess.commit_mark = sess.tx_buf.len()
             if send_copy(mut sess, mut out, sess.stmt_start_ns) { sess.copy_portal = at; return false }
             // Encode with the described types so rows can never disagree with them.
-            if out.has_rows { write_data_rows(mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
+            if out.has_rows { write_data_rows(st, mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
             if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) } else { write_empty_query(mut sess.tx_buf) }
         },
         .Err(PgError { state, message }) => extended_error(mut sess, mut st, state, message),
@@ -795,9 +811,9 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
             let plain: Vec<Val> = if found.1 == 0u64 { row.cols.clone() } else { row.undo[found.1 - 1u64].cols.clone() }
             // Who runs the statement in the ordinary way will say what is wrong with the value.
             for c in plan.cols { plain[c] = detoast_val(st, plain[c]) catch { PgError { .. } => return false } }
-            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
+            write_point_row(st, mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
         } else {
-            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, vals, sess.portals[at].result_formats)
+            write_point_row(st, mut sess.tx_buf, plan.cols, meta.result_cols, vals, sess.portals[at].result_formats)
         }
         write_command_complete(mut sess.tx_buf, "SELECT 1")
     } else if cold_hit is .Some(cold) {
@@ -806,9 +822,9 @@ fn execute_point(mut sess: Session, mut st: EngineState, at: u64, meta: Prepared
         if toasted {
             let plain = cold.cols.clone()
             for c in plan.cols { plain[c] = detoast_val(st, plain[c]) catch { PgError { .. } => return false } }
-            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
+            write_point_row(st, mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
         } else {
-            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, cold.cols, sess.portals[at].result_formats)
+            write_point_row(st, mut sess.tx_buf, plan.cols, meta.result_cols, cold.cols, sess.portals[at].result_formats)
         }
         write_command_complete(mut sess.tx_buf, "SELECT 1")
     } else {
@@ -907,9 +923,9 @@ fn i10_execute_sec_point(mut sess: Session, mut st: EngineState, at: u64, meta: 
         if toasted {
             let plain: Vec<Val> = if found.1 == 0u64 { row.cols.clone() } else { row.undo[found.1 - 1u64].cols.clone() }
             for c in plan.cols { plain[c] = detoast_val(st, plain[c]) catch { PgError { .. } => return false } }
-            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
+            write_point_row(st, mut sess.tx_buf, plan.cols, meta.result_cols, plain, sess.portals[at].result_formats)
         } else {
-            write_point_row(mut sess.tx_buf, plan.cols, meta.result_cols, vals, sess.portals[at].result_formats)
+            write_point_row(st, mut sess.tx_buf, plan.cols, meta.result_cols, vals, sess.portals[at].result_formats)
         }
         write_command_complete(mut sess.tx_buf, "SELECT 1")
     } else {
@@ -932,7 +948,7 @@ fn i10_execute_sec_point(mut sess: Session, mut st: EngineState, at: u64, meta: 
 fn i10_execute_cached_ro(mut sess: Session, mut st: EngineState, at: u64, meta: PreparedMeta, params: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } {
     let .Some(cq) = meta.i10_cache.query else { return false }
     if !cq.pure_ro || meta.catalog_epoch != st.catalog_epoch || cq.catalog_epoch != st.catalog_epoch || st.standby || sess.copy_state != COPY_IDLE { return false }
-    if st.db_gucs.len() > 0u64 || cq.search_path.len() > 0u64 || cq.db_name != sess.database { return false }
+    if st.db_gucs.len() > 0u64 || cq.search_path.len() > 0u64 || cq.db_name != sess.database || role_has_configs(st, sess.login_role) { return false }
     for g in sess.gucs {
         if is_role_setting(g.0) || text_is(g.0, "search_path") || text_is(g.0, "row_security") { return false }
     }
@@ -966,7 +982,7 @@ fn i10_execute_cached_ro(mut sess: Session, mut st: EngineState, at: u64, meta: 
             bp_flush_cx(mut st, mut cx)
             let cnt = rows.len()
             let rcols: view Vec<ColDesc> = if meta.result_cols.len() == cq.plan.cols.len() { meta.result_cols } else { cq.plan.cols }
-            write_data_rows(mut sess.tx_buf, rcols, rows, sess.portals[at].result_formats)
+            write_data_rows(st, mut sess.tx_buf, rcols, rows, sess.portals[at].result_formats)
             write_command_complete(mut sess.tx_buf, "SELECT ${cnt}")
             sess.commit_mark = sess.tx_buf.len()
             match std.mem.take(mut sess.active_txn) {
@@ -996,12 +1012,12 @@ fn reads_freely(st: EngineState, sess: Session, snap: Snapshot, table: u32) -> b
     is_superuser(st, snap, sess.login_role)
 }
 
-fn write_point_row(mut out: std.bytes.Bytes, picked: Vec<u64>, cols: Vec<ColDesc>, row: Vec<Val>, fmts: Vec<u16>) {
+fn write_point_row(st: EngineState, mut out: std.bytes.Bytes, picked: Vec<u64>, cols: Vec<ColDesc>, row: Vec<Val>, fmts: Vec<u16>) {
     out.push_byte(68u8) // 'D'
     let at = out.len()
     out.push_u32_be(0u32)
     out.push_u16_be(picked.len().to_u16())
-    for c in 0u64..picked.len() { encode_pg_cell(row[picked[c]], cols[c].type_oid, col_format(fmts, c), mut out) }
+    for c in 0u64..picked.len() { encode_pg_cell_st(st, row[picked[c]], cols[c].type_oid, col_format(fmts, c), mut out) }
     out.put_u32_be(at, (out.len() - at).to_u32())
 }
 
@@ -1047,7 +1063,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
                 if out.has_rows {
                     let fmts: Vec<u16> = Vec.new() // Simple query always uses text (0)
                     write_row_description(mut sess.tx_buf, out.cols, fmts)
-                    write_data_rows(mut sess.tx_buf, out.cols, out.rows, fmts)
+                    write_data_rows(st, mut sess.tx_buf, out.cols, out.rows, fmts)
                 }
                 if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) }
                 else { write_empty_query(mut sess.tx_buf) }
@@ -1555,7 +1571,7 @@ fn write_row_description(mut out: std.bytes.Bytes, cols: Vec<ColDesc>, fmts: Vec
     out.put_u32_be(at, (out.len() - at).to_u32())
 }
 
-fn write_data_rows(mut out: std.bytes.Bytes, cols: Vec<ColDesc>, rows: Vec<Vec<Val>>, fmts: Vec<u16>) {
+fn write_data_rows(st: EngineState, mut out: std.bytes.Bytes, cols: Vec<ColDesc>, rows: Vec<Vec<Val>>, fmts: Vec<u16>) {
     let r: u64 = 0u64
     while r < rows.len() {
         let row = rows[r]
@@ -1567,7 +1583,7 @@ fn write_data_rows(mut out: std.bytes.Bytes, cols: Vec<ColDesc>, rows: Vec<Vec<V
         while c < row.len() {
             let oid = if c < cols.len() { cols[c].type_oid } else { val_default_oid(row[c]) }
             let fmt = col_format(fmts, c)
-            encode_pg_cell(row[c], oid, fmt, mut out)
+            encode_pg_cell_st(st, row[c], oid, fmt, mut out)
             c = c + 1u64
         }
         out.put_u32_be(at, (out.len() - at).to_u32())

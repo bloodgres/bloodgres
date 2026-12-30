@@ -1,0 +1,247 @@
+namespace bloodgres
+
+// Phase 14 comprehensive test suite:
+// 1. Multi-schema completeness (SET SCHEMA, USAGE, FUNCTION SET search_path, TG_TABLE_SCHEMA)
+// 2. Column-level GRANT / REVOKE, has_column_privilege, BGSC v2 persistence
+// 3. ALTER ROLE ... SET / RESET, pg_roles.rolconfig, pg_db_role_setting
+// 4. CREATE TABLE ... LIKE, ALTER COLUMN ... TYPE ... USING, ALTER TYPE ... ADD VALUE BEFORE/AFTER
+// 5. Full sequence options (INCREMENT, MINVALUE, MAXVALUE, CYCLE, CACHE, AS, OWNED BY, pg_sequences, BGCM v2)
+// 6. Table INHERITS & ONLY (multi-level, diamond dedup, column reorder, tableoid, DROP CASCADE, BGPT)
+// 7. Rules (CREATE/DROP RULE, DO INSTEAD/ALSO, OLD/NEW, updatable views, recursion 54000, BGRL)
+
+test "Phase 14: multi-schema completeness, column grants, and ALTER ROLE SET/RESET" { provide { std.sys.MemFs } {
+    let dir = "/p14_sec"
+    let st = engine_state_open(dir.clone())?
+    assert p11_play(mut st, [
+        "postgres: create schema s1; create schema s2; create user u; create user w",
+        "postgres: create table s1.t (id int primary key, pub text, secret text); insert into s1.t values (1, 'hello', 'topsecret'), (2, 'world', 'classified')",
+        // Non-public schemas default to 0 privileges; explicit schema reference fails 42501 without USAGE.
+        "u: select pub from s1.t => error 42501",
+        "postgres: grant usage on schema s1 to u; grant select (id, pub) on s1.t to u",
+        "u: select id, pub from s1.t order by id => 1|hello;2|world",
+        "u: select secret from s1.t => error 42501",
+        "u: select * from s1.t => error 42501",
+        "u: select id from s1.t where secret = 'topsecret' => error 42501",
+        "u: select (select secret from s1.t where id = 1) => error 42501",
+        "u: select count(*) from s1.t => 2",
+        "postgres: select has_column_privilege('u', 's1.t', 'pub', 'SELECT'), has_column_privilege('u', 's1.t', 'secret', 'SELECT') => t|f",
+        // Column-level UPDATE / INSERT / REFERENCES
+        "postgres: grant update (pub) on s1.t to u",
+        "u: update s1.t set pub = 'hi' where id = 1",
+        "u: update s1.t set secret = 'hack' where id = 1 => error 42501",
+        "u: update s1.t set pub = secret where id = 1 => error 42501",
+        // Table-level REVOKE cascades to column grants (PG16 semantics)
+        "postgres: revoke select on s1.t from u",
+        "u: select id from s1.t => error 42501",
+        "postgres: grant select (id, pub) on s1.t to u",
+        // SET SCHEMA on table, view, sequence, type, function
+        "postgres: create view s1.v as select id, pub from s1.t; create sequence s1.sq; create type s1.mood as enum ('ok'); create function s1.f() returns text language sql set search_path = s2 as 'select current_setting(''search_path'')'",
+        "postgres: alter table s1.t set schema s2; alter view s1.v set schema s2; alter sequence s1.sq set schema s2; alter type s1.mood set schema s2; alter function s1.f() set schema s2",
+        "postgres: select s2.f() => s2",
+        // ALTER ROLE ... SET / RESET + GUC context protection
+        "u: alter role u set role = postgres => error 55P02",
+        "u: alter role u set session_authorization = postgres => error 55P02",
+        "postgres: alter role u set search_path = s2, public; alter role u in database app set statement_timeout = '5s'",
+        "postgres: select rolconfig::text from pg_roles where rolname = 'u' => {\"search_path=s2, public\"}",
+        "postgres: select count(*) from pg_db_role_setting => 2",
+        "postgres: checkpoint",
+    ])
+    // Reopen and verify BGSC v2 + FunctionDef.search_path survived restart!
+    let re = engine_state_open(dir.clone())?
+    assert p11_play(mut re, [
+        "postgres: select rolconfig::text from pg_roles where rolname = 'u' => {\"search_path=s2, public\"}",
+        "postgres: select s2.f() => s2",
+        "postgres: grant usage on schema s2 to u",
+        "u: select id, pub from s2.t order by id => 1|hi;2|world",
+        "u: select secret from s2.t => error 42501",
+        "postgres: alter role u reset search_path; select rolconfig from pg_roles where rolname = 'u' => NULL",
+    ])
+} }
+
+test "Phase 14: CREATE TABLE LIKE, ALTER COLUMN USING, and ALTER TYPE ADD VALUE BEFORE/AFTER" { provide { std.sys.MemFs } {
+    let dir = "/p14_ddl"
+    let st = engine_state_open(dir.clone())?
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE base_t (id int GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 2) PRIMARY KEY, name text NOT NULL DEFAULT 'anon', val int CHECK (val >= 0), dbl int GENERATED ALWAYS AS (val * 2) STORED)",
+        "COMMENT ON TABLE base_t IS 'table_note'",
+        "COMMENT ON COLUMN base_t.name IS 'col_name_note'",
+        "CREATE INDEX base_name_idx ON base_t (name)",
+        "CREATE TABLE cloned_t (prefix text, LIKE base_t INCLUDING ALL EXCLUDING GENERATED, suffix text)",
+        "INSERT INTO cloned_t (prefix, val, suffix) VALUES ('p1', 5, 's1')",
+        "INSERT INTO base_t (val) VALUES (1)",
+    ])?
+    // Independent identity sequence, remapped column comment (no table comment), excluded generated column
+    p13b_eq(mut st, mut tx, "SELECT prefix, id, name, val, dbl, suffix FROM cloned_t", "p1|10|anon|5|NULL|s1")?
+    p13b_eq(mut st, mut tx, "SELECT id, val, dbl FROM base_t", "10|1|2")?
+    p13b_eq(mut st, mut tx, "SELECT obj_description('cloned_t'::regclass, 'pg_class'), col_description('cloned_t'::regclass, 3)", "NULL|col_name_note")?
+    assert t_state(mut st, mut tx, P13B_DB, "INSERT INTO cloned_t (prefix, val) VALUES ('bad', -1)") == "23514"
+    assert t_state(mut st, mut tx, P13B_DB, "CREATE TABLE dup_like (name text, LIKE base_t)") == "42701"
+
+    // ALTER COLUMN ... TYPE ... USING (PK re-clustering, NOT NULL check, CHECK re-validation, other cols)
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE ut (id int primary key, s text NOT NULL, n int CHECK (n > 0))",
+        "INSERT INTO ut VALUES (1, '100', 5), (2, '200', 10)",
+        "ALTER TABLE ut ALTER COLUMN s TYPE int USING s::int + n",
+        "ALTER TABLE ut ALTER COLUMN id TYPE bigint USING id * 10",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT id, s FROM ut ORDER BY id", "10|105;20|210")?
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER TABLE ut ALTER COLUMN s TYPE int USING NULL") == "23502"
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER TABLE ut ALTER COLUMN id TYPE bigint USING 1") == "23505"
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER TABLE ut ALTER COLUMN n TYPE int USING -n") == "23514"
+
+    // ALTER TYPE ... ADD VALUE BEFORE / AFTER (spaced u32 ordinals, existing rows + btree index + persistence)
+    p13b_ok(mut st, mut tx, [
+        "CREATE TYPE prio AS ENUM ('low', 'high')",
+        "CREATE TABLE jobs (id int primary key, p prio)",
+        "CREATE INDEX jobs_p_idx ON jobs (p)",
+        "INSERT INTO jobs VALUES (1, 'high'), (2, 'low')",
+        "ALTER TYPE prio ADD VALUE 'mid' BEFORE 'high'",
+        "ALTER TYPE prio ADD VALUE 'urgent' AFTER 'high'",
+        "ALTER TYPE prio ADD VALUE IF NOT EXISTS 'mid' BEFORE 'high'",
+        "INSERT INTO jobs VALUES (3, 'mid'), (4, 'urgent')",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT id, p FROM jobs ORDER BY p", "2|low;3|mid;1|high;4|urgent")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM jobs WHERE p > 'low' AND p < 'urgent'", "2")?
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER TYPE prio ADD VALUE 'mid' BEFORE 'high'") == "42710"
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER TYPE prio ADD VALUE 'x' BEFORE 'nope'") == "22023"
+
+    // Checkpoint + reopen verifies enum spaced ordinals & USING results survive restart!
+    p13b_ok(mut st, mut tx, ["CHECKPOINT"])?
+    let re = engine_state_open(dir.clone())?
+    let rtx: Option<TxnState> = .None
+    p13b_eq(mut re, mut rtx, "SELECT id, p FROM jobs ORDER BY p", "2|low;3|mid;1|high;4|urgent")?
+    p13b_eq(mut re, mut rtx, "SELECT id, s FROM ut ORDER BY id", "10|105;20|210")?
+} }
+
+test "Phase 14: full sequence options, CYCLE/descending/extremes, pg_sequences, and persistence" { provide { std.sys.MemFs } {
+    let dir = "/p14_seq"
+    let st = engine_state_open(dir.clone())?
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE SEQUENCE s_desc INCREMENT BY -3 MINVALUE -5 MAXVALUE 5 START WITH 2",
+        "CREATE SEQUENCE s_cyc MINVALUE 1 MAXVALUE 3 START WITH 2 CYCLE",
+        "CREATE SEQUENCE s_max START WITH 9223372036854775806 MAXVALUE 9223372036854775807 NO CYCLE",
+        "CREATE SEQUENCE s_i2 AS smallint CACHE 5",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_desc'), nextval('s_desc'), nextval('s_desc')", "2|-1|-4")?
+    assert t_state(mut st, mut tx, P13B_DB, "SELECT nextval('s_desc')") == "2200H"
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_cyc'), nextval('s_cyc')", "2|3")?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM s_cyc", "3|t")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_cyc'), nextval('s_cyc')", "1|2")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_max'), nextval('s_max')", "9223372036854775806|9223372036854775807")?
+    p13b_eq(mut st, mut tx, "SELECT last_value, is_called FROM s_max", "9223372036854775807|t")?
+    assert t_state(mut st, mut tx, P13B_DB, "SELECT nextval('s_max')") == "2200H"
+    // ALTER SEQUENCE INCREMENT BY without RESTART recomputes successor from last_value!
+    p13b_ok(mut st, mut tx, ["CREATE SEQUENCE s_alt START WITH 1 INCREMENT BY 5"])?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_alt')", "1")?
+    p13b_ok(mut st, mut tx, ["ALTER SEQUENCE s_alt INCREMENT BY 10"])?
+    p13b_eq(mut st, mut tx, "SELECT last_value FROM s_alt", "1")?
+    p13b_eq(mut st, mut tx, "SELECT nextval('s_alt')", "11")?
+    // pg_sequences view
+    p13b_eq(mut st, mut tx, "SELECT sequencename, data_type, max_value, cache_size, last_value FROM pg_sequences WHERE sequencename = 's_i2'", "s_i2|smallint|32767|5|NULL")?
+    p13b_eq(mut st, mut tx, "SELECT sequencename, increment_by, cycle, last_value FROM pg_sequences WHERE sequencename = 's_cyc'", "s_cyc|1|t|2")?
+    // WAL replay (read-only verify first) & checkpoint preserve CYCLE wrap, descending, exhausted, and options
+    let re_wal = engine_state_open(dir.clone())?
+    let wtx: Option<TxnState> = .None
+    p13b_eq(mut re_wal, mut wtx, "SELECT last_value, is_called FROM s_cyc", "2|t")?
+    p13b_eq(mut re_wal, mut wtx, "SELECT last_value, is_called FROM s_alt", "11|t")?
+    p13b_ok(mut st, mut tx, ["CHECKPOINT"])?
+    let re_cp = engine_state_open(dir.clone())?
+    let ctx: Option<TxnState> = .None
+    p13b_eq(mut re_cp, mut ctx, "SELECT nextval('s_cyc'), nextval('s_alt')", "3|21")?
+    assert t_state(mut re_cp, mut ctx, P13B_DB, "SELECT nextval('s_max')") == "2200H"
+    assert t_state(mut re_cp, mut ctx, P13B_DB, "SELECT nextval('s_desc')") == "2200H"
+} }
+
+test "Phase 14: table INHERITS, ONLY, tableoid, multi-parent diamond, and BGPT persistence" { provide { std.sys.MemFs } {
+    let dir = "/p14_inh"
+    let st = engine_state_open(dir.clone())?
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE gp (id int, tag text)",
+        "CREATE TABLE p1 (p1_col int) INHERITS (gp)",
+        "CREATE TABLE p2 (p2_col int) INHERITS (gp)",
+        "CREATE TABLE diamond (extra text) INHERITS (p1, p2)",
+        // Reordered child attached via ALTER TABLE ... INHERIT
+        "CREATE TABLE reord (local_only bool, tag text, id int)",
+        "ALTER TABLE reord INHERIT gp",
+        "INSERT INTO gp VALUES (1, 'gp')",
+        "INSERT INTO p1 (id, tag, p1_col) VALUES (2, 'p1', 10)",
+        "INSERT INTO diamond (id, tag, p1_col, p2_col, extra) VALUES (3, 'dia', 20, 30, 'e')",
+        "INSERT INTO reord VALUES (true, 'reo', 4)",
+    ])?
+    // Diamond deduplication + reordered child projection + ONLY + tableoid
+    p13b_eq(mut st, mut tx, "SELECT id, tag, tableoid::regclass FROM gp ORDER BY id", "1|gp|gp;2|p1|p1;3|dia|diamond;4|reo|reord")?
+    p13b_eq(mut st, mut tx, "SELECT id, tag FROM ONLY gp ORDER BY id", "1|gp")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM gp", "4")?
+    // UPDATE & DELETE propagate to descendants (preserving local_only!), ONLY restricts to parent
+    p13b_eq(mut st, mut tx, "UPDATE ONLY gp SET tag = 'gp2' RETURNING id, tag, tableoid::regclass", "1|gp2|gp")?
+    p13b_eq(mut st, mut tx, "UPDATE gp SET tag = tag || '!' WHERE id >= 3 RETURNING id, tag, tableoid::regclass", "4|reo!|reord;3|dia!|diamond")?
+    p13b_eq(mut st, mut tx, "SELECT local_only, tag FROM reord", "t|reo!")?
+    // Cycle detection, pg_inherits inhseqno, attinhcount, relhassubclass
+    assert t_state(mut st, mut tx, P13B_DB, "ALTER TABLE gp INHERIT diamond") == "42P17"
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'diamond'::regclass", "2")?
+    p13b_eq(mut st, mut tx, "SELECT relhassubclass FROM pg_class WHERE relname = 'gp'", "t")?
+    p13b_eq(mut st, mut tx, "SELECT attinhcount FROM pg_attribute WHERE attrelid = 'diamond'::regclass AND attname = 'id'", "2")?
+    // DROP TABLE RESTRICT fails 2BP01 while children exist; NO INHERIT detaches cleanly
+    assert t_state(mut st, mut tx, P13B_DB, "DROP TABLE gp") == "2BP01"
+    p13b_ok(mut st, mut tx, ["CHECKPOINT"])?
+    let re = engine_state_open(dir.clone())?
+    let rtx: Option<TxnState> = .None
+    p13b_eq(mut re, mut rtx, "SELECT id, tag FROM gp ORDER BY id", "1|gp2;2|p1;3|dia!;4|reo!")?
+    p13b_ok(mut re, mut rtx, ["ALTER TABLE reord NO INHERIT gp"])?
+    p13b_eq(mut re, mut rtx, "SELECT count(*) FROM gp", "3")?
+    p13b_eq(mut re, mut rtx, "SELECT id, tag FROM reord", "4|reo!")?
+    p13b_ok(mut re, mut rtx, ["DELETE FROM gp WHERE id = 2", "TRUNCATE ONLY gp"])?
+    p13b_eq(mut re, mut rtx, "SELECT id FROM gp", "3")?
+    p13b_ok(mut re, mut rtx, ["DROP TABLE gp CASCADE"])?
+    p13b_eq(mut re, mut rtx, "SELECT count(*) FROM pg_class WHERE relname IN ('gp', 'p1', 'p2', 'diamond')", "0")?
+} }
+
+test "Phase 14: CREATE/DROP RULE, DO ALSO/INSTEAD, updatable view, recursion 54000, and BGRL persistence" { provide { std.sys.MemFs } {
+    let dir = "/p14_rules"
+    let st = engine_state_open(dir.clone())?
+    let tx: Option<TxnState> = .None
+    p13b_ok(mut st, mut tx, [
+        "CREATE TABLE items (id int primary key, v text)",
+        "CREATE TABLE audit (op text, old_v text, new_v text)",
+        "CREATE TABLE stmt_log (n int)",
+        // Qualified DO INSTEAD NOTHING skips negative ids
+        "CREATE RULE skip_neg AS ON INSERT TO items WHERE NEW.id < 0 DO INSTEAD NOTHING",
+        // Row-referencing DO ALSO + statement-level DO ALSO (runs ONCE per stmt even on 0 or 2 rows!)
+        "CREATE RULE log_ins AS ON INSERT TO items DO ALSO (INSERT INTO audit VALUES ('I', NULL, NEW.v); INSERT INTO stmt_log VALUES (1))",
+        "CREATE RULE log_upd AS ON UPDATE TO items DO ALSO INSERT INTO audit VALUES ('U', OLD.v, NEW.v)",
+        "CREATE RULE log_del AS ON DELETE TO items DO ALSO INSERT INTO audit VALUES ('D', OLD.v, NULL)",
+        "INSERT INTO items VALUES (-1, 'skip'), (1, 'a'), (2, 'b')",
+        "UPDATE items SET v = 'a2' WHERE id = 1",
+        "DELETE FROM items WHERE id = 2",
+        // Updatable view via DO INSTEAD rule
+        "CREATE VIEW items_v AS SELECT id, v FROM items",
+        "CREATE RULE items_v_ins AS ON INSERT TO items_v DO INSTEAD INSERT INTO items VALUES (NEW.id, NEW.v)",
+        "INSERT INTO items_v VALUES (3, 'via_view')",
+    ])?
+    p13b_eq(mut st, mut tx, "SELECT id, v FROM items ORDER BY id", "1|a2;3|via_view")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM stmt_log", "2")?
+    p13b_eq(mut st, mut tx, "SELECT op, old_v, new_v FROM audit ORDER BY op, new_v", "D|b|NULL;I|NULL|a;I|NULL|b;I|NULL|via_view;U|a|a2")?
+    // RETURNING on table with DO INSTEAD rule -> 0A000
+    assert t_state(mut st, mut tx, P13B_DB, "INSERT INTO items VALUES (4, 'x') RETURNING id") == "0A000"
+    // Catalog views & pg_get_ruledef & pg_class.relhasrules
+    p13b_eq(mut st, mut tx, "SELECT relhasrules FROM pg_class WHERE relname = 'items'", "t")?
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM pg_rules WHERE tablename = 'items'", "4")?
+    p13b_eq(mut st, mut tx, "SELECT pg_get_ruledef(oid) LIKE 'CREATE RULE skip_neg%' FROM pg_rewrite WHERE rulename = 'skip_neg'", "t")?
+    // Infinite recursion guard -> 54000
+    p13b_ok(mut st, mut tx, ["CREATE TABLE rec (x int)", "CREATE RULE rec_loop AS ON INSERT TO rec DO ALSO INSERT INTO rec VALUES (NEW.x + 1)"])?
+    assert t_state(mut st, mut tx, P13B_DB, "INSERT INTO rec VALUES (1)") == "54000"
+    p13b_eq(mut st, mut tx, "SELECT count(*) FROM rec", "0")?
+    // Persistence across CHECKPOINT (BGRL) & DROP RULE
+    p13b_ok(mut st, mut tx, ["CHECKPOINT"])?
+    let re = engine_state_open(dir.clone())?
+    let rtx: Option<TxnState> = .None
+    p13b_eq(mut re, mut rtx, "SELECT count(*) FROM pg_rules WHERE tablename = 'items'", "4")?
+    p13b_ok(mut re, mut rtx, ["INSERT INTO items VALUES (-5, 'ignored'), (10, 'kept')"])?
+    p13b_eq(mut re, mut rtx, "SELECT id FROM items WHERE id IN (-5, 10)", "10")?
+    p13b_ok(mut re, mut rtx, ["DROP RULE skip_neg ON items"])?
+    assert t_state(mut re, mut rtx, P13B_DB, "DROP RULE skip_neg ON items") == "42704"
+    p13b_ok(mut re, mut rtx, ["DROP RULE IF EXISTS skip_neg ON items"])?
+} }

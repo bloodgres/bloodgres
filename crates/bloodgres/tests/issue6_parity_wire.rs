@@ -509,7 +509,7 @@ fn wait_for_ready_file(path: &Path) -> HashMap<String, String> {
 
 #[test]
 fn serve_refuses_an_extension_that_does_not_exist_before_it_serves() {
-    for name in ["citext", "nosuch"] {
+    for name in ["postgis", "nosuch"] {
         let ready = temp_path("ready");
         let dir = temp_path("data");
         let mut child = Command::new(env!("CARGO_BIN_EXE_bloodgres"))

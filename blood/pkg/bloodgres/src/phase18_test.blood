@@ -1,0 +1,291 @@
+namespace bloodgres
+
+// Phase 18 comprehensive tests:
+// 1. Foreign Data Wrappers (`file_fdw`, `memory_fdw`, DDL, catalogs, sandbox security, checkpoint).
+// 2. Large Objects (`lo_*`, multi-page > 4 KiB, PL/pgSQL + EXCEPTION, savepoints, ACL, checkpoint).
+// 3. Two-Phase Commit (`PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, locks,
+//    `pg_prepared_xacts`, WAL crash recovery, and checkpoint `BG2P` recovery).
+
+fn ph18_ok(mut s: Session, mut st: EngineState, sql: str) needs { std.sys.Fs } {
+    let err = p6_err(mut s, mut st, sql)
+    if err.len() > 0u64 {
+        let _ = dbg(sql.clone())
+        let _ = dbg(err.clone())
+        assert false
+    }
+}
+
+test "Phase 18A: FDW (file_fdw, memory_fdw, DDL, catalogs, sandbox, persistence)" { provide { std.sys.MemFs } {
+    let st = p6_open("/p18_fdw")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+
+    // Fresh DB has zero rows in FDW catalogs
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_foreign_data_wrapper") == "0"
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_foreign_server") == "0"
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_foreign_table") == "0"
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_user_mappings") == "0"
+
+    // Extensions register built-in FDW wrappers
+    ph18_ok(mut s, mut st, "CREATE EXTENSION file_fdw")
+    ph18_ok(mut s, mut st, "CREATE EXTENSION memory_fdw")
+    assert p6_q(mut s, mut st, "SELECT fdwname FROM pg_foreign_data_wrapper ORDER BY fdwname") == "file_fdw;memory_fdw"
+
+    // Custom FDW DDL + ALTER + DROP
+    ph18_ok(mut s, mut st, "CREATE FOREIGN DATA WRAPPER custom_fdw HANDLER custom_h VALIDATOR custom_v OPTIONS (k1 'v1')")
+    ph18_ok(mut s, mut st, "ALTER FOREIGN DATA WRAPPER custom_fdw OPTIONS (ADD k2 'v2', SET k1 'v1b')")
+    assert p6_q(mut s, mut st, "SELECT fdwoptions FROM pg_foreign_data_wrapper WHERE fdwname = 'custom_fdw'") == "{k1=v1b,k2=v2}"
+    ph18_ok(mut s, mut st, "ALTER FOREIGN DATA WRAPPER custom_fdw RENAME TO custom_fdw2")
+    ph18_ok(mut s, mut st, "DROP FOREIGN DATA WRAPPER custom_fdw2")
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_foreign_data_wrapper WHERE fdwname = 'custom_fdw2'") == "0"
+
+    // file_fdw server, user mapping, foreign table
+    ph18_ok(mut s, mut st, "CREATE SERVER fsrv TYPE 'local' VERSION '1.0' FOREIGN DATA WRAPPER file_fdw OPTIONS (mode 'ro')")
+    ph18_ok(mut s, mut st, "ALTER SERVER fsrv VERSION '1.1' OPTIONS (SET mode 'strict', ADD tag 'ok')")
+    assert p6_q(mut s, mut st, "SELECT srvname, srvtype, srvversion, srvoptions FROM pg_foreign_server WHERE srvname = 'fsrv'") == "fsrv|local|1.1|{mode=strict,tag=ok}"
+    ph18_ok(mut s, mut st, "CREATE USER MAPPING FOR CURRENT_USER SERVER fsrv OPTIONS (user 'u1')")
+    ph18_ok(mut s, mut st, "ALTER USER MAPPING FOR CURRENT_USER SERVER fsrv OPTIONS (SET user 'u2')")
+    assert p6_q(mut s, mut st, "SELECT srvname, usename, umoptions FROM pg_user_mappings") == "fsrv|postgres|{user=u2}"
+
+    // Write CSV and TSV fixtures into MemFs
+    std.sys.Fs.make_dir_all("/fdw_data")?
+    let csv_s = "id,label,price\n1,\"apple, red\",10\n2,\"pear \"\"sweet\"\"\",\n3,plum,25\n"
+    let csv_b = std.bytes.Bytes.new(); csv_b.push_str(csv_s)
+    std.sys.Fs.write("/fdw_data/items.csv", std.bytes.Bytes.into_vec(move csv_b))?
+    let tsv_s = "10\talpha\\t1\n20\t\\N\n"
+    let tsv_b = std.bytes.Bytes.new(); tsv_b.push_str(tsv_s)
+    std.sys.Fs.write("/fdw_data/raw.tsv", std.bytes.Bytes.into_vec(move tsv_b))?
+
+    ph18_ok(mut s, mut st, "CREATE FOREIGN TABLE f_items (id int, label text, price int) SERVER fsrv OPTIONS (filename 'items.csv', format 'csv', header 'true')")
+    ph18_ok(mut s, mut st, "CREATE FOREIGN TABLE f_raw (id int, note text) SERVER fsrv OPTIONS (filename 'raw.tsv', format 'text')")
+    ph18_ok(mut s, mut st, "CREATE FOREIGN TABLE f_escape (x text) SERVER fsrv OPTIONS (filename '../etc/passwd', format 'text')")
+    ph18_ok(mut s, mut st, "CREATE FOREIGN TABLE f_abs (x text) SERVER fsrv OPTIONS (filename '/etc/passwd', format 'text')")
+
+    // Unconfigured fdw_root_dir fails 42501
+    assert p6_err(mut s, mut st, "SELECT * FROM f_items") == "42501"
+    st.fdw_root_dir = "/fdw_data"
+
+    // Sandboxed CSV & TSV reads work
+    assert p6_q(mut s, mut st, "SELECT id, label, price FROM f_items ORDER BY id") == "1|apple, red|10;2|pear \"sweet\"|NULL;3|plum|25"
+    assert p6_q(mut s, mut st, "SELECT sum(price) FROM f_items WHERE price IS NOT NULL") == "35"
+    assert p6_q(mut s, mut st, "SELECT id, coalesce(note, 'NONE') FROM f_raw ORDER BY id") == "10|alpha\t1;20|NONE"
+    // Path traversal & root escape rejected 42501
+    assert p6_err(mut s, mut st, "SELECT * FROM f_escape") == "42501"
+    assert p6_err(mut s, mut st, "SELECT * FROM f_abs") == "42501"
+    // file_fdw DML rejected 55000
+    assert p6_err(mut s, mut st, "INSERT INTO f_items VALUES (4, 'x', 1)") == "55000"
+
+    // Catalog visibility (`pg_class.relkind = 'f'`, `information_schema.tables`, `pg_foreign_table`)
+    assert p6_q(mut s, mut st, "SELECT relkind FROM pg_class WHERE relname = 'f_items'") == "f"
+    assert p6_q(mut s, mut st, "SELECT table_type FROM information_schema.tables WHERE table_name = 'f_items'") == "FOREIGN TABLE"
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_foreign_table") == "4"
+
+    // memory_fdw supports full transactional DML + MVCC + rollback + checkpoint
+    ph18_ok(mut s, mut st, "CREATE SERVER msrv FOREIGN DATA WRAPPER memory_fdw")
+    ph18_ok(mut s, mut st, "CREATE FOREIGN TABLE m_kv (k int, v text) SERVER msrv")
+    assert p6_q(mut s, mut st, "INSERT INTO m_kv VALUES (1, 'one'), (2, 'two') RETURNING k, v") == "1|one;2|two"
+    ph18_ok(mut s, mut st, "UPDATE m_kv SET v = 'TWO' WHERE k = 2")
+    ph18_ok(mut s, mut st, "BEGIN")
+    ph18_ok(mut s, mut st, "INSERT INTO m_kv VALUES (3, 'temp')")
+    ph18_ok(mut s, mut st, "DELETE FROM m_kv WHERE k = 1")
+    assert p6_q(mut s, mut st, "SELECT k, v FROM m_kv ORDER BY k") == "2|TWO;3|temp"
+    ph18_ok(mut s, mut st, "ROLLBACK")
+    assert p6_q(mut s, mut st, "SELECT k, v FROM m_kv ORDER BY k") == "1|one;2|TWO"
+
+    // Dependency checks on DROP SERVER
+    assert p6_err(mut s, mut st, "DROP SERVER fsrv") == "2BP01"
+    ph18_ok(mut s, mut st, "DROP USER MAPPING FOR CURRENT_USER SERVER fsrv")
+    ph18_ok(mut s, mut st, "DROP FOREIGN TABLE f_escape, f_abs")
+
+    // Checkpoint & reopen preserves FDW metadata + memory_fdw rows
+    engine_checkpoint(mut st)?
+    let st2 = p6_open("/p18_fdw")?
+    st2.fdw_root_dir = "/fdw_data"
+    let s2 = session_new(2u32)
+    w_connect(mut s2, mut st2, "app")
+    assert p6_q(mut s2, mut st2, "SELECT k, v FROM m_kv ORDER BY k") == "1|one;2|TWO"
+    assert p6_q(mut s2, mut st2, "SELECT count(*) FROM f_items") == "3"
+    ph18_ok(mut s2, mut st2, "DROP SERVER fsrv CASCADE")
+    assert p6_q(mut s2, mut st2, "SELECT count(*) FROM pg_foreign_server WHERE srvname = 'fsrv'") == "0"
+    assert p6_err(mut s2, mut st2, "SELECT * FROM f_items") == "42P01"
+} }
+
+test "Phase 18B: Large Objects (lo_*, multi-page, PL/pgSQL, savepoints, ACL, checkpoint)" { provide { std.sys.MemFs } {
+    let st = p6_open("/p18_lo")?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+
+    // lo_create / duplicate / lo_from_bytea / lo_get / lo_put
+    let oid1 = p6_q(mut s, mut st, "SELECT lo_create(42000)")
+    assert oid1 == "42000"
+    assert p6_err(mut s, mut st, "SELECT lo_create(42000)") == "23505"
+    let oid2 = p6_q(mut s, mut st, "SELECT lo_from_bytea(0, '\\x68656c6c6f'::bytea)")
+    assert oid2.len() > 0u64 && oid2 != "42000"
+    assert p6_q(mut s, mut st, "SELECT convert_from(lo_get(${oid2}), 'UTF8')") == "hello"
+    assert p6_q(mut s, mut st, "SELECT convert_from(lo_get(${oid2}, 1, 3), 'UTF8')") == "ell"
+    ph18_ok(mut s, mut st, "SELECT lo_put(${oid2}, 5, ' world'::bytea)")
+    assert p6_q(mut s, mut st, "SELECT convert_from(lo_get(${oid2}), 'UTF8')") == "hello world"
+
+    // Multi-page (> 4 KiB = 5000 bytes -> 3 pages of 2048 bytes in pg_largeobject)
+    ph18_ok(mut s, mut st, "SELECT lo_put(42000, 0, repeat('A', 5000)::bytea)")
+    assert p6_q(mut s, mut st, "SELECT octet_length(lo_get(42000))") == "5000"
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_largeobject WHERE loid = 42000") == "3"
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 42000") == "1"
+    // Internal storage tables are hidden from SQL and pg_class
+    assert p6_q(mut s, mut st, "SELECT count(*) FROM pg_class WHERE relname IN ('__lo_meta', '__lo_data')") == "0"
+    assert p6_err(mut s, mut st, "SELECT * FROM pg_catalog.__lo_meta") == "42P01"
+
+    // lo_import / lo_export disabled (0A000)
+    assert p6_err(mut s, mut st, "SELECT lo_import('/etc/passwd')") == "0A000"
+    assert p6_err(mut s, mut st, "SELECT lo_export(42000, '/tmp/x')") == "0A000"
+
+    // Full FD API inside transaction: lo_open, lowrite, lo_lseek/64, lo_tell/64, loread, lo_truncate/64, lo_close
+    ph18_ok(mut s, mut st, "BEGIN")
+    let fd = p6_q(mut s, mut st, "SELECT lo_open(${oid2}, 393216)") // INV_READ | INV_WRITE
+    assert p6_q(mut s, mut st, "SELECT lo_lseek(${fd}, 0, 2)") == "11"
+    assert p6_q(mut s, mut st, "SELECT lo_tell64(${fd})") == "11"
+    assert p6_q(mut s, mut st, "SELECT lowrite(${fd}, '!'::bytea)") == "1"
+    assert p6_q(mut s, mut st, "SELECT lo_lseek64(${fd}, 0, 0)") == "0"
+    assert p6_q(mut s, mut st, "SELECT convert_from(loread(${fd}, 12), 'UTF8')") == "hello world!"
+    // Savepoint rollback restores LO content and FD offset
+    ph18_ok(mut s, mut st, "SAVEPOINT sp1")
+    assert p6_q(mut s, mut st, "SELECT lo_truncate(${fd}, 5)") == "0"
+    assert p6_q(mut s, mut st, "SELECT convert_from(lo_get(${oid2}), 'UTF8')") == "hello"
+    ph18_ok(mut s, mut st, "ROLLBACK TO SAVEPOINT sp1")
+    assert p6_q(mut s, mut st, "SELECT convert_from(lo_get(${oid2}), 'UTF8')") == "hello world!"
+    assert p6_q(mut s, mut st, "SELECT lo_tell(${fd})") == "12"
+    // Zero-extending lo_truncate64
+    assert p6_q(mut s, mut st, "SELECT lo_truncate64(${fd}, 15)") == "0"
+    assert p6_q(mut s, mut st, "SELECT octet_length(lo_get(${oid2}))") == "15"
+    assert p6_q(mut s, mut st, "SELECT lo_close(${fd})") == "0"
+    ph18_ok(mut s, mut st, "COMMIT")
+
+    // PL/pgSQL multi-step LO operations + EXCEPTION rollback
+    ph18_ok(mut s, mut st, "CREATE TABLE lo_out (v text)")
+    ph18_ok(mut s, mut st, "DO $$$$ DECLARE oid_x oid; fd int; buf bytea; BEGIN oid_x := lo_create(42099); fd := lo_open(oid_x, 393216); PERFORM lo_write(fd, 'plpgsql'::bytea); PERFORM lo_lseek(fd, 0, 0); buf := lo_read(fd, 7); PERFORM lo_close(fd); INSERT INTO lo_out VALUES (convert_from(buf, 'UTF8')); BEGIN PERFORM lo_put(oid_x, 0, 'BAD'::bytea); RAISE EXCEPTION 'boom'; EXCEPTION WHEN others THEN NULL; END; INSERT INTO lo_out VALUES (convert_from(lo_get(oid_x), 'UTF8')); END; $$$$")
+    assert p6_q(mut s, mut st, "SELECT v FROM lo_out ORDER BY v") == "plpgsql;plpgsql"
+
+    // Non-owner cannot write or unlink another role's LO (42501)
+    ph18_ok(mut s, mut st, "CREATE ROLE lo_user LOGIN")
+    let su = session_new(2u32)
+    assert p11_login(mut su, mut st, "lo_user") == ""
+    assert p6_err(mut su, mut st, "SELECT lo_put(42099, 0, 'x'::bytea)") == "42501"
+    assert p6_err(mut su, mut st, "SELECT lo_unlink(42099)") == "42501"
+
+    // Unlink + checkpoint persistence round-trip
+    assert p6_q(mut s, mut st, "SELECT lo_unlink(42099)") == "1"
+    assert p6_err(mut s, mut st, "SELECT lo_get(42099)") == "42704"
+    engine_checkpoint(mut st)?
+    let st2 = p6_open("/p18_lo")?
+    let s2 = session_new(3u32)
+    assert p11_login(mut s2, mut st2, "postgres") == ""
+    assert p6_q(mut s2, mut st2, "SELECT octet_length(lo_get(42000))") == "5000"
+    assert p6_q(mut s2, mut st2, "SELECT octet_length(lo_get(${oid2}))") == "15"
+    assert p6_err(mut s2, mut st2, "SELECT lo_get(42099)") == "42704"
+} }
+
+test "Phase 18C: Two-Phase Commit (PREPARE/COMMIT/ROLLBACK PREPARED + crash & checkpoint recovery)" { provide { std.sys.MemFs } {
+    let st = p6_open("/p18_2pc")?
+    let s1 = session_new(1u32)
+    let s2 = session_new(2u32)
+    w_connect(mut s1, mut st, "app")
+    w_connect(mut s2, mut st, "app")
+    ph18_ok(mut s1, mut st, "CREATE TABLE accts (id int PRIMARY KEY, bal int)")
+    ph18_ok(mut s1, mut st, "INSERT INTO accts VALUES (1, 100), (2, 200)")
+
+    // Error cases
+    assert p6_err(mut s1, mut st, "PREPARE TRANSACTION 'no_tx'") == "25P01"
+    assert p6_err(mut s1, mut st, "COMMIT PREPARED 'missing'") == "42704"
+    assert p6_err(mut s1, mut st, "ROLLBACK PREPARED 'missing'") == "42704"
+
+    // Basic PREPARE -> pg_prepared_xacts -> isolation -> lock held -> COMMIT PREPARED from s2
+    ph18_ok(mut s1, mut st, "BEGIN")
+    assert p6_err(mut s1, mut st, "COMMIT PREPARED 'x'") == "25001"
+    ph18_ok(mut s1, mut st, "ROLLBACK")
+
+    ph18_ok(mut s1, mut st, "BEGIN")
+    ph18_ok(mut s1, mut st, "UPDATE accts SET bal = 50 WHERE id = 1")
+    ph18_ok(mut s1, mut st, "INSERT INTO accts VALUES (3, 300)")
+    ph18_ok(mut s1, mut st, "PREPARE TRANSACTION 'gid_commit'")
+
+    // Visible in pg_prepared_xacts; uncommitted writes invisible to s2
+    assert p6_q(mut s2, mut st, "SELECT gid, owner, database FROM pg_prepared_xacts") == "gid_commit|postgres|app"
+    assert p6_q(mut s2, mut st, "SELECT id, bal FROM accts ORDER BY id") == "1|100;2|200"
+
+    // Duplicate gid rejected (42710)
+    ph18_ok(mut s1, mut st, "BEGIN")
+    assert p6_err(mut s1, mut st, "PREPARE TRANSACTION 'gid_commit'") == "42710"
+    ph18_ok(mut s1, mut st, "ROLLBACK")
+
+    // DROP DATABASE fails 55006 while prepared transaction exists on 'app'
+    let spg = session_new(3u32)
+    w_connect(mut spg, mut st, "postgres")
+    assert p6_err(mut spg, mut st, "DROP DATABASE app") == "55006"
+
+    // Concurrent UPDATE on locked row 1 blocks (returns WouldBlock on direct exec_session_sql)
+    let tx_blk: Option<TxnState> = .None
+    let blk_out = execute_sql_for_session(mut st, mut tx_blk, "UPDATE accts SET bal = 999 WHERE id = 1", [], "app", 99u32)?
+    assert blk_out.would_block
+
+    // Different session commits prepared transaction
+    ph18_ok(mut s2, mut st, "COMMIT PREPARED 'gid_commit'")
+    assert p6_q(mut s2, mut st, "SELECT count(*) FROM pg_prepared_xacts") == "0"
+    assert p6_q(mut s2, mut st, "SELECT id, bal FROM accts ORDER BY id") == "1|50;2|200;3|300"
+
+    // ROLLBACK PREPARED undoes writes
+    ph18_ok(mut s1, mut st, "BEGIN")
+    ph18_ok(mut s1, mut st, "DELETE FROM accts WHERE id = 2")
+    ph18_ok(mut s1, mut st, "INSERT INTO accts VALUES (4, 400)")
+    ph18_ok(mut s1, mut st, "PREPARE TRANSACTION 'gid_abort'")
+    assert p6_q(mut s2, mut st, "SELECT id, bal FROM accts ORDER BY id") == "1|50;2|200;3|300"
+    ph18_ok(mut s2, mut st, "ROLLBACK PREPARED 'gid_abort'")
+    assert p6_q(mut s2, mut st, "SELECT count(*) FROM pg_prepared_xacts") == "0"
+    assert p6_q(mut s2, mut st, "SELECT id, bal FROM accts ORDER BY id") == "1|50;2|200;3|300"
+
+    // Aborted transaction + PREPARE TRANSACTION rolls back cleanly without preparing
+    ph18_ok(mut s1, mut st, "BEGIN")
+    assert p6_err(mut s1, mut st, "INSERT INTO accts VALUES (1, 0)") == "23505"
+    ph18_ok(mut s1, mut st, "PREPARE TRANSACTION 'gid_never'")
+    assert p6_q(mut s1, mut st, "SELECT count(*) FROM pg_prepared_xacts") == "0"
+
+    // --- WAL crash recovery (NO checkpoint) ---
+    ph18_ok(mut s1, mut st, "BEGIN")
+    ph18_ok(mut s1, mut st, "INSERT INTO accts VALUES (10, 1000)")
+    ph18_ok(mut s1, mut st, "UPDATE accts SET bal = 55 WHERE id = 1")
+    ph18_ok(mut s1, mut st, "PREPARE TRANSACTION 'gid_wal_crash'")
+    // Reopen from MemFs without checkpoint -> replays db.bg + wal.bg
+    let st_wal = p6_open("/p18_2pc")?
+    let sw = session_new(4u32)
+    w_connect(mut sw, mut st_wal, "app")
+    assert p6_q(mut sw, mut st_wal, "SELECT gid FROM pg_prepared_xacts") == "gid_wal_crash"
+    assert p6_q(mut sw, mut st_wal, "SELECT id, bal FROM accts ORDER BY id") == "1|50;2|200;3|300"
+    ph18_ok(mut sw, mut st_wal, "COMMIT PREPARED 'gid_wal_crash'")
+    assert p6_q(mut sw, mut st_wal, "SELECT id, bal FROM accts ORDER BY id") == "1|55;2|200;3|300;10|1000"
+
+    // --- Checkpoint recovery (BG2P section, empty WAL) + ROLLBACK PREPARED ---
+    ph18_ok(mut sw, mut st_wal, "BEGIN")
+    ph18_ok(mut sw, mut st_wal, "DELETE FROM accts WHERE id = 2")
+    ph18_ok(mut sw, mut st_wal, "INSERT INTO accts VALUES (20, 2000)")
+    ph18_ok(mut sw, mut st_wal, "PREPARE TRANSACTION 'gid_ckpt_rb'")
+    engine_checkpoint(mut st_wal)?
+    let st_ck = p6_open("/p18_2pc")?
+    let sc = session_new(5u32)
+    w_connect(mut sc, mut st_ck, "app")
+    assert p6_q(mut sc, mut st_ck, "SELECT gid FROM pg_prepared_xacts") == "gid_ckpt_rb"
+    assert p6_q(mut sc, mut st_ck, "SELECT id, bal FROM accts ORDER BY id") == "1|55;2|200;3|300;10|1000"
+    ph18_ok(mut sc, mut st_ck, "ROLLBACK PREPARED 'gid_ckpt_rb'")
+    assert p6_q(mut sc, mut st_ck, "SELECT count(*) FROM pg_prepared_xacts") == "0"
+    assert p6_q(mut sc, mut st_ck, "SELECT id, bal FROM accts ORDER BY id") == "1|55;2|200;3|300;10|1000"
+
+    // --- Checkpoint recovery + COMMIT PREPARED ---
+    ph18_ok(mut sc, mut st_ck, "BEGIN")
+    ph18_ok(mut sc, mut st_ck, "INSERT INTO accts VALUES (30, 3000)")
+    ph18_ok(mut sc, mut st_ck, "PREPARE TRANSACTION 'gid_ckpt_cm'")
+    engine_checkpoint(mut st_ck)?
+    let st_ck2 = p6_open("/p18_2pc")?
+    let sc2 = session_new(6u32)
+    w_connect(mut sc2, mut st_ck2, "app")
+    assert p6_q(mut sc2, mut st_ck2, "SELECT gid FROM pg_prepared_xacts") == "gid_ckpt_cm"
+    ph18_ok(mut sc2, mut st_ck2, "COMMIT PREPARED 'gid_ckpt_cm'")
+    assert p6_q(mut sc2, mut st_ck2, "SELECT id, bal FROM accts ORDER BY id") == "1|55;2|200;3|300;10|1000;30|3000"
+} }

@@ -57,12 +57,13 @@ text_bytes() {
     fi
 }
 
-# Compact Linux/ELF static archives by merging `.text.*`, non-COMDAT `.rodata..*` /
-# `.rodata.qconst_*`, and `.data.rel.ro.*` micro-sections with `ld -r`, then stripping unneeded
-# local symbols. Eliminates ~7,500 redundant ELF section headers and `.shstrtab`/`.rela.text.*`
-# overhead while preserving `.blood_blame`, COMDAT `.rodata.__blood_*` groups, and mergeable
-# `.rodata.str*` / `.rodata.cst*` sections. Skips Mach-O and degrades gracefully on cross-targets
-# whose arch the host linker cannot process.
+# Compact Linux/ELF static archives by merging `.text.*`, `.rodata.__blood_*`, `.rodata..*` /
+# `.rodata.qconst_*`, and `.data.rel.ro.*` micro-sections with `ld -r --force-group-allocation`
+# (dissolving ~2,100 STB_LOCAL COMDAT groups that cannot deduplicate outside this archive),
+# stripping unneeded local symbols and `.llvm_addrsig`, and clearing anonymous compiler-generated
+# STB_LOCAL label names (`.L.*`, `.LCPI*`, `.lsite_*`, `.fn_*`) from `.strtab` while keeping all
+# global/weak/undef exports and named function symbols intact. Skips Mach-O and degrades gracefully
+# on cross-targets whose arch the host linker cannot process.
 compact_archive() {
     local archive=$1 abs_archive before after saved tmp_dir members member
     [ -f "$archive" ] || return 0
@@ -118,10 +119,103 @@ EOF
 SECTIONS
 {
   .text 0 : { *(.text .text.*) }
-  .rodata 0 : { *(.rodata .rodata..* .rodata.qconst_*) }
+  .rodata 0 : { *(.rodata .rodata..* .rodata.qconst_* .rodata.__blood_*) }
   .data.rel.ro 0 : { *(.data.rel.ro .data.rel.ro.*) }
 }
 EOF
+
+        cat >"$tmp_dir/trim_local_strtab.py" <<'PYEOF'
+import struct, sys
+
+path, out_path = sys.argv[1], sys.argv[2]
+data = open(path, "rb").read()
+if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    sys.exit(2)
+
+e_shoff = struct.unpack_from("<Q", data, 40)[0]
+e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", data, 58)
+if e_shentsize != 64 or e_shnum == 0 or e_shoff + e_shnum * 64 > len(data):
+    sys.exit(2)
+
+secs = [list(struct.unpack_from("<IIQQQQIIQQ", data, e_shoff + i * 64)) for i in range(e_shnum)]
+sym_idx = [i for i, s in enumerate(secs) if s[1] == 2]
+if len(sym_idx) != 1:
+    sys.exit(2)
+si = sym_idx[0]
+ti = secs[si][6]
+if ti == 0 or ti >= e_shnum or secs[ti][1] != 3:
+    sys.exit(2)
+
+sym_off, sym_sz, sym_ent = secs[si][4], secs[si][5], secs[si][9]
+str_off, str_sz = secs[ti][4], secs[ti][5]
+if sym_ent != 24 or sym_sz % 24 != 0:
+    sys.exit(2)
+
+orig_str = data[str_off:str_off + str_sz]
+def get_name(off):
+    if off == 0 or off >= len(orig_str):
+        return b""
+    end = orig_str.find(b"\x00", off)
+    return orig_str[off:] if end < 0 else orig_str[off:end]
+
+DROP_PREFIXES = (b".L.", b".LCPI", b".lsite_", b".fn_", b"qconst_", b"qfnthunk_")
+new_str = bytearray(b"\x00")
+str_map = {b"": 0}
+new_sym = bytearray(sym_sz)
+nsyms = sym_sz // 24
+
+for k in range(nsyms):
+    st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, sym_off + k * 24)
+    bind = st_info >> 4
+    nm = get_name(st_name)
+    if bind == 0 and st_shndx != 0 and st_shndx < 0xff00 and nm.startswith(DROP_PREFIXES):
+        new_name = 0
+    else:
+        off = str_map.get(nm)
+        if off is None:
+            off = len(new_str)
+            str_map[nm] = off
+            new_str.extend(nm)
+            new_str.append(0)
+        new_name = off
+    struct.pack_into("<IBBHQQ", new_sym, k * 24, new_name, st_info, st_other, st_shndx, st_value, st_size)
+
+if len(new_str) >= str_sz:
+    sys.exit(2)
+
+# Rebuild file placing ELF header, then sections in original file-offset order, then section header table.
+out = bytearray(data[:64])
+order = sorted((i for i in range(e_shnum) if secs[i][1] != 0), key=lambda i: (secs[i][4], i))
+for i in order:
+    sh_type, sh_off, sh_sz, sh_align = secs[i][1], secs[i][4], secs[i][5], secs[i][8]
+    if sh_type == 8:  # SHT_NOBITS occupies no file space
+        secs[i][4] = len(out)
+        continue
+    align = sh_align if sh_align > 1 else 1
+    pad = (-len(out)) % align
+    if pad:
+        out.extend(b"\x00" * pad)
+    secs[i][4] = len(out)
+    if i == si:
+        out.extend(new_sym)
+        secs[i][5] = len(new_sym)
+    elif i == ti:
+        out.extend(new_str)
+        secs[i][5] = len(new_str)
+    else:
+        out.extend(data[sh_off:sh_off + sh_sz])
+
+pad = (-len(out)) % 8
+if pad:
+    out.extend(b"\x00" * pad)
+new_shoff = len(out)
+struct.pack_into("<Q", out, 40, new_shoff)
+for s in secs:
+    out.extend(struct.pack("<IIQQQQIIQQ", *s))
+
+with open(out_path, "wb") as f:
+    f.write(out)
+PYEOF
 
         linkers="ld ld.lld"
         strippers="strip llvm-strip"
@@ -139,25 +233,44 @@ EOF
 
             cur="$obj"
             for tool in $linkers; do
-                if command -v "$tool" >/dev/null 2>&1 &&
-                    "$tool" -r -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null &&
-                    nm -g "$tmp_dir/merged.o" >/dev/null 2>&1; then
-                    cur="$tmp_dir/merged.o"
-                    compacted=1
-                    break
+                if command -v "$tool" >/dev/null 2>&1; then
+                    if "$tool" -r --force-group-allocation -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null &&
+                        nm -g "$tmp_dir/merged.o" >/dev/null 2>&1; then
+                        cur="$tmp_dir/merged.o"
+                        compacted=1
+                        break
+                    fi
+                    rm -f "$tmp_dir/merged.o"
+                    if "$tool" -r -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null &&
+                        nm -g "$tmp_dir/merged.o" >/dev/null 2>&1; then
+                        cur="$tmp_dir/merged.o"
+                        compacted=1
+                        break
+                    fi
+                    rm -f "$tmp_dir/merged.o"
                 fi
-                rm -f "$tmp_dir/merged.o"
             done
             cp "$cur" "$dst"
             rm -f "$tmp_dir/merged.o"
 
             for tool in $strippers; do
-                if command -v "$tool" >/dev/null 2>&1 &&
-                    "$tool" --strip-unneeded "$dst" 2>/dev/null; then
-                    compacted=1
-                    break
+                if command -v "$tool" >/dev/null 2>&1; then
+                    if "$tool" --strip-unneeded -R .llvm_addrsig "$dst" 2>/dev/null ||
+                        "$tool" --strip-unneeded "$dst" 2>/dev/null; then
+                        compacted=1
+                        break
+                    fi
                 fi
             done
+
+            if command -v python3 >/dev/null 2>&1 &&
+                python3 "$tmp_dir/trim_local_strtab.py" "$dst" "$tmp_dir/trimmed.o" 2>/dev/null &&
+                nm -g "$tmp_dir/trimmed.o" >/dev/null 2>&1; then
+                mv "$tmp_dir/trimmed.o" "$dst"
+                compacted=1
+            else
+                rm -f "$tmp_dir/trimmed.o"
+            fi
         done
 
         if [ "$compacted" -eq 0 ]; then

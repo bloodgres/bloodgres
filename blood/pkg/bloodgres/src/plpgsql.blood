@@ -142,6 +142,15 @@ pub fn push_xmin(mut s: Scope, toks: Vec<Token>, rel: str) -> bool {
     named
 }
 
+pub fn push_tableoid(mut s: Scope, toks: Vec<Token>, rel: str) -> bool {
+    let named = false
+    for t in toks { if t.kind == TOK_IDENT && text_is(t.text, "tableoid") { named = true } }
+    let lo = ascii_lower(rel)
+    for c in s.cols { if c.name == "tableoid" && c.rel == lo { named = false } }
+    if named { s.cols.push(ScopeCol { rel: move lo, name: "tableoid", label: "tableoid", oid: OID_OID, qualified_only: false, hidden: true }) }
+    named
+}
+
 /// The transaction (or savepoint subtransaction) that wrote the version of `row` that `snap` sees.
 pub fn seen_xmin(st: EngineState, snap: Snapshot, row: RowRecord) -> i64 {
     let version = visible_version(st, snap, row)
@@ -189,6 +198,8 @@ pub struct SeqMove {
     pub next: i64
     pub back: bool      // set by setval, so it may be lower than before
     pub called: bool
+    pub exhausted: bool = false
+    pub gen: u64 = 0u64
 }
 
 /// The sequence a regclass argument means, as its place in `st.tables`.
@@ -237,17 +248,41 @@ fn eval_routine_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, m
     need_sequence(st, env.snap, ti, if fn_id == FN_NEXTVAL { PRIV_USAGE | PRIV_UPDATE } else { PRIV_UPDATE })?
     let at: u64 = 0u64
     while at < cx.seqs.len() && cx.seqs[at].oid != oid { at = at + 1u64 }
-    if at == cx.seqs.len() { cx.seqs.push(SeqMove { oid, next: st.tables[ti].next_seq, back: false, called: st.tables[ti].seq_called }) }
+    let opts = st.tables[ti].seq_opts
+    if at == cx.seqs.len() {
+        cx.seqs.push(SeqMove {
+            oid,
+            next: st.tables[ti].next_seq,
+            back: false,
+            called: st.tables[ti].seq_called,
+            exhausted: (opts.flags & SEQ_FLAG_EXHAUSTED) != 0u8,
+            gen: st.tables[ti].seq_gen,
+        })
+    }
     if fn_id == FN_NEXTVAL {
-        let id = cx.seqs[at].next
-        cx.seqs[at].next = checked_i64_add(id, 1i64)?
-        cx.seqs[at].called = true
+        let next = cx.seqs[at].next
+        let called = cx.seqs[at].called
+        let exh = cx.seqs[at].exhausted
+        let id = seq_step_state(mut next, mut called, mut exh, opts, st.tables[ti].name)?
+        cx.seqs[at].next = next
+        cx.seqs[at].called = called
+        cx.seqs[at].exhausted = exh
+        if opts.increment < 0i64 || (opts.flags & SEQ_FLAG_CYCLE) != 0u8 { cx.seqs[at].back = true }
         return Val.Int(id)
     }
     let to = val_as_i64(val_coerce(args[1u64], OID_INT8)?)
-    if to < 1i64 { fail pg_err(SqlState.NumericOverflow, "setval: value ${to} is out of bounds for sequence \"${st.tables[ti].name}\" (1..9223372036854775807)") }
+    if to < opts.min_val || to > opts.max_val {
+        fail pg_err(SqlState.NumericOverflow, "setval: value ${to} is out of bounds for sequence \"${st.tables[ti].name}\" (${opts.min_val}..${opts.max_val})")
+    }
     let called = args.len() < 3u64 || val_is_true(args[2u64])
-    cx.seqs[at].next = if called { checked_i64_add(to, 1i64)? } else { to }
+    if called {
+        let (nn, ex) = seq_after_val(to, opts)
+        cx.seqs[at].next = nn
+        cx.seqs[at].exhausted = ex
+    } else {
+        cx.seqs[at].next = to
+        cx.seqs[at].exhausted = false
+    }
     cx.seqs[at].back = true
     cx.seqs[at].called = called
     Val.Int(to)
@@ -288,6 +323,8 @@ pub fn flush_sequences(mut st: EngineState, mut cx: ExecCx) {
             if m.back && !st.seq_restarts.contains(m.oid) { st.seq_restarts.push(m.oid) }
             st.tables[ti].next_seq = m.next
             st.tables[ti].seq_called = m.called
+            set_seq_exhausted(mut st.tables[ti].seq_opts, m.exhausted)
+            st.tables[ti].seq_gen = st.tables[ti].seq_gen + 1u64
         }
     }
 }
@@ -320,6 +357,7 @@ pub struct FunctionDef {
     pub oid: u32
     pub name: str
     pub schema: str = "public"
+    pub search_path: str = ""           // SET search_path = ... (" " encodes empty '')
     pub db_name: str
     pub arg_names: Vec<str>             // "" for one without a name
     pub arg_oids: Vec<u32>              // for the row type of a table, the table's OID
@@ -368,6 +406,18 @@ pub fn fn_out_indices(f: FunctionDef) -> Vec<u64> {
     let out: Vec<u64> = []
     for a in 0u64..f.arg_oids.len() { if fn_is_output_mode(fn_arg_mode(f, a)) { out.push(a) } }
     move out
+}
+
+pub const VOL_PROC_BIT: u8 = 128u8
+
+pub fn fn_is_proc(f: FunctionDef) -> bool { (f.volatility & VOL_PROC_BIT) != 0u8 }
+pub fn fn_volatility_char(f: FunctionDef) -> u8 { f.volatility & 127u8 }
+
+/// Identity argument OIDs: procedures include OUT parameters in PG14+; functions use input params only.
+@overflow(wrap)
+pub fn fn_identity_oids(f: FunctionDef) -> Vec<u32> {
+    if fn_is_proc(f) { return f.arg_oids.clone() }
+    fn_input_oids(f)
 }
 
 /// Input-relative position of a VARIADIC parameter, or -1 if none.
@@ -454,6 +504,7 @@ pub struct PlProg {
     pub cursor_defs: Vec<PlCursorDef> = []
     pub out_slots: Vec<u64> = []
     pub out_cols: u64 = 0u64
+    pub ret_col_oids: Vec<u32> = []
     pub ret_set: bool = false
     pub error: str = ""         // why the stored body does not compile (after a reload)
 }
@@ -492,6 +543,10 @@ const PL_CUR_FETCH: u8 = 25u8   // a = cursor_def idx; b = CUR_* dir; into = tar
 const PL_CUR_MOVE: u8 = 26u8    // a = cursor_def idx; b = CUR_* dir; toks = optional count
 const PL_CUR_CLOSE: u8 = 27u8   // a = cursor_def idx; strict = ignore if already closed
 const PL_CUR_FOR_NEXT: u8 = 28u8 // a = cursor_def idx; b = exit pc; into = targets
+const PL_RETURN_NEXT: u8 = 29u8  // toks non-empty: scalar/row expr; toks empty & a>0: record slot a-1; else out_slots
+const PL_RETURN_QUERY: u8 = 30u8 // b=0: static query; b=1: dynamic EXECUTE ... USING
+const PL_CALL: u8 = 31u8         // CALL proc(args) inside PL/pgSQL; text = proc name, names = arg names, b = variadic bit
+const PL_TX_CTRL: u8 = 32u8      // a = 0 COMMIT, a = 1 ROLLBACK
 
 const CUR_NEXT: u64 = 0u64
 const CUR_PRIOR: u64 = 1u64
@@ -574,6 +629,7 @@ fn functions_named(st: EngineState, snap: Snapshot, raw_name: str) -> Vec<u64> {
     let path = active_search_path(st, snap, st.running_gucs)
     for sp in path {
         if text_is(sp, "pg_catalog") || sp.starts_with("pg_temp") { continue }
+        if !has_schema_usage(st, snap, sp) { continue }
         let hit = functions_in_schema(st, snap, sp, raw_name)
         if hit.len() > 0u64 { return move hit }
     }
@@ -633,6 +689,12 @@ pub fn prune_routines(mut st: EngineState, xid: u64, dead_tables: Vec<u32>, hori
         if st.triggers[i].dropped_horizon == 0u64 && (st.triggers[i].dropped_xid == xid || dead_tables.contains(st.triggers[i].table_oid)) {
             if st.triggers[i].dropped_xid == 0u64 { st.triggers[i].dropped_xid = xid }
             st.triggers[i].dropped_horizon = horizon
+        }
+    }
+    for i in 0u64..st.rules.len() {
+        if st.rules[i].dropped_xid == 0u64 && dead_tables.contains(st.rules[i].typelem) {
+            st.rules[i].dropped_xid = xid
+            st.rules[i].dropped_horizon = horizon
         }
     }
 }
@@ -939,25 +1001,33 @@ fn parse_fn_return_plain(mut p: Parser, st: EngineState, snap: Snapshot, name: s
     (oid, false, [])
 }
 
-/// CREATE [OR REPLACE] FUNCTION, after the word.
+/// CREATE [OR REPLACE] { FUNCTION | PROCEDURE }, after the word.
 @overflow(wrap)
-pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_replace: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_replace: bool, is_proc: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let (raw_schema, raw_name) = parse_qualified_object(mut p)?
     let (schema, name) = resolve_create_schema(st, tx.snapshot, raw_schema, move raw_name)?
     let ra = parse_routine_args(mut p, st, tx.snapshot)?
     let out_idx: Vec<u64> = []
     for a in 0u64..ra.modes.len() { if fn_is_output_mode(ra.modes[a]) { out_idx.push(a) } }
-    let (ret_oid, ret_set, ret_cols) = if out_idx.len() > 0u64 {
+    let (ret_oid, ret_set, ret_cols) = if is_proc {
+        if p_is_kw(p, "returns") { fail pg_err(SqlState.SyntaxError, "procedures cannot have a RETURNS clause") }
+        let rcs: Vec<ColumnDef> = []
+        for idx in out_idx {
+            let cn = if ra.names[idx].len() > 0u64 { ra.names[idx].clone() } else { pgdump_cat2("column", std.text.show(rcs.len() + 1u64)) }
+            rcs.push(output_column(move cn, ra.oids[idx]))
+        }
+        (OID_VOID, false, move rcs)
+    } else if out_idx.len() > 0u64 {
         parse_fn_return_with_out(mut p, st, tx.snapshot, name, ra.names, ra.oids, ra.rows, out_idx)?
     } else {
         parse_fn_return_plain(mut p, st, tx.snapshot, name, ra.names)?
     }
     let f = FunctionDef {
         oid: 0u32, name: move name, schema: move schema, db_name: tx.snapshot.db_name.clone(), arg_names: move ra.names, arg_oids: move ra.oids, arg_rows: move ra.rows, arg_defaults: move ra.defaults, arg_modes: move ra.modes,
-        ret_oid, ret_set, ret_cols: move ret_cols, lang: LANG_SQL, volatility: 118u8, strict: false, source: "", expr_toks: [], prog: PlProg {}, created_xid: tx.xid,
+        ret_oid, ret_set, ret_cols: move ret_cols, lang: LANG_SQL, volatility: if is_proc { 118u8 | VOL_PROC_BIT } else { 118u8 }, strict: false, source: "", expr_toks: [], prog: PlProg {}, created_xid: tx.xid,
     }
-    let definer = parse_function_options(mut p, mut f)?
-    if f.ret_set && f.lang != LANG_SQL { fail pg_err(SqlState.FeatureNotSupported, "PL/pgSQL set-returning functions are not supported") }
+    let definer = parse_function_options(mut p, mut f, st, tx, is_proc)?
+    if is_proc && f.strict { fail pg_err(SqlState.FeatureNotSupported, "procedures cannot be declared STRICT") }
     if f.lang == LANG_SQL && f.ret_oid == OID_TRIGGER { fail pg_err(custom_state("42P13"), "SQL functions cannot return type trigger") }
     if f.ret_oid == OID_TRIGGER && f.arg_oids.len() > 0u64 { fail pg_err(custom_state("42P13"), "trigger functions cannot have declared arguments") }
     if f.name.len() == 0u64 { fail pg_err(SqlState.SyntaxError, "zero-length identifier") }
@@ -973,10 +1043,13 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
     if holder != 0u64 { return exec_would_block(holder) }
     guard_statement(mut st, mut tx)?
     ensure_ddl_backup(mut st, mut tx)
-    let f_in = fn_input_oids(f)
+    let f_id = fn_identity_oids(f)
     for i in functions_in_schema(st, tx.snapshot, f.schema, f.name) {
-        if fn_input_oids(st.functions[i]) != f_in { continue }
-        if !or_replace { fail pg_err_of(custom_state("42723"), "function \"%\" already exists with same argument types", f.name) }
+        if fn_identity_oids(st.functions[i]) != f_id { continue }
+        if !or_replace { fail pg_err_of(custom_state("42723"), "routine \"%\" already exists with same argument types", f.name) }
+        if fn_is_proc(st.functions[i]) != is_proc {
+            fail pg_err(SqlState.WrongObjectType, "cannot change routine kind between function and procedure")
+        }
         if st.functions[i].ret_oid != f.ret_oid || st.functions[i].ret_set != f.ret_set || !same_ret_cols(st.functions[i].ret_cols, f.ret_cols) {
             fail pg_err(custom_state("42P13"), "cannot change return type of existing function")
         }
@@ -995,15 +1068,16 @@ pub fn create_function(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_
     f.created_seq = next_seq_mark(mut st)
     st.functions.push(move f)
     catalog_changed(mut st, mut tx)
-    exec_tag_only("CREATE FUNCTION")
+    exec_tag_only(if is_proc { "CREATE PROCEDURE" } else { "CREATE FUNCTION" })
 }
 
 /// Returns whether it is SECURITY DEFINER.
 @overflow(wrap)
-fn parse_function_options(mut p: Parser, mut f: FunctionDef) -> bool fails { PgError } {
+fn parse_function_options(mut p: Parser, mut f: FunctionDef, st: EngineState, tx: TxnState, is_proc: bool) -> bool fails { PgError } {
     let definer = false
     let has_body = false
     let has_lang = false
+    let pbit: u8 = if is_proc { VOL_PROC_BIT } else { 0u8 }
     while !p_at_end(p) && !p_is_sym(p, ";") {
         if p_eat_kw(mut p, "language") {
             let t = p_peek(p)
@@ -1013,9 +1087,9 @@ fn parse_function_options(mut p: Parser, mut f: FunctionDef) -> bool fails { PgE
             else if text_is(lang, "plpgsql") { f.lang = LANG_PLPGSQL }
             else { fail pg_err_of(SqlState.UndefinedObject, "language \"%\" does not exist", lang) }
             has_lang = true
-        } else if p_eat_kw(mut p, "immutable") { f.volatility = 105u8 }
-        else if p_eat_kw(mut p, "stable") { f.volatility = 115u8 }
-        else if p_eat_kw(mut p, "volatile") { f.volatility = 118u8 }
+        } else if p_eat_kw(mut p, "immutable") { if is_proc { fail pg_err(SqlState.SyntaxError, "procedures cannot have volatility specification") }; f.volatility = 105u8 | pbit }
+        else if p_eat_kw(mut p, "stable") { if is_proc { fail pg_err(SqlState.SyntaxError, "procedures cannot have volatility specification") }; f.volatility = 115u8 | pbit }
+        else if p_eat_kw(mut p, "volatile") { if is_proc { fail pg_err(SqlState.SyntaxError, "procedures cannot have volatility specification") }; f.volatility = 118u8 | pbit }
         else if p_eat_kw(mut p, "strict") { f.strict = true }
         else if p_eat_kw(mut p, "leakproof") || p_eat_kw(mut p, "window") {}
         else if p_eat_kw(mut p, "not") { p_require_kw(mut p, "leakproof")? }
@@ -1027,11 +1101,25 @@ fn parse_function_options(mut p: Parser, mut f: FunctionDef) -> bool fails { PgE
         else if p_eat_kw(mut p, "parallel") || p_eat_kw(mut p, "cost") || p_eat_kw(mut p, "rows") { p.pos = p.pos + 1u64 }
         else if p_eat_kw(mut p, "set") {
             let guc = parse_guc_name(mut p)?
-            // There is one schema, so the path changes nothing.
             if !text_is(guc, "search_path") { fail pg_err_of(SqlState.FeatureNotSupported, "SET % on a function is not supported", guc) }
-            if !p_eat_sym(mut p, "=") { if !p_eat_kw(mut p, "to") { p_require_kw(mut p, "from")? } }
-            p.pos = p.pos + 1u64
-            while p_eat_sym(mut p, ",") { p.pos = p.pos + 1u64 }
+            if p_eat_kw(mut p, "from") {
+                p_require_kw(mut p, "current")?
+                let cur = read_setting_in(st, tx.snapshot.db_name, tx.local_gucs, "search_path", tx.iso) ?? "\"$$user\", public"
+                f.search_path = if cur.trim().len() == 0u64 { " " } else { move cur }
+            } else {
+                if !p_eat_sym(mut p, "=") { p_require_kw(mut p, "to")? }
+                let b = std.bytes.Bytes.new()
+                while true {
+                    let t = p_peek(p)
+                    if t.kind == TOK_EOF || t.kind == TOK_SYM { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", t.text) }
+                    if b.len() > 0u64 { b.push_str(", ") }
+                    if t.kind == TOK_IDENT && t.num == 0i64 { bp(mut b, ascii_lower(t.text)) } else { bp(mut b, t.text) }
+                    p.pos = p.pos + 1u64
+                    if !p_eat_sym(mut p, ",") { break }
+                }
+                let s = bs(b)
+                f.search_path = if s.trim().len() == 0u64 { " " } else { move s }
+            }
         } else if p_eat_kw(mut p, "as") {
             let t = p_peek(p)
             if t.kind != TOK_STRING { fail pg_err_of(SqlState.SyntaxError, "expected the function body near '%'", t.text) }
@@ -1089,12 +1177,13 @@ pub fn compile_routine(f: FunctionDef, st: EngineState, snap: Snapshot) -> PlPro
             parts.push(std.mem.take(mut part))
         }
     }
+    let needs_ret = f.ret_oid != OID_VOID || (fn_is_proc(f) && f.ret_cols.len() > 0u64)
     for i in 0u64..parts.len() {
-        let last = i + 1u64 == parts.len() && f.ret_oid != OID_VOID
+        let last = i + 1u64 == parts.len() && needs_ret
         pl_query_op(mut c, if last { PL_RETURN } else { PL_PERFORM }, parts[i].clone())?
     }
-    if f.ret_oid == OID_VOID { let _ = pl_emit(mut c, PlOp { kind: PL_RETURN }) }
-    if f.ret_oid != OID_VOID && parts.len() == 0u64 { fail pg_err(custom_state("42P13"), "return type mismatch in function: its last statement must be a SELECT") }
+    if !needs_ret { let _ = pl_emit(mut c, PlOp { kind: PL_RETURN }) }
+    if needs_ret && parts.len() == 0u64 { fail pg_err(custom_state("42P13"), "return type mismatch in function: its last statement must be a SELECT") }
     std.mem.take(mut c.prog)
 }
 
@@ -1131,20 +1220,30 @@ fn calls_function(toks: Vec<Token>, name: str) -> bool {
     false
 }
 
-/// `name [(type, ...)]`, and the function it means as a place in `st.functions`, if there is one.
-fn parse_function_name(mut p: Parser, st: EngineState, snap: Snapshot) -> (str, Vec<u64>) fails { PgError } {
+/// `name [(type, ...)]`, and the routines it means as places in `st.functions` (`want_kind`: 0=any, 1=fn, 2=proc).
+fn parse_function_name(mut p: Parser, st: EngineState, snap: Snapshot, want_kind: u8) -> (str, Vec<u64>) fails { PgError } {
     let name = parse_object_name(mut p)?
-    let found = functions_named(st, snap, name)
+    let all = functions_named(st, snap, name)
+    let found: Vec<u64> = []
+    for i in all {
+        if want_kind == 1u8 && fn_is_proc(st.functions[i]) { continue }
+        if want_kind == 2u8 && !fn_is_proc(st.functions[i]) { continue }
+        found.push(i)
+    }
     if p_is_sym(p, "(") {
         let start = p.pos
-        // One of an unknown type cannot exist either.
         let args = try parse_routine_args(mut p, st, snap)
         if args is .Ok(want) {
             let want_in: Vec<u32> = []
             for a in 0u64..want.oids.len() { if fn_is_input_mode(want.modes[a]) { want_in.push(want.oids[a]) } }
-            found.retain { i => fn_input_oids(st.functions[i]) == want_in }
-        }
-        else { p.pos = start; let _ = paren_tokens(mut p)?; found.truncate(0u64) }
+            let matched: Vec<u64> = []
+            for i in found {
+                let ids = fn_identity_oids(st.functions[i])
+                if fn_is_proc(st.functions[i]) { if ids == want.oids { matched.push(i) } }
+                else if ids == want_in { matched.push(i) }
+            }
+            found = move matched
+        } else { p.pos = start; let _ = paren_tokens(mut p)?; found.truncate(0u64) }
     } else if found.len() > 1u64 {
         fail pg_err_of(custom_state("42725"), "function name \"%\" is not unique", name)
     }
@@ -1154,9 +1253,10 @@ fn parse_function_name(mut p: Parser, st: EngineState, snap: Snapshot) -> (str, 
 /// DROP { FUNCTION | ROUTINE | PROCEDURE }, after the word.
 pub fn drop_functions(mut st: EngineState, mut tx: TxnState, mut p: Parser, tag: str) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
     let if_exists = parse_if_exists(mut p)
+    let want_kind: u8 = if text_is(tag, "DROP FUNCTION") { 1u8 } else if text_is(tag, "DROP PROCEDURE") { 2u8 } else { 0u8 }
     let doomed: Vec<u64> = []
     while true {
-        let (name, found) = parse_function_name(mut p, st, tx.snapshot)?
+        let (name, found) = parse_function_name(mut p, st, tx.snapshot, want_kind)?
         if found.len() == 0u64 {
             refuse_extension_member(st, tx, name)?
             if !if_exists { fail pg_err_of(SqlState.UndefinedFunction, "function % does not exist", name) }
@@ -1265,6 +1365,13 @@ fn routine_type_name(st: EngineState, snap: Snapshot, oid: u32, is_row: bool) ->
     if oid == OID_VECTOR && empty_sp { return "public.vector" }
     for ty in st.types {
         if is_user_type(oid) && ty.oid == oid {
+            if text_is(ty.typtype, "b") && ty.typelem != 0u32 {
+                let ea = find_type_by_oid(st, ty.typelem)
+                if ea >= 0i64 {
+                    let en = ddl_ident(st.types[ea.to_u64()].typname)
+                    return if empty_sp { pgdump_cat3("public.", en, "[]") } else { pgdump_cat2(en, "[]") }
+                }
+            }
             let qn = ddl_ident(ty.typname)
             return if empty_sp { pgdump_cat2("public.", qn) } else { move qn }
         }
@@ -1279,9 +1386,10 @@ pub fn function_arg_list(st: EngineState, snap: Snapshot, oid: i64, full: bool) 
         let f: view FunctionDef = st.functions[i]
         let b = std.bytes.Bytes.new()
         let shown: u64 = 0u64
+        let is_proc = fn_is_proc(f)
         for a in 0u64..f.arg_oids.len() {
             let m = fn_arg_mode(f, a)
-            if !full && !fn_is_input_mode(m) { continue }
+            if !full && !is_proc && !fn_is_input_mode(m) { continue }
             if shown > 0u64 { b.push_byte(44u8); b.push_byte(32u8) }
             if m == ARG_OUT { b.push_str("OUT ") }
             else if m == ARG_INOUT { b.push_str("INOUT ") }
@@ -1314,8 +1422,9 @@ pub fn function_rows(st: EngineState, snap: Snapshot, mut rows: Vec<Vec<Val>>) {
         }
         let fn_ns = schema_oid_in(st, snap, fn_schema(f))
         if fn_ns == 0i64 { fn_ns = NS_PUBLIC }
-        rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(fn_ns), Val.Text("f"), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(bs(tb)),
-            Val.Text(f.source.clone()), Val.Text(if f.volatility == 105u8 { "i" } else if f.volatility == 115u8 { "s" } else { "v" }), Val.Bool(f.strict), Val.Bool(f.ret_set)])
+        let vc = fn_volatility_char(f)
+        rows.push([Val.Int(f.oid.to_i64()), Val.Text(f.name.clone()), Val.Int(fn_ns), Val.Text(if fn_is_proc(f) { "p" } else { "f" }), Val.Int(f.ret_oid.to_i64()), Val.Int(nargs), Val.Int(defaults), Val.Text(bs(tb)),
+            Val.Text(f.source.clone()), Val.Text(if vc == 105u8 { "i" } else if vc == 115u8 { "s" } else { "v" }), Val.Bool(f.strict), Val.Bool(f.ret_set)])
         add_security_columns(st, snap, SEC_FUNCTION, f.oid, [SEC_DEFINER], mut rows)
         let last = rows.len() - 1u64
         pgdump_push_proc_tail(mut rows[last], if f.lang == LANG_SQL { 14i64 } else { 13542i64 }, pgdump_obj_acl(st, snap, SEC_FUNCTION, f.oid, 0u8), f.ret_set)
@@ -1357,118 +1466,194 @@ fn type_match(have: u32, want: u32, is_row: bool) -> u64 {
     if have == OID_TEXT || class == 3u8 { 1u64 } else { 0u64 }
 }
 
-/// Which of the functions `name` takes arguments of these types.
+/// Append bytecode of `src` into `dst`, relocating constant/jump/subquery indices.
 @overflow(wrap)
-fn choose_function(st: EngineState, snap: Snapshot, name: str, args: Vec<u32>, has_variadic_kw: bool) -> u64 fails { PgError } {
+fn append_expr_prog(mut dst: ExprProg, src: ExprProg) {
+    let code_off = dst.code.len().to_u32()
+    let const_off = dst.consts.len().to_u32()
+    let sub_off = dst.subs.len().to_u32()
+    for c in src.consts { dst.consts.push(c.clone()) }
+    for s in src.subs { dst.subs.push(s.clone()) }
+    for ins in src.code {
+        let adj = ins
+        if ins.op == OP_PUSH_CONST { adj.arg = ins.arg + const_off }
+        else if ins.op == OP_JUMP || ins.op == OP_JUMP_IF_NOT_TRUE { adj.arg = ins.arg + code_off }
+        else if ins.op == OP_SCALAR_SUB || ins.op == OP_EXISTS || ins.op == OP_ANY_SUB || ins.op == OP_ROW_SUB { adj.arg = ins.arg + sub_off }
+        dst.code.push(adj)
+    }
+}
+
+/// Resolve a function or procedure call supporting positional, named (`=>` / `:=`), and `VARIADIC [name =>]`.
+/// Returns `(fn_idx, slot_map)` where `slot_map[k]` is caller arg index for routine slot `k`, or `-1` for default.
+/// For functions, slots are `fn_input_indices(f)`; for procedures (`want_proc`), slots are all `0..f.arg_oids.len()`.
+@overflow(wrap)
+fn choose_function_ex(st: EngineState, snap: Snapshot, name: str, arg_names: Vec<str>, arg_oids: Vec<u32>, has_variadic_kw: bool, want_proc: bool) -> (u64, Vec<i64>) fails { PgError } {
+    let n_pos: u64 = 0u64
+    while n_pos < arg_names.len() && arg_names[n_pos].len() == 0u64 { n_pos = n_pos + 1u64 }
+    let has_named = n_pos < arg_names.len()
     let best: i64 = -1i64
     let best_score: u64 = 0u64
+    let best_map: Vec<i64> = []
+    let saw_wrong_kind = false
     for i in functions_named(st, snap, name) {
         let f: view FunctionDef = st.functions[i]
-        let in_idx = fn_input_indices(f)
-        let n_in = in_idx.len()
-        let v_pos = fn_variadic_pos(f)
-        if has_variadic_kw {
-            if v_pos < 0i64 || args.len() != n_in { continue }
-            let score: u64 = 2u64
-            let fits = true
-            for a in 0u64..args.len() {
-                let pa = in_idx[a]
-                let m = type_match(args[a], f.arg_oids[pa], f.arg_rows[pa])
-                if m == 0u64 { fits = false }
-                score = score + m * 4u64
-            }
-            if fits && score > best_score { best = i.to_i64(); best_score = score }
-            continue
-        }
-        if v_pos < 0i64 {
-            if args.len() > n_in || (args.len() < n_in && f.arg_defaults[in_idx[args.len()]].len() == 0u64) { continue }
-            let score: u64 = 3u64
-            let fits = true
-            for a in 0u64..args.len() {
-                let pa = in_idx[a]
-                let m = type_match(args[a], f.arg_oids[pa], f.arg_rows[pa])
-                if m == 0u64 { fits = false }
-                score = score + m * 4u64
-            }
-            // Of equals, the one that needs no defaults.
-            if args.len() == n_in { score = score + 1u64 }
-            if fits && score > best_score { best = i.to_i64(); best_score = score }
-        } else {
-            let vp = v_pos.to_u64()
-            if args.len() <= vp && f.arg_defaults[in_idx[args.len()]].len() == 0u64 { continue }
-            let elem_oid = array_elem_oid(f.arg_oids[in_idx[vp]])
+        if fn_is_proc(f) != want_proc { saw_wrong_kind = true; continue }
+        let slots: Vec<u64> = if want_proc {
+            let all: Vec<u64> = []
+            for a in 0u64..f.arg_oids.len() { all.push(a) }
+            move all
+        } else { fn_input_indices(f) }
+        let n_slots = slots.len()
+        let v_slot: i64 = -1i64
+        for s in 0u64..n_slots { if fn_arg_mode(f, slots[s]) == ARG_VARIADIC { v_slot = s.to_i64(); break } }
+        if !has_named && !has_variadic_kw && v_slot >= 0i64 && arg_oids.len() > v_slot.to_u64() {
+            let vp = v_slot.to_u64()
+            let elem_oid = array_elem_oid(f.arg_oids[slots[vp]])
             let score: u64 = 1u64
             let fits = true
-            for a in 0u64..args.len() {
-                let m = if a < vp {
-                    let pa = in_idx[a]
-                    type_match(args[a], f.arg_oids[pa], f.arg_rows[pa])
-                } else {
-                    type_match(args[a], elem_oid, false)
-                }
+            for a in 0u64..arg_oids.len() {
+                let m = if a < vp { type_match(arg_oids[a], f.arg_oids[slots[a]], f.arg_rows[slots[a]]) } else { type_match(arg_oids[a], elem_oid, false) }
                 if m == 0u64 { fits = false }
                 score = score + m * 4u64
             }
-            if fits && score > best_score { best = i.to_i64(); best_score = score }
+            if fits && score > best_score {
+                best = i.to_i64(); best_score = score
+                let sm: Vec<i64> = []
+                for a in 0u64..arg_oids.len() { sm.push(a.to_i64()) }
+                best_map = move sm
+            }
+            continue
         }
+        if has_variadic_kw && v_slot < 0i64 { continue }
+        if n_pos > n_slots || arg_oids.len() > n_slots { continue }
+        let sm: Vec<i64> = Vec.filled(n_slots, -1i64)
+        let fits = true
+        for k in 0u64..n_pos { sm[k] = k.to_i64() }
+        for k in n_pos..arg_names.len() {
+            let nm = arg_names[k]
+            let hit: i64 = -1i64
+            for s in 0u64..n_slots {
+                if f.arg_names[slots[s]].len() > 0u64 && ascii_lower(f.arg_names[slots[s]]) == nm { hit = s.to_i64(); break }
+            }
+            if hit < 0i64 || sm[hit.to_u64()] >= 0i64 { fits = false; break }
+            sm[hit.to_u64()] = k.to_i64()
+        }
+        if !fits { continue }
+        if has_variadic_kw {
+            let last_arg = (arg_oids.len() - 1u64).to_i64()
+            if sm[v_slot.to_u64()] != last_arg { continue }
+        }
+        let score: u64 = if has_variadic_kw { 2u64 } else { 3u64 }
+        let missing: u64 = 0u64
+        for s in 0u64..n_slots {
+            let pa = slots[s]
+            if sm[s] < 0i64 {
+                if f.arg_defaults[pa].len() == 0u64 && !(want_proc && fn_arg_mode(f, pa) == ARG_OUT) { fits = false; break }
+                missing = missing + 1u64
+            } else {
+                let ci = sm[s].to_u64()
+                if want_proc && fn_arg_mode(f, pa) == ARG_OUT {
+                    if arg_oids[ci] != OID_UNSPECIFIED && type_match(arg_oids[ci], f.arg_oids[pa], false) == 0u64 { fits = false; break }
+                    score = score + 12u64
+                } else {
+                    let m = type_match(arg_oids[ci], f.arg_oids[pa], f.arg_rows[pa])
+                    if m == 0u64 { fits = false; break }
+                    score = score + m * 4u64
+                }
+            }
+        }
+        if missing == 0u64 { score = score + 1u64 }
+        if fits && score > best_score { best = i.to_i64(); best_score = score; best_map = move sm }
     }
     if best < 0i64 {
-        let types = ""
-        for a in 0u64..args.len() { if a > 0u64 { types.push(", ") }; types.push(if args[a] == OID_UNSPECIFIED { "unknown" } else { pg_type_display_name(args[a]) }) }
-        fail pg_err(SqlState.UndefinedFunction, "function ${name}(${types}) does not exist")
+        if saw_wrong_kind {
+            if want_proc { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a procedure", name) }
+            fail pg_err_of(SqlState.WrongObjectType, "\"%\" is a procedure; use CALL to invoke it", name)
+        }
+        fail pg_err_of(SqlState.UndefinedFunction, "routine % does not exist with these argument types", name)
     }
-    best.to_u64()
+    (best.to_u64(), move best_map)
+}
+
+/// Parse `(arg, ...)` after `(` supporting positional, named `name => expr` / `name := expr`, and `VARIADIC [name =>] expr`.
+@overflow(wrap)
+fn parse_call_arg_list(mut p: Parser, mut pl: Planner, st: EngineState, mut names: Vec<str>, mut progs: Vec<ExprProg>, mut oids: Vec<u32>) -> bool fails { PgError } {
+    let has_variadic_kw = false
+    let saw_named = false
+    while !p_is_sym(p, ")") && !p_at_end(p) {
+        if has_variadic_kw { fail pg_err(SqlState.SyntaxError, "VARIADIC argument must be the last argument") }
+        if p_eat_kw(mut p, "variadic") { has_variadic_kw = true }
+        let aname = ""
+        if p.toks[p.pos].kind == TOK_IDENT && (p_sym_at(p, p.pos + 1u64, "=>") || (p_sym_at(p, p.pos + 1u64, ":") && p_sym_at(p, p.pos + 2u64, "="))) {
+            aname = ascii_lower(p.toks[p.pos].text)
+            p.pos = p.pos + (if p_sym_at(p, p.pos + 1u64, "=>") { 2u64 } else { 3u64 })
+            if names.contains(aname) { fail pg_err_of(SqlState.SyntaxError, "argument name \"%\" used more than once", aname) }
+            saw_named = true
+        } else if saw_named {
+            fail pg_err(SqlState.SyntaxError, "positional argument cannot follow named argument")
+        }
+        let arg = compile_expr(mut p, mut pl, st)?
+        names.push(move aname)
+        oids.push(arg.result_oid)
+        progs.push(move arg)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    p_require_sym(mut p, ")")?
+    has_variadic_kw
 }
 
 /// Compile the call of a user function whose name and `(` have been read.
+@overflow(wrap)
 pub fn compile_user_call(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, name: str) fails { PgError } {
-    let oid_at = prog.consts.len()
-    emit_const(mut prog, Val.Null)
-    let starts: Vec<u64> = []
+    let names: Vec<str> = []
+    let raw_progs: Vec<ExprProg> = []
     let oids: Vec<u32> = []
-    let has_variadic_kw = false
-    while !p_is_sym(p, ")") && p.toks[p.pos].kind != TOK_EOF {
-        if has_variadic_kw { fail pg_err(SqlState.SyntaxError, "VARIADIC argument must be the last argument") }
-        if p_eat_kw(mut p, "variadic") { has_variadic_kw = true }
-        if p.toks[p.pos].kind == TOK_IDENT && p_sym_at(p, p.pos + 1u64, "=>") { fail pg_err_of(SqlState.FeatureNotSupported, "named arguments are not supported for function '%'", name) }
-        starts.push(prog.code.len())
-        compile_or(mut p, mut pl, st, mut prog)?
-        oids.push(prog.result_oid)
-        if !p_eat_sym(mut p, ",") { break }
-    }
-    if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing function call") }
-    let fi = choose_function(st, pl.env.snap, name, oids, has_variadic_kw)?
+    let has_variadic_kw = parse_call_arg_list(mut p, mut pl, st, mut names, mut raw_progs, mut oids)?
+    let (fi, smap) = choose_function_ex(st, pl.env.snap, name, names, oids, has_variadic_kw, false)?
     let f: view FunctionDef = st.functions[fi]
     if f.ret_oid == OID_TRIGGER { fail pg_err(SqlState.FeatureNotSupported, "trigger functions can only be called as triggers") }
     if f.ret_set { fail pg_err(SqlState.FeatureNotSupported, "set-returning user functions are only supported in FROM") }
     need_execute(mut pl, st, f.oid)?
-    starts.push(prog.code.len())
+    emit_const(mut prog, Val.Int(f.oid.to_i64()))
     let in_idx = fn_input_indices(f)
     let v_pos = fn_variadic_pos(f)
-    let stack_args = oids.len()
-    if !has_variadic_kw && v_pos >= 0i64 && oids.len() > v_pos.to_u64() {
+    let has_named = names.len() > 0u64 && names[names.len() - 1u64].len() > 0u64
+    let stack_args: u64 = 0u64
+    if !has_named && !has_variadic_kw && v_pos >= 0i64 && raw_progs.len() > v_pos.to_u64() {
         let vp = v_pos.to_u64()
         let arr_oid = f.arg_oids[in_idx[vp]]
         let elem_oid = array_elem_oid(arr_oid)
         for a in 0u64..vp {
             let pa = in_idx[a]
-            if !f.arg_rows[pa] { infer_param(mut pl, mut prog, starts[a], starts[a + 1u64], f.arg_oids[pa]) }
+            if !f.arg_rows[pa] { coerce_call_arg(mut pl, mut raw_progs[a], f.arg_oids[pa])? }
+            append_expr_prog(mut prog, raw_progs[a])
         }
-        for a in vp..oids.len() {
-            infer_param(mut pl, mut prog, starts[a], starts[a + 1u64], elem_oid)
+        for a in vp..raw_progs.len() {
+            coerce_call_arg(mut pl, mut raw_progs[a], elem_oid)?
+            append_expr_prog(mut prog, raw_progs[a])
         }
-        let vcount = (oids.len() - vp).to_u32()
-        emit_op(mut prog, OP_MAKE_ARRAY, 0u8, vcount)
+        emit_op(mut prog, OP_MAKE_ARRAY, 0u8, (raw_progs.len() - vp).to_u32())
         emit_op(mut prog, OP_CAST, 0u8, arr_oid)
         stack_args = vp + 1u64
     } else {
-        for a in 0u64..oids.len() {
-            let pa = in_idx[a]
-            if !f.arg_rows[pa] { infer_param(mut pl, mut prog, starts[a], starts[a + 1u64], f.arg_oids[pa]) }
+        let last_needed: u64 = in_idx.len()
+        if !f.strict {
+            while last_needed > 0u64 && smap[last_needed - 1u64] < 0i64 { last_needed = last_needed - 1u64 }
         }
+        for s in 0u64..last_needed {
+            let pa = in_idx[s]
+            if smap[s] >= 0i64 {
+                let ci = smap[s].to_u64()
+                if !f.arg_rows[pa] { coerce_call_arg(mut pl, mut raw_progs[ci], f.arg_oids[pa])? }
+                append_expr_prog(mut prog, raw_progs[ci])
+            } else {
+                let (dprog, _) = compile_arg_default(st, pl.env.snap, f, pa)?
+                append_expr_prog(mut prog, dprog)
+            }
+        }
+        stack_args = last_needed
     }
-    prog.consts[oid_at] = Val.Int(f.oid.to_i64())
-    emit_op(mut prog, OP_CALL_FN, (stack_args + 1u64).to_u8(), if pl.describe && f.volatility != 105u8 { FN_NOT_CONSTANT } else { FN_CALL_USER })
+    emit_op(mut prog, OP_CALL_FN, (stack_args + 1u64).to_u8(), if pl.describe && fn_volatility_char(f) != 105u8 { FN_NOT_CONSTANT } else { FN_CALL_USER })
     prog.result_oid = if f.ret_oid == OID_RECORD && f.ret_cols.len() > 0u64 { OID_TEXT } else { f.ret_oid }
 }
 
@@ -1601,43 +1786,49 @@ fn coerce_call_arg(mut pl: Planner, mut arg: ExprProg, oid: u32) fails { PgError
 /// Resolve a user function called in FROM (after '(' has been consumed), compiling its arguments.
 @overflow(wrap)
 pub fn compile_from_user_fn(mut p: Parser, mut pl: Planner, st: EngineState, name: str, mut defs: Vec<ColumnDef>) -> SrfCall fails { PgError } {
-    let args: Vec<ExprProg> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let raw_args: Vec<ExprProg> = Vec.new()
     let oids: Vec<u32> = Vec.new()
-    let has_variadic_kw = false
-    while !p_is_sym(p, ")") && !p_at_end(p) {
-        if has_variadic_kw { fail pg_err(SqlState.SyntaxError, "VARIADIC argument must be the last argument") }
-        if p_eat_kw(mut p, "variadic") { has_variadic_kw = true }
-        if p.toks[p.pos].kind == TOK_IDENT && p_sym_at(p, p.pos + 1u64, "=>") {
-            fail pg_err_of(SqlState.FeatureNotSupported, "named arguments are not supported for function '%'", name)
-        }
-        let arg = compile_expr(mut p, mut pl, st)?
-        oids.push(arg.result_oid)
-        args.push(move arg)
-        if !p_eat_sym(mut p, ",") { break }
-    }
-    p_require_sym(mut p, ")")?
-    let fi = choose_function(st, pl.env.snap, name, oids, has_variadic_kw)?
+    let has_variadic_kw = parse_call_arg_list(mut p, mut pl, st, mut names, mut raw_args, mut oids)?
+    let (fi, smap) = choose_function_ex(st, pl.env.snap, name, names, oids, has_variadic_kw, false)?
     let f: view FunctionDef = st.functions[fi]
     if f.ret_oid == OID_TRIGGER { fail pg_err(SqlState.FeatureNotSupported, "trigger functions can only be called as triggers") }
     need_execute(mut pl, st, f.oid)?
     let in_idx = fn_input_indices(f)
     let v_pos = fn_variadic_pos(f)
-    let pack = !has_variadic_kw && v_pos >= 0i64 && args.len() > v_pos.to_u64()
-    let head_n = if pack { v_pos.to_u64() } else { args.len() }
-    for a in 0u64..head_n {
-        let pa = in_idx[a]
-        if !f.arg_rows[pa] { coerce_call_arg(mut pl, mut args[a], f.arg_oids[pa])? }
-    }
-    if pack {
+    let has_named = names.len() > 0u64 && names[names.len() - 1u64].len() > 0u64
+    let args: Vec<ExprProg> = Vec.new()
+    if !has_named && !has_variadic_kw && v_pos >= 0i64 && raw_args.len() > v_pos.to_u64() {
+        let head_n = v_pos.to_u64()
+        for a in 0u64..head_n {
+            let pa = in_idx[a]
+            if !f.arg_rows[pa] { coerce_call_arg(mut pl, mut raw_args[a], f.arg_oids[pa])? }
+            args.push(raw_args[a].clone())
+        }
         let arr_oid = f.arg_oids[in_idx[head_n]]
         let elem_oid = array_elem_oid(arr_oid)
         let tail: Vec<ExprProg> = []
-        for a in head_n..args.len() {
-            coerce_call_arg(mut pl, mut args[a], elem_oid)?
-            tail.push(args[a].clone())
+        for a in head_n..raw_args.len() {
+            coerce_call_arg(mut pl, mut raw_args[a], elem_oid)?
+            tail.push(raw_args[a].clone())
         }
-        args.truncate(head_n)
         args.push(pack_variadic_exprs(tail, arr_oid))
+    } else {
+        let last_needed: u64 = in_idx.len()
+        if !f.strict {
+            while last_needed > 0u64 && smap[last_needed - 1u64] < 0i64 { last_needed = last_needed - 1u64 }
+        }
+        for s in 0u64..last_needed {
+            let pa = in_idx[s]
+            if smap[s] >= 0i64 {
+                let ci = smap[s].to_u64()
+                if !f.arg_rows[pa] { coerce_call_arg(mut pl, mut raw_args[ci], f.arg_oids[pa])? }
+                args.push(raw_args[ci].clone())
+            } else {
+                let (dprog, _) = compile_arg_default(st, pl.env.snap, f, pa)?
+                args.push(move dprog)
+            }
+        }
     }
     let cols: Vec<u32> = Vec.new()
     if f.ret_set || f.ret_cols.len() > 0u64 {
@@ -1697,7 +1888,7 @@ fn format_pg_record(vals: Vec<Val>, cols: Vec<ColumnDef>) -> str {
 
 /// Extract the composite OUT/INOUT output row from a finished frame.
 @overflow(wrap)
-fn extract_out_row(st: EngineState, f: FunctionDef, fr: PlFrame) -> Vec<Val> fails { PgError } {
+fn extract_out_row(st: EngineState, f: FunctionDef, fr: PlFrame) -> Vec<Val> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let ncols = f.ret_cols.len()
     if f.lang == LANG_PLPGSQL && f.prog.out_slots.len() > 0u64 {
         if f.prog.out_slots.len() != ncols {
@@ -1714,10 +1905,13 @@ fn extract_out_row(st: EngineState, f: FunctionDef, fr: PlFrame) -> Vec<Val> fai
         return move row
     }
     if fr.result_rows.len() > 0u64 {
-        if fr.result_rows[0u64].len() != ncols { fail pg_err(SqlState.DatatypeMismatch, "return type mismatch in function \"${f.name}\"") }
+        if fr.result_rows[0u64].len() != ncols { fail pg_err_of(SqlState.DatatypeMismatch, "return type mismatch in function \"%\"", f.name) }
         let row: Vec<Val> = Vec.with_capacity(ncols)
         for k in 0u64..ncols { row.push(coerce_to_column(st, fr.result_rows[0u64][k], f.ret_cols[k])?) }
         return move row
+    }
+    if ncols == 1u64 && !val_is_null(fr.result) {
+        return [coerce_to_column(st, fr.result, f.ret_cols[0u64])?]
     }
     Vec.filled(ncols, Val.Null)
 }
@@ -1735,6 +1929,7 @@ pub fn call_user_srf(oid: u32, given: Vec<Val>, st: EngineState, env: QueryEnv, 
     let fr = pl_frame(st, env.snap, st.functions[i].prog)?
     fr.env.now_pg_us = env.now_pg_us
     let _ = act_as_definer(st, mut fr.env.snap, oid)
+    if st.functions[i].search_path.len() > 0u64 { fr.env.snap.search_path = st.functions[i].search_path.clone() }
     cx.call_depth = cx.call_depth + 1u64
     let nest = cx.nest
     cx.nest = nest + 1u64
@@ -1787,6 +1982,7 @@ fn call_user_function(args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: Ex
     let fr = pl_frame(st, env.snap, st.functions[i].prog)?
     fr.env.now_pg_us = env.now_pg_us
     let _ = act_as_definer(st, mut fr.env.snap, oid)
+    if st.functions[i].search_path.len() > 0u64 { fr.env.snap.search_path = st.functions[i].search_path.clone() }
     // Defaults of parameters may call functions too, so they are part of the call.
     cx.call_depth = cx.call_depth + 1u64
     let nest = cx.nest
@@ -1808,7 +2004,7 @@ fn call_user_function(args: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: Ex
     }
 }
 
-fn function_result(st: EngineState, f: FunctionDef, fr: PlFrame) -> Val fails { PgError } {
+fn function_result(st: EngineState, f: FunctionDef, fr: PlFrame) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if f.ret_oid == OID_VOID { return Val.Text("") }
     if f.ret_oid == OID_RECORD && f.ret_cols.len() > 0u64 {
         return Val.Text(format_pg_record(extract_out_row(st, f, fr)?, f.ret_cols))
@@ -1868,7 +2064,10 @@ fn scalar_var(move name: str, oid: u32) -> PlVar { PlVar { name: move name, kind
 @overflow(wrap)
 fn pl_compiler(f: FunctionDef) -> PlCompiler {
     let out_cols = if !f.ret_set && f.ret_cols.len() > 0u64 { f.ret_cols.len() } else { 0u64 }
-    let c = PlCompiler { p: Parser { toks: [], pos: 0u64 }, prog: PlProg { ret_set: f.ret_set, out_cols }, names: [], fname: ascii_lower(f.name), args_at: 0u64, argc: 0u64, ret_oid: f.ret_oid, loops: [], tries: 0u64, handling: 0u64, nesting: 0u64 }
+    let ret_col_oids: Vec<u32> = []
+    for rc in f.ret_cols { ret_col_oids.push(rc.oid) }
+    if ret_col_oids.len() == 0u64 && f.ret_set { ret_col_oids.push(f.ret_oid) }
+    let c = PlCompiler { p: Parser { toks: [], pos: 0u64 }, prog: PlProg { ret_set: f.ret_set, out_cols, ret_col_oids: move ret_col_oids }, names: [], fname: ascii_lower(f.name), args_at: 0u64, argc: 0u64, ret_oid: f.ret_oid, loops: [], tries: 0u64, handling: 0u64, nesting: 0u64 }
     let vars: Vec<PlVar> = [scalar_var("found", OID_BOOL), scalar_var("sqlstate", OID_TEXT), scalar_var("sqlerrm", OID_TEXT)]
     if f.ret_oid == OID_TRIGGER {
         for name in ["new", "old"] { vars.push(PlVar { name: name.clone(), kind: VAR_RECORD, col: output_column("", 0u32), of: "" }) }
@@ -1892,6 +2091,14 @@ fn pl_compiler(f: FunctionDef) -> PlCompiler {
             if f.arg_rows[a] { v.kind = VAR_ROW }
             vars.push(move v)
             if fn_is_output_mode(fn_arg_mode(f, a)) { c.prog.out_slots.push(slot) }
+        }
+        // RETURNS TABLE (col1 type1, ...): columns act as implicit OUT variables in PL/pgSQL.
+        if f.ret_set && c.prog.out_slots.len() == 0u64 && f.ret_oid == OID_RECORD && f.ret_cols.len() > 0u64 {
+            for rc in f.ret_cols {
+                let slot = vars.len()
+                vars.push(scalar_var(ascii_lower(rc.name), rc.oid))
+                c.prog.out_slots.push(slot)
+            }
         }
     }
     c.argc = vars.len() - c.args_at
@@ -2078,7 +2285,7 @@ fn pl_body(mut c: PlCompiler, st: EngineState, snap: Snapshot) fails { PgError }
     let _ = p_eat_sym(mut c.p, ";")
     if !p_at_end(c.p) { fail pl_near(c) }
     c.what = ""
-    if c.ret_oid == OID_VOID || c.prog.out_slots.len() > 0u64 { let _ = pl_emit(mut c, PlOp { kind: PL_RETURN }) }
+    if c.ret_oid == OID_VOID || c.prog.out_slots.len() > 0u64 || c.prog.ret_set { let _ = pl_emit(mut c, PlOp { kind: PL_RETURN }) }
     else { let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "2F005", text: "control reached end of ${if c.ret_oid == OID_TRIGGER { "trigger procedure" } else { "function" }} without RETURN" }) }
 }
 
@@ -2447,7 +2654,75 @@ fn pl_statement_of(mut c: PlCompiler, st: EngineState, snap: Snapshot, move labe
         c.prog.ops[over].a = pl_here(c)
         return
     }
-    if p_is_kw(c.p, "commit") || p_is_kw(c.p, "rollback") || p_is_kw(c.p, "savepoint") || p_is_kw(c.p, "release") {
+    if p_eat_kw(mut c.p, "call") {
+        let pname = parse_object_name(mut c.p)?
+        p_require_sym(mut c.p, "(")?
+        let op = PlOp { kind: PL_CALL, text: move pname, writes: true }
+        let list: Vec<Token> = []
+        let has_var = false
+        let saw_named = false
+        while !p_is_sym(c.p, ")") && !p_at_end(c.p) {
+            if has_var { fail pg_err(SqlState.SyntaxError, "VARIADIC argument must be the last argument") }
+            if p_eat_kw(mut c.p, "variadic") { has_var = true }
+            let aname = ""
+            if c.p.toks[c.p.pos].kind == TOK_IDENT && (p_sym_at(c.p, c.p.pos + 1u64, "=>") || (p_sym_at(c.p, c.p.pos + 1u64, ":") && p_sym_at(c.p, c.p.pos + 2u64, "="))) {
+                aname = ascii_lower(c.p.toks[c.p.pos].text)
+                c.p.pos = c.p.pos + (if p_sym_at(c.p, c.p.pos + 1u64, "=>") { 2u64 } else { 3u64 })
+                if op.names.contains(aname) { fail pg_err_of(SqlState.SyntaxError, "argument name \"%\" used more than once", aname) }
+                saw_named = true
+            } else if saw_named {
+                fail pg_err(SqlState.SyntaxError, "positional argument cannot follow named argument")
+            }
+            let item: Vec<Token> = []
+            let dep: u64 = 0u64
+            let a_from = c.p.pos
+            while !p_at_end(c.p) {
+                if dep == 0u64 && (p_is_sym(c.p, ",") || p_is_sym(c.p, ")") || p_is_sym(c.p, ";")) { break }
+                if p_is_sym(c.p, "(") || p_is_sym(c.p, "[") { dep = dep + 1u64 }
+                else if (p_is_sym(c.p, ")") || p_is_sym(c.p, "]")) && dep > 0u64 { dep = dep - 1u64 }
+                item.push(p_peek(c.p))
+                c.p.pos = c.p.pos + 1u64
+            }
+            if c.p.pos == a_from { fail pl_near(c) }
+            let tgt = PlTarget { slot: std.u64.MAX, field: "" }
+            if item.len() == 1u64 && item[0u64].kind == TOK_IDENT {
+                if pl_find(c, ascii_lower(item[0u64].text)) is .Some(sl) { tgt.slot = sl }
+            } else if item.len() == 3u64 && item[0u64].kind == TOK_IDENT && is_sym_token(item[1u64], ".") && item[2u64].kind == TOK_IDENT {
+                if pl_find(c, ascii_lower(item[0u64].text)) is .Some(sl) {
+                    if c.prog.vars[sl].kind == VAR_RECORD || c.prog.vars[sl].kind == VAR_ROW {
+                        tgt.slot = sl; tgt.field = ascii_lower(item[2u64].text)
+                    }
+                }
+            }
+            if op.names.len() > 0u64 { push_tok(mut list, TOK_SYM, ",", 0i64) }
+            for it in item { list.push(it.clone()) }
+            op.names.push(move aname)
+            op.into.push(move tgt)
+            if !p_eat_sym(mut c.p, ",") { break }
+        }
+        p_require_sym(mut c.p, ")")?
+        pl_semicolon(mut c)?
+        if has_var { op.b = 1u64 }
+        if list.len() > 0u64 {
+            op.toks = select_of(list)
+            pl_scan(c, mut op)?
+        }
+        let _ = pl_emit(mut c, move op)
+        return
+    }
+    if p_is_kw(c.p, "commit") || p_is_kw(c.p, "rollback") {
+        let is_rb = p_eat_kw(mut c.p, "rollback")
+        if !is_rb { p_require_kw(mut c.p, "commit")? }
+        let _ = p_eat_kw(mut c.p, "work") || p_eat_kw(mut c.p, "transaction")
+        if p_eat_kw(mut c.p, "and") {
+            let _ = p_eat_kw(mut c.p, "no")
+            p_require_kw(mut c.p, "chain")?
+        }
+        pl_semicolon(mut c)?
+        let _ = pl_emit(mut c, PlOp { kind: PL_TX_CTRL, a: if is_rb { 1u64 } else { 0u64 }, writes: true })
+        return
+    }
+    if p_is_kw(c.p, "savepoint") || p_is_kw(c.p, "release") {
         let _ = pl_until(mut c, [])?
         pl_semicolon(mut c)?
         let _ = pl_emit(mut c, PlOp { kind: PL_FAIL, state: "2D000", text: "invalid transaction termination" })
@@ -2954,13 +3229,48 @@ fn pl_exit(mut c: PlCompiler) fails { PgError } {
 /// After RETURN.
 @overflow(wrap)
 fn pl_return(mut c: PlCompiler) fails { PgError } {
-    if p_is_kw(c.p, "next") || p_is_kw(c.p, "query") { fail pg_err(SqlState.FeatureNotSupported, "functions returning sets are not supported") }
+    if p_eat_kw(mut c.p, "next") {
+        if !c.prog.ret_set { fail pg_err(SqlState.FeatureNotSupported, "RETURN NEXT cannot be used in a non-set-returning function") }
+        let has_out = c.prog.out_slots.len() > 0u64
+        if p_eat_sym(mut c.p, ";") {
+            if !has_out { fail pg_err(SqlState.SyntaxError, "RETURN NEXT must have a parameter") }
+            let _ = pl_emit(mut c, PlOp { kind: PL_RETURN_NEXT })
+            return
+        }
+        if has_out { fail pg_err(SqlState.SyntaxError, "RETURN NEXT cannot have a parameter in function with OUT parameters") }
+        let toks = pl_until(mut c, [])?
+        pl_semicolon(mut c)?
+        if pl_record_named(c, toks) is .Some(slot) {
+            let _ = pl_emit(mut c, PlOp { kind: PL_RETURN_NEXT, a: slot + 1u64 })
+            return
+        }
+        let at = pl_query_op(mut c, PL_RETURN_NEXT, select_of(toks))?
+        pl_note(mut c, at, "PL/pgSQL expression", "")
+        return
+    }
+    if p_eat_kw(mut c.p, "query") {
+        if !c.prog.ret_set { fail pg_err(SqlState.FeatureNotSupported, "RETURN QUERY cannot be used in a non-set-returning function") }
+        if p_eat_kw(mut c.p, "execute") {
+            let op = PlOp { kind: PL_RETURN_QUERY, b: 1u64 }
+            op.toks = pl_dynamic(mut c, mut op, [])?
+            pl_semicolon(mut c)?
+            pl_scan(c, mut op)?
+            let _ = pl_emit(mut c, move op)
+            return
+        }
+        let toks = pl_until(mut c, [])?
+        pl_semicolon(mut c)?
+        let at = pl_query_op(mut c, PL_RETURN_QUERY, with_eof(move toks))?
+        pl_note(mut c, at, "SQL statement", "")
+        return
+    }
     let has_out = c.prog.out_slots.len() > 0u64
     if p_eat_sym(mut c.p, ";") {
-        if c.ret_oid != OID_VOID && !has_out { fail pg_err(SqlState.SyntaxError, "missing expression at or near \";\"") }
+        if c.ret_oid != OID_VOID && !has_out && !c.prog.ret_set { fail pg_err(SqlState.SyntaxError, "missing expression at or near \";\"") }
         let _ = pl_emit(mut c, PlOp { kind: PL_RETURN })
         return
     }
+    if c.prog.ret_set { fail pg_err(SqlState.SyntaxError, "RETURN cannot have a parameter in function returning set") }
     if has_out { fail pg_err(SqlState.SyntaxError, "RETURN cannot have a parameter in function with OUT parameters") }
     if c.ret_oid == OID_VOID { fail pg_err(custom_state("42804"), "RETURN cannot have a parameter in function returning void") }
     let toks = pl_until(mut c, [])?
@@ -3204,6 +3514,7 @@ struct PlTry {
     gucs: u64               // lengths of the overlays then: setting changes
     locks: u64              // and row locks
     repl_ops: u64 = 0u64    // and queued replication ops
+    lo_ops: u64 = 0u64      // and queued Large Object ops
     open_gens: Vec<u64> = [] // snapshot of each cursor's open_gen on block entry
 }
 
@@ -3327,7 +3638,7 @@ fn set_args(st: EngineState, snap: Snapshot, f: FunctionDef, mut fr: PlFrame, ar
 fn pl_fixed_slots(ret_oid: u32) -> u64 { if ret_oid == OID_TRIGGER { SLOT_TG_RELID + 1u64 } else { SLOT_NEW } }
 
 /// Set the fields of a record from a document made by record_json.
-fn fill_record(st: EngineState, mut r: PlRecord, doc: str) fails { PgError } {
+fn fill_record(st: EngineState, mut r: PlRecord, doc: str) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     for i in 0u64..r.names.len() {
         let elem = array_elem_oid(r.oids[i])
         let v = if r.oids[i] == OID_JSONB {
@@ -3484,7 +3795,7 @@ fn function_context(st: EngineState, snap: Snapshot, f: FunctionDef, pc: u64) ->
     let op: view PlOp = f.prog.ops[pc]
     if f.lang == LANG_SQL {
         if f.expr_toks.len() > 0u64 || f.prog.ops.len() == 1u64 && !op.writes {
-            let whole = f.ret_set && f.volatility != 118u8
+            let whole = f.ret_set && fn_volatility_char(f) != 118u8
             for t in op.toks { if t.kind == TOK_IDENT && t.num == 0i64 && one_of(t.text, "from where group having order limit offset union with") { whole = f.ret_set && whole; if !f.ret_set { return "SQL function \"${f.name}\" statement 1" } } }
             if whole || !f.ret_set { return "" }
         }
@@ -3661,7 +3972,7 @@ fn pl_rollback_cursors(mut fr: PlFrame, snap: Vec<u64>) {
 }
 
 @overflow(wrap)
-fn apply_bound_cursor_args(st: EngineState, prog: PlProg, mut fr: PlFrame, def_idx: u64, rows: Vec<Vec<Val>>) fails { PgError } {
+fn apply_bound_cursor_args(st: EngineState, prog: PlProg, mut fr: PlFrame, def_idx: u64, rows: Vec<Vec<Val>>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let def: view PlCursorDef = prog.cursor_defs[def_idx]
     if rows.len() != 1u64 || rows[0u64].len() != def.arg_slots.len() {
         fail pg_err(SqlState.SyntaxError, "cursor arguments expression must return one row")
@@ -3688,7 +3999,7 @@ fn pl_cursor_count(crows: Vec<Vec<Val>>) -> i64 fails { PgError } {
 
 /// Shared execution for `PL_CUR_FETCH` and `PL_CUR_MOVE` once `count` has been evaluated.
 @overflow(wrap)
-fn pl_cursor_advance(st: EngineState, prog: PlProg, mut fr: PlFrame, pc: u64, count: i64) -> u8 fails { PgError } {
+fn pl_cursor_advance(st: EngineState, prog: PlProg, mut fr: PlFrame, pc: u64, count: i64) -> u8 needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let op: view PlOp = prog.ops[pc]
     let def: view PlCursorDef = prog.cursor_defs[op.a]
     let ci = def.cur_idx
@@ -3811,6 +4122,29 @@ fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8
     if op.kind >= PL_CUR_OPEN && op.kind <= PL_CUR_FOR_NEXT {
         return pl_cursor_step(st, prog, mut fr, mut cx)?
     }
+    if op.kind == PL_RETURN_QUERY && op.b == 1u64 {
+        let gcols: Vec<ColDesc> = []
+        let given = pl_eval(st, prog, fr, op, mut cx, mut gcols)?
+        if given.len() != 1u64 || given[0u64].len() < 1u64 || gcols.len() < given[0u64].len() {
+            fail pg_err(SqlState.SyntaxError, "RETURN QUERY EXECUTE expression must return one row")
+        }
+        if val_is_null(given[0u64][0u64]) { fail pg_err(custom_state("22004"), "query string argument of EXECUTE is null") }
+        let qtoks = lex_sql(text_of(given[0u64][0u64]))?
+        let qhead = main_head(qtoks)
+        if !is_query_head(qhead) || toks_has_dml_cte(qtoks) { return PL_NEEDS_WRITE }
+        let dparams: Vec<Val> = []
+        let doids: Vec<u32> = []
+        for k in 1u64..given[0u64].len() { dparams.push(given[0u64][k].clone()); doids.push(gcols[k].type_oid) }
+        let dpl = planner_new(st, fr.env.snap, dparams, false)
+        dpl.env.now_pg_us = fr.env.now_pg_us
+        for oid in doids { dpl.env.param_oids.push(oid) }
+        let dp = Parser { toks: move qtoks, pos: 0u64 }
+        let dplan = parse_query(mut dp, mut dpl, st)?
+        expect_statement_end(dp)?
+        let drows = run_query(dplan, st, dpl.env, mut cx, 0u64)?
+        let dn = drows.len().to_i64()
+        return pl_finish(st, prog, mut fr, move drows, dplan.cols, dn, mut cx)?
+    }
     let cols: Vec<ColDesc> = []
     if op.toks.len() > 0u64 {
         let rows = pl_eval(st, prog, fr, op, mut cx, mut cols)?
@@ -3820,6 +4154,18 @@ fn pl_step(st: EngineState, prog: PlProg, mut fr: PlFrame, mut cx: ExecCx) -> u8
     let next = fr.pc + 1u64
     if op.kind == PL_JUMP { next = op.a }
     else if op.kind == PL_NOP {}
+    else if op.kind == PL_RETURN_NEXT {
+        if fr.result_rows.len() >= 1000000u64 { fail pg_err(SqlState.ProgramLimitExceeded, "set-returning function exceeded 1000000 rows") }
+        if op.a > 0u64 {
+            let sl = op.a - 1u64
+            if !fr.slots[sl].assigned { fail not_assigned(prog.vars[sl].name) }
+            fr.result_rows.push(fr.slots[sl].rec.vals.clone())
+        } else {
+            let row: Vec<Val> = Vec.with_capacity(prog.out_slots.len())
+            for sl in prog.out_slots { row.push(fr.slots[sl].val.clone()) }
+            fr.result_rows.push(move row)
+        }
+    }
     else if op.kind == PL_NEXT_ROW {
         let at = fr.cursors[op.a].at
         if at < fr.cursors[op.a].rows.len() {
@@ -3903,11 +4249,11 @@ fn pl_clear(mut fr: PlFrame, kind: u8, slot: u64) {
 }
 
 /// Set the fields of a record of fixed columns, in their order.
-fn pl_fill_row(st: EngineState, mut r: PlRecord, vals: Vec<Val>) fails { PgError } {
+fn pl_fill_row(st: EngineState, mut r: PlRecord, vals: Vec<Val>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     for i in 0u64..r.oids.len() { r.vals[i] = if i < vals.len() { coerce_to_column(st, vals[i], output_column("", r.oids[i]))? } else { Val.Null } }
 }
 
-fn pl_set_target(st: EngineState, prog: PlProg, mut fr: PlFrame, t: PlTarget, v: Val) fails { PgError } {
+fn pl_set_target(st: EngineState, prog: PlProg, mut fr: PlFrame, t: PlTarget, v: Val) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if t.field.len() > 0u64 {
         for i in 0u64..fr.slots[t.slot].rec.names.len() {
             if fr.slots[t.slot].rec.names[i] == t.field {
@@ -3933,7 +4279,7 @@ fn pl_set_target(st: EngineState, prog: PlProg, mut fr: PlFrame, t: PlTarget, v:
 }
 
 /// Store a row in the variables of INTO or FOR.
-fn pl_store(st: EngineState, prog: PlProg, mut fr: PlFrame, into: Vec<PlTarget>, row: Vec<Val>, cols: Vec<ColDesc>) fails { PgError } {
+fn pl_store(st: EngineState, prog: PlProg, mut fr: PlFrame, into: Vec<PlTarget>, row: Vec<Val>, cols: Vec<ColDesc>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let t: view PlTarget = into[0u64]
     if into.len() == 1u64 && t.field.len() == 0u64 && prog.vars[t.slot].kind != VAR_SCALAR && prog.vars[t.slot].kind != VAR_TYPE_OF {
         if pl_is_row(prog, t.slot) {
@@ -3996,7 +4342,7 @@ fn pl_finish_foreach(mut fr: PlFrame, op: PlOp, rows: Vec<Vec<Val>>, cols: Vec<C
 
 /// Do what the step at `fr.pc` does with the result of its statement, and go on to the next one.
 @overflow(wrap)
-fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<Val>>, cols: Vec<ColDesc>, count: i64, mut cx: ExecCx) -> u8 fails { PgError } {
+fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<Val>>, cols: Vec<ColDesc>, count: i64, mut cx: ExecCx) -> u8 needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let op: view PlOp = prog.ops[fr.pc]
     let next = fr.pc + 1u64
     if op.kind == PL_SQL || op.kind == PL_PERFORM || op.kind == PL_EXECUTE {
@@ -4023,8 +4369,24 @@ fn pl_finish(st: EngineState, prog: PlProg, mut fr: PlFrame, move rows: Vec<Vec<
             fail pg_err(if rows.len() > 1u64 { SqlState.CardinalityViolation } else { SqlState.SyntaxError }, "RAISE expression must return one row")
         }
         pl_raise_now(st, op, rows[0u64], cols, mut cx)?
+    } else if op.kind == PL_RETURN_NEXT {
+        if rows.len() != 1u64 { fail pg_err(SqlState.CardinalityViolation, "RETURN NEXT expression must return one row") }
+        if fr.result_rows.len() >= 1000000u64 { fail pg_err(SqlState.ProgramLimitExceeded, "set-returning function exceeded 1000000 rows") }
+        fr.result_rows.push(rows[0u64].clone())
+    } else if op.kind == PL_RETURN_QUERY {
+        let want_n = prog.ret_col_oids.len()
+        if cols.len() != want_n { fail pg_err(SqlState.DatatypeMismatch, "structure of query does not match function result type") }
+        for c in 0u64..want_n {
+            if !cmp_types_compatible_st(st, cols[c].type_oid, prog.ret_col_oids[c]) {
+                fail pg_err(SqlState.DatatypeMismatch, "structure of query does not match function result type")
+            }
+        }
+        fr.rows = count
+        if fr.slots.len() > SLOT_FOUND { fr.slots[SLOT_FOUND].val = Val.Bool(rows.len() > 0u64) }
+        if fr.result_rows.len() + rows.len() > 1000000u64 { fail pg_err(SqlState.ProgramLimitExceeded, "set-returning function exceeded 1000000 rows") }
+        for r in move rows { fr.result_rows.push(move r) }
     } else {
-        if op.kind == PL_RETURN && (prog.ret_set || prog.out_cols > 1u64) {
+        if op.kind == PL_RETURN && (prog.ret_set || prog.out_cols > 0u64) {
             fr.result_rows = move rows
             fr.result_cols_len = cols.len()
             fr.has_result_cols = true
@@ -4149,7 +4511,7 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
         let kind = f.prog.ops[pc].kind
         if kind == PL_DIAG { fr.here = function_context(st, fr.env.snap, f, pc) }
         if kind == PL_TRY {
-            fr.tries.push(PlTry { op: fr.pc, gucs: cx.gucs.len(), locks: cx.locks.len(), repl_ops: cx.repl_ops.len(), open_gens: pl_snapshot_cursors(fr) })
+            fr.tries.push(PlTry { op: fr.pc, gucs: cx.gucs.len(), locks: cx.locks.len(), repl_ops: cx.repl_ops.len(), lo_ops: cx.lo_ops.len(), open_gens: pl_snapshot_cursors(fr) })
             fr.pc = fr.pc + 1u64
             continue
         }
@@ -4185,6 +4547,8 @@ fn run_pure(st: EngineState, f: FunctionDef, mut fr: PlFrame, mut cx: ExecCx) ne
                         cx.gucs.truncate(t.gucs)
                         cx.locks.truncate(t.locks)
                         cx.repl_ops.truncate(t.repl_ops)
+                        cx.lo_ops.truncate(t.lo_ops)
+                        cx.lo_data.truncate(t.lo_ops)
                         pl_rollback_cursors(mut fr, t.open_gens)
                         pl_enter_handler(mut fr, to ?? 0u64, f.prog.ops[t.op].b, state, message.clone())
                     }
@@ -4221,15 +4585,38 @@ fn run_function(mut st: EngineState, mut tx: TxnState, i: u64, mut fr: PlFrame) 
     let caller = tx.snapshot.role
     let restricted = tx.snapshot.definer
     let running = st.running_role
+    let saved_sp = tx.snapshot.search_path.clone()
+    let sp_idx: i64 = -1i64
+    let saved_tx_ok = st.pl_tx_ok
+    if !fn_is_proc(st.functions[i]) && st.functions[i].name.len() > 0u64 { st.pl_tx_ok = false }
     if act_as_definer(st, mut fr.env.snap, oid) {
         tx.snapshot.role = fr.env.snap.role
         tx.snapshot.definer = true
         st.running_role = fr.env.snap.role
+        st.pl_tx_ok = false
+    }
+    if st.functions[i].search_path.len() > 0u64 {
+        st.pl_tx_ok = false
+        let fsp = st.functions[i].search_path.clone()
+        tx.snapshot.search_path = fsp.clone()
+        fr.env.snap.search_path = fsp.clone()
+        sp_idx = st.running_gucs.len().to_i64()
+        st.running_gucs.push(TxnGuc { name: "search_path", value: .Some(if fsp.trim().len() == 0u64 { "" } else { move fsp }), local: true })
     }
     let res = try run_steps(mut st, mut tx, mut at, mut fr)
+    st.pl_tx_ok = saved_tx_ok
     tx.snapshot.role = caller
     tx.snapshot.definer = restricted
+    tx.snapshot.search_path = move saved_sp
     st.running_role = running
+    if sp_idx >= 0i64 && sp_idx.to_u64() < st.running_gucs.len() {
+        let k = sp_idx.to_u64()
+        while k + 1u64 < st.running_gucs.len() {
+            st.running_gucs[k] = st.running_gucs[k + 1u64].clone()
+            k = k + 1u64
+        }
+        st.running_gucs.truncate(st.running_gucs.len() - 1u64)
+    }
     // What a RETURN out of exception blocks, or an error, has left open.
     drop_savepoints_from(mut tx, points)
     st.call_depth = st.call_depth - 1u64
@@ -4275,7 +4662,9 @@ fn run_steps(mut st: EngineState, mut tx: TxnState, mut at: u64, mut fr: PlFrame
             tick_interrupt(mut step_ticks, st.stmt_deadline_ns)?
             let r = pl_step(st, st.functions[at].prog, mut fr, mut cx)?
             flush_gucs(mut st, mut cx)
+            if st.lo_pending_ops.len() > 0u64 { apply_pending_lo_ops(mut st, mut tx)? }
             if r == PL_NEEDS_WRITE { r = pl_write(mut st, mut tx, at, mut fr, mut cx)? }
+            if st.lo_pending_ops.len() > 0u64 { apply_pending_lo_ops(mut st, mut tx)? }
             Result.Ok(r)
         } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
         keep_notices(mut st, mut cx)
@@ -4435,6 +4824,74 @@ fn pl_write(mut st: EngineState, mut tx: TxnState, at: u64, mut fr: PlFrame, mut
     let kind = st.functions[at].prog.ops[pc].kind
     let oid = st.functions[at].oid
     let seq = st.functions[at].created_seq
+    if kind == PL_TX_CTRL {
+        if !st.pl_tx_ok || fr.tries.len() > 0u64 || tx.snapshot.definer {
+            fail pg_err(custom_state("2D000"), "invalid transaction termination")
+        }
+        let is_rb = st.functions[at].prog.ops[pc].a != 0u64
+        let db = tx.snapshot.db_name.clone()
+        let iso = tx.iso
+        let role = tx.snapshot.role
+        let srole = tx.snapshot.session_role
+        let sp = tx.snapshot.search_path.clone()
+        end_guard(mut st, mut tx, false)?
+        if is_rb {
+            engine_rollback_txn_watched(mut st, move tx)
+            tx = new_txn(mut st, iso, db)
+        } else {
+            let wait = finish_deferred(mut st, mut tx, true)?
+            if wait != 0u64 { fail pg_err(SqlState.WouldBlock(wait), "canceling statement due to a lock") }
+            let prev_gc = std.mem.replace(mut st.group_commit, false)
+            let cr = try commit_or_roll_back(mut st, move tx)
+            st.group_commit = prev_gc
+            tx = new_txn(mut st, iso, db)
+            let _ = cr?
+        }
+        tx.snapshot.role = role
+        tx.snapshot.session_role = srole
+        tx.snapshot.search_path = move sp
+        st.running_xid = tx.xid
+        fr.env.snap = tx.snapshot.clone()
+        fr.pc = pc + 1u64
+        return PL_NEXT
+    }
+    if kind == PL_CALL {
+        let pname = st.functions[at].prog.ops[pc].text.clone()
+        let anames = st.functions[at].prog.ops[pc].names.clone()
+        let targets = st.functions[at].prog.ops[pc].into.clone()
+        let has_var = st.functions[at].prog.ops[pc].b != 0u64
+        let avals: Vec<Val> = []
+        let aoids: Vec<u32> = []
+        if st.functions[at].prog.ops[pc].toks.len() > 0u64 {
+            let aout = pl_dispatch_op(mut st, mut tx, at, fr, pc, -1i64)?
+            if aout.rows.len() != 1u64 || aout.rows[0u64].len() != anames.len() {
+                fail pg_err(SqlState.SyntaxError, "CALL argument evaluation failed")
+            }
+            for k in 0u64..aout.rows[0u64].len() {
+                avals.push(aout.rows[0u64][k].clone())
+                aoids.push(aout.cols[k].type_oid)
+            }
+        }
+        let (pi, smap) = choose_function_ex(st, tx.snapshot, pname, anames, aoids, has_var, true)?
+        let out_row = run_proc_call(mut st, mut tx, pi, smap, avals, has_var, anames)?
+        let here = function_version(st, at, oid, seq)?
+        let p_out_i: u64 = 0u64
+        for a in 0u64..st.functions[pi].arg_oids.len() {
+            if !fn_is_output_mode(fn_arg_mode(st.functions[pi], a)) { continue }
+            if a < smap.len() && smap[a] >= 0i64 {
+                let ci = smap[a].to_u64()
+                if targets[ci].slot == std.u64.MAX {
+                    fail pg_err(SqlState.SyntaxError, "procedure parameter is an output parameter but corresponding argument is not writable")
+                }
+                if p_out_i < out_row.len() {
+                    pl_set_target(st, st.functions[here].prog, mut fr, targets[ci], out_row[p_out_i].clone())?
+                }
+            }
+            p_out_i = p_out_i + 1u64
+        }
+        fr.pc = pc + 1u64
+        return PL_NEXT
+    }
     if kind == PL_CUR_FETCH || kind == PL_CUR_MOVE {
         let def_idx = st.functions[at].prog.ops[pc].a
         let ci = st.functions[at].prog.cursor_defs[def_idx].cur_idx
@@ -4452,8 +4909,8 @@ fn pl_write(mut st: EngineState, mut tx: TxnState, at: u64, mut fr: PlFrame, mut
     }
     let last: Option<ExecOutput> = if kind == PL_CUR_OPEN {
         pl_write_cur_open(mut st, mut tx, at, mut fr, pc, mut cx)?
-    } else if kind == PL_EXECUTE || (kind == PL_QUERY_LOOP && st.functions[at].prog.ops[pc].b == 1u64) {
-        pl_run_dynamic(mut st, mut tx, at, fr, pc, mut cx, false)?
+    } else if kind == PL_EXECUTE || (kind == PL_QUERY_LOOP && st.functions[at].prog.ops[pc].b == 1u64) || (kind == PL_RETURN_QUERY && st.functions[at].prog.ops[pc].b == 1u64) {
+        pl_run_dynamic(mut st, mut tx, at, fr, pc, mut cx, kind == PL_RETURN_QUERY)?
     } else {
         let res = try pl_dispatch_op(mut st, mut tx, at, fr, pc, -1i64)
         match move res {
@@ -4503,9 +4960,106 @@ fn tag_count(tag: str) -> i64 {
     std.num.parse_i64(tag[i..tag.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
 }
 
+/// Execute a resolved procedure `pi` with mapped argument values, returning its OUT/INOUT row (or []).
+@overflow(wrap)
+fn run_proc_call(mut st: EngineState, mut tx: TxnState, pi: u64, smap: Vec<i64>, raw_vals: Vec<Val>, has_var: bool, names: Vec<str>) -> Vec<Val> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let f: view FunctionDef = st.functions[pi]
+    need_right(st, tx.snapshot, SEC_FUNCTION, f.oid, PRIV_EXECUTE)?
+    let in_idx = fn_input_indices(f)
+    let v_pos = fn_variadic_pos(f)
+    let has_named = names.len() > 0u64 && names[names.len() - 1u64].len() > 0u64
+    let given: Vec<Val> = []
+    if !has_named && !has_var && v_pos >= 0i64 && raw_vals.len() > v_pos.to_u64() {
+        let vp = v_pos.to_u64()
+        for a in 0u64..vp { given.push(raw_vals[a].clone()) }
+        let elem_oid = array_elem_oid(f.arg_oids[in_idx[vp]])
+        let tail: Vec<Val> = []
+        for a in vp..raw_vals.len() { tail.push(coerce_to_column(st, raw_vals[a], output_column("", elem_oid))?) }
+        given.push(Val.Array(elem_oid, move tail))
+    } else {
+        for pa in in_idx {
+            if pa < smap.len() && smap[pa] >= 0i64 {
+                given.push(raw_vals[smap[pa].to_u64()].clone())
+            } else {
+                let (dprog, denv) = compile_arg_default(st, tx.snapshot, f, pa)?
+                let dcx = exec_cx_for(st)
+                let none: Vec<Val> = []
+                given.push(eval_prog(dprog, none, st, denv, mut dcx)?)
+            }
+        }
+    }
+    let fr = pl_frame(st, tx.snapshot, st.functions[pi].prog)?
+    let cx = exec_cx_for(st)
+    set_args(st, tx.snapshot, st.functions[pi], mut fr, given, mut cx)?
+    flush_gucs(mut st, mut cx)
+    let at = run_function(mut st, mut tx, pi, mut fr)?
+    if st.functions[at].ret_cols.len() == 0u64 { return [] }
+    extract_out_row(st, st.functions[at], fr)?
+}
+
+/// Analyze `CALL [schema.]proc(args...)` for extended-protocol Describe.
+@overflow(wrap)
+pub fn analyze_call(st: EngineState, snap: Snapshot, mut p: Parser, mut pl: Planner, mut rcols: Vec<ColDesc>, mut has_rows: bool) fails { PgError } {
+    p_require_kw(mut p, "call")?
+    let name = parse_object_name(mut p)?
+    p_require_sym(mut p, "(")?
+    let names: Vec<str> = []
+    let progs: Vec<ExprProg> = []
+    let oids: Vec<u32> = []
+    let has_var = parse_call_arg_list(mut p, mut pl, st, mut names, mut progs, mut oids)?
+    expect_statement_end(p)?
+    let (pi, smap) = choose_function_ex(st, snap, name, names, oids, has_var, true)?
+    let f: view FunctionDef = st.functions[pi]
+    let has_named = names.len() > 0u64 && names[names.len() - 1u64].len() > 0u64
+    let v_pos = fn_variadic_pos(f)
+    if !has_named && !has_var && v_pos >= 0i64 && progs.len() > v_pos.to_u64() {
+        let vp = v_pos.to_u64()
+        let elem_oid = array_elem_oid(f.arg_oids[vp])
+        for a in 0u64..vp { if !f.arg_rows[a] { coerce_call_arg(mut pl, mut progs[a], f.arg_oids[a])? } }
+        for a in vp..progs.len() { coerce_call_arg(mut pl, mut progs[a], elem_oid)? }
+    } else {
+        for s in 0u64..smap.len() {
+            if smap[s] >= 0i64 && !f.arg_rows[s] { coerce_call_arg(mut pl, mut progs[smap[s].to_u64()], f.arg_oids[s])? }
+        }
+    }
+    if f.ret_cols.len() > 0u64 {
+        has_rows = true
+        for rc in f.ret_cols { rcols.push(col_desc_new(rc.name.clone(), rc.oid)) }
+    }
+}
+
+/// Top-level `CALL [schema.]proc(args...)`.
+@overflow(wrap)
+pub fn exec_call(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params: Vec<Val>, implicit_tx: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let p = Parser { toks: toks.clone(), pos: 1u64 }
+    let name = parse_object_name(mut p)?
+    p_require_sym(mut p, "(")?
+    let pl = planner_new(st, tx.snapshot, params.clone(), false)
+    let names: Vec<str> = []
+    let progs: Vec<ExprProg> = []
+    let oids: Vec<u32> = []
+    let has_var = parse_call_arg_list(mut p, mut pl, st, mut names, mut progs, mut oids)?
+    expect_statement_end(p)?
+    let (pi, smap) = choose_function_ex(st, tx.snapshot, name, names, oids, has_var, true)?
+    let cx = exec_cx_for(st)
+    let vals: Vec<Val> = []
+    let none: Vec<Val> = []
+    for pr in progs { vals.push(eval_prog(pr, none, st, pl.env, mut cx)?) }
+    flush_gucs(mut st, mut cx)
+    let rcols: Vec<ColDesc> = []
+    for rc in st.functions[pi].ret_cols { rcols.push(col_desc_new(rc.name.clone(), rc.oid)) }
+    let has_rows = rcols.len() > 0u64
+    let prev_tx_ok = std.mem.replace(mut st.pl_tx_ok, implicit_tx && st.call_depth == 0u64)
+    if !st.pl_tx_ok { guard_statement(mut st, mut tx)? }
+    let res = try run_proc_call(mut st, mut tx, pi, smap, vals, has_var, names)
+    st.pl_tx_ok = prev_tx_ok
+    let row = res?
+    ExecOutput { tag: "CALL", cols: move rcols, rows: if has_rows { [move row] } else { [] }, has_rows, would_block: false }
+}
+
 /// `DO [LANGUAGE plpgsql] 'body'`
 @overflow(wrap)
-pub fn exec_do(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+pub fn exec_do(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, implicit_tx: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let p = Parser { toks: toks.clone(), pos: 1u64 }
     let body: Option<str> = .None
     while !p_at_end(p) && !p_is_sym(p, ";") {
@@ -4523,18 +5077,21 @@ pub fn exec_do(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>) -> ExecO
     let .Some(source) = move body else { fail pg_err(SqlState.SyntaxError, "no inline code specified") }
     let f = FunctionDef {
         oid: 0u32, name: "", db_name: tx.snapshot.db_name.clone(), arg_names: [], arg_oids: [], arg_rows: [], arg_defaults: [],
-        ret_oid: OID_VOID, lang: LANG_PLPGSQL, volatility: 118u8, strict: false, source: move source, expr_toks: [], prog: PlProg {}, created_xid: tx.xid,
+        ret_oid: OID_VOID, lang: LANG_PLPGSQL, volatility: 118u8, strict: false, source: move source, expr_toks: [], prog: PlProg {}, created_xid: 1u64,
     }
     f.prog = compile_routine(f, st, tx.snapshot)?
+    let allow_tx = implicit_tx && st.call_depth == 0u64
     st.cl.guard_next = st.cl.on && text_may_wait(f.source)
-    guard_statement(mut st, mut tx)?
+    if !allow_tx { guard_statement(mut st, mut tx)? }
     // It runs from the list of functions, like any other, but has no name to call it by.
     let seq = next_seq_mark(mut st)
     f.created_seq = seq
     st.functions.push(move f)
     let i = st.functions.len() - 1u64
     let none: Vec<Val> = []
+    let prev_tx_ok = std.mem.replace(mut st.pl_tx_ok, allow_tx)
     let res = try call_function_mut(mut st, mut tx, i, none)
+    st.pl_tx_ok = prev_tx_ok
     st.functions.retain { f => f.oid != 0u32 || f.created_seq != seq }
     if move res is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
     exec_tag_only("DO")
@@ -4658,6 +5215,10 @@ pub struct TriggerDef {
     pub deferrable: bool = false
     pub initially_deferred: bool = false
     pub enabled: bool = true
+    pub instead: bool = false       // INSTEAD OF view trigger
+    pub parent_oid: u32 = 0u32      // parent trigger OID for propagated partition child triggers
+    pub old_table: str = ""         // REFERENCING OLD TABLE AS ...
+    pub new_table: str = ""         // REFERENCING NEW TABLE AS ...
     pub created_xid: u64
     pub dropped_xid: u64 = 0u64
     pub dropped_horizon: u64 = 0u64
@@ -4715,19 +5276,134 @@ fn event_word(mut p: Parser) -> u8 fails { PgError } {
     fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text)
 }
 
+/// Does `table_oid` have any visible INSTEAD OF trigger for DML event `ev` (50=INS, 51=UPD, 52=DEL)?
+pub fn has_instead_trigger(st: EngineState, snap: Snapshot, table_oid: u32, ev: u8) -> bool {
+    let bit = if ev == 50u8 { ON_INSERT } else if ev == 51u8 { ON_UPDATE } else if ev == 52u8 { ON_DELETE } else { 0u8 }
+    if bit == 0u8 { return false }
+    for i in 0u64..st.triggers.len() {
+        let t: view TriggerDef = st.triggers[i]
+        if t.table_oid == table_oid && t.instead && (t.events & bit) != 0u8 && trigger_seen(st, snap, i) { return true }
+    }
+    false
+}
+
+/// Does `table_oid` have any enabled AFTER trigger with a transition table for `event`?
+pub fn has_enr_trigger(st: EngineState, snap: Snapshot, table_oid: u32, event: u8) -> bool {
+    for i in 0u64..st.triggers.len() {
+        let t: view TriggerDef = st.triggers[i]
+        if t.table_oid == table_oid && t.enabled && !t.before && !t.instead && (t.events & event) != 0u8 && (t.old_table.len() > 0u64 || t.new_table.len() > 0u64) && trigger_seen(st, snap, i) {
+            return true
+        }
+    }
+    false
+}
+
+/// Drop `tg_oid` and all child triggers transitively descending from it via `parent_oid`.
+priv fn drop_trigger_descendants(mut st: EngineState, snap: Snapshot, xid: u64, root_oid: u32) {
+    let queue: Vec<u32> = [root_oid]
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        let poid = queue[qi]
+        qi = qi + 1u64
+        for i in 0u64..st.triggers.len() {
+            if st.triggers[i].parent_oid == poid && trigger_seen(st, snap, i) {
+                let coid = st.triggers[i].oid
+                drop_trigger_at(mut st, xid, i)
+                queue.push(coid)
+            }
+        }
+    }
+}
+
+/// Clone one parent `FOR EACH ROW` trigger `src` onto partition `child_ti` and its descendants.
+priv fn clone_trigger_to_part_tree(mut st: EngineState, tx: TxnState, src: TriggerDef, child_ti: u64, or_replace: bool) fails { PgError } {
+    let snap = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
+    let c_oid = st.tables[child_ti].oid
+    let child_tg_oid: u32 = 0u32
+    if trigger_named(st, snap, c_oid, src.name) is .Some(ei) {
+        if !or_replace || st.triggers[ei].parent_oid != src.oid {
+            fail pg_err_of(SqlState.DuplicateObject, "trigger \"%\" already exists on partition", src.name)
+        }
+        child_tg_oid = st.triggers[ei].oid
+        drop_trigger_at(mut st, tx.xid, ei)
+    } else {
+        child_tg_oid = allocate_oid(mut st)?
+    }
+    let child = src.clone()
+    child.oid = child_tg_oid
+    child.table_oid = c_oid
+    child.parent_oid = src.oid
+    child.created_xid = tx.xid
+    child.dropped_xid = 0u64
+    child.dropped_horizon = 0u64
+    child.dropped_seq = 0u64
+    child.created_seq = next_seq_mark(mut st)
+    let next_src = child.clone()
+    st.triggers.push(move child)
+    if st.tables[child_ti].relkind == REL_PARTITIONED_TABLE {
+        let kids_ti: Vec<u64> = []
+        let kids_oid: Vec<u32> = []
+        for r in st.partitions {
+            if r.kind >= BOUND_RANGE && r.kind <= BOUND_DEFAULT && r.parent_oid == c_oid && r.dropped_xid == 0u64 && (r.created_xid == tx.xid || is_xid_committed(st, r.created_xid)) {
+                if visible_table_at(st, snap, r.child_oid) is .Some(dti) {
+                    if !kids_oid.contains(r.child_oid) { kids_oid.push(r.child_oid); kids_ti.push(dti) }
+                }
+            }
+        }
+        for dti in kids_ti { clone_trigger_to_part_tree(mut st, tx, next_src, dti, or_replace)? }
+    }
+}
+
+/// Propagate all visible `FOR EACH ROW` triggers of `pti` onto newly created/attached partition `cti`.
+pub fn propagate_part_triggers(mut st: EngineState, tx: TxnState, pti: u64, cti: u64) fails { PgError } {
+    let snap = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
+    let p_oid = st.tables[pti].oid
+    let parents: Vec<TriggerDef> = []
+    for i in 0u64..st.triggers.len() {
+        if st.triggers[i].table_oid == p_oid && st.triggers[i].per_row && trigger_seen(st, snap, i) { parents.push(st.triggers[i].clone()) }
+    }
+    for pt in parents { clone_trigger_to_part_tree(mut st, tx, pt, cti, false)? }
+}
+
+/// Remove inherited child triggers on `cti` (and its descendants) when detaching from `p_oid`.
+pub fn detach_part_triggers(mut st: EngineState, tx: TxnState, p_oid: u32, cti: u64) {
+    let snap = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
+    let p_tgs: Vec<u32> = []
+    for i in 0u64..st.triggers.len() {
+        if st.triggers[i].table_oid == p_oid && trigger_seen(st, snap, i) { p_tgs.push(st.triggers[i].oid) }
+    }
+    if p_tgs.len() == 0u64 { return }
+    let c_oid = st.tables[cti].oid
+    let drop_roots: Vec<u32> = []
+    for i in 0u64..st.triggers.len() {
+        if st.triggers[i].table_oid == c_oid && p_tgs.contains(st.triggers[i].parent_oid) && trigger_seen(st, snap, i) {
+            let coid = st.triggers[i].oid
+            drop_trigger_at(mut st, tx.xid, i)
+            drop_roots.push(coid)
+        }
+    }
+    for roid in drop_roots { drop_trigger_descendants(mut st, snap, tx.xid, roid) }
+}
+
 /// CREATE [OR REPLACE] [CONSTRAINT] TRIGGER, from the word after REPLACE.
 @overflow(wrap)
 pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_replace: bool) -> ExecOutput fails { PgError } {
     let constraint = p_eat_kw(mut p, "constraint")
     p_require_kw(mut p, "trigger")?
     let t = TriggerDef { oid: 0u32, name: p_expect_ident(mut p)?, table_oid: 0u32, function_oid: 0u32, args: [], events: 0u8, before: false, per_row: false, columns: [], when_toks: [], constraint, created_xid: tx.xid }
-    if p_is_kw(p, "instead") { fail pg_err(SqlState.FeatureNotSupported, "INSTEAD OF triggers are not supported") }
-    t.before = p_eat_kw(mut p, "before")
-    if !t.before { p_require_kw(mut p, "after")? }
+    if p_eat_kw(mut p, "instead") {
+        p_require_kw(mut p, "of")?
+        t.instead = true
+    } else {
+        t.before = p_eat_kw(mut p, "before")
+        if !t.before { p_require_kw(mut p, "after")? }
+    }
+    let ev_cnt: u64 = 0u64
     while true {
         let event = event_word(mut p)?
         if (t.events & event) != 0u8 { fail pg_err(SqlState.SyntaxError, "duplicate trigger events specified") }
         t.events = t.events | event
+        ev_cnt = ev_cnt + 1u64
         if event == ON_UPDATE && p_eat_kw(mut p, "of") {
             while true {
                 t.columns.push(p_expect_ident(mut p)?)
@@ -4741,7 +5417,9 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
     let at = find_table_idx(st, tx.snapshot, table)
     if at < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", table) }
     let ti = at.to_u64()
-    if !is_table_rel(st.tables[ti].relkind) { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table", table) }
+    let rk = st.tables[ti].relkind
+    if !is_table_rel(rk) && rk != REL_VIEW { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table or view", table) }
+    if t.instead && rk != REL_VIEW { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a view", table) }
     need_right(st, tx.snapshot, SEC_RELATION, st.tables[ti].oid, PRIV_TRIGGER)?
     t.table_oid = st.tables[ti].oid
     if p_eat_kw(mut p, "from") { let _ = parse_object_name(mut p)? }
@@ -4750,7 +5428,25 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
         t.initially_deferred = p_eat_kw(mut p, "deferred")
         if t.initially_deferred { t.deferrable = true } else { p_require_kw(mut p, "immediate")? }
     }
-    if p_is_kw(p, "referencing") { fail pg_err(SqlState.FeatureNotSupported, "transition tables (REFERENCING) are not supported") }
+    if p_eat_kw(mut p, "referencing") {
+        let parsed_ref = false
+        while p_is_kw(p, "old") || p_is_kw(p, "new") {
+            let is_old = p_eat_kw(mut p, "old")
+            if !is_old { p_require_kw(mut p, "new")? }
+            p_require_kw(mut p, "table")?
+            let _ = p_eat_kw(mut p, "as")
+            let tname = ascii_lower(p_expect_ident(mut p)?)
+            if is_old {
+                if t.old_table.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "OLD TABLE cannot be specified more than once") }
+                t.old_table = move tname
+            } else {
+                if t.new_table.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "NEW TABLE cannot be specified more than once") }
+                t.new_table = move tname
+            }
+            parsed_ref = true
+        }
+        if !parsed_ref { fail pg_err(SqlState.SyntaxError, "expected OLD TABLE or NEW TABLE after REFERENCING") }
+    }
     if p_eat_kw(mut p, "for") {
         let _ = p_eat_kw(mut p, "each")
         t.per_row = p_eat_kw(mut p, "row")
@@ -4770,9 +5466,27 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
     expect_statement_end(p)?
 
     if !constraint && t.deferrable { fail pg_err(SqlState.SyntaxError, "only constraint triggers can be deferrable") }
-    if constraint && (t.before || !t.per_row) { fail pg_err(SqlState.SyntaxError, "constraint triggers must be AFTER ROW triggers") }
+    if constraint && (t.before || t.instead || !t.per_row) { fail pg_err(SqlState.SyntaxError, "constraint triggers must be AFTER ROW triggers") }
+    if t.instead {
+        if !t.per_row { fail pg_err(SqlState.WrongObjectType, "INSTEAD OF triggers must be FOR EACH ROW") }
+        if (t.events & ON_TRUNCATE) != 0u8 { fail pg_err(SqlState.WrongObjectType, "views cannot have INSTEAD OF TRUNCATE triggers") }
+        if t.columns.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "INSTEAD OF UPDATE triggers cannot have column lists") }
+        if t.when_toks.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "INSTEAD OF triggers cannot have WHEN conditions") }
+    } else if rk == REL_VIEW && t.per_row {
+        fail pg_err(SqlState.WrongObjectType, "views cannot have row-level BEFORE or AFTER triggers")
+    }
+    if t.old_table.len() > 0u64 || t.new_table.len() > 0u64 {
+        if t.before || t.instead { fail pg_err(SqlState.FeatureNotSupported, "transition tables are only supported on AFTER triggers") }
+        if constraint { fail pg_err(SqlState.FeatureNotSupported, "constraint triggers cannot have transition tables") }
+        if ev_cnt > 1u64 { fail pg_err(SqlState.FeatureNotSupported, "transition tables cannot be specified for triggers with more than one event") }
+        if t.columns.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "transition tables cannot be specified for triggers with column lists") }
+        if (t.events & ON_TRUNCATE) != 0u8 { fail pg_err(SqlState.FeatureNotSupported, "TRUNCATE triggers cannot have transition tables") }
+        if t.old_table.len() > 0u64 && t.events == ON_INSERT { fail pg_err(SqlState.InvalidObjectDefinition, "INSERT trigger cannot have OLD TABLE") }
+        if t.new_table.len() > 0u64 && t.events == ON_DELETE { fail pg_err(SqlState.InvalidObjectDefinition, "DELETE trigger cannot have NEW TABLE") }
+        if t.old_table.len() > 0u64 && t.old_table == t.new_table { fail pg_err(SqlState.InvalidObjectDefinition, "OLD TABLE name and NEW TABLE name cannot be the same") }
+        if t.per_row && rk == REL_PARTITIONED_TABLE { fail pg_err(SqlState.FeatureNotSupported, "row-level triggers on partitioned tables cannot have transition tables") }
+    }
     if t.per_row && (t.events & ON_TRUNCATE) != 0u8 { fail pg_err(SqlState.FeatureNotSupported, "TRUNCATE FOR EACH ROW triggers are not supported") }
-    if t.per_row && st.tables[ti].relkind == REL_PARTITIONED_TABLE { fail pg_err(SqlState.FeatureNotSupported, "FOR EACH ROW triggers on partitioned tables are not supported") }
     for c in t.columns { if find_col_idx(st.tables[ti].cols, c) < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column \"%\" does not exist", c) } }
     let fi: Option<u64> = .None
     for i in functions_named(st, tx.snapshot, fname) { if st.functions[i].arg_oids.len() == 0u64 { fi = .Some(i) } }
@@ -4786,9 +5500,29 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
     let holder = foreign_writer(st, ti, tx.xid)
     if holder == 0u64 { holder = triggers_held_by_other(st, t.table_oid, tx.xid) }
     if holder != 0u64 { return exec_would_block(holder) }
+    let child_tis: Vec<u64> = []
+    if t.per_row && rk == REL_PARTITIONED_TABLE {
+        let seen_o: Vec<u32> = []
+        for r in st.partitions {
+            if r.kind >= BOUND_RANGE && r.kind <= BOUND_DEFAULT && r.parent_oid == t.table_oid && r.dropped_xid == 0u64 && (r.created_xid == tx.xid || is_xid_committed(st, r.created_xid)) {
+                if visible_table_at(st, tx.snapshot, r.child_oid) is .Some(dti) {
+                    if !seen_o.contains(r.child_oid) { seen_o.push(r.child_oid); child_tis.push(dti) }
+                }
+            }
+        }
+        let all_d: Vec<u64> = []; let all_o: Vec<u32> = []
+        let _ = collect_part_tree(st, tx.snapshot, ti, false, mut all_d, mut all_o)
+        for dti in all_d {
+            if dti == ti { continue }
+            let dh = foreign_writer(st, dti, tx.xid)
+            if dh == 0u64 { dh = triggers_held_by_other(st, st.tables[dti].oid, tx.xid) }
+            if dh != 0u64 { return exec_would_block(dh) }
+        }
+    }
     ensure_ddl_backup(mut st, mut tx)
     if trigger_named(st, tx.snapshot, t.table_oid, t.name) is .Some(i) {
-        if !or_replace || constraint || st.triggers[i].constraint { fail pg_err(SqlState.DuplicateObject, "trigger \"${t.name}\" for relation \"${table}\" already exists") }
+        if !or_replace || constraint || st.triggers[i].constraint { fail pg_err_of(SqlState.DuplicateObject, "trigger \"%\" already exists", t.name) }
+        if st.triggers[i].parent_oid != 0u32 { fail pg_err_of(SqlState.DuplicateObject, "cannot replace inherited trigger \"%\"", t.name) }
         need_right(st, tx.snapshot, SEC_RELATION, t.table_oid, PRIV_OWNER)?
         t.oid = st.triggers[i].oid
         drop_trigger_at(mut st, tx.xid, i)
@@ -4796,7 +5530,11 @@ pub fn create_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser, or_r
         t.oid = allocate_oid(mut st)?
     }
     t.created_seq = next_seq_mark(mut st)
+    let parent_copy = t.clone()
     st.triggers.push(move t)
+    for cti in child_tis {
+        clone_trigger_to_part_tree(mut st, tx, parent_copy, cti, or_replace)?
+    }
     catalog_changed(mut st, mut tx)
     exec_tag_only("CREATE TRIGGER")
 }
@@ -4855,12 +5593,16 @@ pub fn drop_trigger(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> Exe
     if holder != 0u64 { return exec_would_block(holder) }
     let .Some(i) = trigger_named(st, tx.snapshot, table_oid, name) else {
         if if_exists { return exec_tag_only("DROP TRIGGER") }
-        fail pg_err(SqlState.UndefinedObject, "trigger \"${name}\" for table \"${table}\" does not exist")
+        fail pg_err_of(SqlState.UndefinedObject, "trigger \"%\" does not exist", name)
+    }
+    if st.triggers[i].parent_oid != 0u32 {
+        fail pg_err_of(SqlState.DependentObjectsStillExist, "cannot drop trigger \"%\" because parent partition trigger requires it", name)
     }
     refuse_table_in_use(st, tx, table_oid, "DROP TRIGGER")?
     ensure_ddl_backup(mut st, mut tx)
     let tg_oid = st.triggers[i].oid
     drop_trigger_at(mut st, tx.xid, i)
+    drop_trigger_descendants(mut st, tx.snapshot, tx.xid, tg_oid)
     drop_comments_for(mut st, tx, 2620u32, tg_oid, -1i32)
     catalog_changed(mut st, mut tx)
     exec_tag_only("DROP TRIGGER")
@@ -4891,10 +5633,31 @@ pub fn switch_trigger(mut st: EngineState, tx: TxnState, mut p: Parser, ti: u64,
     let mine: Vec<u64> = []
     for i in 0u64..st.triggers.len() { if st.triggers[i].table_oid == table_oid && (all || st.triggers[i].name == name) && trigger_seen(st, tx.snapshot, i) { mine.push(i) } }
     if mine.len() == 0u64 && !all { fail pg_err(SqlState.UndefinedObject, "trigger \"${name}\" for table \"${st.tables[ti].name}\" does not exist") }
+    let root_oids: Vec<u32> = []
     for i in mine {
+        root_oids.push(st.triggers[i].oid)
         if st.triggers[i].enabled == enable { continue }
         let at = new_trigger_version(mut st, tx.xid, i)
         st.triggers[at].enabled = enable
+    }
+    // Propagate ENABLE/DISABLE to inherited child partition triggers.
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
+        let qi: u64 = 0u64
+        while qi < root_oids.len() {
+            let poid = root_oids[qi]
+            qi = qi + 1u64
+            let kids: Vec<u64> = []
+            for i in 0u64..st.triggers.len() {
+                if st.triggers[i].parent_oid == poid && trigger_seen(st, tx.snapshot, i) { kids.push(i) }
+            }
+            for ki in kids {
+                root_oids.push(st.triggers[ki].oid)
+                if st.triggers[ki].enabled != enable {
+                    let at = new_trigger_version(mut st, tx.xid, ki)
+                    st.triggers[at].enabled = enable
+                }
+            }
+        }
     }
 }
 
@@ -4966,10 +5729,12 @@ pub fn trigger_rows(st: EngineState, snap: Snapshot, db_name: str, mut rows: Vec
         let .Some(ti) = visible_table_at(st, snap, t.table_oid) else { continue }
         if !trigger_seen(st, snap, i) || st.tables[ti].db_name != db_name { continue }
         let kind: i64 = (if t.per_row { 1i64 } else { 0i64 }) + (if t.before { 2i64 } else { 0i64 }) + (if (t.events & ON_INSERT) != 0u8 { 4i64 } else { 0i64 }) + (if (t.events & ON_DELETE) != 0u8 { 8i64 } else { 0i64 })
-            + (if (t.events & ON_UPDATE) != 0u8 { 16i64 } else { 0i64 }) + (if (t.events & ON_TRUNCATE) != 0u8 { 32i64 } else { 0i64 })
+            + (if (t.events & ON_UPDATE) != 0u8 { 16i64 } else { 0i64 }) + (if (t.events & ON_TRUNCATE) != 0u8 { 32i64 } else { 0i64 }) + (if t.instead { 64i64 } else { 0i64 })
         let trow: Vec<Val> = [Val.Int(t.oid.to_i64()), Val.Int(t.table_oid.to_i64()), Val.Text(t.name.clone()), Val.Int(t.function_oid.to_i64()), Val.Int(kind), Val.Text(if t.enabled { "O" } else { "D" }), Val.Bool(false),
-            Val.Int(if t.constraint { t.oid.to_i64() } else { 0i64 }), Val.Bool(t.deferrable), Val.Bool(t.initially_deferred), Val.Int(t.args.len().to_i64())]
-        pgdump_push_pat(mut trow, "000"); trow.push(Val.Array(OID_INT2, [])); pgdump_push_pat(mut trow, "e~~~")
+            Val.Int(if t.constraint { t.oid.to_i64() } else { 0i64 }), Val.Bool(t.deferrable), Val.Bool(t.initially_deferred), Val.Int(t.args.len().to_i64()),
+            Val.Int(t.parent_oid.to_i64()), Val.Int(0i64), Val.Int(0i64), Val.Array(OID_INT2, []), Val.Text(""), Val.Null,
+            if t.old_table.len() > 0u64 { Val.Text(t.old_table.clone()) } else { Val.Null },
+            if t.new_table.len() > 0u64 { Val.Text(t.new_table.clone()) } else { Val.Null }]
         rows.push(move trow)
     }
 }
@@ -4980,11 +5745,12 @@ pub fn trigger_rows(st: EngineState, snap: Snapshot, db_name: str, mut rows: Vec
 pub struct TriggerSet {
     pub before: Vec<u32> = []
     pub before_row: Vec<u32> = []
+    pub instead_row: Vec<u32> = []
     pub after_row: Vec<u32> = []
     pub after: Vec<u32> = []
 }
 
-pub fn has_triggers(s: TriggerSet) -> bool { s.before.len() + s.before_row.len() + s.after_row.len() + s.after.len() > 0u64 }
+pub fn has_triggers(s: TriggerSet) -> bool { s.before.len() + s.before_row.len() + s.instead_row.len() + s.after_row.len() + s.after.len() > 0u64 }
 
 /// `assigned`: the columns an UPDATE sets.
 pub fn trigger_set(st: EngineState, snap: Snapshot, ti: u64, event: u8, assigned: Vec<u64>) -> TriggerSet {
@@ -5006,7 +5772,8 @@ pub fn trigger_set(st: EngineState, snap: Snapshot, ti: u64, event: u8, assigned
     }
     for i in mine {
         let t: view TriggerDef = st.triggers[i]
-        if t.per_row { if t.before { s.before_row.push(t.oid) } else { s.after_row.push(t.oid) } }
+        if t.instead { s.instead_row.push(t.oid) }
+        else if t.per_row { if t.before { s.before_row.push(t.oid) } else { s.after_row.push(t.oid) } }
         else if t.before { s.before.push(t.oid) } else { s.after.push(t.oid) }
     }
     move s
@@ -5032,11 +5799,11 @@ fn trigger_frame(st: EngineState, tx: TxnState, i: u64, f: u64, call: DeferredTr
         if call.old is .Some(row) { fr.slots[SLOT_OLD].rec.vals = row.clone(); detoast_row(st, mut fr.slots[SLOT_OLD].rec.vals)?; fr.slots[SLOT_OLD].rec.xmin = call.old_xmin; fr.slots[SLOT_OLD].assigned = true }
     }
     fr.slots[SLOT_TG_OP].val = Val.Text(if call.event == ON_INSERT { "INSERT" } else if call.event == ON_UPDATE { "UPDATE" } else if call.event == ON_DELETE { "DELETE" } else { "TRUNCATE" })
-    fr.slots[SLOT_TG_WHEN].val = Val.Text(if t.before { "BEFORE" } else { "AFTER" })
+    fr.slots[SLOT_TG_WHEN].val = Val.Text(if t.instead { "INSTEAD OF" } else if t.before { "BEFORE" } else { "AFTER" })
     fr.slots[SLOT_TG_LEVEL].val = Val.Text(if t.per_row { "ROW" } else { "STATEMENT" })
     fr.slots[SLOT_TG_TABLE].val = Val.Text(st.tables[ti].name.clone())
     fr.slots[SLOT_TG_RELNAME].val = Val.Text(st.tables[ti].name.clone())
-    fr.slots[SLOT_TG_SCHEMA].val = Val.Text("public")
+    fr.slots[SLOT_TG_SCHEMA].val = Val.Text(table_seen_schema(st, tx.snapshot, st.tables[ti]))
     fr.slots[SLOT_TG_NAME].val = Val.Text(t.name.clone())
     fr.slots[SLOT_TG_NARGS].val = Val.Int(t.args.len().to_i64())
     let args: Vec<Val> = []
@@ -5071,7 +5838,7 @@ fn call_trigger(mut st: EngineState, mut tx: TxnState, call: DeferredTrigger, as
     if ask && !trigger_wanted(mut st, i, f, fr)? { return move same }
     let used = st.tables_in_use.len()
     st.tables_in_use.push(st.triggers[i].table_oid)
-    let before = st.triggers[i].before && st.triggers[i].per_row
+    let before = (st.triggers[i].before || st.triggers[i].instead) && st.triggers[i].per_row
     let res = try run_function(mut st, mut tx, f, mut fr)
     st.tables_in_use.truncate(used)
     if move res is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
@@ -5093,9 +5860,77 @@ fn call_trigger(mut st: EngineState, mut tx: TxnState, call: DeferredTrigger, as
     .Some(move r.vals)
 }
 
+/// Push ENR transition tables for trigger `tg_i` onto `st.active_enrs`, returning prior stack mark.
+priv fn push_trigger_enrs(mut st: EngineState, snap: Snapshot, tg_i: u64, part_id: u64, event: u8, changes: Vec<RowChange>) -> u64 needs { std.sys.Fs } fails { PgError } {
+    let mark = st.active_enrs.len()
+    let old_nm = st.triggers[tg_i].old_table.clone()
+    let new_nm = st.triggers[tg_i].new_table.clone()
+    if old_nm.len() == 0u64 && new_nm.len() == 0u64 { return mark }
+    let .Some(ti) = visible_table_at(st, snap, st.triggers[tg_i].table_oid) else { return mark }
+    let cols = st.tables[ti].cols.clone()
+    let is_part = st.tables[ti].relkind == REL_PARTITIONED_TABLE
+    let match_tis: Vec<u64> = [ti]
+    if is_part {
+        let dummy: Vec<u32> = []
+        let _ = collect_part_tree(st, snap, ti, false, mut match_tis, mut dummy)
+    }
+    let old_rows: Vec<Vec<Val>> = []
+    let new_rows: Vec<Vec<Val>> = []
+    for c in changes {
+        if c.depth != 0u64 || c.part_id != part_id || !match_tis.contains(c.ti) { continue }
+        let take_old = false
+        let take_new = false
+        if event == ON_INSERT {
+            take_new = c.old is .None && c.new is .Some(_)
+        } else if event == ON_DELETE {
+            take_old = c.old is .Some(_) && c.new is .None
+        } else if event == ON_UPDATE {
+            if is_part {
+                take_old = c.old is .Some(_)
+                take_new = c.new is .Some(_)
+            } else {
+                take_old = c.old is .Some(_) && c.new is .Some(_)
+                take_new = take_old
+            }
+        }
+        if take_old && old_nm.len() > 0u64 {
+            if c.old is .Some(r) {
+                let rr = r.clone()
+                detoast_row(st, mut rr)?
+                old_rows.push(move rr)
+            }
+        }
+        if take_new && new_nm.len() > 0u64 {
+            if c.new is .Some(r) {
+                let rr = r.clone()
+                detoast_row(st, mut rr)?
+                new_rows.push(move rr)
+            }
+        }
+    }
+    if old_nm.len() > 0u64 { st.active_enrs.push(VRel { key: move old_nm, cols: cols.clone(), rows: move old_rows }) }
+    if new_nm.len() > 0u64 { st.active_enrs.push(VRel { key: move new_nm, cols: move cols, rows: move new_rows }) }
+    mark
+}
+
+/// Run the statement triggers `oids` (with transition tables from `changes` when `part_id > 0`).
+pub fn fire_statement_enr(mut st: EngineState, mut tx: TxnState, oids: Vec<u32>, event: u8, part_id: u64, changes: Vec<RowChange>) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    for oid in oids {
+        let mark = st.active_enrs.len()
+        if part_id > 0u64 {
+            if trigger_with_oid(st, tx.snapshot, oid) is .Some(i) {
+                mark = push_trigger_enrs(mut st, tx.snapshot, i, part_id, event, changes)?
+            }
+        }
+        let res = try call_trigger(mut st, mut tx, DeferredTrigger { oid, event, old: .None, new: .None, old_xmin: 0i64 }, true)
+        st.active_enrs.truncate(mark)
+        let _ = res?
+    }
+}
+
 /// Run the statement triggers `oids`.
 pub fn fire_statement(mut st: EngineState, mut tx: TxnState, oids: Vec<u32>, event: u8) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    for oid in oids { let _ = call_trigger(mut st, mut tx, DeferredTrigger { oid, event, old: .None, new: .None, old_xmin: 0i64 }, true)? }
+    fire_statement_enr(mut st, mut tx, oids, event, 0u64, [])?
 }
 
 /// Run the BEFORE ROW triggers `oids` of table `ti`. Returns the row as they leave it (the old one of a
@@ -5125,7 +5960,10 @@ pub fn fire_after_rows(mut st: EngineState, mut tx: TxnState, changes: Vec<RowCh
             let call = DeferredTrigger { oid, event, old: copy_row(c.old), new: copy_row(c.new), old_xmin: c.old_xmin, new_xmin: tx_display_xmin(tx).to_i64() }
             let .Some(i) = trigger_with_oid(st, tx.snapshot, oid) else { continue }
             if !is_deferred(tx, st.triggers[i].name, st.triggers[i].deferrable, st.triggers[i].initially_deferred) {
-                let _ = call_trigger(mut st, mut tx, call, true)?
+                let mark = push_trigger_enrs(mut st, tx.snapshot, i, c.part_id, event, changes)?
+                let res = try call_trigger(mut st, mut tx, call, true)
+                st.active_enrs.truncate(mark)
+                let _ = res?
                 continue
             }
             let f = trigger_function(st, tx.snapshot, i)?
@@ -5149,6 +5987,9 @@ pub struct DmlRun {
     pub set: TriggerSet = TriggerSet {}
     pub merge: TriggerSet = TriggerSet {}   // for the rows that ON CONFLICT DO UPDATE updates
     pub after_stmts: Vec<(u8, TriggerSet, TriggerSet)> = []  // AFTER STATEMENT triggers queued per part
+    pub after_parts: Vec<u64> = []          // parallel part_id for each entry in after_stmts
+    pub cur_part_id: u64 = 0u64             // active statement-part id stamped onto RowChange
+    pub next_part_id: u64 = 1u64
     pub fired: bool = false                 // triggers can run, so rows may have moved since a change
     pub has_fk: bool = false                // cached fk_involved(st, ti, tx.xid) for the active part
     pub record: bool = false                // note the changes: foreign keys or AFTER triggers want them
@@ -5171,11 +6012,14 @@ pub fn start_dml_part(mut st: EngineState, mut tx: TxnState, mut run: DmlRun, ti
     run.ret_rows = []
     run.affected = 0u64
     run.touched = []
+    run.cur_part_id = run.next_part_id
+    run.next_part_id = run.next_part_id + 1u64
     run.set = trigger_set(st, tx.snapshot, ti, event, assigned)
     run.merge = if merges { trigger_set(st, tx.snapshot, ti, ON_UPDATE, assigned) } else { TriggerSet {} }
-    let part_fires = may_fire(st, ti, tx.xid, run.set) || has_triggers(run.merge)
+    let enr_need = has_enr_trigger(st, tx.snapshot, st.tables[ti].oid, event) || (merges && has_enr_trigger(st, tx.snapshot, st.tables[ti].oid, ON_UPDATE))
+    let part_fires = may_fire(st, ti, tx.xid, run.set) || has_triggers(run.merge) || enr_need
     run.has_fk = fk_involved(st, ti, tx.xid)
-    run.record = run.set.after_row.len() + run.merge.after_row.len() > 0u64 || run.has_fk
+    run.record = run.set.after_row.len() + run.merge.after_row.len() > 0u64 || run.has_fk || enr_need
     if part_fires {
         if !run.fired {
             run.fired = true
@@ -5184,6 +6028,7 @@ pub fn start_dml_part(mut st: EngineState, mut tx: TxnState, mut run: DmlRun, ti
         fire_statement(mut st, mut tx, run.set.before, event)?
         fire_statement(mut st, mut tx, run.merge.before, ON_UPDATE)?
         run.after_stmts.push((event, run.set.clone(), run.merge.clone()))
+        run.after_parts.push(run.cur_part_id)
     }
 }
 
@@ -5198,9 +6043,11 @@ pub fn finish_dml(mut st: EngineState, mut tx: TxnState, mut run: DmlRun, env: Q
     if holder != 0u64 || !run.fired { return holder }
     flush_gucs(mut st, mut cx)
     fire_after_rows(mut st, mut tx, run.changes)?
-    for item in run.after_stmts {
-        fire_statement(mut st, mut tx, item.2.after, ON_UPDATE)?
-        fire_statement(mut st, mut tx, item.1.after, item.0)?
+    for k in 0u64..run.after_stmts.len() {
+        let item: view (u8, TriggerSet, TriggerSet) = run.after_stmts[k]
+        let pid = if k < run.after_parts.len() { run.after_parts[k] } else { 0u64 }
+        fire_statement_enr(mut st, mut tx, item.2.after, ON_UPDATE, pid, run.changes)?
+        fire_statement_enr(mut st, mut tx, item.1.after, item.0, pid, run.changes)?
     }
     0u64
 }
