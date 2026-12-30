@@ -6,7 +6,7 @@
 
 #![allow(non_camel_case_types)]
 
-// Prebuilt metadata crate links are re-enabled once bloodgres-lib-*-0.5.1 are on crates.io.
+// Prebuilt metadata crate links are re-enabled once bloodgres-lib-*-0.6.0 are on crates.io.
 // #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]
 // extern crate bloodgres_lib_x86_64_unknown_linux_gnu as _;
 // #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]

@@ -5144,17 +5144,15 @@ fn emit_create_index(
             } else {
                 item.push_str(" vector_cosine_ops");
             }
-        } else if ix.method.eq_ignore_ascii_case("ivfflat") && !ix.opclass.is_empty() {
-            let _ = write!(item, " {}", ix.opclass);
-        } else if ix.method.eq_ignore_ascii_case("btree") && ix.opclass.ends_with("_pattern_ops") {
-            let _ = write!(item, " {}", ix.opclass);
-        } else if ix.method.eq_ignore_ascii_case("gist") && ix.opclass.eq_ignore_ascii_case("gist_trgm_ops") {
-            let _ = write!(item, " {}", ix.opclass);
-        } else if ix.method.eq_ignore_ascii_case("gin")
-            && !ix.opclass.is_empty()
-            && !ix.opclass.eq_ignore_ascii_case("array_ops")
-            && !ix.opclass.eq_ignore_ascii_case("jsonb_ops")
-            && !ix.opclass.eq_ignore_ascii_case("tsvector_ops")
+        } else if (ix.method.eq_ignore_ascii_case("ivfflat") && !ix.opclass.is_empty())
+            || (ix.method.eq_ignore_ascii_case("btree") && ix.opclass.ends_with("_pattern_ops"))
+            || (ix.method.eq_ignore_ascii_case("gist")
+                && ix.opclass.eq_ignore_ascii_case("gist_trgm_ops"))
+            || (ix.method.eq_ignore_ascii_case("gin")
+                && !ix.opclass.is_empty()
+                && !ix.opclass.eq_ignore_ascii_case("array_ops")
+                && !ix.opclass.eq_ignore_ascii_case("jsonb_ops")
+                && !ix.opclass.eq_ignore_ascii_case("tsvector_ops"))
         {
             let _ = write!(item, " {}", ix.opclass);
         }
