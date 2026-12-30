@@ -451,8 +451,14 @@ fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
             return None;
         }
     }
-    // Must end EXACTLY at end of body before the 4-byte CRC32C.
-    (off == tail.len()).then_some(timeline)
+    // Must end at end of body before the 4-byte CRC32C, or immediately before a known trailing
+    // section from legacy pre-v0.6.0 images where BGCM/BGNS followed BGRP.
+    let valid_end = off == tail.len()
+        || matches!(
+            tail.get(off..off + 4),
+            Some(b"BGCM" | b"BGNS" | b"BGRL" | b"BGCL" | b"BGFD" | b"BG2P")
+        );
+    valid_end.then_some(timeline)
 }
 
 /// Shared server-level metadata exposed to walsender connections.

@@ -2573,6 +2573,9 @@ struct MetaIndex {
 struct MetaFunc {
     oid: u32,
     name: String,
+    schema: String,
+    search_path: String,
+    is_proc: bool,
     arg_names: Vec<String>,
     arg_oids: Vec<u32>,
     arg_is_row: Vec<bool>,
@@ -2600,6 +2603,10 @@ struct MetaTrigger {
     deferrable: bool,
     initially_deferred: bool,
     enabled: bool,
+    instead: bool,
+    parent_oid: u32,
+    old_table: String,
+    new_table: String,
     columns: Vec<String>,
     when_toks: Vec<MetaToken>,
 }
@@ -2818,6 +2825,10 @@ impl<'a> BinReader<'a> {
                 let _ = self.take(n)?;
                 Ok(MetaVal::Null)
             }
+            23 => {
+                let _ = self.take(6)?;
+                Ok(MetaVal::Null)
+            }
             other => Err(format!("unknown value tag {other} in BGDB0001").into()),
         }
     }
@@ -2876,6 +2887,10 @@ impl<'a> BinReader<'a> {
                 let _ = self.u8()?;
                 let n = usize::try_from(self.uv()?)?;
                 let _ = self.take(n)?;
+                Ok(())
+            }
+            23 => {
+                let _ = self.take(6)?;
                 Ok(())
             }
             other => Err(format!("unknown value tag {other} in BGDB0001").into()),
@@ -3111,6 +3126,9 @@ fn parse_image_meta(
             let strict = (fflags & 1) != 0;
             let ret_set = (fflags & 2) != 0;
             let has_out_cols = (fflags & 4) != 0;
+            let has_schema = (fflags & 8) != 0;
+            let has_search_path = (fflags & 16) != 0;
+            let is_proc = (fflags & 32) != 0;
             let mut ret_cols = Vec::new();
             if ret_set || has_out_cols {
                 let nc = usize::try_from(r.uv()?)?;
@@ -3123,10 +3141,15 @@ fn parse_image_meta(
             }
             let source = r.str()?;
             let expr_toks = r.tokens()?;
+            let schema = if has_schema { r.str()? } else { String::from("public") };
+            let search_path = if has_search_path { r.str()? } else { String::new() };
             if db_name == target_db {
                 functions.push(MetaFunc {
                     oid,
                     name,
+                    schema,
+                    search_path,
+                    is_proc,
                     arg_names,
                     arg_oids,
                     arg_is_row,
@@ -3154,6 +3177,22 @@ fn parse_image_meta(
             let tflags = r.u8()?;
             let columns = r.strs()?;
             let when_toks = r.tokens()?;
+            let instead = (tflags & 64) != 0;
+            let mut parent_oid = 0u32;
+            let mut old_table = String::new();
+            let mut new_table = String::new();
+            if (tflags & 128) != 0 {
+                let ext = r.u8()?;
+                if (ext & 1) != 0 {
+                    parent_oid = r.u32_le()?;
+                }
+                if (ext & 2) != 0 {
+                    old_table = r.str()?;
+                }
+                if (ext & 4) != 0 {
+                    new_table = r.str()?;
+                }
+            }
             if tables.contains_key(&table_oid) {
                 triggers.push(MetaTrigger {
                     name,
@@ -3167,6 +3206,10 @@ fn parse_image_meta(
                     deferrable: (tflags & 8) != 0,
                     initially_deferred: (tflags & 16) != 0,
                     enabled: (tflags & 32) != 0,
+                    instead,
+                    parent_oid,
+                    old_table,
+                    new_table,
                     columns,
                     when_toks,
                 });
@@ -4445,6 +4488,9 @@ fn dump_database_sql(
             an.cmp(bn).then_with(|| a.name.cmp(&b.name))
         });
         for tg in &triggers {
+            if tg.parent_oid != 0 {
+                continue;
+            }
             let Some(rel) = rels_by_oid.get(&tg.table_oid) else {
                 continue;
             };
@@ -4469,7 +4515,13 @@ fn dump_database_sql(
             if (tg.events & ON_TRUNCATE) != 0 {
                 events.push(String::from("TRUNCATE"));
             }
-            let timing = if tg.before { "BEFORE" } else { "AFTER" };
+            let timing = if tg.instead {
+                "INSTEAD OF"
+            } else if tg.before {
+                "BEFORE"
+            } else {
+                "AFTER"
+            };
             let level = if tg.per_row { "ROW" } else { "STATEMENT" };
             let deferral = if tg.initially_deferred {
                 " DEFERRABLE INITIALLY DEFERRED"
@@ -4478,6 +4530,16 @@ fn dump_database_sql(
             } else {
                 ""
             };
+            let mut ref_clause = String::new();
+            if !tg.old_table.is_empty() || !tg.new_table.is_empty() {
+                ref_clause.push_str(" REFERENCING");
+                if !tg.old_table.is_empty() {
+                    let _ = write!(ref_clause, " OLD TABLE AS {}", quote_ident(&tg.old_table));
+                }
+                if !tg.new_table.is_empty() {
+                    let _ = write!(ref_clause, " NEW TABLE AS {}", quote_ident(&tg.new_table));
+                }
+            }
             let when_clause = if !tg.when_toks.is_empty() {
                 format!(" WHEN ({})", render_select_expr_tokens(&tg.when_toks))
             } else {
@@ -4486,7 +4548,7 @@ fn dump_database_sql(
             let args_clause: Vec<String> = tg.args.iter().map(|a| quote_sql_literal(a)).collect();
             writeln!(
                 out,
-                "CREATE {}TRIGGER {} {timing} {} ON public.{}{deferral} FOR EACH {level}{when_clause} EXECUTE FUNCTION public.{}({});",
+                "CREATE {}TRIGGER {} {timing} {} ON public.{}{deferral}{ref_clause} FOR EACH {level}{when_clause} EXECUTE FUNCTION public.{}({});",
                 if tg.constraint { "CONSTRAINT " } else { "" },
                 quote_ident(&tg.name),
                 events.join(" OR "),
@@ -5025,12 +5087,33 @@ fn emit_create_function(
         String::from(" AS $$$$")
     };
 
-    writeln!(
-        out,
-        "CREATE OR REPLACE FUNCTION public.{}({}){returns_clause} LANGUAGE {lang}{vol}{strict}{definer}{body};",
-        quote_ident(&f.name),
-        params.join(", ")
-    )?;
+    let sp = if !f.search_path.is_empty() {
+        format!(" SET search_path = {}", quote_sql_literal(&f.search_path))
+    } else {
+        String::new()
+    };
+    let schema = if f.schema.is_empty() {
+        "public"
+    } else {
+        f.schema.as_str()
+    };
+    if f.is_proc {
+        writeln!(
+            out,
+            "CREATE OR REPLACE PROCEDURE {}.{}({}) LANGUAGE {lang}{definer}{sp}{body};",
+            quote_ident(schema),
+            quote_ident(&f.name),
+            params.join(", ")
+        )?;
+    } else {
+        writeln!(
+            out,
+            "CREATE OR REPLACE FUNCTION {}.{}({}){returns_clause} LANGUAGE {lang}{vol}{strict}{definer}{sp}{body};",
+            quote_ident(schema),
+            quote_ident(&f.name),
+            params.join(", ")
+        )?;
+    }
     Ok(())
 }
 
