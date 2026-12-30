@@ -3798,6 +3798,16 @@ fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
                 String::from("vector")
             }
         }
+        16386 => String::from("citext"),
+        16387 => String::from("citext[]"),
+        16400 => String::from("hstore"),
+        16401 => String::from("hstore[]"),
+        16402 => String::from("ltree"),
+        16403 => String::from("ltree[]"),
+        16404 => String::from("lquery"),
+        16405 => String::from("lquery[]"),
+        16406 => String::from("ltxtquery"),
+        16407 => String::from("ltxtquery[]"),
         _ => String::from("text"),
     }
 }

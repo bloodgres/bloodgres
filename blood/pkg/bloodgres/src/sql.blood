@@ -650,6 +650,8 @@ pub fn analyze_tokens(st: EngineState, snap: Snapshot, move toks: Vec<Token>, hi
         has_rows = true
         let out = exec_show(st, p.toks, IsolationLevel.ReadCommitted, IsolationLevel.ReadCommitted, true, engine_take_snapshot(st, 0u64))?
         rcols = out.cols.clone()
+    } else if text_is(head, "call") {
+        analyze_call(st, snap, mut p, mut pl, mut rcols, mut has_rows)?
     } else if is_query_head(head) {
         has_rows = true
         let plan = parse_query(mut p, mut pl, st)?
@@ -1484,7 +1486,7 @@ fn exec_exclusive(mut st: EngineState) -> ExecOutput {
 
 /// May the statement `head` begins change the catalog?
 fn changes_catalog(head: str) -> bool {
-    text_is(head, "create") || text_is(head, "alter") || text_is(head, "drop") || text_is(head, "truncate") || text_is(head, "do") || text_is(head, "refresh") || text_is(head, "grant") || text_is(head, "revoke") || text_is(head, "comment")
+    text_is(head, "create") || text_is(head, "alter") || text_is(head, "drop") || text_is(head, "truncate") || text_is(head, "do") || text_is(head, "call") || text_is(head, "refresh") || text_is(head, "grant") || text_is(head, "revoke") || text_is(head, "comment")
 }
 
 /// Must `tx` be logged by itself? In a group a commit is only staged when its statement ends, which is too
@@ -1730,7 +1732,8 @@ fn i10_dispatch_statement_at(
     if text_is(first, "grant") || text_is(first, "revoke") { check_not_standby(st, "GRANT/REVOKE")?; return exec_grant(mut st, mut tx, std.mem.take(mut toks))? }
     if text_is(first, "truncate") { check_not_standby(st, "TRUNCATE")?; return exec_truncate(mut st, mut tx, std.mem.take(mut toks))? }
     if text_is(first, "refresh") { check_not_standby(st, "REFRESH MATERIALIZED VIEW")?; return exec_refresh_matview(mut st, mut tx, std.mem.take(mut toks))? }
-    if text_is(first, "do") { if st.standby { fail readonly_err("DO") }; return exec_do(mut st, mut tx, toks)? }
+    if text_is(first, "do") { if st.standby { fail readonly_err("DO") }; return exec_do(mut st, mut tx, toks, implicit_tx)? }
+    if text_is(first, "call") { if st.standby { fail readonly_err("CALL") }; return exec_call(mut st, mut tx, toks, params, implicit_tx)? }
     if text_is(first, "listen") || text_is(first, "unlisten") || text_is(first, "notify") { return exec_notify(mut st, toks, session_id)? }
     if text_is(first, "copy") { return exec_copy(mut st, mut tx, toks, params, stmt_clock)? }
     if text_is(first, "comment") { check_not_standby(st, "COMMENT")?; return exec_comment(mut st, mut tx, std.mem.take(mut toks))? }
@@ -2058,7 +2061,13 @@ struct DeletePlan {
 fn dml_target_ex(mut p: Parser, mut pl: Planner, st: EngineState, ev: u8) -> (u64, bool) fails { PgError } {
     let only = p_eat_kw(mut p, "only")
     let raw_name = p_parse_qualified_name(mut p)?
-    let (qsc, _) = split_qualified_name(raw_name)
+    let (qsc, qnm) = split_qualified_name(raw_name)
+    if qsc.len() == 0u64 && st.active_enrs.len() > 0u64 {
+        let lo = ascii_lower(qnm)
+        for enr in st.active_enrs {
+            if enr.key == lo { fail pg_err_of(SqlState.WrongObjectType, "cannot modify transition table \"%\"", qnm) }
+        }
+    }
     if qsc.len() > 0u64 && !pl.describe { need_schema_usage(st, pl.env.snap, qsc)? }
     let idx = find_table_idx(st, pl.env.snap, raw_name)
     if idx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", raw_name) }
@@ -2067,8 +2076,10 @@ fn dml_target_ex(mut p: Parser, mut pl: Planner, st: EngineState, ev: u8) -> (u6
     refuse_table_lock(mut pl, st, ti, TLOCK_ROW_EXCLUSIVE)?
     if !is_table_rel(st.tables[ti].relkind) {
         if st.tables[ti].relkind == REL_VIEW && ev != 0u8 {
-            if has_uncond_instead_rule(st, pl.env.snap, st.tables[ti].oid, ev) { return (ti, only) }
-            fail pg_err_of(custom_state("55000"), "cannot change view '%': no unconditional DO INSTEAD rule", raw_name)
+            if has_uncond_instead_rule(st, pl.env.snap, st.tables[ti].oid, ev) || has_instead_trigger(st, pl.env.snap, st.tables[ti].oid, ev) {
+                return (ti, only)
+            }
+            fail pg_err_of(custom_state("55000"), "cannot change view '%': no unconditional DO INSTEAD rule or INSTEAD OF trigger", raw_name)
         }
         fail pg_err_of(SqlState.WrongObjectType, "cannot change relation '%': it is not a table", raw_name)
     }
@@ -2310,13 +2321,15 @@ fn plan_insert(mut p: Parser, mut pl: Planner, st: EngineState) -> InsertPlan fa
     let conflict: Vec<ConflictPlan> = Vec.new()
     if p_eat_kw(mut p, "on") {
         p_require_kw(mut p, "conflict")?
+        if st.tables[ti].relkind == REL_VIEW { fail pg_err(SqlState.FeatureNotSupported, "INSERT ... ON CONFLICT is not supported on views") }
         conflict.push(plan_conflict(mut p, mut pl, st, ti)?)
     }
 
     let returning: Vec<ExprProg> = Vec.new()
     let ret_cols: Vec<ColDesc> = Vec.new()
     let level = pl.scopes.len() - 1u64
-    let width = st.tables[ti].cols.len() + (if push_xmin(mut pl.scopes[level], p.toks, alias) { 1u64 } else { 0u64 })
+    let is_view = st.tables[ti].relkind == REL_VIEW
+    let width = st.tables[ti].cols.len() + (if !is_view && push_xmin(mut pl.scopes[level], p.toks, alias) { 1u64 } else { 0u64 })
     parse_returning(mut p, mut pl, st, mut returning, mut ret_cols)?
     let upsert = conflict.len() > 0u64 && conflict[0u64].do_update
     let read_cols: Vec<u64> = []
@@ -2424,8 +2437,9 @@ fn plan_update(mut p: Parser, mut pl: Planner, st: EngineState) -> UpdatePlan fa
     p_require_kw(mut p, "set")?
     pl.scopes.push(scope_of_columns(alias, st.tables[ti].cols))
     let checks = compile_checks(mut pl, st, ti)?
-    let with_xmin = push_xmin(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
-    let with_tableoid = push_tableoid(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
+    let is_view = st.tables[ti].relkind == REL_VIEW
+    let with_xmin = !is_view && push_xmin(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
+    let with_tableoid = !is_view && push_tableoid(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
     let target_width = current_width(pl)
     // FROM first, so that SET can use its columns.
     let from: Vec<FromItem> = Vec.new()
@@ -2491,8 +2505,9 @@ fn plan_delete(mut p: Parser, mut pl: Planner, st: EngineState) -> DeletePlan fa
     let (ti, only) = dml_target_ex(mut p, mut pl, st, 52u8)?
     let alias = dml_alias(mut p, st.tables[ti].name)?
     pl.scopes.push(scope_of_columns(alias, st.tables[ti].cols))
-    let with_xmin = push_xmin(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
-    let with_tableoid = push_tableoid(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
+    let is_view = st.tables[ti].relkind == REL_VIEW
+    let with_xmin = !is_view && push_xmin(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
+    let with_tableoid = !is_view && push_tableoid(mut pl.scopes[pl.scopes.len() - 1u64], p.toks, alias)
     let target_width = current_width(pl)
     let from: Vec<FromItem> = Vec.new()
     if p_eat_kw(mut p, "using") { parse_dml_from(mut p, mut pl, st, target_width, mut from)? }
@@ -3173,6 +3188,17 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
     for c in plan.conflict { for a in c.assigns { merged.push(a.col_idx) } }
     let merges = plan.conflict.len() > 0u64 && plan.conflict[0u64].do_update
     start_dml_part(mut st, mut tx, mut run, ti, ON_INSERT, merged, merges)?
+    if st.tables[ti].relkind == REL_VIEW {
+        if run.set.instead_row.len() == 0u64 { return 0u64 }
+        for row in move new_rows {
+            tick_cx(mut cx)?
+            flush_gucs(mut st, mut cx)
+            let .Some(left) = fire_before_row(mut st, mut tx, run.set.instead_row, ti, ON_INSERT, .None, .Some(move row), 0i64)? else { continue }
+            if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, left, st, env, mut cx)?) }
+            run.affected = run.affected + 1u64
+        }
+        return 0u64
+    }
     let sets = unique_sets(st, ti, tx.xid)
     let holder: u64 = 0u64
     let fresh = false
@@ -3369,7 +3395,7 @@ fn apply_insert(
             }
             let pk = st.tables[ti].pk_col
             run.touched.push(if pk >= 0i32 { val_as_i64(updated[pk.to_u64()]) } else { rid })
-            if run.record { run.changes.push(RowChange { ti, old: .Some(move old), new: .Some(updated.clone()), cols: move assigned, changed_cols: changed.clone(), old_xmin }) }
+            if run.record { run.changes.push(RowChange { ti, old: .Some(move old), new: .Some(updated.clone()), cols: move assigned, changed_cols: changed.clone(), old_xmin, part_id: run.cur_part_id }) }
             journaled_rewrite(mut st, mut tx, ti, ri, move updated, changed, mut run.done)?
             note_use(mut cx, st.tables[ti].oid, COUNT_UPDATE, 1u64)
             run.affected = run.affected + 1u64
@@ -3385,7 +3411,7 @@ fn apply_insert(
         if plan.returning.len() > 0u64 {
             run.ret_rows.push(project_row(plan.returning, returned_row(row, tx_display_xmin(tx).to_i64()), st, env, mut cx)?)
         }
-        if run.record { run.changes.push(RowChange { ti, old: .None, new: .Some(row.clone()) }) }
+        if run.record { run.changes.push(RowChange { ti, old: .None, new: .Some(row.clone()), part_id: run.cur_part_id }) }
         if at_once { continue }
         let id = store_row(mut st, mut tx, ti, row.clone())?
         if can_wait { run.done.push(RowUndo { ti, at: own_row_at(st.tables[ti].rows, id, tx.xid), prior: .None }) }
@@ -3481,7 +3507,7 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
         let tcols = st.tables[ti].cols.clone()
         let h_st = fire_stmt_rules(mut st, mut tx, rules, tcols, true, env.clock_pg_us)?
         if h_st != 0u64 { return h_st }
-        if st.tables[ti].relkind == REL_VIEW {
+        if st.tables[ti].relkind == REL_VIEW && has_uncond_inst {
             let vplan = plan_view_simple(st, tx.snapshot, ti)?
             let vrows = run_query(vplan, st, env, mut cx, 0u64)?
             for vr in vrows {
@@ -3499,6 +3525,36 @@ fn run_update(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, env: Quer
             }
             return fire_stmt_rules(mut st, mut tx, rules, tcols, false, env.clock_pg_us)?
         }
+    }
+    if st.tables[ti].relkind == REL_VIEW {
+        let assigned: Vec<u64> = Vec.new()
+        for a in plan.assigns { assigned.push(a.col_idx) }
+        start_dml_part(mut st, mut tx, mut run, ti, ON_UPDATE, assigned, false)?
+        if run.set.instead_row.len() == 0u64 { return 0u64 }
+        let vplan = plan_view_simple(st, tx.snapshot, ti)?
+        let vrows = run_query(vplan, st, env, mut cx, 0u64)?
+        let w = st.tables[ti].cols.len()
+        let jrows = if plan.from.len() > 0u64 { join_from(plan.from, move vrows, w, st, env, mut cx)? } else { move vrows }
+        for jr in jrows {
+            tick_cx(mut cx)?
+            if plan.where_prog.code.len() > 0u64 && !eval_pred(plan.where_prog, jr, st, env, mut cx)? { continue }
+            let old_r: Vec<Val> = Vec.with_capacity(w)
+            for ci in 0u64..w { old_r.push(jr[ci].clone()) }
+            let cand = old_r.clone()
+            let row_vals: Vec<Val> = Vec.new()
+            for a in plan.assigns {
+                cand[a.col_idx] = eval_set_assign(mut st, ti, a.col_idx, a, jr, mut row_vals, false, env, mut cx)?
+            }
+            flush_gucs(mut st, mut cx)
+            let .Some(left) = fire_before_row(mut st, mut tx, run.set.instead_row, ti, ON_UPDATE, .Some(old_r), .Some(move cand), 0i64)? else { continue }
+            if plan.returning.len() > 0u64 {
+                let shown = move left
+                for ei in w..jr.len() { shown.push(jr[ei].clone()) }
+                run.ret_rows.push(project_row(plan.returning, shown, st, env, mut cx)?)
+            }
+            run.affected = run.affected + 1u64
+        }
+        return 0u64
     }
     check_part_concurrent_ddl(st, tx, ti)?
     let assigned: Vec<u64> = Vec.new()
@@ -3793,7 +3849,7 @@ pub fn update_rows(mut st: EngineState, mut tx: TxnState, plan: UpdatePlan, matc
         for i in 0u64..new_rows.len() {
             tick_cx(mut cx)?
             let row: view RowRecord = st.tables[ti].rows[old_ids[i].to_u64()]
-            run.changes.push(RowChange { ti, old: row_visible_cols(st, tx.snapshot, row), new: .Some(new_rows[i].clone()), cols: assigned.clone(), changed_cols: changed.clone(), old_xmin: seen_xmin(st, tx.snapshot, row) })
+            run.changes.push(RowChange { ti, old: row_visible_cols(st, tx.snapshot, row), new: .Some(new_rows[i].clone()), cols: assigned.clone(), changed_cols: changed.clone(), old_xmin: seen_xmin(st, tx.snapshot, row), part_id: run.cur_part_id })
         }
     }
     if !shift_possible {
@@ -3833,7 +3889,7 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, from_pare
         let tcols = st.tables[ti].cols.clone()
         let h_st = fire_stmt_rules(mut st, mut tx, rules, tcols, true, env.clock_pg_us)?
         if h_st != 0u64 { return h_st }
-        if st.tables[ti].relkind == REL_VIEW {
+        if st.tables[ti].relkind == REL_VIEW && has_uncond_inst {
             let vplan = plan_view_simple(st, tx.snapshot, ti)?
             let vrows = run_query(vplan, st, env, mut cx, 0u64)?
             for vr in vrows {
@@ -3845,6 +3901,25 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, from_pare
             }
             return fire_stmt_rules(mut st, mut tx, rules, tcols, false, env.clock_pg_us)?
         }
+    }
+    if st.tables[ti].relkind == REL_VIEW {
+        start_dml_part(mut st, mut tx, mut run, ti, ON_DELETE, [], false)?
+        if run.set.instead_row.len() == 0u64 { return 0u64 }
+        let vplan = plan_view_simple(st, tx.snapshot, ti)?
+        let vrows = run_query(vplan, st, env, mut cx, 0u64)?
+        let w = st.tables[ti].cols.len()
+        let jrows = if plan.from.len() > 0u64 { join_from(plan.from, move vrows, w, st, env, mut cx)? } else { move vrows }
+        for jr in jrows {
+            tick_cx(mut cx)?
+            if plan.where_prog.code.len() > 0u64 && !eval_pred(plan.where_prog, jr, st, env, mut cx)? { continue }
+            let old_r: Vec<Val> = Vec.with_capacity(w)
+            for ci in 0u64..w { old_r.push(jr[ci].clone()) }
+            flush_gucs(mut st, mut cx)
+            if fire_before_row(mut st, mut tx, run.set.instead_row, ti, ON_DELETE, .Some(old_r), .None, 0i64)? is .None { continue }
+            if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, jr, st, env, mut cx)?) }
+            run.affected = run.affected + 1u64
+        }
+        return 0u64
     }
     let prev_rec = run.record
     if !from_parent {
@@ -3906,7 +3981,7 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, from_pare
         }
         if st.tables[ti].rows[ri].xmax == tx.xid { continue }
         let xmin = seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri])
-        if run.record { run.changes.push(RowChange { ti, old: row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]), new: .None, old_xmin: xmin }) }
+        if run.record { run.changes.push(RowChange { ti, old: row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]), new: .None, old_xmin: xmin, part_id: run.cur_part_id }) }
         if plan.returning.len() > 0u64 {
             if row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) is .Some(cur) {
                 if plan.with_xmin { cur.push(Val.Int(xmin)) }
@@ -3969,7 +4044,7 @@ fn run_delete(mut st: EngineState, mut tx: TxnState, plan: DeletePlan, from_pare
                     if fire_before_row(mut st, mut tx, cset.before_row, dti, ON_DELETE, .Some(full.clone()), .None, xmin)? is .None { continue }
                 }
                 if st.tables[dti].rows[ri].xmax == tx.xid { continue }
-                if crec { run.changes.push(RowChange { ti: dti, old: .Some(full), new: .None, old_xmin: xmin }) }
+                if crec { run.changes.push(RowChange { ti: dti, old: .Some(full), new: .None, old_xmin: xmin, part_id: run.cur_part_id }) }
                 if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, prow, st, env, mut cx)?) }
                 journaled_delete(mut st, mut tx, dti, ri, mut run.done)
                 note_use(mut cx, doid, COUNT_DELETE, 1u64)
