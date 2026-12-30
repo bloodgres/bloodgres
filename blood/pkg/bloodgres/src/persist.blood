@@ -252,7 +252,7 @@ fn get_str(mut r: std.bytes.Reader) -> str fails { PgError } {
     try { std.text.from_utf8_slice(part)? } catch { std.Malformed { .. } => fail corrupted("text is not UTF-8") }
 }
 
-priv fn get_strs(mut r: std.bytes.Reader) -> Vec<str> fails { PgError } {
+fn get_strs(mut r: std.bytes.Reader) -> Vec<str> fails { PgError } {
     let out: Vec<str> = []
     for _ in 0u64..get_uv(mut r)? { out.push(get_str(mut r)?) }
     move out
@@ -622,7 +622,7 @@ priv fn get_table(mut r: std.bytes.Reader) -> TableDef fails { PgError } {
     let name = get_str(mut r)?
     let db_name = get_str(mut r)?
     let relkind = get_u8(mut r)?
-    if relkind != REL_TABLE && relkind != REL_PARTITIONED_TABLE && relkind != REL_VIEW && relkind != REL_MATVIEW && relkind != REL_SEQUENCE && relkind != REL_COMPOSITE_TYPE {
+    if relkind != REL_TABLE && relkind != REL_PARTITIONED_TABLE && relkind != REL_VIEW && relkind != REL_MATVIEW && relkind != REL_SEQUENCE && relkind != REL_COMPOSITE_TYPE && relkind != REL_FOREIGN_TABLE && relkind != REL_LO_META && relkind != REL_LO_DATA {
         fail corrupted("unknown relation kind")
     }
     let pk_col = get_iv(mut r)?
@@ -1440,6 +1440,11 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
             put_collations_payload(st, mut out, xid)
             ops = ops + 1u32
         }
+        if fdw_changed(st, xid) {
+            out.push_byte(OP_FDW)
+            put_fdw_payload(st, mut out, xid)
+            ops = ops + 1u32
+        }
     }
     if has_repl_slot_op(pending) {
         out.push_byte(OP_REPL_SLOT)
@@ -1451,6 +1456,12 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
     let at_oid: u32 = 0u32
     for op in pending {
         if op.op_tag == OP_CATALOG_SYNC || op.op_tag == OP_TOAST_PUT || op.op_tag == OP_REPL_SLOT { continue }
+        if op.op_tag == OP_PREPARED_TX {
+            out.push_byte(OP_PREPARED_TX)
+            out.push_bytes(op.body.view_of())
+            ops = ops + 1u32
+            continue
+        }
         if op.table_oid != at_oid {
             at_oid = op.table_oid
             at = live_table(st, at_oid, xid)
@@ -1470,7 +1481,7 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
     for ti in sequences {
         out.push_byte(OP_SEQ_ADVANCE)
         out.push_u32_le(st.tables[ti].oid)
-        out.push_byte(flag(is_table_rel(st.tables[ti].relkind) || st.tables[ti].relkind == REL_MATVIEW, SEQ_OF_TABLE) | flag(restarts.contains(st.tables[ti].oid), SEQ_IS_RESTART) | flag(st.tables[ti].seq_called, SEQ_IS_CALLED) | flag((st.tables[ti].seq_opts.flags & SEQ_FLAG_EXHAUSTED) != 0u8, SEQ_IS_EXHAUSTED))
+        out.push_byte(flag(is_table_rel(st.tables[ti].relkind) || st.tables[ti].relkind == REL_MATVIEW || st.tables[ti].relkind == REL_FOREIGN_TABLE || is_internal_lo_rel(st.tables[ti].relkind), SEQ_OF_TABLE) | flag(restarts.contains(st.tables[ti].oid), SEQ_IS_RESTART) | flag(st.tables[ti].seq_called, SEQ_IS_CALLED) | flag((st.tables[ti].seq_opts.flags & SEQ_FLAG_EXHAUSTED) != 0u8, SEQ_IS_EXHAUSTED))
         out.push_u64_le(st.tables[ti].next_seq.to_u64())
         ops = ops + 1u32
     }
@@ -1609,6 +1620,16 @@ pub fn apply_frame_inner(
             apply_collations_payload(mut st, mut r)?
             continue
         }
+        if tag == OP_FDW {
+            if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
+            ddl = true
+            apply_fdw_payload(mut st, mut r)?
+            continue
+        }
+        if tag == OP_PREPARED_TX {
+            p2pc_apply_wal_op(mut st, mut r)?
+            continue
+        }
         let oid = get_u32(mut r)?
         if ti >= st.tables.len() || st.tables[ti].oid != oid {
             let at = live_table(st, oid, 0u64)
@@ -1624,7 +1645,7 @@ pub fn apply_frame_inner(
         if tag == OP_SEQ_ADVANCE {
             let flags = get_u8(mut r)?
             let is_table = (flags & SEQ_OF_TABLE) != 0u8
-            let table_like = is_table_rel(st.tables[ti].relkind) || st.tables[ti].relkind == REL_MATVIEW
+            let table_like = is_table_rel(st.tables[ti].relkind) || st.tables[ti].relkind == REL_MATVIEW || st.tables[ti].relkind == REL_FOREIGN_TABLE || is_internal_lo_rel(st.tables[ti].relkind)
             if is_table != table_like || (!is_table && st.tables[ti].relkind != REL_SEQUENCE) { fail corrupted("the log advances the wrong sequence") }
             let next = get_u64(mut r)?.to_i64()
             let called = (flags & SEQ_IS_CALLED) != 0u8 || (next > st.tables[ti].seq_start && (flags & SEQ_IS_RESTART) == 0u8 && st.tables[ti].seq_opts.increment > 0i64)
@@ -2290,9 +2311,11 @@ fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.
     let has_ns = has_ns_section(st, 0u64)
     let has_rl = has_rules_section(st, 0u64)
     let has_cl = has_collations_section(st, 0u64)
+    let has_fdw = has_fdw_section(st, 0u64)
+    let has_p2pc = st.prepared_payloads.len() > 0u64
     // Files from before there were any end here, and one without any is still like them.
     let secured = has_security_payload(st)
-    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 || secured || has_parts || has_toast || has_paged || has_repl || has_cm || has_ns || has_rl || has_cl {
+    if st.functions.len() + st.triggers.len() > 0u64 || hnsw_list.len() > 0u64 || secured || has_parts || has_toast || has_paged || has_repl || has_cm || has_ns || has_rl || has_cl || has_fdw || has_p2pc {
         put_routines(st, mut image, 0u64, true)
     }
     // Before the graphs, which are compared with the rows.
@@ -2326,6 +2349,14 @@ fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.
     if has_cl {
         image.push_str(COLL_MAGIC)
         put_collations_payload(st, mut image, 0u64)
+    }
+    if has_fdw {
+        image.push_str(FDW_MAGIC)
+        put_fdw_payload(st, mut image, 0u64)
+    }
+    if has_p2pc {
+        image.push_str(P2PC_MAGIC)
+        put_p2pc_section(st, mut image)
     }
     if has_repl {
         put_repl_section(st, mut image)
@@ -2492,6 +2523,8 @@ priv fn load_db(mut st: EngineState, data: [u8]) needs { std.sys.Fs } fails { Pg
         else if name == NS_MAGIC { apply_ns_payload(mut st, mut r)? }
         else if name == RULE_MAGIC { apply_rules_payload(mut st, mut r)? }
         else if name == COLL_MAGIC { apply_collations_payload(mut st, mut r)? }
+        else if name == FDW_MAGIC { apply_fdw_payload(mut st, mut r)? }
+        else if name == P2PC_MAGIC { apply_p2pc_section(mut st, mut r)? }
         else { fail corrupted("db.bg has bytes left over") }
         seen.push(move name)
     }
@@ -2588,6 +2621,7 @@ priv fn finish_recovery_watched(mut st: EngineState) needs { std.sys.Fs, QueryWa
         if st.indexes[i].unique { let _ = index_build(mut st, i, 1u64) catch { PgError { .. } => { st.indexes[i].sec_index = SecondaryIndex {}; 0u64 } } }
         else { index_refill_watched(mut st, i) }
     }
+    p2pc_recover_prepared(mut st)?
     st.suppress_interrupt = prev
     st.catalog_epoch = st.catalog_epoch + 1u64
 }

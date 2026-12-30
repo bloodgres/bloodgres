@@ -1088,7 +1088,7 @@ pub fn i10_execute_tokens_cached(
     // Transaction control works even when the transaction is aborted (25P02).
     if text_is(first, "rollback") || text_is(first, "abort") {
         let p = Parser { toks: std.mem.take(mut toks), pos: 1u64 }
-        if p_eat_kw(mut p, "prepared") { fail pg_err(SqlState.FeatureNotSupported, "prepared transactions are not supported") }
+        if p_eat_kw(mut p, "prepared") { return exec_finish_prepared(mut st, mut txn, mut p, false, session_id)? }
         let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
         if p_eat_kw(mut p, "to") {
             let _ = p_eat_kw(mut p, "savepoint")
@@ -1138,7 +1138,7 @@ pub fn i10_execute_tokens_cached(
     if text_is(first, "commit") || text_is(first, "end") {
         // A COMMIT that waits for a deferred constraint is run again from the same tokens.
         let p = Parser { toks: toks.clone(), pos: 1u64 }
-        if p_eat_kw(mut p, "prepared") { fail pg_err(SqlState.FeatureNotSupported, "prepared transactions are not supported") }
+        if p_eat_kw(mut p, "prepared") { return exec_finish_prepared(mut st, mut txn, mut p, true, session_id)? }
         let _ = p_eat_kw(mut p, "work") || p_eat_kw(mut p, "transaction")
         let chain = parse_chain(mut p)?
         std.mem.swap(mut toks, mut p.toks)
@@ -1198,6 +1198,10 @@ pub fn i10_execute_tokens_cached(
             .None => { if chain { fail pg_err(SqlState.NoActiveSqlTransaction, "COMMIT AND CHAIN can only be used in transaction blocks") } },
         }
         return exec_tag_only("COMMIT")
+    }
+    if text_is(first, "prepare") && toks.len() > 1u64 && toks[1u64].kind == TOK_IDENT && text_is(toks[1u64].text, "transaction") {
+        let p = Parser { toks: std.mem.take(mut toks), pos: 2u64 }
+        return exec_prepare_transaction(mut st, mut txn, mut p, db_name, session_id)?
     }
 
     // Reject anything else inside an aborted transaction.
@@ -1360,6 +1364,9 @@ pub fn i10_execute_tokens_cached(
     st.seq_marks.truncate(0u64)
     st.seq_restarts.truncate(0u64)
     st.pending_repl_ops.truncate(0u64)
+    st.lo_pending_ops.truncate(0u64)
+    st.lo_pending_data.truncate(0u64)
+    st.lo_fds = std.mem.take(mut tx.lo_fds)
     st.running_gucs = std.mem.take(mut tx.local_gucs)
     let guc_mark = st.running_gucs.len()
     st.call_depth = 0u64
@@ -1398,6 +1405,8 @@ pub fn i10_execute_tokens_cached(
             retire_ops(mut tx, wal_mark)
             tx.logical_ops.truncate(logical_mark)
             st.pending_repl_ops.truncate(0u64)
+            st.lo_pending_ops.truncate(0u64)
+            st.lo_pending_data.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
             tx.sp_undo.truncate(sp_undo_mark)
@@ -1412,6 +1421,8 @@ pub fn i10_execute_tokens_cached(
             retire_ops(mut tx, wal_mark)
             tx.logical_ops.truncate(logical_mark)
             st.pending_repl_ops.truncate(0u64)
+            st.lo_pending_ops.truncate(0u64)
+            st.lo_pending_data.truncate(0u64)
             st.running_gucs.truncate(guc_mark)
             tx.pending_checks.truncate(checks_mark)
             tx.sp_undo.truncate(sp_undo_mark)
@@ -1449,6 +1460,9 @@ pub fn i10_execute_tokens_cached(
     st.running_ro = false
     st.running_sleep_done = false
     tx.local_gucs = std.mem.take(mut st.running_gucs)
+    tx.lo_fds = std.mem.take(mut st.lo_fds)
+    st.lo_pending_ops.truncate(0u64)
+    st.lo_pending_data.truncate(0u64)
 
     match move res {
         .Ok(out) => {
@@ -1599,6 +1613,8 @@ fn push_savepoint(mut st: EngineState, mut tx: TxnState, move name: str) fails {
         logical_len: tx.logical_ops.len(),
         pending_repl_len: st.pending_repl_ops.len(),
         read_only: tx.read_only,
+        lo_fds: if st.running_xid != 0u64 { st.lo_fds.clone() } else { tx.lo_fds.clone() },
+        lo_pending_len: st.lo_pending_ops.len(),
     })
     if !is_guard {
         let fresh = st.next_xid
@@ -1634,6 +1650,9 @@ fn rollback_to_savepoint(mut st: EngineState, mut tx: TxnState, name: str) needs
     retire_ops(mut tx, wal_len)
     tx.logical_ops.truncate(tx.savepoints[idx].logical_len)
     st.pending_repl_ops.truncate(tx.savepoints[idx].pending_repl_len)
+    st.lo_pending_ops.truncate(tx.savepoints[idx].lo_pending_len)
+    st.lo_pending_data.truncate(tx.savepoints[idx].lo_pending_len)
+    if st.running_xid != 0u64 { st.lo_fds = tx.savepoints[idx].lo_fds.clone() } else { tx.lo_fds = tx.savepoints[idx].lo_fds.clone() }
     release_locks_since(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     tx.local_gucs.truncate(tx.savepoints[idx].guc_len)
     tx.pending_checks.truncate(tx.savepoints[idx].checks_len)
@@ -2080,6 +2099,12 @@ fn dml_target_ex(mut p: Parser, mut pl: Planner, st: EngineState, ev: u8) -> (u6
                 return (ti, only)
             }
             fail pg_err_of(custom_state("55000"), "cannot change view '%': no unconditional DO INSTEAD rule or INSTEAD OF trigger", raw_name)
+        }
+        if st.tables[ti].relkind == REL_FOREIGN_TABLE {
+            if text_is(fdw_table_wrapper_name(st, pl.env.snap, st.tables[ti].oid), "memory_fdw") {
+                return (ti, only)
+            }
+            fail pg_err_of(custom_state("55000"), "cannot change foreign table \"%\"", raw_name)
         }
         fail pg_err_of(SqlState.WrongObjectType, "cannot change relation '%': it is not a table", raw_name)
     }
