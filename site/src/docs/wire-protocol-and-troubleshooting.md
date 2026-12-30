@@ -3,7 +3,7 @@ title: Wire protocol, compatibility boundaries and error recovery
 description: PostgreSQL v3 protocol messages that Bloodgres accepts and sends, parameter type inference, binary formats, COPY framing, cancel, limits, every unsupported feature with its error code, and a playbook from error to fix.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.md
 order: 14
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13); protocol version 3.0
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18); protocol version 3.0
 scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, Phases 14 to 18, silent differences, error recovery
 related: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [security-auth-and-rls.md](security-auth-and-rls.md), [replication-and-cdc.md](replication-and-cdc.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/query.blood, crates/bloodgres/src/server.rs, crates/bloodgres/src/repl.rs, README.md
@@ -118,7 +118,8 @@ All types can be sent and read as text (format 0). Binary (format 1), all number
 | `bytea` | The bytes |
 | `jsonb` | Version byte 1, then the text |
 | `text`, `varchar`, `json`, enums | UTF-8 |
-| One-dimensional arrays, ranges, `inet`, `cidr` | PostgreSQL form |
+| `money`, `bit`, `varbit`, `macaddr`, `macaddr8`, 2D geometry (`point`–`circle`), `hstore`, `ltree`, `lquery`, multiranges | PostgreSQL binary form |
+| Arrays (1D and multidimensional), ranges, `inet`, `cidr` | PostgreSQL form |
 | `vector` (OID 16385) | pgvector form: `int2` dimensions, `int2` 0, then `float4` values |
 
 A binary value of the wrong length: `22P02`. `vector` always has OID 16385 here; with pgvector on PostgreSQL the OID differs for each database.
@@ -166,88 +167,89 @@ A cancel request is accepted without TLS, also with `--require-tls`. In process,
 
 ## What is not supported {#boundaries}
 
-Version 0.5.0 contains Phases 0 to 13. Phases 14 to 18 are planned and lead to `v1.0`. Each table gives the answer of version 0.5.0.
+Version 0.6.0 ships **all 19 roadmap phases (Phases 0 to 18)**. The sections below summarize what moved from unsupported to supported in `v0.6.0` (preserving section anchors) and list the remaining PostgreSQL differences.
 
-### Phase 14: schemas and DDL {#phase-14}
+### Phase 14: schemas and DDL (Shipped in v0.6.0) {#phase-14}
 
-| Feature | Today | Instead |
+All Phase 14 items are now **supported** in `v0.6.0`:
+
+| Feature | Status in v0.6.0 | Notes |
 | --- | --- | --- |
-| `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA` | `0A000` | One schema `public`; a database for each tenant, or a tenant column with RLS |
-| `search_path` | Accepted; names still resolve to `public` | |
-| `GRANT` on columns | `0A000` | A view |
-| `ALTER ROLE … SET` | `0A000` | `SET` after connecting |
-| `CREATE TABLE (LIKE t)` | `0A000` | Write the columns |
-| `ALTER COLUMN … TYPE … USING` | `0A000` | New column, `UPDATE`, drop the old one. Without `USING` it works for allowed casts |
-| `ALTER TYPE … ADD VALUE … BEFORE` or `AFTER` | `0A000` | Add at the end |
-| Sequence `INCREMENT` other than 1, `MINVALUE` other than 1, `CYCLE` | `0A000` | |
-| Sequence `MAXVALUE`, `AS type`; `OWNED BY` in `CREATE SEQUENCE` | **Accepted, no effect** | `CHECK` on the column; `ALTER SEQUENCE … OWNED BY` |
-| `INHERITS` | **Accepted, no effect** | Partitions |
-| `CREATE RULE` | `0A000` | Triggers |
+| `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA`, `search_path` | **Supported** | Multi-schema resolution, per-schema privileges, `BGNS` persistence |
+| `GRANT`/`REVOKE` on columns | **Supported** | `SELECT`/`INSERT`/`UPDATE`/`REFERENCES` column-level privileges |
+| `ALTER ROLE … SET`, `ALTER DATABASE … SET` | **Supported** | Persisted session defaults applied on connect |
+| `CREATE TABLE (LIKE t)` | **Supported** | Including `INCLUDING`/`EXCLUDING` options |
+| `ALTER COLUMN … TYPE … USING` | **Supported** | Rewrites existing rows with the `USING` expression |
+| `ALTER TYPE … ADD VALUE … BEFORE` or `AFTER` | **Supported** | Inserts enum labels at exact sort order |
+| Full sequence options (`INCREMENT`, `MINVALUE`, `MAXVALUE`, `CYCLE`, `AS type`, `OWNED BY` in `CREATE SEQUENCE`) | **Supported** | Enforced bounds, negative increments, and wrapping |
+| Table `INHERITS` | **Supported** | Parent/child scans, `ONLY parent`, column inheritance |
+| `CREATE RULE` / `DROP RULE` | **Supported** | `DO INSTEAD` / `DO ALSO`, `pg_rules`, `BGRL` persistence |
 
-### Phase 15: queries {#phase-15}
+### Phase 15: queries (Shipped in v0.6.0) {#phase-15}
 
-| Feature | Today | Instead |
+All Phase 15 items are now **supported** in `v0.6.0`:
+
+| Feature | Status in v0.6.0 | Notes |
 | --- | --- | --- |
-| Window frames `ROWS`, `RANGE`, `GROUPS`; named windows | `0A000` | Default frame; self-join |
-| `NATURAL JOIN`, joins in parentheses | `0A000` | `JOIN … USING`; a subquery |
-| `UPDATE … SET (a, b) = (…)` | `0A000` | `SET a = …, b = …` |
-| `MERGE … WHEN NOT MATCHED BY SOURCE` | `0A000` | A separate `DELETE` |
-| `BETWEEN SYMMETRIC` | `0A000` | `least` and `greatest` |
-| Nested arrays `ARRAY[[1,2],[3,4]]` | `42601` | `jsonb` |
-| Array slices, `[2:4]={…}` | `0A000` | `unnest … WITH ORDINALITY` |
-| `to_char` of numbers | `0A000` | `round(x, 2)::text` |
-| Regex back references and lookaround | `0A000` | |
+| Window frames `ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`, named `WINDOW` | **Supported** | O(1) sliding aggregates for associative ops |
+| `NATURAL JOIN`, parenthesized join trees | **Supported** | Full join-tree evaluation |
+| `UPDATE … SET (a, b) = (…)` | **Supported** | Multi-column row & sub-SELECT assignments |
+| `MERGE … WHEN NOT MATCHED BY SOURCE` | **Supported** | `UPDATE`, `DELETE`, `DO NOTHING` (rejected with `0A000` on tables with rules, matching PG16) |
+| `BETWEEN SYMMETRIC` | **Supported** | |
+| Multidimensional arrays `ARRAY[[1,2],[3,4]]`, slices, `[2:4]={…}` | **Supported** | Full N-D storage, custom lower bounds, binary wire encoding |
+| `to_char` of numbers | **Supported** | PostgreSQL numeric format templates |
+| Regex back references and lookarounds | **Supported** | Bounded backtracking engine for backrefs/lookarounds |
 
-### Phase 16: types and indexes {#phase-16}
+### Phase 16: types and indexes (Shipped in v0.6.0) {#phase-16}
 
-| Feature | Today | Instead |
+All Phase 16 items are now **supported** in `v0.6.0`:
+
+| Feature | Status in v0.6.0 | Notes |
 | --- | --- | --- |
-| Composite types, range types of your own | `0A000` | Columns, `jsonb` |
-| `CREATE DOMAIN` | `0A000` | `CHECK` on the column |
-| Multiranges, `money`, `bit`, `macaddr`, `point` and other geometric types | `42704` | `numeric`, `text`, two columns |
-| `COLLATE` | **Accepted, no effect** | `lower()`; the order is by bytes |
-| `hash` and `brin` indexes | `0A000` | `btree` |
-| `gist`, `spgist`, `ivfflat` indexes, `INCLUDE`, operator classes of B-trees | **Accepted** as another index or ignored; see [indexes](ddl-and-schema.md#indexes) | |
+| Composite types, custom range types, `CREATE DOMAIN` | **Supported** | Persisted in catalog; domain `NOT NULL`/`DEFAULT`/`CHECK` enforced |
+| Multiranges, `money`, `bit`/`varbit`, `macaddr`/`macaddr8`, 2D geometric types | **Supported** | Full text & binary codecs, operators, casts |
+| `CREATE COLLATION` / `COLLATE` / 10-language FTS stemmers | **Supported** | Deterministic & nondeterministic (`case_insensitive`) collations; `BGCL` persistence |
+| `hash`, `brin`, `gist`, `spgist`, `ivfflat` indexes, `INCLUDE`, `text_pattern_ops` | **Supported** | Real index search structures, covering columns, prefix scans |
 
-### Phase 17: PL/pgSQL and extensions {#phase-17}
+### Phase 17: PL/pgSQL and extensions (Shipped in v0.6.0) {#phase-17}
 
-| Feature | Today | Instead |
+All Phase 17 items are now **supported** in `v0.6.0`:
+
+| Feature | Status in v0.6.0 | Notes |
 | --- | --- | --- |
-| `INSTEAD OF` triggers | `0A000` | Write to the table |
-| `REFERENCING` transition tables | `0A000` | Row triggers |
-| Row triggers on a partitioned table | `0A000` | On each partition |
-| `RETURN NEXT`, `RETURN QUERY` in PL/pgSQL | `0A000` | `LANGUAGE sql` with `RETURNS TABLE` |
-| `f(a => 1)` for your functions | `0A000` | Arguments by position |
-| `CREATE PROCEDURE`, `CALL` | `0A000` | `SELECT f()`; `DO` |
-| `CREATE EXTENSION` with any name | **Accepted, adds nothing** | Check the [function list](functions-and-aggregates.md#absent) |
-| `hstore` type, `gen_salt`, … | `42704`, `42883` | `jsonb`; hash in the application |
+| `INSTEAD OF` triggers, `REFERENCING` transition tables, partitioned row triggers | **Supported** | Full view DML via `INSTEAD OF` triggers; partition inheritance & `ATTACH`/`DETACH` |
+| `RETURN NEXT`, `RETURN QUERY [EXECUTE]` in PL/pgSQL | **Supported** | Full PL/pgSQL SRFs returning `SETOF` or `TABLE(...)` |
+| Named (`a => 1`, `a := 1`) & `VARIADIC` arguments | **Supported** | For user functions and procedures |
+| `CREATE PROCEDURE`, `CALL` | **Supported** | `OUT`/`INOUT` params; non-atomic `COMMIT`/`ROLLBACK` in top-level `CALL` |
+| Strict `CREATE EXTENSION` + 11 built-in/contrib extensions | **Supported** | `vector`, `pg_trgm`, `unaccent`, `btree_gist`, `uuid-ossp`, `citext`, `pgcrypto`, `hstore`, `ltree`, `file_fdw`, `memory_fdw`. Unknown names now fail with `0A000` |
 
-### Phase 18: v1.0 {#phase-18}
+### Phase 18: FDWs, large objects and two-phase commit (Shipped in v0.6.0) {#phase-18}
 
-| Feature | Today | Instead |
+All Phase 18 features are now **supported** in `v0.6.0` (only wire/file format freeze awaits `v1.0`):
+
+| Feature | Status in v0.6.0 | Notes |
 | --- | --- | --- |
-| Foreign data wrappers | `0A000` | `COPY` |
-| Large objects `lo_*` | `42883` | `bytea` |
-| `PREPARE TRANSACTION` | `42601` | Outbox table |
-| `COMMIT PREPARED`, `ROLLBACK PREPARED` | `0A000` | Outbox table |
+| Foreign data wrappers (`file_fdw`, `memory_fdw`) | **Supported** | Sandboxed `file_fdw` (canonical path under root), MVCC `memory_fdw`, `BGFD` persistence |
+| Large objects (`lo_*` 18 functions, `pg_largeobject`, `pg_largeobject_metadata`) | **Supported** | `lo_import`/`lo_export` intentionally rejected (`0A000`) for sandbox safety |
+| `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `pg_prepared_xacts` | **Supported** | WAL crash & `BG2P` checkpoint recovery; DDL inside a prepared tx rejected (`0A000`) |
 | Frozen formats of files, ABI and wire | Not promised before `v1.0` | Keep SQL dumps for upgrades |
 
-### No phase given {#no-phase}
+### Remaining unsupported features {#no-phase}
 
 | Feature | Today | Instead |
 | --- | --- | --- |
 | `FETCH FIRST n ROWS`, `WITH TIES`, `TABLESAMPLE`, `SIMILAR TO` | `42601` | `LIMIT`; `~` |
 | `ROLLUP`, `CUBE`, `GROUPING SETS` | `42883`, `42703` | `UNION ALL` |
-| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` as SQL | `0A000` | `LIMIT` with a key; a portal with a row limit |
+| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` as SQL | `0A000` | `LIMIT` with a key; PL/pgSQL cursors |
 | Expressions as arguments of [`EXECUTE`](sql-syntax-and-dml.md#sql-prepare) | `42601` | Constants; driver parameters |
 | `SET TRANSACTION SNAPSHOT`, so `pg_dump -j` | `42601` | `pg_dump` without `-j` |
 | `CREATE TABLE AS` | `0A000` | `CREATE TABLE`, then `INSERT … SELECT` |
 | `REINDEX`, `CLUSTER`, `TABLE t` | `0A000` | |
-| `CREATE PUBLICATION`, `SUBSCRIPTION`, `AGGREGATE`, `OPERATOR`, `CAST`, `COLLATION`, `STATISTICS`, `TABLESPACE`, `EVENT TRIGGER`, `LANGUAGE` | `0A000` | |
-| `INSERT` or `UPDATE` through a view | `42809` | Write to the table |
+| `CREATE PUBLICATION`, `SUBSCRIPTION`, `AGGREGATE`, `OPERATOR`, `CAST`, `STATISTICS`, `TABLESPACE`, `EVENT TRIGGER`, `LANGUAGE` | `0A000` | |
+| `WITH CHECK OPTION` on views | `42601` | `INSTEAD OF` trigger or `DO INSTEAD` rule |
+| `lo_import`, `lo_export` (server filesystem access) | `0A000` | Stream bytes with `lo_create`/`lo_open`/`lo_write`/`lo_read` |
+| Third-party dynamically loaded C extensions (e.g. `postgis`) | `0A000` | Built-in extensions ([list](ddl-and-schema.md#extensions)) |
 | `JSON_TABLE`, `jsonb_path_query` | `42883` | `jsonb_array_elements`, `->`, `#>>` |
-
-These work since version 0.5.0: [`LOCK TABLE`](transactions-mvcc-and-locking.md#lock-table), [`PREPARE` and `EXECUTE`](sql-syntax-and-dml.md#sql-prepare), stored [comments](ddl-and-schema.md#comments), and [`pg_dump` and `pg_restore`](storage-durability-and-pitr.md#pg-dump).
 
 ## Silent differences {#silent}
 
@@ -259,15 +261,10 @@ No error tells you about these. Check for them when you move an application from
 | `CREATE TEMP TABLE`, `UNLOGGED` | A normal, durable table that everyone sees |
 | `SET timezone = '…'` | Output stays in UTC |
 | `SET wrong_name = 1` | Accepted |
-| `CREATE EXTENSION postgis` | Accepted, adds nothing |
 | `x::varchar(3)`, `timestamp(3)` | Not cut, not rounded |
-| `citext` column | Compares with case |
 | `RAISE NOTICE` | The client gets no message |
 | Too few parameters in Bind | `NULL` |
-| `ORDER BY name` | Order by bytes: `Z` comes before `a` |
-| `CREATE TABLE … INHERITS (p)` | No columns, no inheritance |
-| `COLLATE "x"` anywhere, also with a name that does not exist | Order by bytes |
-| `CREATE SEQUENCE … MAXVALUE n`, `AS int`, `OWNED BY t.c` | No limit, `bigint`, no owner |
+| `ORDER BY name` without `COLLATE` | Default order is by bytes: `Z` comes before `a` (use `COLLATE` or `citext` for case-insensitive ordering) |
 | `COMMENT ON FUNCTION f(int)` when there is no such function | Nothing is stored |
 | `SET idle_in_transaction_session_timeout`, `SET transaction_timeout` | Nothing is ever ended |
 | `SELECT * FROM pg_settings`, `pg_operator`, `pg_cast`, … | [Always no rows](system-catalogs-and-gucs.md#empty-relations) |
@@ -300,7 +297,7 @@ Read the code first, then the message. All codes: [SQLSTATE table](system-catalo
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `42P01` for `pg_locks`, `pg_indexes`, `pg_cursors` or another catalog | The tool reads catalogs that do not exist | [Driver table](c-abi-and-connectors.md#drivers), [replacements](system-catalogs-and-gucs.md#missing-relations) |
+| `42P01` for `pg_locks`, `pg_cursors` or another catalog | The tool reads catalogs that do not exist | [Driver table](c-abi-and-connectors.md#drivers), [replacements](system-catalogs-and-gucs.md#missing-relations) |
 | `42883 … pg_collation_is_visible`, `unnest(int2vector)` | Reflection of an ORM reads columns or indexes | Turn reflection off; write migrations in SQL |
 | `42883 … to_regtype`, or `22P02 invalid integer` for `'name'::regtype` | The driver looks up a type by name | Turn the type lookup off, or cast the column to `text` |
 | `42883 … current_schema()` | `SELECT * FROM current_schema()`, as TypeORM sends it | Another library; `SELECT current_schema()` works |

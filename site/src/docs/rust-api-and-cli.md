@@ -1,9 +1,9 @@
 ---
 title: Rust API and command-line tool
-description: Every public item of the bloodgres and bloodgres-sys crates with signatures, limits and errors, Laravel for Rust 0.5.0 wiring, and every subcommand, flag, output line and exit code of the bloodgres CLI.
+description: Every public item of the bloodgres and bloodgres-sys crates with signatures, limits and errors, Laravel for Rust wiring, and every subcommand, flag, output line and exit code of the bloodgres CLI.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/rust-api-and-cli.md
 order: 11
-applies_to: Crates bloodgres and bloodgres-sys, version 0.5.0 (Phases 0-13), Rust edition 2024, rustc 1.88 or later
+applies_to: Crates bloodgres and bloodgres-sys, version 0.6.0 (Phases 0-18), Rust edition 2024, rustc 1.88 or later
 scope: Cargo setup, Server, ServerBuilder, ServerConfig, shared, Engine, Session, Snapshot, PITR, auth and TLS types, errors, raw FFI, Laravel wiring, CLI serve, snapshot, dump, restore, verify
 related: [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [replication-and-cdc.md](replication-and-cdc.md), [security-auth-and-rls.md](security-auth-and-rls.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/bin/bloodgres.rs, crates/bloodgres-sys/src/lib.rs, docs/PACKAGING.md
@@ -28,18 +28,18 @@ sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodg
 
 ## Add the crate {#cargo}
 
-`bloodgres 0.5.0` and `bloodgres-sys 0.5.0` are published on crates.io ([packaging state](c-abi-and-connectors.md#packaging)). On `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, `bloodgres-sys 0.5.0` links its prebuilt `bloodgres-lib-*` crate automatically with no Blood compiler needed. For other targets or custom builds, supply the engine from one of these places:
+`bloodgres 0.6.0` and `bloodgres-sys 0.6.0` are published on crates.io ([packaging state](c-abi-and-connectors.md#packaging)). On all 5 supported prebuilt targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), `bloodgres-sys 0.6.0` links its prebuilt `bloodgres-lib-*` crate automatically with no Blood compiler needed. For other targets or custom builds, supply the engine from one of these places:
 
 | Way | What you need |
 | --- | --- |
-| crates.io default (`bloodgres = "0.5.0"`) | Nothing extra on Linux glibc (`x86_64`/`aarch64`) and Apple Silicon macOS; CLI installs with `cargo install bloodgres --locked` |
-| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.5.0.tar.gz` from GitHub Releases (covers `aarch64-unknown-linux-musl` and `x86_64-pc-windows-msvc` on `0.5.0`) |
+| crates.io default (`bloodgres = "0.6.0"`) | Nothing extra on the 5 prebuilt targets; CLI installs with `cargo install bloodgres --locked` |
+| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.6.0.tar.gz` from GitHub Releases |
 | Variable `BLOODGRES_LIB_DIR` | Absolute path of a directory with `libbloodgres.a` (or `.dylib` / `.dll`) |
 | Feature `from-source` | Git checkout + Blood `0.0.23` on `PATH`, Clang 16 or later; Linux or Apple arm64 |
 
 ```toml Cargo.toml
 [dependencies]
-bloodgres = "0.5.0"
+bloodgres = "0.6.0"
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
 ```
@@ -370,7 +370,7 @@ Public helpers in `bloodgres::auth`: `Sha256` (`new`, `update`, `finalize`), `sh
 
 How login works, with every error: [Authentication modes](security-auth-and-rls.md#auth-modes).
 
-## Laravel for Rust 0.5.0 {#laravel}
+## Laravel for Rust {#laravel}
 
 Bloodgres has no Laravel-specific API. Give the framework a URL; it uses its normal PostgreSQL driver.
 
@@ -423,7 +423,7 @@ Build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `
 | Any error | Exit code 1, one line on standard error: `bloodgres: MESSAGE` |
 | No subcommand, or an unknown one | Prints the help, exit code 1 |
 | `--help`, `-h` | Prints the help |
-| `--version`, `-V` | Prints `bloodgres 0.5.0` |
+| `--version`, `-V` | Prints `bloodgres 0.6.0` |
 | Largest image or SQL file | 256 MiB |
 | Symbolic links | Not followed for databases, images and archives |
 

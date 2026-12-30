@@ -3,7 +3,7 @@ title: Functions and aggregates
 description: Complete inventory of the built-in Bloodgres functions, aggregates, window functions and set-returning functions, with return types, and the PostgreSQL functions that are absent.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.md
 order: 4
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Text, regex, math, date, JSON, array, range, network, full-text, trigram, vector, hash, XML, catalog, privilege, advisory and replication functions; aggregates; window functions; absent functions
 related: [types-and-operators.md](types-and-operators.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [replication-and-cdc.md](replication-and-cdc.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/fns6b.blood, blood/pkg/bloodgres/src/fromfn.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood, blood/pkg/bloodgres/src/row6b.blood, blood/pkg/bloodgres/src/window6b.blood, blood/pkg/bloodgres/src/xml6b.blood
@@ -19,7 +19,7 @@ sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/exp
 | Wrong number of arguments | `42883`, message `function lower does not accept 2 arguments` |
 | `NULL` argument | Gives `NULL`, except `coalesce`, `concat`, `concat_ws`, `format`, `num_nulls`, `num_nonnulls`, JSON builders and range constructors |
 | Argument types | Loosely converted: `lower(5)` is `'5'`. Do not rely on a type error |
-| Named arguments | Only `make_interval`; elsewhere `0A000` |
+| Named arguments | Supported for `make_interval`, user functions, and procedures (`a => 1` or `a := 1`) |
 | `pg_proc` | Lists user functions. **Built-in functions are not listed**, so do not probe for them there |
 | Text built by one call | At most 16 MiB (`54000`) |
 
@@ -43,6 +43,8 @@ sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/exp
 | `quote_literal(any)`, `quote_nullable(any)` | `text` | `quote_literal(5)` is `'5'`. For `NULL`, `quote_nullable` gives the text `NULL` |
 | `quote_ident(text)` | `text` | Always adds quotes: `quote_ident('abc')` is `"abc"` |
 | `md5(text)` | `text` | |
+| `encode(bytea, fmt)`, `decode(text, fmt)` | `text`, `bytea` | Formats: `base64`, `hex`, `escape` |
+| `convert_from(bytea, enc)`, `convert_to(text, enc)` | `text`, `bytea` | `UTF8` / `SQL_ASCII` / `LATIN1` |
 | `unaccent([dictionary,] text)` | `text` | Removes accents; no extension needed |
 | `similarity(text, text)` | `real` | Trigram similarity, 0 to 1 |
 
@@ -70,16 +72,16 @@ Operators `~`, `~*`, `!~`, `!~*`, and one function:
 | `\d \D \s \S \w \W`, `\m \M \y \Y`, `\A \Z`, `\t \n \r`, `\xHH`, `\uHHHH` | Supported |
 | `(?i)` and other option letters at the start | Supported |
 | `\b` | Not a word boundary, as in PostgreSQL. Use `\y` |
-| Lookaround `(?=`, `(?!`, `(?<=`; back references `\1` in the pattern | `0A000` |
+| Lookaround `(?=`, `(?!`, `(?<=`, `(?<!`; back references `\1`–`\9` in the pattern | Supported (bounded backtracking engine with step budget) |
 | Malformed pattern | `22023`; PostgreSQL uses `2201B` |
 
-Matching time is linear in the text, so there is no catastrophic backtracking. A pattern over 64 KiB, nested deeper than 64 or needing over 20,000,000 steps fails with `54000`.
+Plain patterns run in linear time; patterns with back references or lookarounds run in a bounded engine. A pattern over 64 KiB, nested deeper than 64 or needing over 20,000,000 steps fails with `54000`.
 
 ```sql
 SELECT regexp_replace('John Smith', '(\w+) (\w+)', '\2, \1');  -- => Smith, John
 SELECT regexp_replace('123.456-00', '[^0-9]', '', 'g');        -- => 12345600
 SELECT 'ab' ~ '\yab\y', 'AB' ~* 'ab';                          -- => t|t
-SELECT 'aa' ~ '(a)\1';                                         -- ERROR 0A000
+SELECT 'aa' ~ '(a)\1', 'foobar' ~ 'foo(?=bar)';                -- => t|t
 ```
 
 ## Math {#math}
@@ -117,8 +119,9 @@ SELECT 'aa' ~ '(a)\1';                                         -- ERROR 0A000
 | `date_trunc(unit, x [, zone])` | `timestamp`, `timestamptz`, `interval` | A `date` gives `timestamptz` |
 | `make_date(y, m, d)` | `date` | Impossible date: `22023` |
 | `make_interval(years, months, weeks, days, hours, mins, secs)` | `interval` | Positional or `name => value` |
+| `age(ts [, ts])` | `interval` | Calendar year/month/day difference (1-arg subtracts from midnight UTC today) |
 | `to_timestamp(seconds)` | `timestamptz` | The text form `to_timestamp(text, format)` does not exist |
-| `to_char(x, format)` | `text` | Dates, timestamps, intervals. Numbers: `0A000` |
+| `to_char(x, format)` | `text` | Dates, timestamps, intervals, **and numbers** (`9`, `0`, `.`, `,`, `FM`, `S`, `MI`, `PR`, `L`, `RN`, `EEEE`, etc.) |
 
 Units for `extract` and `date_part`: `epoch`, `year`, `month`, `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `doy`, `week`, `quarter`, `milliseconds`, `microseconds`, `century`, `decade`, `millennium`, `isoyear`, `timezone` (always 0). Units for `date_trunc`: the same calendar units from `microseconds` to `millennium`, with `week` and `quarter`. Another unit fails with `22023`.
 
@@ -131,7 +134,7 @@ SELECT to_char(timestamp '2026-03-05 14:07:09', 'YYYY-MM-DD HH24:MI:SS');    -- 
 SELECT to_char(date '2026-03-05', 'FMDay, DD FMMonth');                      -- => Thursday, 05 March
 SELECT make_interval(days => 3, hours => 2);                                 -- => 3 days 02:00:00
 SELECT date_trunc('day', timestamptz '2026-03-15 01:00Z', 'America/New_York');  -- => 2026-03-14 04:00:00+00
-SELECT to_char(1234.5, '9999.99');                                           -- ERROR 0A000
+SELECT to_char(1234.5, '9999.99');                                           -- =>  1234.50
 ```
 
 ## JSON and JSONB {#json}
@@ -165,8 +168,8 @@ SELECT jsonb_strip_nulls('{"a":null}');                                     -- E
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `array_length(array, dimension)` | `int4` | `NULL` for an empty array and for a dimension other than 1 |
-| `array_upper(array, 1)` | `int4` | Last index. `NULL` for an empty array and for another dimension. There is no `array_lower` |
+| `array_length(array, dimension)` | `int4` | Supports 1D and multidimensional arrays; `NULL` for empty or out-of-range dim |
+| `array_lower(array, dim)`, `array_upper(array, dim)`, `array_ndims(array)`, `array_dims(array)` | `int4` / `text` | Supports custom lower bounds and N-D arrays |
 | `cardinality(array)` | `int4` | 0 for an empty array |
 | `array_remove(array, value)` | Array | |
 | `array_to_string(array, sep [, null_text])` | `text` | |
@@ -195,7 +198,7 @@ Use `a || x` for `array_append` and `x || a` for `array_prepend`.
 
 ## Full-text search {#fts}
 
-Configurations: `english`, `portuguese`, `simple`. Default: `english`. Another name fails with `0A000`.
+Configurations: `simple`, `english`, `portuguese`, `spanish`, `french`, `german`, `italian`, `dutch`, `russian`, `swedish` (10 built-in configurations with Snowball stemmers and stopword lists). Default: `english`. Another name fails with `0A000`.
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
@@ -210,20 +213,22 @@ Configurations: `english`, `portuguese`, `simple`. Default: `english`. Another n
 SELECT to_tsvector('english', 'The quick foxes jumped');               -- => 'fox':3 'jump':4 'quick':2
 SELECT websearch_to_tsquery('english', '"quick fox" -dog or cat');     -- => 'quick' <-> 'fox' & !'dog' | 'cat'
 SELECT to_tsvector('portuguese', 'Os gatos correram') @@ plainto_tsquery('portuguese', 'gato');  -- => t
-SELECT to_tsvector('german', 'x');                                     -- ERROR 0A000
+SELECT to_tsvector('german', 'Häuser laufen schnell') @@ plainto_tsquery('german', 'haus'); -- => t
+SELECT to_tsvector('klingon', 'x');                                    -- ERROR 0A000
 SELECT to_tsquery('quick fox');                                        -- ERROR 42601
 ```
 
-## UUID and hashing {#uuid-hash}
+## UUID, crypto, contrib and large objects {#uuid-hash}
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `gen_random_uuid()`, `uuid_generate_v4()` | `uuid` | Version 4 |
-| `hashtext(text)` | `int4` | Same values as PostgreSQL: `hashtext('a')` is 1075015857 |
-| `hashtextextended(text, seed)` | `int8` | |
-| `md5(text)` | `text` | |
-
-`sha256`, `digest`, `encode`, `decode` and `crypt` do not exist. Hash in the application.
+| `gen_random_uuid()`, `uuid_generate_v4()`, `uuid_generate_v1()`, `uuid_generate_v1mc()`, `uuid_generate_v3(ns, name)`, `uuid_generate_v5(ns, name)`, `uuid_nil()`, `uuid_ns_dns/url/oid/x500()` | `uuid` | `uuid-ossp` (RFC 4122) |
+| `hashtext(text)`, `hashtextextended(text, seed)` | `int4`, `int8` | PostgreSQL hash values |
+| `md5(text)`, `digest(data, type)`, `hmac(data, key, type)`, `gen_random_bytes(n)` | `text`, `bytea` | `pgcrypto` (`md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`) |
+| `gen_salt(type [, iter])`, `crypt(password, salt)`, `pgp_sym_encrypt(msg, psw)`, `pgp_sym_decrypt(msg, psw)` | `text`, `bytea` | `pgcrypto` (`bf`, `md5`, `xdes`, `sha256`, `sha512`) |
+| `hstore(...)`, `akeys`, `avals`, `skeys`, `svals`, `each`, `exist`, `defined`, `delete`, `slice`, `hstore_to_jsonb`, `hstore_to_array` | `hstore` / `text[]` / set | `hstore` extension |
+| `nlevel`, `subltree`, `subpath`, `index`, `text2ltree`, `ltree2text`, `lca` | `int4` / `ltree` / `text` | `ltree` extension |
+| `lo_create`, `lo_creat`, `lo_unlink`, `lo_open`, `lo_close`, `lo_read`, `lo_write`, `lo_lseek`, `lo_lseek64`, `lo_tell`, `lo_tell64`, `lo_truncate`, `lo_truncate64`, `loread`, `lowrite`, `lo_from_bytea`, `lo_get`, `lo_put` | `oid` / `int4` / `int8` / `bytea` | All 18 MVCC large-object functions. `lo_import` and `lo_export` fail with `0A000` (sandboxed) |
 
 ## XML {#xml}
 
@@ -236,9 +241,9 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.5.0)` |
+| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.6.0)` |
 | `current_database()`, `current_catalog` | `text` | |
-| `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | Always `public`; `{pg_catalog,public}` |
+| `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | First existing schema on `search_path`; e.g. `public` / `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |
 | `current_setting(name [, missing_ok])` | `text` | Unknown name: `42704`, or `NULL` with `true` |
 | `set_config(name, value, is_local)` | `text` | |
@@ -277,7 +282,8 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `pg_get_partkeydef(oid)` | The partition key, such as `RANGE (day)` |
 | `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)` | Arguments with defaults, arguments without them, result type |
 | `pg_get_serial_sequence(table, column)` | `public.<table>_<column>_seq`, or `NULL` |
-| `pg_get_ruledef`, `pg_get_statisticsobjdef`, `pg_get_function_sqlbody` | Always `NULL` |
+| `pg_get_ruledef(oid [, pretty])` | The `CREATE RULE` definition |
+| `pg_get_statisticsobjdef`, `pg_get_function_sqlbody` | Always `NULL` |
 
 `pg_get_functiondef` does not exist: read `pg_proc.prosrc`.
 
@@ -327,7 +333,7 @@ SELECT pg_export_snapshot();                         -- ERROR 25P01
 | `jsonb_array_elements(jsonb)`, `json_array_elements(json)` | `value` | Not an array: `22023` |
 | `jsonb_array_elements_text(jsonb)`, `json_array_elements_text(json)` | `value` | |
 | `pg_logical_slot_get_changes`, `pg_logical_slot_peek_changes` | `lsn`, `xid`, `data` | `FROM` only |
-| User `LANGUAGE sql` functions that return `TABLE` or `SETOF` | Declared | `FROM` only, otherwise `0A000` |
+| User `LANGUAGE sql` and `LANGUAGE plpgsql` functions that return `TABLE` or `SETOF` | Declared | `FROM` only, otherwise `0A000` |
 
 The built-in ones also work in the select list. `WITH ORDINALITY` works in `FROM`. One call returns at most 1,000,000 rows (`54000`).
 
@@ -377,16 +383,16 @@ SELECT stddev(x) FROM generate_series(1, 2) x;                    -- ERROR 42883
 | Not supported | SQLSTATE |
 | --- | --- |
 | `ntile`, `nth_value`, `percent_rank`, `cume_dist` | `0A000` |
-| `ROWS`, `RANGE`, `GROUPS` frames; `WINDOW w AS (...)` | `0A000` |
 | `DISTINCT` in a windowed aggregate | `0A000` |
 | A window function in `WHERE`, `GROUP BY` or `HAVING` | `42P20` |
 
-The frame is always PostgreSQL's default: from the first row of the partition to the last peer of the current row. So `last_value(x) OVER (ORDER BY x)` gives the current row's `x`. Use `first_value` with the opposite order.
+Window frames (`ROWS`, `RANGE`, `GROUPS` with `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`, and `EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS`) and named `WINDOW w AS (...)` clauses are supported. Associative sliding frames run in O(1) per row.
 
 ```sql
 SELECT x, row_number() OVER (ORDER BY x), lag(x) OVER (ORDER BY x), sum(x) OVER (ORDER BY x)
   FROM (VALUES (1), (2), (2)) v(x);                               -- => 1|1|NULL|1 / 2|2|1|5 / 2|3|2|5
-SELECT sum(x) OVER (ORDER BY x ROWS 1 PRECEDING) FROM (VALUES (1)) v(x);  -- ERROR 0A000
+SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+  FROM (VALUES (1), (2), (3)) v(x);                               -- => 1|1 / 2|3 / 3|5
 ```
 
 ## Absent functions {#absent}
@@ -398,11 +404,10 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `split_part(s, sep, n)` | `(string_to_array(s, sep))[n]` |
 | `position(a IN b)`, `overlay` | `strpos(b, a)`; `left`, `right` and `\|\|` |
 | `initcap`, `reverse`, `translate`, `ascii`, `chr`, `starts_with` | `s LIKE 'x%'` for `starts_with`; the rest in the application |
-| `octet_length`, `bit_length`, `encode`, `decode`, `sha256`, `digest` | Application code |
+| `octet_length`, `bit_length`, `sha256` | Use `digest(x, 'sha256')` (`pgcrypto`) or `length(bytea)` |
 | `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `substring(x FROM pattern)` | `regexp_replace(s, '^.*(pattern).*$', '\1')`, `string_to_array` |
 | `mod`, `div`, `sign`, `sqrt`, `ln`, `log`, `exp`, `pi`, `gcd`, `width_bucket` | `%`, `/`, `CASE`, `power(x, 0.5)` |
 | `random`, `setseed`, `uuidv7` | `hashtext(gen_random_uuid()::text)`; generate UUIDv7 in the client |
-| `age` | Subtraction, `date_part` |
 | `to_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `date_bin`, `justify_days`, `justify_hours`, `isfinite`, `timeofday` | ISO literals, `make_date`, `date_trunc` |
 | `to_json`, `array_to_json` | `to_jsonb` |
 | `jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`, `jsonb_to_record`, `jsonb_to_recordset` | `->`, `jsonb_array_elements`, `jsonb_populate_record` |
@@ -411,7 +416,7 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `jsonb_path_query`, `jsonb_path_query_first`, `jsonb_path_exists`, `jsonb_path_match` | `jsonb_path_query_array(...) -> 0` |
 | `json_array_length` | `jsonb_array_length(x::jsonb)` |
 | `array_append`, `array_prepend`, `array_cat` | `\|\|` |
-| `array_position`, `array_positions`, `array_replace`, `array_lower`, `array_dims`, `array_ndims`, `array_fill`, `trim_array`, `generate_subscripts` | `unnest(...) WITH ORDINALITY`, `cardinality` |
+| `array_position`, `array_positions`, `array_replace`, `array_fill`, `trim_array`, `generate_subscripts` | `unnest(...) WITH ORDINALITY`, `cardinality` |
 | `string_to_table` | `unnest(string_to_array(...))` |
 | `range_merge`, `range_agg`, multirange functions | `min(lower(r))`, `max(upper(r))` |
 | `broadcast`, `netmask`, `hostmask`, `set_masklen` | None |

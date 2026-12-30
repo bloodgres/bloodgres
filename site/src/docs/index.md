@@ -3,7 +3,7 @@ title: Bloodgres reference for LLMs and agents
 description: Entry point of the Bloodgres reference. States what Bloodgres is, which file answers which question, how to run it, what it does not do, and the rules to follow when you write SQL or code for it.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/index.md
 order: 0
-applies_to: Bloodgres 0.5.0 (Phases 0-13), all targets
+applies_to: Bloodgres 0.6.0 (Phases 0-18), all targets
 scope: Routing table, execution modes, architecture facts, capability summary, versions, rules for generated code
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, README.md, docs/PACKAGING.md, crates/bloodgres/src/lib.rs, js/src/mod.ts, blood/pkg/bloodgres/src/engine.blood
@@ -22,7 +22,7 @@ The files of this reference were written from the source, and their SQL examples
 3. DO NOT open one directory from two programs, unless with [`bloodgres::shared()`](rust-api-and-cli.md#shared) or `bloodgres serve`.
 4. DO NOT use `ddl-auto`, schema push, a migration tool or reflection of an ORM before you read [driver compatibility](c-abi-and-connectors.md#drivers).
 5. DO cast parameters whose type is not clear: `$1::int`.
-6. DO qualify nothing, or only with `public`. There is no other schema for your tables.
+6. DO set `search_path` or qualify table names with their schema when using multiple schemas created via `CREATE SCHEMA`. The default search path resolves to `public`.
 7. DO repeat the whole transaction after `40001` or `40P01`.
 
 ## Which file to read {#routing}
@@ -103,25 +103,25 @@ db.close();
 | Schema changes | In transactions, can be rolled back |
 | Durability | Redo log with CRC32C and one sync for a group of commits; checkpoints into one image file |
 | Large data | Tables move to 8 KiB pages with a page cache; large values are stored apart; sorts spill to disk |
-| Index types | B-tree, GIN, HNSW, and range exclusion |
+| Index types | B-tree (with `INCLUDE` & `text_pattern_ops`), HASH, BRIN, GIN, GiST, SP-GiST, HNSW, IVFFlat, and range exclusion |
 | Snapshots | A branch is made in constant time and copies rows only when they change |
 | Crash in the engine | Contained: the host process goes on, the engine must be opened again |
 | Network | Loopback TCP on a free port, and a private Unix socket |
-| Text | UTF-8, ordered by bytes |
+| Text | UTF-8, ordered by bytes by default; `CREATE COLLATION` and `COLLATE` supported |
 | Time | Output always in UTC |
-| WASM | 1,015 KiB with gzip, no imports |
-| Native library | `libbloodgres.a`, 8.46 MiB (8,868,506 bytes) on Linux x86-64 |
+| WASM | 1,533.6 KiB (1.50 MiB) with gzip, no imports |
+| Native library | `libbloodgres.a`, 8.86 MiB (9,289,554 bytes) on Linux x86-64 |
 
 ## Capability summary {#capabilities}
 
 | Area | Supported | Not supported |
 | --- | --- | --- |
-| Queries | Joins, `LATERAL`, recursive `WITH`, set operations, window functions, `MERGE`, `ON CONFLICT` | Window frames, `GROUPING SETS`, `NATURAL JOIN`, `FETCH FIRST` |
-| Types | Numbers, text, date and time, `jsonb`, arrays, ranges, network, `uuid`, enums, `tsvector`, `vector` | Composite types, domains, `money`, `bit`, geometry, nested arrays |
-| Schema | Constraints, foreign keys, exclusion, identity and generated columns, partitions, materialized views, comments | Other schemas, inheritance, rules, `CREATE TABLE AS` |
-| Code | SQL and PL/pgSQL functions, `DO`, row, statement and constraint triggers | Procedures, PL/pgSQL functions that return sets, `INSTEAD OF` triggers |
-| Security | Roles, table privileges, row-level security, SCRAM, TLS 1.3 | Column privileges, `pg_hba.conf`, client certificates |
-| Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `pg_dump`, `pg_restore`, `LOCK TABLE` | Two-phase commit, foreign data, `pg_dumpall`, `pg_dump -j` |
+| Queries | Joins, `NATURAL JOIN`, parenthesized joins, `LATERAL`, recursive `WITH`, set operations, window functions with `ROWS`/`RANGE`/`GROUPS` frames and named `WINDOW`, `MERGE` (including `BY SOURCE`), `ON CONFLICT`, multi-column `UPDATE SET (a, b)`, `BETWEEN SYMMETRIC` | `GROUPING SETS`, `ROLLUP`, `CUBE`, `FETCH FIRST`, `TABLESAMPLE`, `SIMILAR TO` |
+| Types | Numbers, `money`, `bit`/`varbit`, text, `citext`, date/time, `jsonb` (`#>`, `#>>`, `#-`), multidimensional arrays & slices, ranges & multiranges, network, `macaddr`/`macaddr8`, 2D geometry, `uuid`, enums, composite types, domains, custom ranges, `tsvector` (10 FTS languages), `vector`, `hstore`, `ltree`/`lquery` | `xml` column type, `pg_lsn` column type, `jsonpath` column type |
+| Schema | Multi-schema (`CREATE SCHEMA`, `search_path`), `LIKE`, `INHERITS`, `CREATE RULE`, `CREATE COLLATION`, constraints, foreign keys, exclusion, identity & generated columns, full sequences, partitions, materialized views, comments, 11 built-in extensions | `CREATE TABLE AS`, `REINDEX`, `CLUSTER`, `WITH CHECK OPTION`, third-party C extensions |
+| Code | SQL & PL/pgSQL functions (including PL/pgSQL SRFs `RETURN NEXT`/`RETURN QUERY`), `PROCEDURE` & `CALL`, named & `VARIADIC` args, `DO`, row/statement/constraint/`INSTEAD OF`/transition-table/partitioned triggers | SQL-level `DECLARE`/`FETCH` cursors, `CREATE EVENT TRIGGER`, `CREATE LANGUAGE` |
+| Security | Roles, `ALTER ROLE`/`DATABASE ... SET`, table/schema/column privileges, row-level security, SCRAM-SHA-256(-PLUS), TLS 1.3 | `pg_hba.conf`, client certificates, `ALTER DEFAULT PRIVILEGES` |
+| Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `pg_dump`, `pg_restore`, `LOCK TABLE`, two-phase commit (`PREPARE TRANSACTION`), large objects (`lo_*`), FDWs (`file_fdw`, `memory_fdw`) | `lo_import`/`lo_export`, `pg_dumpall`, `pg_dump -j`, automatic failover |
 
 Bloodgres is not a cluster manager, and has no automatic failover. A standby is another Bloodgres; it cannot follow PostgreSQL, and PostgreSQL cannot follow it with physical replication.
 
@@ -129,11 +129,11 @@ Bloodgres is not a cluster manager, and has no automatic failover. A standby is 
 
 | Item | State |
 | --- | --- |
-| Release; manifests of crates, npm package and connectors | `0.5.0` |
-| Registries | **Published (`0.5.0`):** crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm (`@bloodgres/bloodgres`), JSR (`@bloodgres/bloodgres`), PyPI (`bloodgres`), Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.5.0`), GitHub Releases; Maven Central not published yet ([packaging details](c-abi-and-connectors.md#packaging)) |
-| Content | Phases 0 to 13, all shipped |
-| Planned | Phases 14 to 18, up to `v1.0`; [list with today's errors](wire-protocol-and-troubleshooting.md#boundaries) |
-| Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.5.0)` |
+| Release; manifests of crates, npm package and connectors | `0.6.0` |
+| Registries | **Published (`0.6.0`):** crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm (`@bloodgres/bloodgres`), JSR (`@bloodgres/bloodgres`), PyPI (`bloodgres`), Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.6.0`), GitHub Releases; Maven Central not published yet ([packaging details](c-abi-and-connectors.md#packaging)) |
+| Content | Phases 0 to 18 (all 19 roadmap phases shipped) |
+| Remaining limits | Exact non-goals and remaining PostgreSQL differences: [boundaries table](wire-protocol-and-troubleshooting.md#boundaries) |
+| Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.0)` |
 | Formats of files, ABI and wire | C ABI version 1. Not frozen before `v1.0` |
 
 ## Conventions {#conventions}

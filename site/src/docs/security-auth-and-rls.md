@@ -3,7 +3,7 @@ title: Security, authentication and row-level security
 description: Roles, GRANT and REVOKE, SET ROLE, privilege functions, row-level security, cleartext and SCRAM login, TLS 1.3, Unix socket trust, files on disk and connection limits in Bloodgres.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/security-auth-and-rls.md
 order: 7
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
 scope: Role statements and options, object privileges, membership, RLS policies, authentication modes, channel binding, TLS, socket trust, credential files, admission limits
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/engine.blood, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs
@@ -45,7 +45,7 @@ DROP   { ROLE | USER } [IF EXISTS] name [, ...]
 | `VALID UNTIL` | no | `42601` |
 | `REPLICATION` | no | `42601`. Streaming replication needs a superuser |
 | `SYSID` | no | `42601` |
-| `ALTER ROLE ... SET guc = value` | no | `0A000` |
+| `ALTER ROLE ... SET guc = value` / `RESET` | yes | Persisted and applied on connect; `ALTER DATABASE ... SET` is also supported |
 
 | Situation | SQLSTATE |
 | --- | --- |
@@ -64,7 +64,7 @@ SELECT pg_has_role('ana', 'staff', 'member');              -- => t
 CREATE ROLE pg_mine;                                       -- ERROR 42939
 CREATE ROLE ana;                                           -- ERROR 42710
 CREATE ROLE tmp LOGIN VALID UNTIL '2030-01-01';            -- ERROR 42601
-ALTER ROLE ana SET work_mem = '8MB';                       -- ERROR 0A000
+ALTER ROLE ana SET work_mem = '8MB';                       -- Supported in v0.6.0
 ```
 
 ## Switching the current role {#set-role}
@@ -88,14 +88,14 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...]
 
 | Object | Privileges |
 | --- | --- |
-| `[TABLE] name`, `ALL TABLES IN SCHEMA public` | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `ALL [PRIVILEGES]` |
-| `SEQUENCE name`, `ALL SEQUENCES IN SCHEMA public` | `USAGE`, `SELECT`, `UPDATE`, `ALL` |
-| `SCHEMA public` | `USAGE`, `CREATE`, `ALL` |
-| `FUNCTION name(args)`, `ALL FUNCTIONS IN SCHEMA public` | `EXECUTE`, `ALL` |
+| `[TABLE] name`, `ALL TABLES IN SCHEMA s` | `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, `ALL [PRIVILEGES]` |
+| Column list `priv (col, ...) ON table` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES` |
+| `SEQUENCE name`, `ALL SEQUENCES IN SCHEMA s` | `USAGE`, `SELECT`, `UPDATE`, `ALL` |
+| `SCHEMA name` | `USAGE`, `CREATE`, `ALL` |
+| `FUNCTION \| PROCEDURE name(args)`, `ALL FUNCTIONS IN SCHEMA s` | `EXECUTE`, `ALL` |
 
 | Not supported | SQLSTATE |
 | --- | --- |
-| Column privileges: `GRANT SELECT (col) ON t` | `0A000` |
 | `ON TYPE`, `ON DATABASE` | `0A000` |
 | `MAINTAIN` or any unknown privilege | `42601` |
 | `GRANTED BY` | `42601` |
@@ -115,7 +115,7 @@ SET ROLE reader;
 SELECT total FROM invoice;                                 -- => 10
 UPDATE invoice SET total = 0;                              -- ERROR 42501
 RESET ROLE;
-GRANT SELECT (id) ON invoice TO reader;                    -- ERROR 0A000
+GRANT SELECT (id) ON invoice TO reader;                    -- Supported in v0.6.0
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SET ROLE reader;
 CREATE TABLE mine (id int);                                -- ERROR 42501
@@ -324,6 +324,5 @@ DO NOT print `TCP_URL`, `TLS_URL` or the ready file into logs: they contain the 
 | --- | --- |
 | `pg_hba.conf`, LDAP, Kerberos, client certificates, MD5 passwords | Do not exist |
 | `ALTER DEFAULT PRIVILEGES`, `REASSIGN OWNED`, `DROP OWNED`, `SECURITY LABEL` | Rejected; see [DDL](ddl-and-schema.md) |
-| Column privileges | `0A000` |
-| Role settings and password expiry | `0A000`, `42601` |
+| Password expiry (`VALID UNTIL`) | `42601` |
 | Encryption at rest | Use an encrypted file system |

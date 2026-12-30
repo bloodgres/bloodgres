@@ -4,7 +4,7 @@ Bloodgres is written in Blood, but building a Rust program against it need not i
 compiler: `bloodgres-sys` links an already built native library. `cargo build` never downloads
 one.
 
-> **`v0.5.0` is published** on [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) (`@bloodgres/bloodgres`), [JSR](https://jsr.io/@bloodgres/bloodgres), [PyPI](https://pypi.org/project/bloodgres/) (`bloodgres`), the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.5.0`), and [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.5.0). On `bloodgres-sys 0.5.0` from crates.io, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin` pull their prebuilt platform crate automatically; `aarch64-unknown-linux-musl` and `x86_64-pc-windows-msvc` prebuilt crates are also on crates.io (and wired on `main` for `0.5.1+`) and can be used with `0.5.0` today via `BLOODGRES_PREBUILT_DIR` from the GitHub Release tarballs.
+> **`v0.6.0` is published** on [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) (`@bloodgres/bloodgres`), [JSR](https://jsr.io/@bloodgres/bloodgres), [PyPI](https://pypi.org/project/bloodgres/) (`bloodgres`), the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.6.0`), and [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.0). On `bloodgres-sys 0.6.0` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
 
 ## Supplying the native library
 
@@ -39,7 +39,7 @@ release's `SHA256SUMS.txt`, unpack it and point at it:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.5.0.tar.gz
+tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.6.0.tar.gz
 export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
 ```
 

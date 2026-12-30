@@ -3,7 +3,7 @@ title: JavaScript, WebAssembly and OPFS
 description: The npm and JSR package @bloodgres/bloodgres for Node, Deno, browsers and workers, with every export, type mapping, limit and error, OPFS persistence, the wire helpers and the raw WebAssembly ABI.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wasm-js-and-opfs.md
 order: 12
-applies_to: Package @bloodgres/bloodgres, version 0.5.0 (Phases 0-13), Node 18 or later, Deno, current browsers
+applies_to: Package @bloodgres/bloodgres, version 0.6.0 (Phases 0-18), Node 18 or later, Deno, current browsers
 scope: Install, Bloodgres, BloodgresSession, type decoding and parameters, transactions, branches, images, OPFS storage, wire module, WASM ABI, differences from the native engine
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wire.ts, js/dist/mod.d.ts, js/dist/opfs.d.ts, js/dist/wire.d.ts, blood/pkg/bloodgres_wasm/src, docs/PACKAGING.md
@@ -24,7 +24,7 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 
 ## Install {#install}
 
-`@bloodgres/bloodgres@0.5.0` is published on npm and JSR with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
+`@bloodgres/bloodgres@0.6.0` is published on npm and JSR with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
 
 ```sh
 npm install @bloodgres/bloodgres          # Node 18+, bundlers, browsers
@@ -45,7 +45,7 @@ npm install ./js               # in your project, give the full path
 | Entry points | `@bloodgres/bloodgres`, `@bloodgres/bloodgres/opfs`, `@bloodgres/bloodgres/wire` |
 | Module format | ES modules only; `require()` of CommonJS is not provided |
 | Dependencies | None |
-| WASM file | `dist/bloodgres.oz.wasm`, 2.44 MB; 1,015 KiB with gzip; imports nothing |
+| WASM file | `dist/bloodgres.oz.wasm`, 3.57 MiB (3,741,301 bytes); 1,533.6 KiB (1.50 MiB) with gzip; imports nothing |
 | Where the file is searched | Beside the module, through `import.meta.url` |
 
 A bundler may move the module away from the WASM file. Then pass `wasmUrl`, `wasmBytes` or `wasmModule`.

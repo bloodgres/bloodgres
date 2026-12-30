@@ -3,7 +3,7 @@ title: Types and operators
 description: Every Bloodgres data type with OID, array OID, wire formats, literals and limits, plus every operator, vector distance, interval rule and time zone name.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/types-and-operators.md
 order: 3
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Data types, OIDs, text and binary encodings, casts, literal formats, operators by type, vector distances, time zones, missing types and operators
 related: [functions-and-aggregates.md](functions-and-aggregates.md), [ddl-and-schema.md](ddl-and-schema.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md)
 sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood
@@ -24,12 +24,23 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 | `bigint` | `int8`, `bigserial` | 20 | 1016 | int64 big-endian |
 | `smallint` | `int2`, `smallserial` | 21 | 1005 | int16 big-endian |
 | `integer` | `int`, `int4`, `serial` | 23 | 1007 | int32 big-endian |
-| `text` | `bpchar`, `citext`, `regconfig`, `regdictionary` | 25 | 1009 | UTF-8 text |
+| `text` | `bpchar`, `regconfig`, `regdictionary` | 25 | 1009 | UTF-8 text |
 | `oid` | `regclass`, `regtype`, `regproc` | 26 | 1028 | uint32 big-endian |
+| `tid` | `ctid` hidden column | 27 | None | 6 bytes `(block, offset)` |
 | `json` | | 114 | 199 | UTF-8 text |
+| `point` | | 600 | 1017 | Two float8 `(x, y)` |
+| `lseg` | | 601 | 1018 | Four float8 |
+| `path` | | 602 | 1019 | Closed flag + count + points |
+| `box` | | 603 | 1020 | Four float8 `(x1, y1, x2, y2)` |
+| `polygon` | | 604 | 1027 | Count + points |
+| `line` | | 628 | 629 | Three float8 `{A, B, C}` |
 | `cidr` | | 650 | 651 | PostgreSQL inet layout |
 | `real` | `float4` | 700 | 1021 | IEEE 754 single |
 | `double precision` | `float8` | 701 | 1022 | IEEE 754 double |
+| `circle` | | 718 | 719 | Center `(x, y)` + radius (three float8) |
+| `macaddr8` | | 774 | 775 | 8 raw bytes |
+| `money` | | 790 | 791 | int64 cents big-endian |
+| `macaddr` | | 829 | 1040 | 6 raw bytes |
 | `inet` | | 869 | 1041 | PostgreSQL inet layout |
 | `varchar(n)` | `character varying` | 1043 | 1015 | UTF-8 text |
 | `date` | | 1082 | 1182 | int32 days since 2000-01-01 |
@@ -37,6 +48,8 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 | `timestamp` | `timestamp without time zone` | 1114 | 1115 | int64 microseconds since 2000-01-01 |
 | `timestamptz` | `timestamp with time zone` | 1184 | 1185 | int64 microseconds since 2000-01-01 UTC |
 | `interval` | | 1186 | None | int64 microseconds, int32 days, int32 months |
+| `bit(n)` | | 1560 | 1561 | int32 bit length + packed bytes |
+| `varbit(n)` | `bit varying` | 1562 | 1563 | int32 bit length + packed bytes |
 | `numeric` | `decimal` | 1700 | 1231 | PostgreSQL base-10000 digits; `NaN` and infinities cannot be sent in binary |
 | `uuid` | | 2950 | 2951 | 16 bytes |
 | `tsvector` | | 3614 | None | UTF-8 text |
@@ -44,11 +57,17 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 | `jsonb` | | 3802 | 3807 | Byte `01`, then JSON text |
 | `int4range` | | 3904 | 3905 | PostgreSQL range layout |
 | `numrange` | | 3906 | 3907 | PostgreSQL range layout |
+| `tsrange` | | 3908 | 3909 | PostgreSQL range layout |
 | `tstzrange` | | 3910 | 3911 | PostgreSQL range layout |
 | `daterange` | | 3912 | 3913 | PostgreSQL range layout |
 | `int8range` | | 3926 | 3927 | PostgreSQL range layout |
+| `int4multirange` .. `int8multirange` | `nummultirange`, `tsmultirange`, `tstzmultirange`, `datemultirange` | 4451, 4532–4536 | 6150–6157 | PostgreSQL multirange layout |
 | `vector(n)` | | 16385 | None | uint16 dimensions, uint16 zero, then float32 big-endian each |
-| Enum types | | Assigned at creation, 20000 and up | None | UTF-8 label |
+| `citext` | Case-insensitive text (`CREATE EXTENSION citext`) | 16386 | 16387 | UTF-8 text (Unicode case-insensitive comparisons) |
+| `hstore` | Key-value store (`CREATE EXTENSION hstore`) | 16400 | 16401 | PostgreSQL hstore binary layout |
+| `ltree` | Label tree (`CREATE EXTENSION ltree`) | 16402 | 16403 | Version byte 1 + UTF-8 path |
+| `lquery` | Label query (`CREATE EXTENSION ltree`) | 16404 | 16405 | Version byte 1 + UTF-8 query |
+| Enum, composite, domain & custom range types | | Assigned at creation, 20000 and up | Supported | Text / PostgreSQL wire layout |
 
 Result columns that hold text types report format 1 but carry the same bytes as format 0. `query_to_xml` returns OID 142; `xml` cannot be declared as a type.
 
@@ -60,19 +79,12 @@ Using one fails with `42704`.
 
 | Missing type | Use instead |
 | --- | --- |
-| `money` | `numeric(19,4)` |
 | `xml` | `text` |
-| `bit`, `varbit` | `bytea`, or `text` of `0` and `1` |
-| `point`, `line`, `box`, `polygon`, `circle` | Two `float8` columns |
-| `macaddr`, `macaddr8` | `text` |
 | `timetz` | `timestamptz`. The long form `time with time zone` is accepted but **drops the zone** |
-| `tsrange` | `tstzrange` |
-| `int4multirange` and other multiranges | An array of ranges, or a child table |
 | `pg_lsn` | `text`, as returned by the WAL functions |
 | `jsonpath` | Text argument to `jsonb_path_query_array` |
 | `regrole`, `regnamespace` as a column type | `oid`. `'public'::regnamespace` works in a cast; for roles join `pg_roles` |
 | `float`, `float(n)`, `dec`, `national character` in a column | `float8`, `real`, `numeric`, `varchar`. `::float` works in a cast |
-| Composite types, domains, user ranges | See [enums](ddl-and-schema.md#enums) |
 
 ## Limits and lengths {#typmod}
 
@@ -98,7 +110,7 @@ Where a length is enforced:
 | `timestamp(3)`, `timestamptz(0)`, `interval(3)`, `time(0)` | **No**: always microseconds |
 | `name` | **No** 63-byte cut |
 
-`char(n)` does not pad with spaces and does not ignore trailing spaces when comparing. `citext` compares **case-sensitively**; index and compare `lower(col)` instead.
+`char(n)` does not pad with spaces and does not ignore trailing spaces when comparing. `citext` (OID 16386) compares **case-insensitively** with Unicode case folding across `=`, `<`, `LIKE`, `~`, unique indexes, and hash joins.
 
 ## Literals and text formats {#literals}
 
@@ -116,7 +128,7 @@ Where a length is enforced:
 | `time` | `HH:MM[:SS[.ffffff]]` up to `24:00` | `03:04:05.678` | Bad syntax: `22007`; hour above 24: `22008` |
 | `timestamp`, `timestamptz` | `YYYY-MM-DD[ or T]HH:MM[:SS[.ffffff]]` with `Z` or `+HH[:MM]` | `2026-01-02 03:04:00`, `... 01:04:00+00` | Zone names, `now`, `epoch`: `22P02` |
 | `interval` | `1 day 2 hours`, `01:02:03`, `P1Y2M3DT4H`, `1.5 months`, `... ago`; a bare number is seconds | `1 year 2 mons 3 days 04:05:06` | `22P02` |
-| Arrays | `{1,2,NULL}`, `{"a b",c}`, `ARRAY[1,2]` | `{1,2,NULL}` | `{{1},{2}}`: `0A000` |
+| Arrays | `{1,2,NULL}`, `{"a b",c}`, `{{1,2},{3,4}}`, `[2:4]={a,b,c}`, `ARRAY[1,2]` | `{1,2,NULL}`, `{{1,2},{3,4}}` | Jagged dimensions: `22P02` |
 | Ranges | `[1,5)`, `(1,5]`, `[,5)`, `empty` | Discrete ranges become `[a,b)` | Lower above upper: `22000` |
 | `inet` | `10.0.0.1`, `10.0.0.1/8`, `::1` | Same | `22P02` |
 | `cidr` | `10.0.0.0/8` | Same | Host bits set: `22P02` |
@@ -137,8 +149,8 @@ SELECT 'abcdef'::varchar(3);             -- => abcdef
 SELECT 1.239::numeric(5,2);              -- => 1.24
 SELECT '[1,5]'::int4range;               -- => [1,6)
 SELECT '[1,2,3]'::vector;                -- => [1.0,2.0,3.0]
-SELECT 'A'::citext = 'a'::citext;        -- => f
-SELECT '1'::money;                       -- ERROR 42704
+SELECT 'A'::citext = 'a'::citext;        -- => t
+SELECT '$12.34'::money + '$0.66'::money; -- => $13.00
 ```
 
 ## Casts and result types {#casts}
@@ -264,25 +276,27 @@ SELECT now() AT TIME ZONE 'Australia/Sydney';                          -- ERROR 
 | `?`, `?\|`, `?&` | `jsonb` | Has key; any of `text[]`; all of `text[]` |
 | `\|\|` | `jsonb` | Merge objects or join arrays |
 | `- 'key'`, `- n`, `- text[]` | `jsonb` | Remove |
-| `#>`, `#>>`, `#-`, `@?` | | Rejected `42601`: chain `->`, or use `jsonb_set` |
-| `@@` | `jsonb` | Rejected `42883` |
+| `#>`, `#>>` | `json`, `jsonb` | Extract nested value / text at `text[]` path |
+| `#-` | `jsonb` | Delete field or array element at `text[]` path |
+| `@?`, `@@` | `jsonb` | Rejected (`42601` / `42883`); use `jsonb_path_query_array` |
 
 ```sql
 SELECT '{"a":{"b":[1,2]}}'::jsonb -> 'a' -> 'b' ->> 0;   -- => 1
+SELECT '{"a":{"b":[1,2]}}'::jsonb #>> '{a,b,0}';         -- => 1
 SELECT ('{"a":{"b":1}}'::jsonb)['a']['b'];               -- => 1
 SELECT '{"a":1}'::jsonb || '{"b":2}';                    -- => {"a": 1, "b": 2}
 SELECT '{"a":1,"b":2}'::jsonb - 'a';                     -- => {"b": 2}
+SELECT '{"a":{"b":1,"c":2}}'::jsonb #- '{a,b}';          -- => {"a": {"c": 2}}
 SELECT '{"a":1}'::jsonb ?| ARRAY['x', 'a'];              -- => t
-SELECT '{"a":1}'::jsonb #> '{a}';                        -- ERROR 42601
 ```
 
 ## Array operators {#array-operators}
 
-Arrays have one dimension and start at 1. Arrays of `interval`, `vector`, `tsvector`, `tsquery`, enums and of types with a length such as `numeric(5,2)[]` fail with `0A000`.
+Arrays support 1D and multidimensional rectangular layouts, slicing (`a[1:2]`), and custom lower bounds (`[2:4]={a,b,c}`).
 
 | Operator | Meaning |
 | --- | --- |
-| `a[i]` | Element, or `NULL` out of range. Slices `a[1:2]` are `0A000`; assigning to an element is `42601` |
+| `a[i]`, `a[i][j]`, `a[lo:hi]` | Element, nested element, or slice (`NULL` out of range); assigning to a single element is `42601` |
 | `a \|\| b`, `a \|\| x`, `x \|\| a` | Join, append, prepend |
 | `@>`, `<@`, `&&` | Contains, is contained, overlaps |
 | `=`, `<>`, `<`, `<=`, `>`, `>=` | Element by element |
@@ -291,7 +305,7 @@ Arrays have one dimension and start at 1. Arrays of `interval`, `vector`, `tsvec
 ```sql
 SELECT ARRAY[1,2] || 3, (ARRAY[10,20])[2], ARRAY[1,2] && ARRAY[2,3];  -- => {1,2,3}|20|t
 SELECT 1 = ANY ('{1,2}'::int[]), 3 > ALL ('{1,2}'::int[]);            -- => t|t
-SELECT (ARRAY[1,2,3])[1:2];                                           -- ERROR 0A000
+SELECT (ARRAY[1,2,3])[1:2], ARRAY[[1,2],[3,4]][2][1];                 -- => {1,2}|3
 ```
 
 ## Range operators {#range-operators}

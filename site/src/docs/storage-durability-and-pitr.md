@@ -3,7 +3,7 @@ title: Storage, durability, backup and point-in-time recovery
 description: Files of a Bloodgres database directory, WAL and page formats, checkpoints, group commit, TOAST, VACUUM, snapshots, images, WAL archiving and point-in-time recovery, with exact limits.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/storage-durability-and-pitr.md
 order: 8
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13). Files and archiving need the native engine with a directory; snapshots and images work on every target
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
 scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, pg_dump and pg_restore, archive, PITR
 related: [replication-and-cdc.md](replication-and-cdc.md), [rust-api-and-cli.md](rust-api-and-cli.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/persist.blood, blood/pkg/bloodgres/src/pitr13.blood, blood/pkg/bloodgres/src/bufpool12.blood, blood/pkg/bloodgres/src/toast12.blood, blood/pkg/bloodgres/src/spill12.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/bin/bloodgres.rs
@@ -72,14 +72,17 @@ This is not the PostgreSQL WAL format. PostgreSQL tools such as `pg_waldump` can
 
 | Code | Operation | Code | Operation |
 | --- | --- | --- | --- |
-| 1 | Insert | 9 | TOAST value put |
-| 2 | Update | 10 | TOAST value drop |
-| 3 | Delete | 11 | Vacuum compaction |
-| 4 | Sequence advance | 12 | Replication slot |
-| 5 | Catalog | 13 | TOAST value inline (archive and streaming) |
-| 6 | Functions and triggers | 14 | Compact update, tables of at most 32 columns |
-| 7 | Roles and privileges | 15 | Transaction boundary in a shared frame |
-| 8 | Partitions | 16 | Comments, and owner and state of sequences |
+| 1 | Insert | 12 | Replication slot |
+| 2 | Update | 13 | TOAST value inline (archive and streaming) |
+| 3 | Delete | 14 | Compact update, tables of at most 32 columns |
+| 4 | Sequence advance | 15 | Transaction boundary in a shared frame |
+| 5 | Catalog | 16 | Comments, and owner and state of sequences |
+| 6 | Functions and triggers | 17 | Schemas and per-database GUCs (`BGNS`) |
+| 7 | Roles and privileges | 18 | Rules (`BGRL`) |
+| 8 | Partitions | 19 | Collations (`BGCL`) |
+| 9 | TOAST value put | 20 | Foreign data wrappers, servers, mappings & foreign tables (`BGFD`) |
+| 10 | TOAST value drop | 21 | Two-phase commit (`PREPARE`/`COMMIT`/`ROLLBACK PREPARED`, `BG2P`) |
+| 11 | Vacuum compaction | | |
 
 ## Group commit {#group-commit}
 
@@ -99,6 +102,11 @@ More sessions that commit together give more commits per second. Many statements
 | `BGPT` | Partitions | A partitioned table exists |
 | `BGPG` | Roots and counters of `pages.bg` | A table is paged |
 | `BGCM` | Comments (catalog, object, column, database, text), and owner and state of sequences | An object has a comment, or a sequence is owned or was set with `is_called` |
+| `BGNS` | User schemas and `ALTER DATABASE ... SET` GUC defaults | User schemas or database-level GUCs exist |
+| `BGRL` | Rewrite rules (`CREATE RULE`) | Any user rule exists |
+| `BGCL` | User collations (`CREATE COLLATION`) | Any user collation exists |
+| `BGFD` | Foreign data wrappers, servers, user mappings, and foreign tables | Any FDW object exists |
+| `BG2P` | Active prepared transactions (`PREPARE TRANSACTION`) | Any unresolved 2PC transaction exists |
 | `BGRP` | Timeline, WAL LSN, archived LSN, replication slots | The engine is durable and has written WAL |
 
 An unknown section, a section twice or a wrong checksum gives `XX001`. An unknown section version gives `0A000`.

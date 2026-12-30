@@ -3,7 +3,7 @@ title: Transactions, MVCC and locking
 description: Isolation levels, snapshots, savepoints, row locks, LOCK TABLE, advisory locks, deadlocks, timeouts and notifications in Bloodgres, with the retry rule for every concurrency SQLSTATE.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/transactions-mvcc-and-locking.md
 order: 6
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13); native server and in-process sessions. WASM runs one engine per instance
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18); native server and in-process sessions. WASM runs one engine per instance
 scope: Transaction statements, isolation, serializable conflicts, savepoints, transactional DDL, deferred constraints, row, table and advisory locks, deadlocks, timeouts, cancellation, retry rules
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [rust-api-and-cli.md](rust-api-and-cli.md)
 sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/ssi10.blood, blood/pkg/bloodgres/src/lock6b.blood, blood/pkg/bloodgres/src/storage.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/server.rs
@@ -31,8 +31,8 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 | `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...` | Default for the session; same as `default_transaction_isolation` |
 | `SET CONSTRAINTS { ALL \| name, ... } { DEFERRED \| IMMEDIATE }` | Unknown constraint: `42704`; not deferrable: `42809` |
 | `LOCK [TABLE] name IN mode MODE` | Supported; see [table locks](#lock-table) |
-| `PREPARE TRANSACTION` | `42601` |
-| `COMMIT PREPARED 'x'`, `ROLLBACK PREPARED 'x'` | Rejected with `0A000` (two-phase commit is planned for Phase 18) |
+| `PREPARE TRANSACTION 'gid'` | Supported (two-phase commit): persists transaction state and locks across restarts via WAL + `BG2P`, visible in `pg_prepared_xacts`. Duplicate `gid`: `42710`; DDL inside a prepared transaction: `0A000` |
+| `COMMIT PREPARED 'gid'`, `ROLLBACK PREPARED 'gid'` | Supported: finishes or aborts a prepared transaction atomically. Unknown `gid`: `42704`; inside a transaction block: `25001` |
 | `SET TRANSACTION SNAPSHOT` | `42601` |
 
 Modes: `ISOLATION LEVEL ...`, `READ WRITE`, `READ ONLY` (ignored), `[NOT] DEFERRABLE` (ignored).

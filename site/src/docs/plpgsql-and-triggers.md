@@ -3,7 +3,7 @@ title: PL/pgSQL, SQL functions and triggers
 description: How to write functions, DO blocks and triggers for Bloodgres, with every supported statement, exact limits, condition names and the SQLSTATE of each unsupported form.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/plpgsql-and-triggers.md
 order: 5
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: CREATE FUNCTION, LANGUAGE sql and plpgsql, DO, PL/pgSQL statements, cursors, exceptions, diagnostics, triggers, constraint triggers, limits
 related: [functions-and-aggregates.md](functions-and-aggregates.md), [ddl-and-schema.md](ddl-and-schema.md), [security-auth-and-rls.md](security-auth-and-rls.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md)
 sources: blood/pkg/bloodgres/src/plpgsql.blood, blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/vm.blood
@@ -16,9 +16,8 @@ sources: blood/pkg/bloodgres/src/plpgsql.blood, blood/pkg/bloodgres/src/sql.bloo
 | Pitfall | Do this |
 | --- | --- |
 | `RAISE NOTICE`, `WARNING`, `INFO`, `LOG`, `DEBUG` send nothing to the client | Write to a table, or `RAISE EXCEPTION` while debugging |
-| PL/pgSQL cannot return sets: `RETURN NEXT`, `RETURN QUERY`, `RETURNS TABLE` are `0A000` | Use `LANGUAGE sql` for functions that return rows |
 | A function that writes must be a whole column of its own `SELECT` | `SELECT f(x)` works; `SELECT f(x) + 1`, `INSERT ... SELECT f(x)` and `SELECT * FROM f(x)` are `0A000`. Inside PL/pgSQL use `PERFORM f(x)` |
-| No transaction control in a function: `COMMIT` is `2D000` | Control the transaction from the client |
+| No transaction control inside a `FUNCTION` (`COMMIT` is `2D000`) | Use `CREATE PROCEDURE` + top-level `CALL` for non-atomic `COMMIT`/`ROLLBACK`, or control transactions from the client |
 | An unknown column in a PL/pgSQL body is reported only when it runs | Call the function once in a test. `LANGUAGE sql` bodies are checked at creation |
 
 ## CREATE FUNCTION {#create-function}
@@ -38,34 +37,38 @@ CREATE [ OR REPLACE ] FUNCTION name ( [ [ IN | OUT | INOUT | VARIADIC ] arg type
 | Arguments | At most 100. `VARIADIC` is last and an array. A table name is a valid argument type: read fields as `arg.column` |
 | `OUT`, `INOUT` | Several give one row: `SELECT * FROM f(1)`. A row type as `OUT` is `0A000` |
 | `anyelement` and other polymorphic types | `42704` |
-| `RETURNS SETOF type`, `RETURNS TABLE (...)` | Only `LANGUAGE sql`, called in `FROM` |
+| `RETURNS SETOF type`, `RETURNS TABLE (...)` | Supported for both `LANGUAGE sql` and `LANGUAGE plpgsql` (`RETURN NEXT`, `RETURN QUERY`, `RETURN QUERY EXECUTE`), called in `FROM` |
 | `RETURNS table_name`, `RETURNS record` | `0A000`; `SETOF table_name` is `42704`. Use `RETURNS TABLE (...)` |
 | `IMMUTABLE` | Needed for use in an index or a generated column (`42P17`) |
 | `STRICT`, `RETURNS NULL ON NULL INPUT` | Returns `NULL` without running when an argument is `NULL` |
 | `LEAKPROOF`, `WINDOW`, `PARALLEL ...`, `COST n`, `ROWS n` | Ignored |
-| `SET search_path = ...` | Ignored; any other `SET` is `0A000` |
+| `SET search_path = ...` | Supported |
 | `BEGIN ATOMIC ... END` | `42601` |
-| Named call `f(a => 1)` | `0A000`; pass arguments by position |
+| Named calls `f(a => 1)`, `f(a := 1)` and `VARIADIC` | Supported for user functions and procedures |
 
 | Statement | Rule |
 | --- | --- |
 | Same name and argument types without `OR REPLACE` | `42723` |
 | `OR REPLACE` with another return type | `42P13`; drop the function first |
 | `DROP FUNCTION [IF EXISTS] name [(types)] [CASCADE]` | Several overloads and no types: `42725`. Used by a trigger or index: `2BP01` |
-| `ALTER FUNCTION name(types)` | `OWNER TO`, `SECURITY DEFINER`, `SECURITY INVOKER`; others, such as `RENAME TO`, `0A000` |
-| `CREATE PROCEDURE`, `CALL` | `0A000`; use a function |
+| `ALTER FUNCTION name(types)` | `OWNER TO`, `SECURITY DEFINER`, `SECURITY INVOKER`, `SET SCHEMA`; others, such as `RENAME TO`, `0A000` |
+| `CREATE [OR REPLACE] PROCEDURE`, `DROP PROCEDURE`, `CALL` | Supported (`LANGUAGE plpgsql` or `sql`, `IN`/`OUT`/`INOUT`/`VARIADIC` params; top-level `CALL` supports `COMMIT`/`ROLLBACK`) |
 
 Overloads are allowed. A `LANGUAGE sql` body may hold several statements, `INSERT ... RETURNING` included; the last one gives the result.
 
 ```sql
 CREATE FUNCTION add_tax(net numeric, rate numeric DEFAULT 0.2) RETURNS numeric
   LANGUAGE sql IMMUTABLE AS $$ SELECT round(net * (1 + rate), 2) $$;
-SELECT add_tax(10), add_tax(10, 0.1);         -- => 12.00|11.00
+SELECT add_tax(10), add_tax(rate => 0.1, net => 10);  -- => 12.00|11.00
 CREATE FUNCTION squares(n int) RETURNS TABLE (x int, sq int)
-  LANGUAGE sql AS $$ SELECT g, g * g FROM generate_series(1, n) g $$;
-SELECT * FROM squares(3) WHERE x > 1;         -- => 2|4 / 3|9
-SELECT squares(3);                            -- ERROR 0A000
-CREATE FUNCTION nx() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 1; END $$;  -- ERROR 0A000
+  LANGUAGE plpgsql AS $$
+DECLARE i int;
+BEGIN
+  FOR i IN 1..n LOOP
+    x := i; sq := i * i; RETURN NEXT;
+  END LOOP;
+END $$;
+SELECT * FROM squares(3) WHERE x > 1;                 -- => 2|4 / 3|9
 ```
 
 ## DO blocks {#do}
@@ -84,7 +87,8 @@ CREATE FUNCTION nx() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 
 | Loop control | `EXIT [label] [WHEN cond]`, `CONTINUE [label] [WHEN cond]` |
 | Queries | `SELECT ... INTO [STRICT] vars`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` with or without `RETURNING ... INTO`, `PERFORM query` |
 | Dynamic SQL | `EXECUTE text [INTO [STRICT] vars] [USING expr, ...]` |
-| Return | `RETURN expr`, `RETURN` for `void` and `OUT` functions. Falling off the end: `2F005` |
+| Return | `RETURN expr`, `RETURN` for `void`, `OUT`, and SRF functions; `RETURN NEXT [expr]`, `RETURN QUERY select`, `RETURN QUERY EXECUTE text [USING ...]`. Falling off the end of a scalar function: `2F005` |
+| Procedures | `CALL proc(args)` inside PL/pgSQL; `COMMIT` / `ROLLBACK` inside a top-level non-atomic `PROCEDURE` |
 | Errors | `RAISE ...`, `ASSERT cond [, message]` |
 | Diagnostics | `GET [CURRENT] DIAGNOSTICS`, `GET STACKED DIAGNOSTICS` |
 | Settings | `SET`, `SET LOCAL`; not `role`, `TIME ZONE`, `TRANSACTION` or `CONSTRAINTS` (`0A000`) |
@@ -93,7 +97,7 @@ CREATE FUNCTION nx() RETURNS SETOF int LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT 
 
 `FOUND` is set by `SELECT INTO`, DML, `PERFORM`, `FETCH` and `FOR`. `INTO STRICT` fails with `P0002` for no row and `P0003` for several. A bare `SELECT` without `INTO` is `42601`: use `PERFORM`.
 
-Rejected inside functions with `0A000`: `CALL`, `DO`, `COPY`, `LOCK`, `COMMENT`, `ANALYZE`, `LISTEN`, `NOTIFY` as plain statements, and `EXECUTE 'commit'`. Use `PERFORM pg_notify(...)` to notify. `ALIAS FOR` does not exist: name the parameter.
+Rejected inside functions with `0A000`: `DO`, `COPY`, `LOCK`, `COMMENT`, `ANALYZE`, `LISTEN`, `NOTIFY` as plain statements, and `EXECUTE 'commit'`. Use `PERFORM pg_notify(...)` to notify. `ALIAS FOR` does not exist: name the parameter.
 
 ```sql
 CREATE TABLE acct (id int PRIMARY KEY, bal numeric NOT NULL CHECK (bal >= 0));
@@ -216,8 +220,9 @@ The 93 names accepted by `WHEN` and `RAISE`. An unlisted condition can still be 
 ## Triggers {#triggers}
 
 ```sql Template: CREATE TRIGGER grammar
-CREATE [ OR REPLACE ] TRIGGER name { BEFORE | AFTER }
-  { INSERT | UPDATE [ OF col, ... ] | DELETE | TRUNCATE } [ OR ... ] ON table
+CREATE [ OR REPLACE ] TRIGGER name { BEFORE | AFTER | INSTEAD OF }
+  { INSERT | UPDATE [ OF col, ... ] | DELETE | TRUNCATE } [ OR ... ] ON { table | view }
+  [ REFERENCING { OLD | NEW } TABLE [ AS ] name ... ]
   [ FOR EACH { ROW | STATEMENT } ] [ WHEN ( condition ) ]
   EXECUTE { FUNCTION | PROCEDURE } function ( 'arg', ... )
 CREATE CONSTRAINT TRIGGER name AFTER event ON table
@@ -228,7 +233,7 @@ CREATE CONSTRAINT TRIGGER name AFTER event ON table
 | --- | --- |
 | `NEW`, `OLD` | Row records; `NULL` when the event has none |
 | `TG_OP` | `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` |
-| `TG_WHEN`, `TG_LEVEL` | `BEFORE` or `AFTER`; `ROW` or `STATEMENT` |
+| `TG_WHEN`, `TG_LEVEL` | `BEFORE`, `AFTER`, or `INSTEAD OF`; `ROW` or `STATEMENT` |
 | `TG_NAME`, `TG_TABLE_NAME`, `TG_RELNAME`, `TG_TABLE_SCHEMA`, `TG_RELID` | Names and the table OID |
 | `TG_NARGS`, `TG_ARGV[0]`, ... | Arguments as text, counted from 0 |
 
@@ -239,8 +244,10 @@ CREATE CONSTRAINT TRIGGER name AFTER event ON table
 | Order | By trigger name, `BEFORE` first |
 | Function return type | Must be `trigger` (`42P17`); calling it directly is `0A000` |
 | `WHEN` | May use `OLD` and `NEW`, no subquery (`0A000`) |
-| `INSTEAD OF`, `REFERENCING` (transition tables), `TRUNCATE ... FOR EACH ROW` | `0A000` |
-| `FOR EACH ROW` on a partitioned table | `0A000`; create it on each partition |
+| `INSTEAD OF` on views | Supported (`FOR EACH ROW` on `INSERT`/`UPDATE`/`DELETE` views) |
+| `REFERENCING OLD/NEW TABLE` transition tables | Supported on `AFTER` triggers |
+| `FOR EACH ROW` on a partitioned table | Supported (propagated to existing and future `ATTACH`ed partitions; `DETACH` detaches cleanly) |
+| `TRUNCATE ... FOR EACH ROW` | `0A000` |
 | A `BEFORE` trigger that changes the same row by itself | `27000` |
 | Trigger exists | `42710`; use `OR REPLACE` |
 | Turn off and on | `ALTER TABLE t { DISABLE \| ENABLE } TRIGGER { name \| ALL \| USER }` |

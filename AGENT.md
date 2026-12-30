@@ -91,4 +91,18 @@ nm -g --defined-only target/libbloodgres.a
 # 3. Rust/Tokio release tests & benchmarks
 cd ..
 cargo test --release -- --nocapture --test-threads=1
+
+# 4. Website & documentation parity check (mandatory on every release)
+node site/build.mjs --check
 ```
+
+---
+
+## 6. Release & Website/Documentation Rule (Mandatory for Every New Version)
+
+Every new version release **MUST** update the website and documentation to reflect all changes introduced since the previous release before (or immediately upon) shipping:
+
+1. **Website pages & partials (`site/src/`):** Update version badges (`site/src/partials/header.html`, `site/src/partials/footer.html`), home/guides/examples/architecture/roadmap pages (`site/src/*.html`), install snippets (`site/src/snippets/`), capability matrices, benchmark/size/test counts, and status/limitations sections to accurately reflect the new version.
+2. **Reference documentation (`site/src/docs/*.md`):** Update every affected reference page (`applies_to`, `version()`, supported/rejected SQL/DDL/types/functions/PL/pgSQL/transactions/catalogs/storage/WASM/C-ABI/CLI tables) so newly shipped features are documented and removed from "Not yet" / "Rejected" lists.
+3. **Top-level docs (`README.md`, `docs/PACKAGING.md`):** Update the release highlights, install commands, roadmap checkboxes, and measured artifact size budgets.
+4. **Rebuild & verify:** Run `node site/build.mjs && node site/build.mjs --check` to regenerate `site/dist/`, `llms.txt`, and `llms-full.txt` and verify all internal links, anchors, SEO metadata, and guards pass with zero errors.

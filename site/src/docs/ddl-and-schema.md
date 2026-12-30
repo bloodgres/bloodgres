@@ -3,7 +3,7 @@ title: DDL and schema
 description: Every CREATE, ALTER, DROP, TRUNCATE and COMMENT form in Bloodgres, with constraint rules, index methods, partitioning, ignored options and exact SQLSTATEs.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/ddl-and-schema.md
 order: 2
-applies_to: Bloodgres engine 0.5.0 (Phases 0-13); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Databases, tables, columns, constraints, sequences, indexes (B-tree, GIN, HNSW), views, materialized views, enums, extensions, partitioning, ALTER, DROP, TRUNCATE, COMMENT
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [security-auth-and-rls.md](security-auth-and-rls.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/ddl.blood, blood/pkg/bloodgres/src/constraints.blood, blood/pkg/bloodgres/src/fk.blood, blood/pkg/bloodgres/src/fk_ddl.blood, blood/pkg/bloodgres/src/secindex.blood, blood/pkg/bloodgres/src/partition11.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/hnsw.blood, blood/pkg/bloodgres/src/gin9.blood, blood/pkg/bloodgres/src/range_net10.blood
@@ -17,20 +17,24 @@ DDL is transactional: `ROLLBACK` undoes any statement on this page except `CREAT
 
 | Object | CREATE | ALTER | DROP |
 | --- | --- | --- | --- |
-| `DATABASE` | [Yes](#databases) | `OWNER TO` only | Yes |
-| `SCHEMA` | Only `public` (a no-op), others `0A000` | `OWNER TO` only | `0A000` |
+| `DATABASE` | [Yes](#databases) | `OWNER TO`, `SET`/`RESET` | Yes |
+| `SCHEMA` | Yes (`CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]`) | `RENAME TO`, `OWNER TO` | Yes (`CASCADE`/`RESTRICT`) |
 | `TABLE` | [Yes](#create-table) | [Yes](#alter-table) | Yes |
 | `INDEX` | [Yes](#indexes) | `RENAME TO`, `ATTACH PARTITION` | Yes |
-| `SEQUENCE` | [Yes](#sequences) | `RESTART`, `OWNER TO`, `OWNED BY` | Yes |
-| `VIEW` | [Yes](#views) | `OWNER TO` only | Yes |
-| `MATERIALIZED VIEW` | [Yes](#materialized-views) | `OWNER TO` only | Yes |
-| `TYPE` | [`AS ENUM` only](#enums) | `ADD VALUE`, `RENAME TO`, `OWNER TO` | Yes |
+| `SEQUENCE` | [Yes](#sequences) | `RESTART`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `CYCLE`, `OWNER TO`, `OWNED BY` | Yes |
+| `VIEW` | [Yes](#views) | `OWNER TO`, `SET SCHEMA` | Yes |
+| `MATERIALIZED VIEW` | [Yes](#materialized-views) | `OWNER TO` | Yes |
+| `TYPE` | [Enum, composite, range](#enums) | `ADD VALUE [BEFORE\|AFTER]`, `RENAME TO`, `OWNER TO` | Yes |
+| `DOMAIN` | [Yes](#enums) | `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `ADD/DROP CONSTRAINT`, `RENAME`, `OWNER TO` | Yes |
+| `COLLATION` | Yes (`CREATE COLLATION`) | `RENAME TO`, `OWNER TO` | Yes |
+| `RULE` | Yes (`CREATE [OR REPLACE] RULE`) | `0A000` | Yes |
 | `EXTENSION` | [Yes](#extensions) | `0A000` | Yes |
-| `FUNCTION`, `TRIGGER` | [plpgsql-and-triggers.md](plpgsql-and-triggers.md) | Partial | Yes |
-| `ROLE`, `USER`, `POLICY` | [security-auth-and-rls.md](security-auth-and-rls.md) | Yes | Yes |
-| `AGGREGATE`, `OPERATOR`, `CAST`, `RULE`, `STATISTICS`, `PROCEDURE`, `FOREIGN TABLE`, `SERVER`, `EVENT TRIGGER`, `PUBLICATION`, `SUBSCRIPTION`, `COLLATION`, `LANGUAGE`, `TABLESPACE`, `DOMAIN` | `0A000` | `0A000` | `0A000` |
+| `FUNCTION`, `PROCEDURE`, `TRIGGER` | [plpgsql-and-triggers.md](plpgsql-and-triggers.md) | Partial | Yes |
+| `FOREIGN DATA WRAPPER`, `SERVER`, `USER MAPPING`, `FOREIGN TABLE` | Yes (`file_fdw`, `memory_fdw`) | Yes (`OPTIONS`, `OWNER TO`, `RENAME`) | Yes |
+| `ROLE`, `USER`, `POLICY` | [security-auth-and-rls.md](security-auth-and-rls.md) | Yes (`SET`/`RESET` too) | Yes |
+| `AGGREGATE`, `OPERATOR`, `CAST`, `STATISTICS`, `EVENT TRIGGER`, `PUBLICATION`, `SUBSCRIPTION`, `LANGUAGE`, `TABLESPACE` | `0A000` | `0A000` | `0A000` |
 
-**DO NOT** create schemas. `public` is the only user schema; any other schema name fails with `0A000` or `3F000`. Use a separate database, or a name prefix.
+Multiple user schemas are supported (`CREATE SCHEMA`, `SET search_path`, per-schema `USAGE`/`CREATE` privileges). The default `search_path` is `"$user", public`.
 
 ## Options that are accepted but do nothing {#ignored-options}
 
@@ -40,15 +44,12 @@ No error tells you about these. Check generated migrations for them.
 | --- | --- |
 | `CREATE TEMP TABLE`, `TEMPORARY`, `UNLOGGED`, `GLOBAL`, `LOCAL` | Creates a normal, permanent, logged table that all sessions see |
 | `ON COMMIT DROP`, `ON COMMIT DELETE ROWS` | Nothing happens at commit |
-| `WITH (fillfactor = ...)`, `INHERITS (parent)`, `TABLESPACE x` after a table definition | Ignored; there is no inheritance |
-| `COLLATE "x"` on a column or index key | Ignored; text always compares by bytes |
-| Index key `ASC`, `DESC`, `NULLS FIRST/LAST`, `INCLUDE (...)`, `WITH (...)`, `TABLESPACE` | Ignored |
-| `USING gist`, `USING spgist`, `USING ivfflat` | The index is registered but no such search structure exists; queries fall back to other plans |
+| `WITH (fillfactor = ...)`, `TABLESPACE x` after a table definition | Ignored |
+| Index key `ASC`, `DESC`, `NULLS FIRST/LAST`, `WITH (...)`, `TABLESPACE` | Ignored (except `IVFFlat` `lists` and `INCLUDE (...)`, which are supported) |
 | `WITH (m = ..., ef_construction = ...)` on an HNSW index | Ignored; see [HNSW](#hnsw) |
 | `CHECK (...) NO INHERIT` | Behaves as a plain `CHECK` |
 | `GENERATED ALWAYS AS IDENTITY` | Behaves as `BY DEFAULT`: explicit values are accepted |
-| Sequence `CACHE`, `AS type`, `MAXVALUE n` | Ignored; sequences are `bigint` and go on past `n` |
-| `CREATE SEQUENCE ... OWNED BY t.c` | Ignored. `ALTER SEQUENCE ... OWNED BY t.c` does work |
+| Sequence `CACHE` | Ignored (sequences allocate one value at a time) |
 | `COMMENT ON FUNCTION f()` for a function that does not exist | No error, nothing is stored |
 | Options after `CREATE DATABASE name` | Ignored |
 
@@ -78,7 +79,8 @@ CREATE TABLE name PARTITION OF parent [ ( { column NOT NULL | column DEFAULT exp
 | Name exists | `42P07`, or nothing with `IF NOT EXISTS` |
 | Column named twice, or two primary keys | `42601` |
 | `CREATE TABLE ... AS query` (`0A000`), `SELECT ... INTO` (`42601`) | Not supported: create the table, then `INSERT INTO ... SELECT` |
-| `(LIKE other)` | `0A000`: write the columns out |
+| `(LIKE other [INCLUDING\|EXCLUDING ...])` | Supported (copies columns, defaults, constraints, indexes, comments per option) |
+| `INHERITS (parent [, ...])` | Supported (parent queries include child rows unless `ONLY parent`) |
 | `CREATE TABLE t ()` | Supported |
 | Column types | [types-and-operators.md](types-and-operators.md). Unknown type: `42704` |
 
@@ -128,7 +130,8 @@ INSERT INTO invoice (org_id, net, tax) VALUES (1, 10, 2.5) RETURNING total;  -- 
 INSERT INTO invoice (org_id, net) VALUES (9, 1);   -- ERROR 23503
 INSERT INTO invoice (org_id, net) VALUES (1, -1);  -- ERROR 23514
 CREATE TABLE copy_of AS SELECT * FROM org;         -- ERROR 0A000
-CREATE TABLE other.t (a int);                      -- ERROR 0A000
+CREATE SCHEMA app;
+CREATE TABLE app.t (a int);                        -- Supported in v0.6.0
 ```
 
 ## Foreign keys {#foreign-keys}
@@ -168,14 +171,14 @@ INSERT INTO booking VALUES (1, '[2026-01-01 10:30Z,2026-01-01 10:45Z)');  -- ERR
 
 | Option | Rule |
 | --- | --- |
-| `START [WITH] n` | `n >= 1`, otherwise `22023` |
-| `INCREMENT [BY] 1`, `MINVALUE 1` | Only the value 1; others `0A000` |
-| `CYCLE` | `0A000` |
-| `NO MINVALUE`, `NO MAXVALUE`, `NO CYCLE` | Accepted, the default |
-| `MAXVALUE n`, `AS type`, `CACHE n`, `OWNED BY` in `CREATE SEQUENCE` | **Accepted, no effect** |
-| `ALTER SEQUENCE ... RESTART [WITH n]` | Supported; a change of `MAXVALUE`, `INCREMENT`, `START` or `CACHE` is `0A000` |
-| `ALTER SEQUENCE [IF EXISTS] s OWNED BY t.c` | Dropping the column or the table drops the sequence too. Unknown table `42P01`, unknown column `42703`, other owner `55000` |
-| `ALTER SEQUENCE s OWNED BY NONE` | Ends the ownership |
+| `AS { smallint \| integer \| bigint }` | Supported; enforces type bounds (`int2`, `int4`, `int8`) |
+| `START [WITH] n` | Any value within `[MINVALUE, MAXVALUE]`, otherwise `22023` |
+| `INCREMENT [BY] n` | Non-zero positive or negative integer (`0` gives `22023`) |
+| `MINVALUE n`, `NO MINVALUE`, `MAXVALUE n`, `NO MAXVALUE` | Enforced; exceeding bounds without `CYCLE` fails with `2200H` |
+| `CYCLE`, `NO CYCLE` | Wraps to `MINVALUE` (ascending) or `MAXVALUE` (descending) when enabled |
+| `CACHE n` | Accepted, no effect |
+| `OWNED BY { t.c \| NONE }` | Supported in both `CREATE SEQUENCE` and `ALTER SEQUENCE`; dropping the column or table drops the sequence too |
+| `ALTER SEQUENCE` | Supports `RESTART [WITH n]`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `[NO] CYCLE`, `OWNER TO`, `OWNED BY`, `RENAME TO`, `SET SCHEMA` |
 | `DROP SEQUENCE s` while a column default uses it | `2BP01` |
 
 The sequence of a `serial` or identity column is called `<table>_<column>_seq`. `nextval`, `setval`, `ALTER SEQUENCE ... RESTART`, `GRANT` and `SELECT` accept that name. `DROP SEQUENCE`, `COMMENT ON SEQUENCE` and a default in another table do not (`42P01`).
@@ -200,17 +203,21 @@ SELECT last_value FROM ticket_no;                    -- ERROR 42P01
 
 ```sql Template: CREATE INDEX grammar
 CREATE [ UNIQUE ] INDEX [ CONCURRENTLY ] [ [ IF NOT EXISTS ] name ] ON [ ONLY ] table
-  [ USING { btree | gin | hnsw } ] ( { column | ( expression ) } [ opclass ] [, ...] )
-  [ NULLS [ NOT ] DISTINCT ] [ WHERE predicate ]
+  [ USING { btree | hash | brin | gin | gist | spgist | hnsw | ivfflat } ]
+  ( { column | ( expression ) } [ COLLATE coll ] [ opclass ] [, ...] )
+  [ INCLUDE ( col [, ...] ) ] [ NULLS [ NOT ] DISTINCT ] [ WHERE predicate ]
 ```
 
 | Method | Keys | Operator classes | Used for |
 | --- | --- | --- | --- |
-| `btree` (default) | Many columns or immutable expressions | Any name, ignored | `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, ordering, uniqueness |
+| `btree` (default) | Many columns or immutable expressions; supports `INCLUDE (...)` covering columns | `text_pattern_ops`, `varchar_pattern_ops`, `bpchar_pattern_ops` (prefix `LIKE 'abc%'` scans) | `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, ordering, uniqueness, index-only covering scans |
+| `hash` | One or more columns/expressions | Default | Fast equality `=` lookups |
+| `brin` | Ordered/numeric/temporal columns | Default | Block-range min/max pruning over large tables |
 | `gin` | Exactly one | `jsonb_ops` (default for `jsonb`), `jsonb_path_ops`, `tsvector_ops`, `array_ops`, `gin_trgm_ops` (default for `text`) | `@>`, `?`, `?\|`, `?&`, `@@`, `&&`, `LIKE`, `ILIKE`, `%` |
+| `gist` | Ranges, multiranges, 2D geometry, `inet`, `text` (`gist_trgm_ops`), `btree_gist` | `range_ops`, `multirange_ops`, `point_ops`, `box_ops`, `poly_ops`, `circle_ops`, `inet_ops`, `gist_trgm_ops` | `&&`, `@>`, `<@`, `<<`, `>>`, exclusion constraints, KNN |
+| `spgist` | `point`, `box`, `text`, ranges, `inet` | Default | Space-partitioned lookups and prefix/range containment |
 | `hnsw` | Exactly one `vector(n)` column | `vector_cosine_ops`, `vector_l2_ops`; naming one is mandatory | `ORDER BY v <=> $1 LIMIT k`, `ORDER BY v <-> $1 LIMIT k` |
-| `gist`, `spgist`, `ivfflat` | | | Accepted, no search structure |
-| `hash`, `brin` | | | `0A000` |
+| `ivfflat` | Exactly one `vector(n)` column | `vector_l2_ops`, `vector_cosine_ops`, `vector_ip_ops` | Approximate nearest-neighbor search (`WITH (lists = n)`) |
 
 | Case | SQLSTATE |
 | --- | --- |
@@ -226,14 +233,15 @@ CREATE [ UNIQUE ] INDEX [ CONCURRENTLY ] [ [ IF NOT EXISTS ] name ] ON [ ONLY ] 
 
 ```sql
 CREATE TABLE item (id int PRIMARY KEY, sku text, tags text[], doc jsonb, name text, emb vector(3));
-CREATE UNIQUE INDEX item_sku ON item (lower(sku)) WHERE sku IS NOT NULL;
-CREATE INDEX ON item (name, id);
+CREATE UNIQUE INDEX item_sku ON item (lower(sku)) INCLUDE (name) WHERE sku IS NOT NULL;
+CREATE INDEX ON item (name text_pattern_ops);
+CREATE INDEX item_hash ON item USING hash (sku);
+CREATE INDEX item_brin ON item USING brin (id);
 CREATE INDEX item_doc ON item USING gin (doc jsonb_path_ops);
 CREATE INDEX item_tags ON item USING gin (tags);
 CREATE INDEX item_trgm ON item USING gin (name gin_trgm_ops);
 CREATE INDEX item_emb ON item USING hnsw (emb vector_cosine_ops);
 CREATE INDEX ON item USING hnsw (emb);        -- ERROR 0A000
-CREATE INDEX ON item USING brin (id);         -- ERROR 0A000
 CREATE INDEX ON item ((now()::text));         -- ERROR 42P17
 ```
 
@@ -271,7 +279,7 @@ Inner product (`<#>`) has no index; it runs as an exact scan. For exact results 
 
 | Case | Result |
 | --- | --- |
-| `INSERT`, `UPDATE`, `DELETE` on a view | `42809`; views are read-only |
+| `INSERT`, `UPDATE`, `DELETE` on a view | Supported via `INSTEAD OF` triggers or `CREATE RULE ... DO INSTEAD`; plain views fail with `42809` |
 | `WITH CHECK OPTION`, `WITH (security_invoker = ...)` | `42601` |
 | `RECURSIVE VIEW`, `FOR UPDATE` inside | `0A000` |
 | Drop an object the view needs | `2BP01` without `CASCADE` |
@@ -299,33 +307,39 @@ REFRESH MATERIALIZED VIEW CONCURRENTLY org_total_m;
 DROP VIEW org_total;                                 -- ERROR 2BP01
 ```
 
-## Enum types {#enums}
+## User-defined types, enums and domains {#enums}
 
 | Statement | Rule |
 | --- | --- |
-| `CREATE TYPE name AS ENUM ('a', 'b')` | Type exists: `42710`. Label twice: `23505` |
-| `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'c'` | Appends only; `BEFORE` and `AFTER` are `0A000` |
+| `CREATE TYPE name AS ENUM ('a', 'b')` | Type exists: `42710`. Label twice: `23505`. Enum values compare in label order |
+| `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'c' [BEFORE \| AFTER 'x']` | Supported (appends, or inserts before/after an existing label) |
+| `CREATE TYPE name AS (field type, ...)` | Composite type; construct via `ROW(...)` or `'(...)'::name`, access `(col).field` |
+| `CREATE TYPE name AS RANGE (SUBTYPE = type [, ...])` | Custom range type (and associated multirange) |
+| `CREATE DOMAIN name AS type [DEFAULT expr] [NOT NULL] [CHECK (VALUE ...)]` | Enforced on casts, table columns, inserts, updates, and `ALTER DOMAIN` |
 | `ALTER TYPE name RENAME TO new` | Supported; `RENAME VALUE` is `42601` |
-| `DROP TYPE [IF EXISTS] name [CASCADE]` | In use: `2BP01`. **`CASCADE` drops the columns that use it** |
-| Value outside the list | `22P02` |
-| `CREATE TYPE AS (...)`, `AS RANGE`, `CREATE DOMAIN`, arrays of an enum | `0A000` |
-
-Enum values compare in label order. Replace a domain by a `CHECK` constraint.
+| `DROP TYPE / DROP DOMAIN [IF EXISTS] name [CASCADE]` | In use: `2BP01`. **`CASCADE` drops the columns that use it** |
+| Value outside the enum list | `22P02` |
 
 ## Extensions {#extensions}
 
-`CREATE EXTENSION [IF NOT EXISTS] name` needs a superuser (`42501`). It only records the name: every function, type and operator Bloodgres has is built in and works without it.
+`CREATE EXTENSION [IF NOT EXISTS] name` needs a superuser (`42501`). Starting in `v0.6.0`, **unknown extensions are rejected with `0A000`** (`extension "..." is not available`). Bloodgres ships 11 built-in and contrib extensions:
 
 | Name | Reported version | Provides |
 | --- | --- | --- |
-| `vector` | 1.0 | `vector(n)`, `<->`, `<=>`, `<#>`, HNSW |
-| `pg_trgm` | 1.6 | `similarity`, `%`, `gin_trgm_ops` |
+| `vector` | 1.0 | `vector(n)`, `<->`, `<=>`, `<#>`, HNSW, IVFFlat |
+| `pg_trgm` | 1.6 | `similarity`, `%`, `gin_trgm_ops`, `gist_trgm_ops` |
 | `unaccent` | 1.1 | `unaccent` |
-| Any other name | 1.0 | **Nothing**: an unknown extension is accepted without an error |
+| `btree_gist` | 1.7 | Scalar `=`/`<>` operators in `EXCLUDE USING gist` |
+| `uuid-ossp` | 1.1 | `uuid_nil`, `uuid_ns_*`, `uuid_generate_v1`, `v1mc`, `v3`, `v4`, `v5` |
+| `citext` | 1.6 | Case-insensitive `citext` type (`=`, `<`, `LIKE`, `~`, unique/hash/B-tree) |
+| `pgcrypto` | 1.3 | `digest`, `hmac`, `gen_random_bytes`, `gen_salt`, `crypt` (`bf`/`md5`/`xdes`/`sha256`/`sha512`), `pgp_sym_encrypt`/`decrypt` |
+| `hstore` | 1.8 | `hstore` key-value type, `->`, `?`, `@>`, `\|\|`, `-`, `hstore()`, `akeys`, `avals`, `skeys`, `svals`, `each`, `hstore_to_jsonb` |
+| `ltree` | 1.2 | `ltree` & `lquery` hierarchical label paths, `<@`, `@>`, `~`, `nlevel`, `subpath`, `subltree`, `lca`, `text2ltree` |
+| `file_fdw` | 1.0 | Foreign data wrapper for sandboxed CSV/text files |
+| `memory_fdw` | 1.0 | In-memory MVCC foreign data wrapper |
+| Any other name (e.g. `postgis`) | — | **Rejected `0A000`** |
 
-`DROP EXTENSION vector` fails with `2BP01` while vector columns exist, and with `0A000` with `CASCADE`.
-
-**DO NOT** read a successful `CREATE EXTENSION postgis` as support. Check [functions-and-aggregates.md](functions-and-aggregates.md).
+`DROP EXTENSION` fails with `2BP01` while columns or servers still depend on the extension.
 
 ## Partitioning {#partitioning}
 
@@ -351,7 +365,7 @@ Enum values compare in label order. Replace a domain by a `CHECK` constraint.
 | Inside `PARTITION OF (...)` | `NOT NULL`, `DEFAULT`, `CHECK`; other constraints `0A000` |
 | Pruning | Yes, visible in `EXPLAIN` |
 
-Rejected on a partitioned table or a partition with `0A000`: `ADD`, `DROP`, `RENAME` and retype of columns, `SET NOT NULL`, `DROP CONSTRAINT`, `EXCLUDE`, `FOR EACH ROW` triggers. A foreign key cannot reference a partitioned table (`42809`); a partitioned table can reference others. `tableoid::regclass` shows the partition of a row. `SELECT ... FROM ONLY parent` still reads all partitions.
+Rejected on a partitioned table or a partition with `0A000`: `ADD`, `DROP`, `RENAME` and retype of columns, `SET NOT NULL`, `DROP CONSTRAINT`, `EXCLUDE`. `FOR EACH ROW` triggers on partitioned tables **are supported** in `v0.6.0` (automatically inherited by existing and newly attached partitions). A foreign key cannot reference a partitioned table (`42809`); a partitioned table can reference others. `tableoid::regclass` shows the partition of a row. `SELECT ... FROM ONLY parent` still reads all partitions.
 
 ```sql
 CREATE TABLE ev (id bigint, day date, kind text, PRIMARY KEY (id, day)) PARTITION BY RANGE (day);
@@ -380,7 +394,7 @@ Several actions can be separated by commas.
 | --- | --- |
 | `ADD [COLUMN] [IF NOT EXISTS] col type [constraints]` | Supported; `NOT NULL` without a default on a table with rows: `23502` |
 | `DROP [COLUMN] [IF EXISTS] col [CASCADE]` | Supported; a view uses it: `2BP01`, and with `CASCADE` `0A000`. Drop the view first |
-| `ALTER [COLUMN] col [SET DATA] TYPE type` | Supported; `USING expr` is `0A000`, a column read by a generated column is `0A000` |
+| `ALTER [COLUMN] col [SET DATA] TYPE type [USING expr]` | Supported (with or without `USING expr`); a column read by a generated column is `0A000` |
 | `ALTER col SET DEFAULT expr`, `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL` | Supported |
 | `ADD [CONSTRAINT name] { PRIMARY KEY \| UNIQUE \| CHECK \| FOREIGN KEY \| EXCLUDE }` | Supported; `NOT VALID` for `CHECK` and `FOREIGN KEY`. Existing rows violate it: `23514`, `23505`, `23503` |
 | `DROP CONSTRAINT [IF EXISTS] name`, `ALTER CONSTRAINT name [NOT] DEFERRABLE` | Supported |
@@ -389,7 +403,8 @@ Several actions can be separated by commas.
 | `ENABLE`, `DISABLE`, `FORCE`, `NO FORCE ROW LEVEL SECURITY` | Supported |
 | `ENABLE`, `DISABLE`, `ENABLE ALWAYS TRIGGER { name \| ALL \| USER }` | Supported; `ENABLE REPLICA` is `0A000` |
 | `ATTACH PARTITION`, `DETACH PARTITION` | Supported |
-| `VALIDATE CONSTRAINT`, `SET SCHEMA`, `SET (option)`, `SET LOGGED`, `CLUSTER ON`, `REPLICA IDENTITY`, `INHERIT`, `ALTER col ADD GENERATED`, `DROP IDENTITY`, `DROP EXPRESSION` | `0A000` |
+| `SET SCHEMA`, `INHERIT parent`, `NO INHERIT parent` | Supported |
+| `VALIDATE CONSTRAINT`, `SET (option)`, `SET LOGGED`, `CLUSTER ON`, `REPLICA IDENTITY`, `ALTER col ADD GENERATED`, `DROP IDENTITY`, `DROP EXPRESSION` | `0A000` |
 | `ALTER col SET STATISTICS`, `SET STORAGE`, `ADD UNIQUE USING INDEX` | `42601` |
 
 A constraint added `NOT VALID` can never be validated in place. Drop it and add it without `NOT VALID`.
@@ -401,7 +416,7 @@ ALTER TABLE a ADD COLUMN IF NOT EXISTS note text DEFAULT 'x', ALTER n TYPE bigin
 SELECT * FROM a;                                      -- => 1|5|x
 ALTER TABLE a ADD COLUMN req int NOT NULL;            -- ERROR 23502
 ALTER TABLE a ADD CONSTRAINT small CHECK (n < 3);     -- ERROR 23514
-ALTER TABLE a ALTER n TYPE text USING n::text;        -- ERROR 0A000
+ALTER TABLE a ALTER n TYPE text USING n::text;        -- Supported in v0.6.0
 ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 ```
 
@@ -412,7 +427,8 @@ ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 | `DROP kind [IF EXISTS] name [, ...] [CASCADE \| RESTRICT]` | Missing table, view or index: `42P01` or `42704`. Something depends on it: `2BP01` |
 | `DROP INDEX [CONCURRENTLY]` | `CONCURRENTLY` not in a transaction block (`25001`) |
 | `DROP ROUTINE` | Same as `DROP FUNCTION` |
-| `DROP SCHEMA`, `DROP OWNED` | `0A000` |
+| `DROP SCHEMA [IF EXISTS] name [CASCADE \| RESTRICT]` | Supported |
+| `DROP OWNED` | `0A000` |
 | `TRUNCATE [TABLE] t [, ...] [RESTART IDENTITY \| CONTINUE IDENTITY] [CASCADE]` | Another table references it: `0A000` without `CASCADE`. Can be rolled back. Tag `TRUNCATE TABLE` |
 | `COMMENT ON object IS 'text'` | See [comments](#comments) |
 
@@ -459,14 +475,9 @@ COMMENT ON ROLE postgres IS 'x';                      -- ERROR 0A000
 
 | Your migration contains | Do this |
 | --- | --- |
-| `CREATE SCHEMA app` | Remove it; use `public` |
 | `CREATE TEMP TABLE` | Use a uniquely named table and drop it yourself |
 | `CREATE TABLE AS` | `CREATE TABLE` plus `INSERT ... SELECT` |
-| `ALTER ... TYPE ... USING` | Add a column, `UPDATE`, drop the old one, rename |
-| `CREATE DOMAIN` | Base type plus `CHECK` |
-| `CREATE PROCEDURE`, `CALL` | `CREATE FUNCTION ... LANGUAGE plpgsql`, then `SELECT f()` |
 | `currval`, `lastval` | `INSERT ... RETURNING` |
-| `CREATE INDEX ... USING brin` or `hash` | `btree` |
-| `CREATE SEQUENCE ... OWNED BY`, `MAXVALUE` | `ALTER SEQUENCE ... OWNED BY`; check a limit with `CHECK` |
 | `GENERATED ... AS IDENTITY` added with `ALTER COLUMN`, as `pg_dump` of PostgreSQL writes it | `0A000`: use `bigserial` or put the identity in `CREATE TABLE` |
 | `CREATE PUBLICATION` | Not needed for `pgoutput` slots; see [replication-and-cdc.md](replication-and-cdc.md) |
+| Unknown extension (e.g. `postgis`) | Rejected `0A000`; use one of the 11 built-in extensions |
