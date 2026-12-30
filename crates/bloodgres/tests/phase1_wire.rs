@@ -448,8 +448,8 @@ async fn h7_to_h12_values_defaults_and_settings() {
         ("INSERT INTO e (name) VALUES ('four')", "22001"),
         ("CREATE TABLE z (a INT, b INT DEFAULT a + 1)", "0A000"),
         ("CREATE TABLE z (at TIMESTAMPTZ DEFAULT gen_random_uuid())", "42804"),
-        ("CREATE INDEX z ON e USING hash (x)", "0A000"),
-        ("ALTER TABLE e ALTER COLUMN x TYPE INT USING length(x)", "0A000"),
+        ("CREATE INDEX z ON e USING hash (x, name)", "0A000"),
+        ("ALTER TABLE e ALTER COLUMN x TYPE INT USING (SELECT 1)", "0A000"),
         ("SELECT 'open", "42601"),
         ("SELECT 1 /* open", "42601"),
     ] {

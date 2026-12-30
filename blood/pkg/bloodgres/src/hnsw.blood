@@ -1068,3 +1068,238 @@ test "hnsw 5,000 x 64: recall@10 >= 92% with the beam SQL uses" {
         assert hits >= 460u64
     }
 }
+
+// ============================================================================
+// Phase 16: IVFFlat Approximate Nearest-Neighbour Index (`USING ivfflat`)
+// Flat SoA contiguous Vec<f32> layout: zero new Vec<T> monomorphizations!
+// ============================================================================
+
+pub const IVF_METRIC_COSINE: u8 = 0u8
+pub const IVF_METRIC_L2: u8 = 1u8
+pub const IVF_METRIC_IP: u8 = 2u8
+const IVF_NIL: u32 = 4294967295u32
+
+pub struct IvfIndex {
+    pub dim: u64 = 0u64
+    pub lists: u32 = 100u32
+    pub metric: u8 = 0u8            // 0 = cosine (<=>), 1 = L2 (<->), 2 = inner product (<#>)
+    pub trained: bool = false
+    pub k_active: u32 = 0u32
+    pub centroids: Vec<f32> = []    // k_active * dim contiguous f32s
+    pub list_head: Vec<u32> = []    // len = max(1, k_active)
+    pub vecs: Vec<f32> = []         // n * dim contiguous f32s
+    pub rids: Vec<i64> = []         // len = n
+    pub next: Vec<u32> = []         // len = n (linked list per cluster, IVF_NIL = end)
+    pub dead: Vec<u8> = []          // len = n (0 = live, 1 = tombstoned by rollback)
+}
+
+pub fn ivf_new(dim: u64, lists: u32, metric: u8) -> IvfIndex {
+    let l = if lists == 0u32 { 100u32 } else { lists }
+    IvfIndex { dim, lists: l, metric, trained: false, k_active: 0u32, centroids: [], list_head: [IVF_NIL], vecs: [], rids: [], next: [], dead: [] }
+}
+
+pub fn ivf_opclass_metric(opclass: str) -> u8 {
+    let lo = ascii_lower(opclass)
+    if text_is(lo, "vector_l2_ops") { return IVF_METRIC_L2 }
+    if text_is(lo, "vector_ip_ops") { return IVF_METRIC_IP }
+    IVF_METRIC_COSINE
+}
+
+pub fn ivf_dim_ok(idx: IvfIndex, v: Vec<f32>) -> bool {
+    v.len() > 0u64 && (idx.dim == 0u64 || idx.dim == v.len())
+}
+
+@overflow(wrap)
+priv fn ivf_dist_raw(metric: u8, buf: Vec<f32>, off: u64, q: [f32], qn: f64, dim: u64) -> f64 {
+    let slice: [f32] = buf[off..off + dim]
+    let d: f64 = if metric == IVF_METRIC_L2 {
+        fast_l2_slice(slice, q)
+    } else if metric == IVF_METRIC_IP {
+        fast_neg_dot_slice(slice, q)
+    } else {
+        fast_cosine_with_qnorm(slice, q, qn)
+    }
+    if std.f64.is_nan(d) { std.f64.MAX } else { d }
+}
+
+@overflow(wrap)
+priv fn ivf_nearest_centroid(idx: IvfIndex, q: [f32], qn: f64) -> u32 {
+    if !idx.trained || idx.k_active == 0u32 { return 0u32 }
+    let best: u32 = 0u32
+    let best_d: f64 = std.f64.MAX
+    let c: u32 = 0u32
+    while c < idx.k_active {
+        let d = ivf_dist_raw(idx.metric, idx.centroids, c.to_u64() * idx.dim, q, qn, idx.dim)
+        if d < best_d { best_d = d; best = c }
+        c += 1u32
+    }
+    best
+}
+
+/// Append one row version into an IVFFlat index; returns its stable node index for rollback undo.
+@overflow(wrap)
+pub fn ivf_add_version(mut idx: IvfIndex, row_id: i64, v: Vec<f32>) -> u32 {
+    if idx.dim == 0u64 { idx.dim = v.len() }
+    if idx.list_head.len() == 0u64 { idx.list_head.push(IVF_NIL) }
+    let qn = if idx.metric == IVF_METRIC_COSINE { f32_norm_sq_slice(v.view_of()) } else { 0.0f64 }
+    let cid = ivf_nearest_centroid(idx, v.view_of(), qn)
+    let nid = idx.rids.len().to_u32()
+    for x in v { idx.vecs.push(x) }
+    idx.rids.push(row_id)
+    idx.dead.push(0u8)
+    idx.next.push(idx.list_head[cid.to_u64()])
+    idx.list_head[cid.to_u64()] = nid
+    nid
+}
+
+pub fn ivf_mark_dead(mut idx: IvfIndex, node_id: u32) -> bool {
+    let i = node_id.to_u64()
+    if i < idx.dead.len() && idx.dead[i] == 0u8 {
+        idx.dead[i] = 1u8
+        return true
+    }
+    false
+}
+
+/// Train centroids via deterministic k-means++ and up to 10 Lloyd iterations over the flat vectors
+/// already appended to `idx` during bulk build, then link every vector into its nearest list.
+@overflow(wrap)
+pub fn ivf_train(mut idx: IvfIndex, seed: u64, deadline_ns: u64, suppress: bool) needs { QueryWatch } fails { PgError } {
+    let n = idx.rids.len()
+    let dim = idx.dim
+    if n == 0u64 || dim == 0u64 {
+        idx.trained = false
+        idx.k_active = 0u32
+        idx.centroids = []
+        idx.list_head = [IVF_NIL]
+        return
+    }
+    let k: u64 = if idx.lists.to_u64() < n { idx.lists.to_u64() } else { n }
+    if k == 0u64 { k = 1u64 }
+    let ticks: u64 = 0u64
+    let rng = if seed == 0u64 { HNSW_SEED } else { seed }
+
+    // Deterministic k-means++ initialization (furthest-first deterministic seeding after first pick).
+    idx.centroids = Vec.with_capacity(k * dim)
+    let min_d: Vec<f64> = Vec.filled(n, std.f64.MAX)
+    rng = rng ^ (rng << 13u64); rng = rng ^ (rng >> 7u64); rng = rng ^ (rng << 17u64)
+    let pick = rng % n
+    let ci: u64 = 0u64
+    while ci < k {
+        let base = pick * dim
+        for d in 0u64..dim { idx.centroids.push(idx.vecs[base + d]) }
+        if ci + 1u64 == k { break }
+        let cslice: [f32] = idx.centroids[ci * dim..(ci + 1u64) * dim]
+        let cn = if idx.metric == IVF_METRIC_COSINE { f32_norm_sq_slice(cslice) } else { 0.0f64 }
+        let far_i: u64 = 0u64
+        let far_d: f64 = -1.0f64
+        for i in 0u64..n {
+            if !suppress { tick_interrupt(mut ticks, deadline_ns)? }
+            let d = ivf_dist_raw(idx.metric, idx.vecs, i * dim, cslice, cn, dim)
+            if d < min_d[i] { min_d[i] = d }
+            if min_d[i] > far_d { far_d = min_d[i]; far_i = i }
+        }
+        pick = far_i
+        ci += 1u64
+    }
+    idx.trained = true
+    idx.k_active = k.to_u32()
+
+    // Lloyd iterations (capped at 10) when k > 1 and n > k.
+    let assign: Vec<u32> = Vec.filled(n, 0u32)
+    let iter: u64 = 0u64
+    let max_iter: u64 = if k > 1u64 && n > k { 10u64 } else { 1u64 }
+    while iter < max_iter {
+        let changed = false
+        for i in 0u64..n {
+            if !suppress { tick_interrupt(mut ticks, deadline_ns)? }
+            let vs: [f32] = idx.vecs[i * dim..(i + 1u64) * dim]
+            let vn = if idx.metric == IVF_METRIC_COSINE { f32_norm_sq_slice(vs) } else { 0.0f64 }
+            let best = ivf_nearest_centroid(idx, vs, vn)
+            if assign[i] != best { assign[i] = best; changed = true }
+        }
+        if !changed && iter > 0u64 { break }
+        if max_iter == 1u64 { break }
+        let sums: Vec<f64> = Vec.filled(k * dim, 0.0f64)
+        let cnts: Vec<u32> = Vec.filled(k, 0u32)
+        for i in 0u64..n {
+            let c = assign[i].to_u64()
+            cnts[c] = cnts[c] + 1u32
+            let sb = c * dim
+            let vb = i * dim
+            for d in 0u64..dim { sums[sb + d] = sums[sb + d] + idx.vecs[vb + d].to_f64() }
+        }
+        for c in 0u64..k {
+            if cnts[c] == 0u32 { continue }
+            let inv = 1.0f64 / cnts[c].to_f64()
+            let sb = c * dim
+            let norm_sq: f64 = 0.0f64
+            for d in 0u64..dim {
+                let m = sums[sb + d] * inv
+                idx.centroids[sb + d] = m.to_f32()
+                norm_sq = norm_sq + m * m
+            }
+            if idx.metric == IVF_METRIC_COSINE && norm_sq > 0.0f64 {
+                let inv_n = 1.0f64 / std.f64.sqrt(norm_sq)
+                for d in 0u64..dim { idx.centroids[sb + d] = (idx.centroids[sb + d].to_f64() * inv_n).to_f32() }
+            }
+        }
+        iter += 1u64
+    }
+
+    // Rebuild linked lists from final assignments.
+    idx.list_head = Vec.filled(k, IVF_NIL)
+    for i in 0u64..n {
+        let c = assign[i].to_u64()
+        idx.next[i] = idx.list_head[c]
+        idx.list_head[c] = i.to_u32()
+    }
+}
+
+/// Search top `probes` nearest inverted lists and return up to `k` deduplicated `(row_id, dist)` pairs.
+@overflow(wrap)
+pub fn ivf_search_checked(idx: IvfIndex, query: Vec<f32>, k: u64, probes: u64, deadline_ns: u64) -> Vec<(i64, f64)> needs { QueryWatch } fails { PgError } {
+    let out: Vec<(i64, f64)> = []
+    if idx.rids.len() == 0u64 || idx.dim == 0u64 || query.len() != idx.dim || k == 0u64 { return move out }
+    let qn = if idx.metric == IVF_METRIC_COSINE { f32_norm_sq_slice(query.view_of()) } else { 0.0f64 }
+    let ticks: u64 = 0u64
+    let probe_lists: Vec<u32> = []
+    if !idx.trained || idx.k_active == 0u32 {
+        probe_lists.push(0u32)
+    } else {
+        let np = if probes == 0u64 { 1u64 } else if probes > idx.k_active.to_u64() { idx.k_active.to_u64() } else { probes }
+        let ccands: Vec<HnswCand> = Vec.with_capacity(idx.k_active.to_u64())
+        let c: u32 = 0u32
+        while c < idx.k_active {
+            let d = ivf_dist_raw(idx.metric, idx.centroids, c.to_u64() * idx.dim, query.view_of(), qn, idx.dim)
+            ccands.push(HnswCand { dist: d, node: c })
+            c += 1u32
+        }
+        hnsw_sort_cands(mut ccands)
+        for i in 0u64..np { probe_lists.push(ccands[i].node) }
+    }
+    let hits: Vec<(i64, f64)> = []
+    for cid in probe_lists {
+        let cur = idx.list_head[cid.to_u64()]
+        while cur != IVF_NIL {
+            tick_interrupt(mut ticks, deadline_ns)?
+            let u = cur.to_u64()
+            if idx.dead[u] == 0u8 {
+                let d = ivf_dist_raw(idx.metric, idx.vecs, u * idx.dim, query.view_of(), qn, idx.dim)
+                hits.push((idx.rids[u], d))
+            }
+            cur = idx.next[u]
+        }
+    }
+    if hits.len() == 0u64 { return move out }
+    let order = hnsw_row_order(hits)
+    let seen: Vec<i64> = []
+    for pos in order {
+        let rid = hits[pos].0
+        if seen.contains(rid) { continue }
+        seen.push(rid)
+        out.push(hits[pos])
+        if out.len() >= k { break }
+    }
+    move out
+}

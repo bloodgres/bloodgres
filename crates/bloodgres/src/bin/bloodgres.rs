@@ -2560,12 +2560,14 @@ struct MetaIndex {
     name: String,
     table_oid: u32,
     col_names: Vec<String>,
+    include_cols: Vec<String>,
     unique: bool,
     metric_l2: bool,
     is_constraint: bool,
     nulls_not_distinct: bool,
     method: String,
     opclass: String,
+    ivf_lists: u32,
     expr_toks: Vec<Vec<MetaToken>>,
     where_toks: Vec<MetaToken>,
 }
@@ -3056,11 +3058,27 @@ fn parse_image_meta(
             let col_names = r.strs()?;
             let flags = r.u8()?;
             let raw_method = r.str()?;
-            let (method, opclass) = if let Some(rest) = raw_method.strip_prefix("gin:") {
-                (String::from("gin"), rest.to_owned())
-            } else {
-                (raw_method, String::new())
+            let (head, include_cols) = match raw_method.split_once('\x1f') {
+                Some((h, tail)) => (
+                    h,
+                    tail.split('\x1f').map(|s| s.to_owned()).collect::<Vec<_>>(),
+                ),
+                None => (raw_method.as_str(), Vec::new()),
             };
+            let (method, mut opclass) = match head.split_once(':') {
+                Some((m, rest)) => (m.to_owned(), rest.to_owned()),
+                None => (head.to_owned(), String::new()),
+            };
+            let mut ivf_lists = 0u32;
+            if method.eq_ignore_ascii_case("ivfflat") && !opclass.is_empty() {
+                if let Some((opc, lists_s)) = opclass.split_once(',') {
+                    ivf_lists = lists_s.parse().unwrap_or(0);
+                    opclass = opc.to_owned();
+                } else if opclass.as_bytes()[0].is_ascii_digit() {
+                    ivf_lists = opclass.parse().unwrap_or(0);
+                    opclass.clear();
+                }
+            }
             let _expr_cols = r.strs()?;
             let mut expr_toks = Vec::new();
             if (flags & 64) != 0 {
@@ -3081,12 +3099,14 @@ fn parse_image_meta(
                         name,
                         table_oid,
                         col_names,
+                        include_cols,
                         unique: (flags & 1) != 0,
                         metric_l2: (flags & 2) != 0,
                         is_constraint: (flags & 4) != 0,
                         nulls_not_distinct: (flags & 8) != 0,
                         method,
                         opclass,
+                        ivf_lists,
                         expr_toks,
                         where_toks,
                     },
@@ -3666,9 +3686,24 @@ fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
         25 => String::from("text"),
         26 => String::from("oid"),
         114 => String::from("json"),
+        600 => String::from("point"),
+        601 => String::from("lseg"),
+        602 => String::from("path"),
+        603 => String::from("box"),
+        604 => String::from("polygon"),
+        628 => String::from("line"),
+        629 => String::from("line[]"),
         650 => String::from("cidr"),
+        651 => String::from("cidr[]"),
         700 => String::from("real"),
         701 => String::from("double precision"),
+        718 => String::from("circle"),
+        719 => String::from("circle[]"),
+        774 => String::from("macaddr8"),
+        775 => String::from("macaddr8[]"),
+        790 => String::from("money"),
+        791 => String::from("money[]"),
+        829 => String::from("macaddr"),
         869 => String::from("inet"),
         1000 => String::from("boolean[]"),
         1005 => String::from("smallint[]"),
@@ -3676,8 +3711,15 @@ fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
         1009 => String::from("text[]"),
         1015 => String::from("character varying[]"),
         1016 => String::from("bigint[]"),
+        1017 => String::from("point[]"),
+        1018 => String::from("lseg[]"),
+        1019 => String::from("path[]"),
+        1020 => String::from("box[]"),
         1021 => String::from("real[]"),
         1022 => String::from("double precision[]"),
+        1027 => String::from("polygon[]"),
+        1040 => String::from("macaddr[]"),
+        1041 => String::from("inet[]"),
         1043 => {
             if typmod > 0 {
                 format!("character varying({typmod})")
@@ -3690,6 +3732,22 @@ fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
         1114 => String::from("timestamp without time zone"),
         1184 => String::from("timestamp with time zone"),
         1186 => String::from("interval"),
+        1560 => {
+            if typmod > 0 {
+                format!("bit({typmod})")
+            } else {
+                String::from("bit")
+            }
+        }
+        1561 => String::from("bit[]"),
+        1562 => {
+            if typmod > 0 {
+                format!("bit varying({typmod})")
+            } else {
+                String::from("bit varying")
+            }
+        }
+        1563 => String::from("bit varying[]"),
         1700 => {
             if typmod > 0 {
                 let raw = typmod - 4;
@@ -3710,10 +3768,29 @@ fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
         3802 => String::from("jsonb"),
         3807 => String::from("jsonb[]"),
         3904 => String::from("int4range"),
+        3905 => String::from("int4range[]"),
         3906 => String::from("numrange"),
+        3907 => String::from("numrange[]"),
+        3908 => String::from("tsrange"),
+        3909 => String::from("tsrange[]"),
         3910 => String::from("tstzrange"),
+        3911 => String::from("tstzrange[]"),
         3912 => String::from("daterange"),
+        3913 => String::from("daterange[]"),
         3926 => String::from("int8range"),
+        3927 => String::from("int8range[]"),
+        4451 => String::from("int4multirange"),
+        4532 => String::from("nummultirange"),
+        4533 => String::from("tsmultirange"),
+        4534 => String::from("tstzmultirange"),
+        4535 => String::from("datemultirange"),
+        4536 => String::from("int8multirange"),
+        6150 => String::from("int4multirange[]"),
+        6151 => String::from("nummultirange[]"),
+        6152 => String::from("tsmultirange[]"),
+        6153 => String::from("tstzmultirange[]"),
+        6155 => String::from("datemultirange[]"),
+        6157 => String::from("int8multirange[]"),
         16385 => {
             if typmod > 0 {
                 format!("vector({typmod})")
@@ -4038,6 +4115,30 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
+        // 2b. User-defined Collations, Composite Types, Custom Ranges & Domains
+        let user_colls = sess.query(
+            "SELECT c.collname, c.collprovider, c.collisdeterministic, c.collcollate, c.colliculocale \
+             FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace \
+             WHERE n.nspname = 'public' ORDER BY c.collname",
+        )?;
+        for r in &user_colls {
+            let cname = cell_req(r, 0)?;
+            let prov = if cell_req(r, 1)? == "i" { "icu" } else { "libc" };
+            let det = if cell_req(r, 2)? == "t" { "true" } else { "false" };
+            let loc = r.get(4).and_then(|v| v.as_deref()).or_else(|| r.get(3).and_then(|v| v.as_deref())).unwrap_or("und");
+            writeln!(
+                out,
+                "CREATE COLLATION public.{} (provider = {}, locale = {}, deterministic = {});",
+                quote_ident(cname),
+                prov,
+                quote_sql_literal(loc),
+                det
+            )?;
+        }
+        if !user_colls.is_empty() {
+            writeln!(out)?;
+        }
+
         // 3. Custom Enum Types
         let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for r in &enum_rows {
@@ -4053,6 +4154,65 @@ fn dump_database_sql(
                 quote_ident(tname),
                 vals.join(", ")
             )?;
+        }
+        let comp_rows = sess.query(
+            "SELECT t.oid, t.typname, a.attname, format_type(a.atttypid, a.atttypmod) \
+             FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_attribute a ON a.attrelid = t.typrelid \
+             WHERE n.nspname = 'public' AND t.typtype = 'c' AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY t.oid, a.attnum",
+        )?;
+        let mut comps: BTreeMap<(u32, String), Vec<(String, String)>> = BTreeMap::new();
+        for r in &comp_rows {
+            let oid: u32 = cell_req(r, 0)?.parse()?;
+            comps
+                .entry((oid, cell_req(r, 1)?.to_owned()))
+                .or_default()
+                .push((cell_req(r, 2)?.to_owned(), cell_req(r, 3)?.to_owned()));
+        }
+        for ((_, tname), fields) in &comps {
+            let defs: Vec<String> = fields.iter().map(|(f, ty)| format!("{} {ty}", quote_ident(f))).collect();
+            writeln!(out, "CREATE TYPE public.{} AS ({});", quote_ident(tname), defs.join(", "))?;
+        }
+        let rng_rows = sess.query(
+            "SELECT t.typname, format_type(r.rngsubtype, -1) \
+             FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_range r ON r.rngtypid = t.oid \
+             WHERE n.nspname = 'public' AND t.typtype = 'r' ORDER BY t.oid",
+        )?;
+        for r in &rng_rows {
+            writeln!(out, "CREATE TYPE public.{} AS RANGE (SUBTYPE = {});", quote_ident(cell_req(r, 0)?), cell_req(r, 1)?)?;
+        }
+        let dom_rows = sess.query(
+            "SELECT t.oid, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typdefault \
+             FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+             WHERE n.nspname = 'public' AND t.typtype = 'd' ORDER BY t.oid",
+        )?;
+        for r in &dom_rows {
+            let doid: u32 = cell_req(r, 0)?.parse()?;
+            let dname = cell_req(r, 1)?;
+            let bty = cell_req(r, 2)?;
+            let nn = if cell_req(r, 3)? == "t" { " NOT NULL" } else { "" };
+            let def = r.get(4).and_then(|v| v.as_deref()).map(|s| format!(" DEFAULT {s}")).unwrap_or_default();
+            let mut chks = String::new();
+            for cr in &con_rows {
+                let crel: u32 = cell_req(cr, 3)?.parse().unwrap_or(0);
+                if crel == 0 {
+                    let cdef = cell_req(cr, 5).unwrap_or("");
+                    if !cdef.is_empty() {
+                        let cid: u32 = cell_req(cr, 0)?.parse().unwrap_or(0);
+                        let cname = cell_req(cr, 1)?;
+                        let hit = sess.query(&format!("SELECT contypid FROM pg_constraint WHERE oid = {cid}"))?;
+                        if hit.first().and_then(|hr| hr.first()).and_then(|v| v.as_deref()) == Some(&doid.to_string()) {
+                            let _ = write!(chks, " CONSTRAINT {} {cdef}", quote_ident(cname));
+                        }
+                    }
+                }
+            }
+            writeln!(out, "CREATE DOMAIN public.{} AS {bty}{def}{nn}{chks};", quote_ident(dname))?;
+        }
+        if !comps.is_empty() || !rng_rows.is_empty() || !dom_rows.is_empty() {
+            writeln!(out)?;
         }
         if !enums.is_empty() {
             writeln!(out)?;
@@ -4974,6 +5134,12 @@ fn emit_create_index(
             } else {
                 item.push_str(" vector_cosine_ops");
             }
+        } else if ix.method.eq_ignore_ascii_case("ivfflat") && !ix.opclass.is_empty() {
+            let _ = write!(item, " {}", ix.opclass);
+        } else if ix.method.eq_ignore_ascii_case("btree") && ix.opclass.ends_with("_pattern_ops") {
+            let _ = write!(item, " {}", ix.opclass);
+        } else if ix.method.eq_ignore_ascii_case("gist") && ix.opclass.eq_ignore_ascii_case("gist_trgm_ops") {
+            let _ = write!(item, " {}", ix.opclass);
         } else if ix.method.eq_ignore_ascii_case("gin")
             && !ix.opclass.is_empty()
             && !ix.opclass.eq_ignore_ascii_case("array_ops")
@@ -4984,10 +5150,40 @@ fn emit_create_index(
         }
         keys.push(item);
     }
+    let inc = if !ix.include_cols.is_empty() {
+        let q: Vec<String> = ix.include_cols.iter().map(|c| quote_ident(c)).collect();
+        format!(" INCLUDE ({})", q.join(", "))
+    } else {
+        String::new()
+    };
     let nnd = if ix.nulls_not_distinct {
         " NULLS NOT DISTINCT"
     } else {
         ""
+    };
+    let with_clause = if ix.method.eq_ignore_ascii_case("ivfflat") && ix.ivf_lists > 0 {
+        format!(" WITH (lists = {})", ix.ivf_lists)
+    } else if ix.method.eq_ignore_ascii_case("brin") && !ix.opclass.is_empty() {
+        let mut ppr = 128u32;
+        let mut auto = false;
+        for part in ix.opclass.split(',') {
+            if let Some(v) = part.strip_prefix("ppr=") {
+                ppr = v.parse().unwrap_or(128);
+            } else if part == "auto=1" {
+                auto = true;
+            }
+        }
+        if ppr != 128 || auto {
+            if auto {
+                format!(" WITH (pages_per_range = {ppr}, autosummarize = on)")
+            } else {
+                format!(" WITH (pages_per_range = {ppr})")
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
     };
     let pred = if !ix.where_toks.is_empty() {
         format!(" WHERE ({})", render_tokens(&ix.where_toks, true))
@@ -4996,7 +5192,7 @@ fn emit_create_index(
     };
     writeln!(
         out,
-        "CREATE {unique}INDEX {} ON public.{}{using} ({}){nnd}{pred};",
+        "CREATE {unique}INDEX {} ON public.{}{using} ({}){inc}{nnd}{with_clause}{pred};",
         quote_ident(&ix.name),
         quote_ident(table_name),
         keys.join(", ")

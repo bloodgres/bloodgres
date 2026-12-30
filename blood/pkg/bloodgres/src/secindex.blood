@@ -45,6 +45,11 @@ pub struct SecondaryIndex {
     pub i10_table_alters: u64 = 0u64
     pub hnsw: HnswIndex = HnswIndex {}
     pub gin: GinIndex = GinIndex {}
+    pub brin: BrinIndex = BrinIndex {}
+    pub rtree: RTreeIndex = RTreeIndex {}
+    pub ivf: IvfIndex = IvfIndex {}
+    pub key_coll_specs: u64 = 0u64      // copied from IndexDef for collation-aware B-tree order
+    pub pattern_ops: bool = false       // true for *_pattern_ops (C binary text order)
 }
 
 /// A row that would violate a unique index. `wait_xid` is 0 for a definite duplicate, or the
@@ -58,9 +63,9 @@ pub struct IndexConflict {
 
 // --- Sorted key tree --------------------------------------------------------------------------
 
-/// Compare an entry's leading columns with `key`, which may be a prefix. NULL sorts last.
+/// Compare an entry's leading columns with `key`, respecting per-key collation specs. NULL sorts last.
 @overflow(wrap)
-priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
+priv fn sidx_prefix_cmp_specs(entry: Vec<Val>, key: Vec<Val>, specs: u64, pat: bool) -> i32 {
     let i: u64 = 0u64
     while i < key.len() {
         if entry[i] is Val.Int(x) && key[i] is Val.Int(y) {
@@ -69,7 +74,8 @@ priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
             continue
         }
         if entry[i] is Val.Text(x) && key[i] is Val.Text(y) {
-            let c = cmp_str_collated(x, y)
+            let sp = if pat { COLL_SPEC_C } else { idx_key_coll_spec(specs, i, "") }
+            let c = cmp_str_with_spec(x, y, sp)
             if c != 0i32 { return c }
             i += 1u64
             continue
@@ -82,6 +88,8 @@ priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 {
     }
     0i32
 }
+
+priv fn sidx_prefix_cmp(entry: Vec<Val>, key: Vec<Val>) -> i32 { sidx_prefix_cmp_specs(entry, key, 0u64, false) }
 
 /// Order-preserving 64-bit head for a single value (NULL -> u64::MAX, all non-NULL < u64::MAX).
 /// Non-ASCII/non-Latin L1 weights >= 1000 write 0x25 and STOP immediately so collation order is
@@ -114,12 +122,13 @@ priv fn sidx_head64(v: Val) -> u64 {
             if h == std.u64.MAX { h - 1u64 } else { h }
         },
         Val.Enum(pos, _) => pos.to_u64(),
+        Val.Range(oid, s) => if is_extra_type_oid(oid) { extra_head(oid, s, false) } else { 0u64 },
         Val.Text(s) => {
             let h: u64 = 0u64
             let shift: u64 = 56u64
             let i: u64 = 0u64
             while i < s.len() {
-                let (pa, _, _, _, next_i) = coll_next(s, i)
+                let (pa, _, _, _, next_i) = coll_next(s, i, false)
                 i = next_i
                 if pa == 0u32 { continue }
                 let code: u64 = if pa >= 100u32 && pa <= 109u32 { (1u32 + (pa - 100u32)).to_u64() }
@@ -172,12 +181,13 @@ priv fn sidx_head32(v: Val) -> u32 {
             if h == 4294967295u32 { h - 1u32 } else { h }
         },
         Val.Enum(pos, _) => if pos == 4294967295u32 { 4294967294u32 } else { pos },
+        Val.Range(oid, s) => if is_extra_type_oid(oid) { extra_head(oid, s, true).to_u32() } else { 0u32 },
         Val.Text(s) => {
             let h: u32 = 0u32
             let shift: u32 = 24u32
             let i: u64 = 0u64
             while i < s.len() {
-                let (pa, _, _, _, next_i) = coll_next(s, i)
+                let (pa, _, _, _, next_i) = coll_next(s, i, false)
                 i = next_i
                 if pa == 0u32 { continue }
                 let code: u32 = if pa >= 100u32 && pa <= 109u32 { 1u32 + (pa - 100u32) }
@@ -229,10 +239,27 @@ pub fn sidx_encode_head(key: Vec<Val>, mode: u8) -> (u64, u64) {
 }
 
 @overflow(wrap)
-priv fn sidx_slot_less(leaf: SecIndexLeaf, sl: u64, kh: u64, mask: u64, key: Vec<Val>, row_id: i64, after: bool) -> bool {
+pub fn sidx_encode_head_si(si: SecondaryIndex, key: Vec<Val>) -> (u64, u64) {
+    if key.len() == 0u64 || si.i10_head_mode == 0u8 { return (0u64, 0u64) }
+    if si.key_coll_specs == 0u64 && !si.pattern_ops { return sidx_encode_head(key, si.i10_head_mode) }
+    if si.i10_head_mode == 1u8 {
+        if key[0u64] is Val.Text(_) && (si.pattern_ops || idx_key_coll_spec(si.key_coll_specs, 0u64, "") != COLL_SPEC_DEFAULT) {
+            return (0u64, std.u64.MAX)
+        }
+        return (sidx_head64(key[0u64]), std.u64.MAX)
+    }
+    let (h0, inj) = sidx_head32_col0(key[0u64])
+    let hi = h0.to_u64() << 32u64
+    if !inj || key.len() == 1u64 { return (hi, 18446744069414584320u64) }
+    let lo = if key[1u64] is Val.Text(_) && (si.pattern_ops || idx_key_coll_spec(si.key_coll_specs, 1u64, "") != COLL_SPEC_DEFAULT) { 0u64 } else { sidx_head32(key[1u64]).to_u64() }
+    (hi | lo, std.u64.MAX)
+}
+
+@overflow(wrap)
+priv fn sidx_slot_less(si: SecondaryIndex, leaf: SecIndexLeaf, sl: u64, kh: u64, mask: u64, key: Vec<Val>, row_id: i64, after: bool) -> bool {
     let eh = leaf.heads[sl] & mask
     if eh != kh { return eh < kh }
-    let c = sidx_prefix_cmp(leaf.keys[sl], key)
+    let c = sidx_prefix_cmp_specs(leaf.keys[sl], key, si.key_coll_specs, si.pattern_ops)
     c < 0i32 || (c == 0i32 && (after || leaf.row_ids[sl] < row_id))
 }
 
@@ -240,7 +267,7 @@ priv fn sidx_slot_less(leaf: SecIndexLeaf, sl: u64, kh: u64, mask: u64, key: Vec
 /// whose key is greater. The leaf may equal the leaf count when every entry is less.
 @overflow(wrap)
 priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64, after: bool) -> (u64, u64) {
-    let (kh, mask) = sidx_encode_head(key, si.i10_head_mode)
+    let (kh, mask) = sidx_encode_head_si(si, key)
     let lo: u64 = 0u64
     let hi: u64 = si.leaves.len()
     while lo < hi {
@@ -249,7 +276,7 @@ priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64, after: bool) -
         if mh < kh { lo = mid + 1u64; continue }
         if mh > kh { hi = mid; continue }
         let last = si.leaves[mid].heads.len() - 1u64
-        if sidx_slot_less(si.leaves[mid], last, kh, mask, key, row_id, after) { lo = mid + 1u64 } else { hi = mid }
+        if sidx_slot_less(si, si.leaves[mid], last, kh, mask, key, row_id, after) { lo = mid + 1u64 } else { hi = mid }
     }
     if lo == si.leaves.len() { return (lo, 0u64) }
     let leaf: view SecIndexLeaf = si.leaves[lo]
@@ -260,7 +287,7 @@ priv fn sidx_seek(si: SecondaryIndex, key: Vec<Val>, row_id: i64, after: bool) -
         let eh = leaf.heads[mid] & mask
         if eh < kh { a = mid + 1u64; continue }
         if eh > kh { b = mid; continue }
-        if sidx_slot_less(leaf, mid, kh, mask, key, row_id, after) { a = mid + 1u64 } else { b = mid }
+        if sidx_slot_less(si, leaf, mid, kh, mask, key, row_id, after) { a = mid + 1u64 } else { b = mid }
     }
     (lo, a)
 }
@@ -271,7 +298,7 @@ priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) -> 
     if si.i10_head_mode == 0u8 && si.leaves.len() == 0u64 {
         si.i10_head_mode = if key.len() >= 2u64 && (key[0u64] is Val.Int(_) || key[0u64] is Val.Bool(_) || key[0u64] is Val.Date(_)) { 2u8 } else { 1u8 }
     }
-    let (h, _) = sidx_encode_head(key, si.i10_head_mode)
+    let (h, _) = sidx_encode_head_si(si, key)
     let (leaf, slot) = sidx_seek(si, key, row_id, false)
     if leaf == si.leaves.len() {
         // Past the end: extend the last leaf, which keeps monotonic keys cheap.
@@ -288,7 +315,7 @@ priv fn sidx_insert(mut si: SecondaryIndex, move key: Vec<Val>, row_id: i64) -> 
         return true
     }
     let at = si.leaves[leaf].row_ids[slot]
-    if at == row_id && si.leaves[leaf].heads[slot] == h && sidx_prefix_cmp(si.leaves[leaf].keys[slot], key) == 0i32 { return false }
+    if at == row_id && si.leaves[leaf].heads[slot] == h && sidx_prefix_cmp_specs(si.leaves[leaf].keys[slot], key, si.key_coll_specs, si.pattern_ops) == 0i32 { return false }
     si.entries += 1u64
     si.leaves[leaf].heads.insert(slot, h) catch { NotFound => {} }
     si.leaves[leaf].row_ids.insert(slot, row_id) catch { NotFound => {} }
@@ -358,10 +385,10 @@ priv fn sidx_shrink_leaves(mut si: SecondaryIndex) {
 /// Remove the exact `(key, row_id)` entry from `si`, merging underfull leaves cleanly.
 @overflow(wrap)
 priv fn sidx_remove(mut si: SecondaryIndex, key: Vec<Val>, row_id: i64) -> bool {
-    let (h, _) = sidx_encode_head(key, si.i10_head_mode)
+    let (h, _) = sidx_encode_head_si(si, key)
     let (leaf, slot) = sidx_seek(si, key, row_id, false)
     if leaf >= si.leaves.len() || slot >= si.leaves[leaf].heads.len() { return false }
-    if si.leaves[leaf].row_ids[slot] != row_id || si.leaves[leaf].heads[slot] != h || sidx_prefix_cmp(si.leaves[leaf].keys[slot], key) != 0i32 { return false }
+    if si.leaves[leaf].row_ids[slot] != row_id || si.leaves[leaf].heads[slot] != h || sidx_prefix_cmp_specs(si.leaves[leaf].keys[slot], key, si.key_coll_specs, si.pattern_ops) != 0i32 { return false }
     let _ = try si.leaves[leaf].heads.remove(slot)
     let _ = try si.leaves[leaf].row_ids.remove(slot)
     let _ = try si.leaves[leaf].keys.remove(slot)
@@ -450,6 +477,18 @@ pub fn undo_index_entries(mut st: EngineState, move entries: Vec<IndexUndoRec>) 
             }
             continue
         }
+        if rec.kind == 3u8 {
+            if rt_mark_dead(mut st.indexes[idx_i].sec_index.rtree, rec.node_id) {
+                if st.indexes[idx_i].sec_index.stale > 0u64 { st.indexes[idx_i].sec_index.stale -= 1u64 }
+            }
+            continue
+        }
+        if rec.kind == 4u8 {
+            if ivf_mark_dead(mut st.indexes[idx_i].sec_index.ivf, rec.node_id) {
+                if st.indexes[idx_i].sec_index.stale > 0u64 { st.indexes[idx_i].sec_index.stale -= 1u64 }
+            }
+            continue
+        }
         // kind == 0: B-tree/hash entry. Skip paged tables (leave stale for vacuum).
         let ti = sidx_table_of(st, st.indexes[idx_i].table_oid)
         if ti < 0i64 || table_is_paged(st, ti.to_u64()) { continue }
@@ -513,12 +552,12 @@ pub fn undo_index_entries_from(mut st: EngineState, mut tx: TxnState, keep_len: 
 @overflow(wrap)
 priv fn sidx_lookup(si: SecondaryIndex, key: Vec<Val>) -> Vec<i64> {
     let out: Vec<i64> = []
-    let (kh, mask) = sidx_encode_head(key, si.i10_head_mode)
+    let (kh, mask) = sidx_encode_head_si(si, key)
     let (leaf, slot) = sidx_seek(si, key, std.i64.MIN, false)
     while leaf < si.leaves.len() {
         let lf: view SecIndexLeaf = si.leaves[leaf]
         while slot < lf.heads.len() {
-            if (lf.heads[slot] & mask) != kh || sidx_prefix_cmp(lf.keys[slot], key) != 0i32 {
+            if (lf.heads[slot] & mask) != kh || sidx_prefix_cmp_specs(lf.keys[slot], key, si.key_coll_specs, si.pattern_ops) != 0i32 {
                 return sidx_unique_ids(move out)
             }
             out.push(lf.row_ids[slot])
@@ -549,21 +588,35 @@ priv fn sidx_unique_ids(move ids: Vec<i64>) -> Vec<i64> {
 
 priv fn sidx_is_tree(method: str) -> bool { text_is(method, "btree") || text_is(method, "hash") }
 
+pub fn sidx_uses_tree(ix: IndexDef) -> bool {
+    text_is(ix.method, "btree") || text_is(ix.method, "hash") || (text_is(ix.method, "spgist") && text_is(ix.opclass, "text_ops"))
+}
+
+pub fn sidx_uses_gin(ix: IndexDef) -> bool {
+    text_is(ix.method, "gin") || (text_is(ix.method, "gist") && (text_is(ix.opclass, "tsvector_ops") || text_is(ix.opclass, "gist_trgm_ops")))
+}
+
+pub fn sidx_uses_rtree(ix: IndexDef) -> bool { gist_backend(ix.method, ix.opclass) >= GS_RT_RANGE }
+
 priv fn sidx_is_gin(method: str) -> bool { text_is(method, "gin") }
 
+priv fn sidx_supported_method(ix: IndexDef) -> bool {
+    sidx_uses_tree(ix) || sidx_uses_gin(ix) || sidx_uses_rtree(ix) || text_is(ix.method, "hnsw") || text_is(ix.method, "ivfflat") || text_is(ix.method, "brin")
+}
+
 /// Column positions of an index, or .None when a name is not a plain column of the table
-/// (expression indexes) or the method has no structure here (gist, ...).
+/// (expression indexes) or the method has no structure here.
 priv fn sidx_columns(ix: IndexDef, cols: Vec<ColumnDef>) -> Option<Vec<u64>> {
     let out: Vec<u64> = Vec.with_capacity(ix.col_names.len())
-    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") && !sidx_is_gin(ix.method) { return .None }
+    if !sidx_supported_method(ix) { return .None }
     for name in ix.col_names {
         let found = resolve_col(cols, name)
         if found < 0i64 { return .None }
         out.push(found.to_u64())
     }
     if out.len() == 0u64 { return .None }
-    if text_is(ix.method, "hnsw") && (out.len() != 1u64 || cols[out[0u64]].oid != OID_VECTOR) { return .None }
-    if sidx_is_gin(ix.method) && out.len() != 1u64 { return .None }
+    if (text_is(ix.method, "hnsw") || text_is(ix.method, "ivfflat")) && (out.len() != 1u64 || cols[out[0u64]].oid != OID_VECTOR) { return .None }
+    if (sidx_uses_gin(ix) || sidx_uses_rtree(ix)) && out.len() != 1u64 { return .None }
     .Some(move out)
 }
 
@@ -581,12 +634,14 @@ struct KeyPlan {
     filter: Vec<ExprProg>       // the WHERE clause, at most one
     oids: Vec<u32>              // type of each item
     env: Vec<QueryEnv>          // what the programs run in, at most one
+    key_coll_specs: u64 = 0u64
+    pattern_ops: bool = false
 }
 
 /// .None when the index has no structure here (gist, ...) or names something that is not a
 /// column of the table.
 priv fn sidx_plan(st: EngineState, ix: IndexDef, t: TableDef) -> Option<KeyPlan> {
-    if !sidx_is_tree(ix.method) && !text_is(ix.method, "hnsw") && !sidx_is_gin(ix.method) { return .None }
+    if !sidx_supported_method(ix) { return .None }
     let cols: Vec<i64> = Vec.with_capacity(ix.col_names.len())
     let oids: Vec<u32> = Vec.with_capacity(ix.col_names.len())
     let progs: Vec<ExprProg> = []
@@ -615,9 +670,10 @@ priv fn sidx_plan(st: EngineState, ix: IndexDef, t: TableDef) -> Option<KeyPlan>
         oids.push(t.cols[found.to_u64()].oid)
     }
     if cols.len() == 0u64 { return .None }
-    if text_is(ix.method, "hnsw") && (cols.len() != 1u64 || cols[0u64] < 0i64 || oids[0u64] != OID_VECTOR) { return .None }
-    if sidx_is_gin(ix.method) && (cols.len() != 1u64 || cols[0u64] < 0i64) { return .None }
-    .Some(KeyPlan { cols: move cols, progs: move progs, filter: move filter, oids: move oids, env: move env })
+    if (text_is(ix.method, "hnsw") || text_is(ix.method, "ivfflat")) && (cols.len() != 1u64 || cols[0u64] < 0i64 || oids[0u64] != OID_VECTOR) { return .None }
+    if (sidx_uses_gin(ix) || sidx_uses_rtree(ix)) && (cols.len() != 1u64 || cols[0u64] < 0i64) { return .None }
+    let pat = is_pattern_opclass(ix.opclass) || (text_is(ix.method, "spgist") && text_is(ix.opclass, "text_ops"))
+    .Some(KeyPlan { cols: move cols, progs: move progs, filter: move filter, oids: move oids, env: move env, key_coll_specs: ix.key_coll_specs, pattern_ops: pat })
 }
 
 /// The expressions among the items of an index that conditions are matched with, and the items they are.
@@ -643,7 +699,7 @@ priv fn index_expr_searchable(prog: ExprProg, cols: Vec<ColumnDef>) -> bool {
             else { ins.op == OP_PUSH_CONST || ins.op == OP_JSON_GET || ins.op == OP_MAKE_ARRAY }
         if !ok { return false }
     }
-    prog.subs.len() == 0u64 && !prog.collate_c
+    prog.subs.len() == 0u64 && prog.coll_oid == 0u32
 }
 
 priv fn sidx_plain_type(oid: u32) -> bool {
@@ -703,12 +759,26 @@ priv fn sidx_eval_item(st: EngineState, plan: KeyPlan, at: u64, vals: Vec<Val>) 
 
 /// Add one row version to a built index.
 priv fn sidx_add(mut ix: IndexDef, move key: Vec<Val>, row_id: i64, deadline_ns: u64, suppress: bool) needs { QueryWatch } fails { PgError } {
-    if sidx_is_tree(ix.method) {
+    if sidx_uses_tree(ix) {
         let _ = sidx_insert(mut ix.sec_index, move key, row_id)
         return
     }
-    if sidx_is_gin(ix.method) {
+    if sidx_uses_gin(ix) {
         gin_add_row(mut ix.sec_index.gin, key[0u64], row_id)
+        return
+    }
+    if text_is(ix.method, "brin") {
+        brin_add_row(mut ix.sec_index.brin, key, row_id, ix.key_coll_specs)
+        return
+    }
+    if text_is(ix.method, "ivfflat") {
+        match key[0u64] {
+            Val.Vector(vs) => {
+                if !ivf_dim_ok(ix.sec_index.ivf, vs) { fail pg_err(SqlState.InvalidTextRep, "vector dimension mismatch for ivfflat index") }
+                let _ = ivf_add_version(mut ix.sec_index.ivf, row_id, vs)
+            },
+            _ => {},
+        }
         return
     }
     match key[0u64] {
@@ -762,30 +832,55 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
     if idle || sidx_is_clustered(st.indexes[index_idx], st.tables[t], plan.cols) { return }
     st.index_builds += 1u64
     st.indexes[index_idx].build_id = st.index_builds
+    st.indexes[index_idx].sec_index.key_coll_specs = st.indexes[index_idx].key_coll_specs
+    st.indexes[index_idx].sec_index.pattern_ops = plan.pattern_ops
     for oid in plan.oids { st.indexes[index_idx].sec_index.key_oids.push(oid) }
     let oid0 = plan.oids[0u64]
     st.indexes[index_idx].sec_index.i10_head_mode = if plan.oids.len() >= 2u64 && (is_int_oid(oid0) || oid0 == OID_BOOL || oid0 == OID_DATE) { 2u8 } else { 1u8 }
     let l2 = st.indexes[index_idx].metric_l2
-    let dim = if text_is(st.indexes[index_idx].method, "hnsw") { sidx_declared_dim(st.tables[t].cols[plan.cols[0u64].to_u64()]) } else { 0u64 }
+    let is_hnsw = text_is(st.indexes[index_idx].method, "hnsw")
+    let is_ivf = text_is(st.indexes[index_idx].method, "ivfflat")
+    let is_brin = text_is(st.indexes[index_idx].method, "brin")
+    let uses_tree = sidx_uses_tree(st.indexes[index_idx])
+    let uses_gin = sidx_uses_gin(st.indexes[index_idx])
+    let uses_rt = sidx_uses_rtree(st.indexes[index_idx])
+    let dim = if is_hnsw || is_ivf { sidx_declared_dim(st.tables[t].cols[plan.cols[0u64].to_u64()]) } else { 0u64 }
     st.indexes[index_idx].sec_index.hnsw = hnsw_new(dim, l2)
-    if sidx_is_gin(st.indexes[index_idx].method) {
-        let col_oid = plan.oids[0u64]
-        let resolved = gin_resolve_opclass(col_oid, st.indexes[index_idx].opclass)?
-        let code = gin_opclass_code(resolved)
-        st.indexes[index_idx].opclass = move resolved
-        let seed = st.wal_seed ^ st.index_builds ^ (st.next_xid << 17u64) ^ st.now_pg_us.to_u64()
-        st.indexes[index_idx].sec_index.gin = gin_new(code, array_elem_oid(col_oid), seed)
+    let seed = st.wal_seed ^ st.index_builds ^ (st.next_xid << 17u64) ^ st.now_pg_us.to_u64()
+    if is_ivf {
+        let m = ivf_opclass_metric(st.indexes[index_idx].opclass)
+        st.indexes[index_idx].sec_index.ivf = ivf_new(dim, st.indexes[index_idx].ivf_lists, m)
+    } else if is_brin {
+        st.indexes[index_idx].sec_index.brin = brin_new(st.indexes[index_idx].opclass)
+    } else if uses_rt {
+        let rk = gist_backend(st.indexes[index_idx].method, st.indexes[index_idx].opclass)
+        st.indexes[index_idx].sec_index.rtree = rt_new(rk, domain_root_oid(st, oid0))
+    } else if uses_gin {
+        let col_oid = domain_root_oid(st, oid0)
+        if text_is(st.indexes[index_idx].method, "gin") {
+            let resolved = gin_resolve_opclass(col_oid, st.indexes[index_idx].opclass)?
+            let code = gin_opclass_code(resolved)
+            st.indexes[index_idx].opclass = move resolved
+            st.indexes[index_idx].sec_index.gin = gin_new(code, array_elem_oid(col_oid), seed)
+        } else {
+            let code = if text_is(st.indexes[index_idx].opclass, "gist_trgm_ops") { GIN_TRGM_OPS } else { GIN_TSVECTOR_OPS }
+            st.indexes[index_idx].sec_index.gin = gin_new(code, 0u32, seed)
+        }
     }
     let suppress = st.suppress_interrupt
     let deadline = if suppress { 0u64 } else { st.stmt_deadline_ns }
     let ticks: u64 = 0u64
     let r: u64 = 0u64
-    let sorted = sidx_is_tree(st.indexes[index_idx].method) && spill_index_sort(mut st, index_idx, plan, t)?
+    let brin_rids: Vec<i64> = []
+    let brin_keys: Vec<Vec<Val>> = []
+    let sorted = uses_tree && spill_index_sort(mut st, index_idx, plan, t)?
     while !sorted && r < st.tables[t].rows.len() {
         if !suppress { tick_interrupt(mut ticks, deadline)? }
         if st.tables[t].rows[r].xmax == 0u64 {
             let key = sidx_key(st, plan, st.tables[t].rows[r].cols)?
-            sidx_add(mut st.indexes[index_idx], move key, st.tables[t].rows[r].row_id, deadline, suppress)?
+            let rid = st.tables[t].rows[r].row_id
+            if is_brin { brin_rids.push(rid); brin_keys.push(move key) }
+            else { sidx_add_at(mut st, index_idx, move key, rid, deadline, suppress)? }
         }
         r += 1u64
     }
@@ -797,9 +892,16 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
             if pos < st.tables[t].rows.len() && st.tables[t].rows[pos].row_id == cr.row_id { continue }
             if cr.xmax == 0u64 {
                 let key = sidx_key(st, plan, cr.cols)?
-                sidx_add(mut st.indexes[index_idx], move key, cr.row_id, deadline, suppress)?
+                if is_brin { brin_rids.push(cr.row_id); brin_keys.push(move key) }
+                else { sidx_add_at(mut st, index_idx, move key, cr.row_id, deadline, suppress)? }
             }
         }
+    }
+    if is_brin {
+        let kspecs = st.indexes[index_idx].key_coll_specs
+        brin_build_from(mut st.indexes[index_idx].sec_index.brin, brin_rids, brin_keys, kspecs)
+    } else if is_ivf {
+        ivf_train(mut st.indexes[index_idx].sec_index.ivf, seed, deadline, suppress)?
     }
     r = 0u64
     let added_old = false
@@ -824,12 +926,22 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         }
         r += 1u64
     }
-    st.indexes[index_idx].sec_index.i10_all_live = !sorted && !table_is_paged(st, t) && plan.filter.len() == 0u64 && sidx_is_tree(st.indexes[index_idx].method) && !added_old
-    if plan.progs.len() == 0u64 && plan.filter.len() == 0u64 && sidx_is_tree(st.indexes[index_idx].method) {
+    st.indexes[index_idx].sec_index.i10_all_live = !sorted && !table_is_paged(st, t) && plan.filter.len() == 0u64 && uses_tree && !added_old
+    if plan.progs.len() == 0u64 && plan.filter.len() == 0u64 && uses_tree {
         st.indexes[index_idx].sec_index.i10_col_idxs = plan.cols.clone()
         st.indexes[index_idx].sec_index.i10_table_alters = st.tables[t].alters
     }
     st.indexes[index_idx].sec_index.built = true
+}
+
+priv fn sidx_add_at(mut st: EngineState, index_idx: u64, move key: Vec<Val>, row_id: i64, deadline_ns: u64, suppress: bool) needs { QueryWatch } fails { PgError } {
+    if sidx_uses_rtree(st.indexes[index_idx]) {
+        let rt = std.mem.replace(mut st.indexes[index_idx].sec_index.rtree, RTreeIndex {})
+        let _ = rt_add_row(st, mut rt, key[0u64], row_id)
+        st.indexes[index_idx].sec_index.rtree = move rt
+        return
+    }
+    sidx_add(mut st.indexes[index_idx], move key, row_id, deadline_ns, suppress)?
 }
 
 /// Add the live rows of table `t` (RAM overlay + cold pages.bg, M1) to a tree in the order of
@@ -882,7 +994,7 @@ priv fn sidx_add_old(mut st: EngineState, index_idx: u64, plan: KeyPlan, row_id:
             return
         },
     }
-    let res = try sidx_add(mut st.indexes[index_idx], move key, row_id, deadline, suppress)
+    let res = try sidx_add_at(mut st, index_idx, move key, row_id, deadline, suppress)
     if move res is .Err(PgError { state, message }) {
         if !suppress && state == SqlState.QueryCanceled { fail PgError { state, message: move message } }
     }
@@ -890,7 +1002,7 @@ priv fn sidx_add_old(mut st: EngineState, index_idx: u64, plan: KeyPlan, row_id:
 
 /// Rows are already stored in this index's order, so it needs no copy of its keys.
 priv fn sidx_is_clustered(ix: IndexDef, t: TableDef, cols: Vec<i64>) -> bool {
-    sidx_is_tree(ix.method) && cols.len() == 1u64 && cols[0u64] >= 0i64 && t.pk_col.to_i64() == cols[0u64]
+    text_is(ix.method, "btree") && cols.len() == 1u64 && cols[0u64] >= 0i64 && t.pk_col.to_i64() == cols[0u64]
 }
 
 /// Does a row version hold `key` in the index? One that no longer coerces to the types cannot.
@@ -899,7 +1011,7 @@ priv fn sidx_same_key(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<V
 }
 
 priv fn sidx_holds(st: EngineState, plan: KeyPlan, vals: Vec<Val>, key: Vec<Val>) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    sidx_passes(st, plan, vals)? && sidx_prefix_cmp(sidx_key(st, plan, vals)?, key) == 0i32
+    sidx_passes(st, plan, vals)? && sidx_prefix_cmp_specs(sidx_key(st, plan, vals)?, key, plan.key_coll_specs, plan.pattern_ops) == 0i32
 }
 
 /// Position of the first row whose id is not below `row_id`. Ids repeat after delete + insert.
@@ -924,7 +1036,7 @@ priv fn is_xid_active(st: EngineState, xid: u64) -> bool {
 /// that its table has.
 pub fn index_enforceable(st: EngineState, index_idx: u64) -> bool {
     let ti = sidx_table_of(st, st.indexes[index_idx].table_oid)
-    ti >= 0i64 && sidx_is_tree(st.indexes[index_idx].method) && sidx_plan(st, st.indexes[index_idx], st.tables[ti.to_u64()]) is .Some(_)
+    ti >= 0i64 && text_is(st.indexes[index_idx].method, "btree") && sidx_plan(st, st.indexes[index_idx], st.tables[ti.to_u64()]) is .Some(_)
 }
 
 /// Build (or rebuild) `st.indexes[index_idx]` from its table on behalf of transaction `self_xid`.
@@ -1048,7 +1160,7 @@ priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx:
         let (i, key) = move k
         let ix_oid = st.indexes[i].oid
         let b_id = st.indexes[i].build_id
-        if sidx_is_tree(st.indexes[i].method) {
+        if sidx_uses_tree(st.indexes[i]) {
             let track_key = if track && tx.index_undo.len() < I8_INDEX_UNDO_CAP { key.clone() } else { [] }
             let added = sidx_insert(mut st.indexes[i].sec_index, move key, row_id)
             if added && track {
@@ -1058,7 +1170,7 @@ priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx:
                 st.indexes[i].sec_index.stale += 1u64
                 st.indexes[i].sec_index.i10_all_live = false
             }
-        } else if sidx_is_gin(st.indexes[i].method) {
+        } else if sidx_uses_gin(st.indexes[i]) {
             if track {
                 let added_terms = gin_add_row_tracked(mut st.indexes[i].sec_index.gin, key[0u64], row_id)
                 for term in move added_terms {
@@ -1071,6 +1183,25 @@ priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx:
                 st.indexes[i].sec_index.stale += 1u64
                 st.indexes[i].sec_index.i10_all_live = false
             }
+        } else if text_is(st.indexes[i].method, "brin") {
+            let kspecs = st.indexes[i].key_coll_specs
+            brin_add_row(mut st.indexes[i].sec_index.brin, key, row_id, kspecs)
+            if is_update { st.indexes[i].sec_index.stale += 1u64 }
+        } else if sidx_uses_rtree(st.indexes[i]) {
+            let rt = std.mem.replace(mut st.indexes[i].sec_index.rtree, RTreeIndex {})
+            let lid = rt_add_row(st, mut rt, key[0u64], row_id)
+            st.indexes[i].sec_index.rtree = move rt
+            if lid >= 0i64 && track {
+                push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 3u8, row_id, node_id: lid.to_u32() })
+            }
+            if is_update { st.indexes[i].sec_index.stale += 1u64 }
+        } else if text_is(st.indexes[i].method, "ivfflat") {
+            if key[0u64] is Val.Vector(vs) {
+                if !ivf_dim_ok(st.indexes[i].sec_index.ivf, vs) { fail pg_err(SqlState.InvalidTextRep, "vector dimension mismatch for ivfflat index") }
+                let nid = ivf_add_version(mut st.indexes[i].sec_index.ivf, row_id, vs)
+                if track { push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 4u8, row_id, node_id: nid }) }
+            }
+            if is_update { st.indexes[i].sec_index.stale += 1u64 }
         } else {
             if key[0u64] is Val.Vector(vs) {
                 if !hnsw_dim_ok(st.indexes[i].sec_index.hnsw, vs) { fail sidx_bad_dim(st.indexes[i], vs.len()) }
@@ -1095,7 +1226,7 @@ fn index_insert_rows_tx(mut st: EngineState, mut tx: TxnState, table_idx: u64, i
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built { continue }
         // The others, few and slow, judge each row before any index has it.
-        if !sidx_is_tree(st.indexes[i].method) { for n in 0u64..rows.len() { index_insert_row_tx(mut st, mut tx, table_idx, ids[n], rows[n])? }; return }
+        if !sidx_uses_tree(st.indexes[i]) { for n in 0u64..rows.len() { index_insert_row_tx(mut st, mut tx, table_idx, ids[n], rows[n])? }; return }
     }
     let ticks: u64 = 0u64
     let track = tx.xid != 0u64
@@ -1155,7 +1286,7 @@ pub fn index_mark_stale_table(mut st: EngineState, table_oid: u32, count: u64) {
 /// caller must scan. `key` may cover only the first columns; a NULL in it matches nothing.
 pub fn index_lookup_eq(ix: IndexDef, key: Vec<Val>) -> Option<Vec<i64>> {
     let si: view SecondaryIndex = ix.sec_index
-    if !si.built || !sidx_is_tree(ix.method) || key.len() == 0u64 || key.len() > si.key_oids.len() { return .None }
+    if !si.built || !sidx_uses_tree(ix) || key.len() == 0u64 || key.len() > si.key_oids.len() { return .None }
     let want: Vec<Val> = Vec.with_capacity(key.len())
     let i: u64 = 0u64
     while i < key.len() {
@@ -1198,11 +1329,11 @@ const WALK_AHEAD: u64 = 4u64        // entries tried one by one for the end of a
 /// Where a walk from (leaf, slot) to `to` ends. Most are short, so that the end is close by.
 priv fn sidx_end(si: SecondaryIndex, leaf: u64, slot: u64, to: Vec<Val>, after: bool) -> (u64, u64) {
     if leaf < si.leaves.len() {
-        let (kh, mask) = sidx_encode_head(to, si.i10_head_mode)
+        let (kh, mask) = sidx_encode_head_si(si, to)
         let n = si.leaves[leaf].heads.len()
         let at = slot
         while at < n && at < slot + WALK_AHEAD {
-            if !sidx_slot_less(si.leaves[leaf], at, kh, mask, to, std.i64.MIN, after) { return (leaf, at) }
+            if !sidx_slot_less(si, si.leaves[leaf], at, kh, mask, to, std.i64.MIN, after) { return (leaf, at) }
             at += 1u64
         }
     }
@@ -1214,7 +1345,7 @@ priv fn sidx_end(si: SecondaryIndex, leaf: u64, slot: u64, to: Vec<Val>, after: 
 pub fn index_walk(ix: IndexDef, range: KeyRange) -> Option<IndexWalk> {
     let si: view SecondaryIndex = ix.sec_index
     let bounded = range.lo is .Some(_) || range.hi is .Some(_)
-    if !si.built || !sidx_is_tree(ix.method) || range.eq.len() + (if bounded { 1u64 } else { 0u64 }) > si.key_oids.len() { return .None }
+    if !si.built || !sidx_uses_tree(ix) || range.eq.len() + (if bounded { 1u64 } else { 0u64 }) > si.key_oids.len() { return .None }
     if range.eq.len() == 0u64 && !bounded {
         return .Some(IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: si.leaves.len(), end_slot: 0u64 })
     }
@@ -1254,7 +1385,7 @@ pub fn index_walk(ix: IndexDef, range: KeyRange) -> Option<IndexWalk> {
 /// the next key column `range.eq.len()`, where NULLs sort last in the btree.
 pub fn i10_index_split_null(ix: IndexDef, range: KeyRange, walk: IndexWalk) -> Option<(IndexWalk, IndexWalk)> {
     let si: view SecondaryIndex = ix.sec_index
-    if !si.built || !sidx_is_tree(ix.method) || range.lo is .Some(_) || range.hi is .Some(_) || range.eq.len() >= si.key_oids.len() { return .None }
+    if !si.built || !sidx_uses_tree(ix) || range.lo is .Some(_) || range.hi is .Some(_) || range.eq.len() >= si.key_oids.len() { return .None }
     if walk.leaf == walk.end_leaf && walk.slot == walk.end_slot { return .Some((walk, walk)) }
     let key: Vec<Val> = Vec.with_capacity(range.eq.len() + 1u64)
     for i in 0u64..range.eq.len() {
@@ -1343,6 +1474,11 @@ pub fn i10_sidx_seek_eq(si: SecondaryIndex, key: Vec<Val>) -> (u64, u64) {
 @overflow(wrap)
 pub fn i10_sidx_prefix_eq(entry: Vec<Val>, key: Vec<Val>) -> bool {
     sidx_prefix_cmp(entry, key) == 0i32
+}
+
+@overflow(wrap)
+pub fn i10_sidx_prefix_eq_si(si: SecondaryIndex, entry: Vec<Val>, key: Vec<Val>) -> bool {
+    sidx_prefix_cmp_specs(entry, key, si.key_coll_specs, si.pattern_ops) == 0i32
 }
 
 /// Row ids of the entries in `range` by ascending key (NULLs last) or descending key, at most `limit`
@@ -1438,6 +1574,12 @@ pub fn index_search_knn_watched(ix: IndexDef, query: Vec<f32>, metric_l2: bool, 
     .Some(hnsw_search_checked(ix.sec_index.hnsw, query, k, ef, deadline_ns)?)
 }
 
+pub fn index_search_ivf_watched(ix: IndexDef, query: Vec<f32>, metric: u8, k: u64, probes: u64, deadline_ns: u64) -> Option<Vec<(i64, f64)>> needs { QueryWatch } fails { PgError } {
+    if !text_is(ix.method, "ivfflat") || !ix.sec_index.built || ix.sec_index.ivf.metric != metric { return .None }
+    if !ivf_dim_ok(ix.sec_index.ivf, query) { return .None }
+    .Some(ivf_search_checked(ix.sec_index.ivf, query, k, probes, deadline_ns)?)
+}
+
 /// The different values of the first column of a btree index, or .None if there are more than `most` or
 /// some are NULL.
 @overflow(wrap)
@@ -1501,8 +1643,8 @@ fn index_rows_differ(st: EngineState, index_idx: u64, rows: Vec<Vec<Val>>, mut c
         if sidx_passes(st, plan, row)? { keys.push(sidx_key(st, plan, row)?) }
     }
     // Keys with a NULL are taken to be alike, which at worst has them looked up again.
-    let order = merge_order(keys.len()) { a, b => sidx_prefix_cmp(keys[a], keys[b]) < 0i32 }
-    for i in 1u64..order.len() { if sidx_prefix_cmp(keys[order[i - 1u64]], keys[order[i]]) == 0i32 { return false } }
+    let order = merge_order(keys.len()) { a, b => sidx_prefix_cmp_specs(keys[a], keys[b], plan.key_coll_specs, plan.pattern_ops) < 0i32 }
+    for i in 1u64..order.len() { if sidx_prefix_cmp_specs(keys[order[i - 1u64]], keys[order[i]], plan.key_coll_specs, plan.pattern_ops) == 0i32 { return false } }
     true
 }
 
@@ -1695,9 +1837,9 @@ pub fn index_find_conflict(st: EngineState, index_idx: u64, vals: Vec<Val>, self
             if !ix.nulls_not_distinct {
                 for v in fkey { if val_is_null(v) { return .None } }
             }
-            let (kh, mask) = sidx_encode_head(fkey, ix.sec_index.i10_head_mode)
+            let (kh, mask) = sidx_encode_head_si(ix.sec_index, fkey)
             let (lf, sl) = sidx_seek(ix.sec_index, fkey, std.i64.MIN, false)
-            if lf >= ix.sec_index.leaves.len() || (ix.sec_index.leaves[lf].heads[sl] & mask) != kh || sidx_prefix_cmp(ix.sec_index.leaves[lf].keys[sl], fkey) != 0i32 {
+            if lf >= ix.sec_index.leaves.len() || (ix.sec_index.leaves[lf].heads[sl] & mask) != kh || sidx_prefix_cmp_specs(ix.sec_index.leaves[lf].keys[sl], fkey, ix.sec_index.key_coll_specs, ix.sec_index.pattern_ops) != 0i32 {
                 return .None
             }
         }
@@ -1780,7 +1922,7 @@ pub fn index_check_unique(st: EngineState, table_idx: u64, vals: Vec<Val>, self_
 }
 
 priv fn sidx_held_count(si: SecondaryIndex) -> u64 {
-    si.entries + si.hnsw.nodes.len() + si.gin.entry_count
+    si.entries + si.hnsw.nodes.len() + si.gin.entry_count + si.rtree.lrids.len() + si.ivf.rids.len()
 }
 
 /// Vacuum bloated indexes on `touched` tables in `db_name` when `db_name` has no other active

@@ -1,0 +1,1048 @@
+namespace bloodgres
+
+// Phase 16 Wave 2: Unified Collations + Composites + Domains + Custom Ranges & Multiranges.
+// Compact zero-bloat design: reuses Val.Range(oid, str), Val.Array(ARR_COMP_BIT|oid, fields),
+// PgTypeEntry, TableDef(REL_COMPOSITE_TYPE), zero new Vec<NonCopyStruct> monomorphizations.
+
+// --- 8-bit Collation Spec ---
+// bits 0..1: strength (0=L1, 1=L2, 2=L3, 3=L4)
+// bit 2: deterministic (0x04 = L5 UTF-8 tie-break)
+// bit 3: binary raw UTF-8 byte order (0x08 = C/POSIX/ucs_basic/C.UTF-8)
+// bit 4: case-first upper (0x10)
+// bit 5: non-ignorable punctuation at L1 (0x20)
+pub const COLL_SPEC_DEFAULT: u8 = 7u8
+pub const COLL_SPEC_C: u8 = 12u8
+pub const COLL_SPEC_ICU_CI: u8 = 33u8
+pub const COLL_SPEC_ICU_AI: u8 = 32u8
+
+pub const COLL_OID_DEFAULT: u32 = 100u32
+pub const COLL_OID_C: u32 = 950u32
+pub const COLL_OID_POSIX: u32 = 951u32
+pub const COLL_OID_UCS_BASIC: u32 = 952u32
+pub const COLL_OID_C_UTF8: u32 = 953u32
+pub const COLL_OID_UND_ICU: u32 = 962u32
+
+// Additional range/multirange opcodes & FN10 IDs (inside immutable 220..249)
+pub const RN_NOT_RIGHT: u8 = 16u8   // &<
+pub const RN_NOT_LEFT: u8 = 17u8    // &>
+pub const FN_RANGE_MERGE: u32 = 235u32
+pub const FN_TSRANGE: u32 = 236u32
+pub const FN_INT4MULTIRANGE: u32 = 237u32
+pub const FN_NUMMULTIRANGE: u32 = 238u32
+pub const FN_TSMULTIRANGE: u32 = 239u32
+pub const FN_TSTZMULTIRANGE: u32 = 240u32
+pub const FN_DATEMULTIRANGE: u32 = 241u32
+pub const FN_INT8MULTIRANGE: u32 = 242u32
+pub const FN_CUSTOM_RANGE_CTOR: u32 = 243u32
+pub const FN_CUSTOM_MR_CTOR: u32 = 244u32
+
+pub fn coll_is_nondet(spec: u8) -> bool { (spec & 4u8) == 0u8 }
+
+/// Resolve a collation name (qualified or unqualified) to its OID, or fail 42704.
+@overflow(wrap)
+pub fn resolve_collation_oid(st: EngineState, snap: Snapshot, raw: str) -> u32 fails { PgError } {
+    let (qs, qn) = split_qualified_name(raw)
+    let lo = ascii_lower(qn)
+    if qs.len() == 0u64 || text_is(ascii_lower(qs), "pg_catalog") {
+        if text_is(lo, "default") { return COLL_OID_DEFAULT }
+        if text_is(lo, "c") { return COLL_OID_C }
+        if text_is(lo, "posix") { return COLL_OID_POSIX }
+        if text_is(lo, "ucs_basic") { return COLL_OID_UCS_BASIC }
+        if text_is(lo, "c.utf-8") || text_is(lo, "c.utf8") { return COLL_OID_C_UTF8 }
+        if text_is(lo, "und-x-icu") { return COLL_OID_UND_ICU }
+    }
+    for c in st.collations {
+        if c.db_name != snap.db_name || !type_visible(st, snap, c) { continue }
+        if qs.len() > 0u64 {
+            if lowers_to(c.nspname, ascii_lower(qs)) && lowers_to(c.typname, lo) { return c.oid }
+        } else if lowers_to(c.typname, lo) {
+            return c.oid
+        }
+    }
+    fail pg_err_of(SqlState.UndefinedObject, "collation \"%\" does not exist", raw)
+}
+
+/// Compile a collation OID into its 8-bit `coll_spec`.
+pub fn collation_spec_of(st: EngineState, oid: u32) -> u8 {
+    if oid == 0u32 || oid == COLL_OID_DEFAULT || oid == COLL_OID_UND_ICU { return COLL_SPEC_DEFAULT }
+    if oid == COLL_OID_C || oid == COLL_OID_POSIX || oid == COLL_OID_UCS_BASIC || oid == COLL_OID_C_UTF8 { return COLL_SPEC_C }
+    for c in st.collations {
+        if c.oid == oid && c.dropped_xid == 0u64 { return (c.typelem & 255u32).to_u8() }
+    }
+    for c in st.collations {
+        if c.oid == oid { return (c.typelem & 255u32).to_u8() }
+    }
+    COLL_SPEC_DEFAULT
+}
+
+/// Resolve effective collation `(oid, deriv)` of two operands (`deriv`: 0=none, 1=default, 2=implicit, 3=explicit).
+pub fn resolve_cmp_coll(st: EngineState, lo: u32, ld: u8, ro: u32, rd: u8) -> (u32, u8) fails { PgError } {
+    if ld == 3u8 && rd == 3u8 {
+        if lo != ro { fail pg_err(custom_state("42P21"), "collation mismatch between explicit collations") }
+        return (lo, 3u8)
+    }
+    if ld == 3u8 { return (lo, 3u8) }
+    if rd == 3u8 { return (ro, 3u8) }
+    if ld == 2u8 && rd == 2u8 {
+        let eo = if lo == 0u32 { COLL_OID_DEFAULT } else { lo }
+        let er = if ro == 0u32 { COLL_OID_DEFAULT } else { ro }
+        if eo != er && collation_spec_of(st, eo) != collation_spec_of(st, er) {
+            fail pg_err(custom_state("42P21"), "could not determine which collation to use for string comparison")
+        }
+        return (eo, 2u8)
+    }
+    if ld == 2u8 { return (lo, 2u8) }
+    if rd == 2u8 { return (ro, 2u8) }
+    (0u32, 0u8)
+}
+
+/// Parse BCP-47 / POSIX locale string + deterministic flag into 8-bit `coll_spec`.
+pub fn parse_locale_spec(locale: str, provider: str, det: bool) -> u8 fails { PgError } {
+    let lo = ascii_lower(locale.trim())
+    if !det && !text_is(provider, "icu") {
+        fail pg_err(SqlState.InvalidArgument, "nondeterministic collations are not supported for provider libc")
+    }
+    if text_is(lo, "c") || text_is(lo, "posix") || text_is(lo, "c.utf-8") || text_is(lo, "c.utf8") || text_is(lo, "ucs_basic") {
+        return if det { COLL_SPEC_C } else { fail pg_err(SqlState.InvalidArgument, "nondeterministic C collation is not supported") }
+    }
+    let strength: u8 = 3u8
+    if lo.contains("ks-level1") { strength = 0u8 }
+    else if lo.contains("ks-level2") { strength = 1u8 }
+    else if lo.contains("ks-level3") { strength = 2u8 }
+    else if lo.contains("ks-level4") { strength = 3u8 }
+    let spec = strength | (if det { 4u8 } else { 0u8 })
+    if lo.contains("kf-upper") { spec = spec | 16u8 }
+    if (text_is(provider, "icu") && !lo.contains("ka-shifted")) || lo.contains("ka-nonignorable") { spec = spec | 32u8 }
+    spec
+}
+
+/// Pack/unpack index key `coll_spec` slot `k` (0..7) inside `IndexDef.key_coll_specs: u64`.
+@overflow(wrap)
+pub fn idx_key_coll_spec(specs: u64, k: u64, opclass: str) -> u8 {
+    if is_pattern_opclass(opclass) { return COLL_SPEC_C }
+    if k >= 8u64 { return COLL_SPEC_DEFAULT }
+    let b = ((specs >> (k * 8u64)) & 255u64).to_u8()
+    if b == 0u8 { COLL_SPEC_DEFAULT } else { b & 63u8 }
+}
+
+pub fn is_pattern_opclass(opc: str) -> bool {
+    text_is(opc, "text_pattern_ops") || text_is(opc, "varchar_pattern_ops") || text_is(opc, "bpchar_pattern_ops")
+}
+
+/// Next UTF-8 string strictly greater than every string starting with `p`, or "" if all 0xFF.
+@overflow(wrap)
+pub fn next_prefix_str(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) < 255u8 {
+            let b = std.bytes.Bytes.with_capacity(i + 1u64)
+            for k in 0u64..i { b.push_byte(p.byte(k)) }
+            b.push_byte(p.byte(i) + 1u8)
+            return bs(b)
+        }
+    }
+    ""
+}
+
+// --- Unified User-Type Lookup & Metadata Helpers ---
+
+/// Locate the live/latest `PgTypeEntry` for `oid`, or -1.
+pub fn find_type_by_oid(st: EngineState, oid: u32) -> i64 {
+    let fallback: i64 = -1i64
+    for i in 0u64..st.types.len() {
+        if st.types[i].oid == oid {
+            if st.types[i].dropped_xid == 0u64 { return i.to_i64() }
+            fallback = i.to_i64()
+        }
+    }
+    fallback
+}
+
+/// Return `'e'` enum, `'c'` composite, `'d'` domain, `'r'` range, `'m'` multirange, `'a'` user array, or `0`.
+pub fn user_type_kind(st: EngineState, oid: u32) -> u8 {
+    if !is_user_type(oid) { return 0u8 }
+    let at = find_type_by_oid(st, oid)
+    if at < 0i64 { return 0u8 }
+    let ty: view PgTypeEntry = st.types[at.to_u64()]
+    if ty.typtype.len() == 0u64 { return 0u8 }
+    let c = ty.typtype.byte(0u64)
+    if c == 98u8 && ty.typelem != 0u32 { return 97u8 }
+    c
+}
+
+/// Iteratively unwrap nested domain OIDs to their root non-domain OID (max depth 16).
+pub fn domain_root_oid(st: EngineState, oid: u32) -> u32 {
+    let cur = oid
+    let depth: u64 = 0u64
+    while is_user_type(cur) && depth < 16u64 {
+        let at = find_type_by_oid(st, cur)
+        if at < 0i64 || !text_is(st.types[at.to_u64()].typtype, "d") { break }
+        cur = st.types[at.to_u64()].typbasetype
+        depth += 1u64
+    }
+    cur
+}
+
+pub fn array_elem_oid_st(st: EngineState, arr_oid: u32) -> u32 {
+    let b = array_elem_oid(arr_oid)
+    if b != 0u32 { return b }
+    if is_user_type(arr_oid) {
+        let at = find_type_by_oid(st, arr_oid)
+        if at >= 0i64 && text_is(st.types[at.to_u64()].typtype, "b") && st.types[at.to_u64()].typelem != 0u32 {
+            return st.types[at.to_u64()].typelem
+        }
+    }
+    0u32
+}
+
+pub fn elem_to_array_oid_st(st: EngineState, elem_oid: u32) -> u32 {
+    let b = elem_to_array_oid(elem_oid)
+    if b != 0u32 { return b }
+    if is_user_type(elem_oid) {
+        for ty in st.types {
+            if ty.typelem == elem_oid && text_is(ty.typtype, "b") && ty.dropped_xid == 0u64 { return ty.oid }
+        }
+    }
+    0u32
+}
+
+pub fn is_any_range_in(st: EngineState, oid: u32) -> bool {
+    is_range_oid(oid) || user_type_kind(st, oid) == 114u8
+}
+
+pub fn is_any_multirange_in(st: EngineState, oid: u32) -> bool {
+    is_multirange_oid(oid) || user_type_kind(st, oid) == 109u8
+}
+
+pub fn range_subtype_st(st: EngineState, roid: u32) -> u32 {
+    let b = range_subtype(roid)
+    if b != 0u32 { return b }
+    let at = find_type_by_oid(st, roid)
+    if at >= 0i64 && text_is(st.types[at.to_u64()].typtype, "r") && st.types[at.to_u64()].labels.len() >= 1u64 {
+        return parse_i64_or(st.types[at.to_u64()].labels[0u64], 0i64).to_u32()
+    }
+    0u32
+}
+
+pub fn range_of_multirange_st(st: EngineState, mroid: u32) -> u32 {
+    if mroid == OID_INT4MULTIRANGE { return OID_INT4RANGE }
+    if mroid == OID_NUMMULTIRANGE { return OID_NUMRANGE }
+    if mroid == OID_TSMULTIRANGE { return OID_TSRANGE }
+    if mroid == OID_TSTZMULTIRANGE { return OID_TSTZRANGE }
+    if mroid == OID_DATEMULTIRANGE { return OID_DATERANGE }
+    if mroid == OID_INT8MULTIRANGE { return OID_INT8RANGE }
+    let at = find_type_by_oid(st, mroid)
+    if at >= 0i64 && text_is(st.types[at.to_u64()].typtype, "m") && st.types[at.to_u64()].labels.len() >= 1u64 {
+        return parse_i64_or(st.types[at.to_u64()].labels[0u64], 0i64).to_u32()
+    }
+    0u32
+}
+
+pub fn multirange_of_range_st(st: EngineState, roid: u32) -> u32 {
+    if roid == OID_INT4RANGE { return OID_INT4MULTIRANGE }
+    if roid == OID_NUMRANGE { return OID_NUMMULTIRANGE }
+    if roid == OID_TSRANGE { return OID_TSMULTIRANGE }
+    if roid == OID_TSTZRANGE { return OID_TSTZMULTIRANGE }
+    if roid == OID_DATERANGE { return OID_DATEMULTIRANGE }
+    if roid == OID_INT8RANGE { return OID_INT8MULTIRANGE }
+    let at = find_type_by_oid(st, roid)
+    if at >= 0i64 && text_is(st.types[at.to_u64()].typtype, "r") && st.types[at.to_u64()].labels.len() >= 2u64 {
+        return parse_i64_or(st.types[at.to_u64()].labels[1u64], 0i64).to_u32()
+    }
+    0u32
+}
+
+pub fn is_discrete_range_st(st: EngineState, roid: u32) -> bool {
+    if is_discrete_range(roid) { return true }
+    let at = find_type_by_oid(st, roid)
+    if at >= 0i64 && text_is(st.types[at.to_u64()].typtype, "r") && st.types[at.to_u64()].labels.len() >= 5u64 {
+        let can = st.types[at.to_u64()].labels[4u64]
+        return can.len() > 0u64 && can != "-"
+    }
+    false
+}
+
+/// Extract `(not_null, typmod, default_sql)` from a domain `PgTypeEntry`.
+pub fn domain_meta(ty: PgTypeEntry) -> (bool, i32, str) {
+    let nn = false
+    let tm: i32 = -1i32
+    if ty.labels.len() > 0u64 {
+        let h = ty.labels[0u64]
+        if h.len() >= 2u64 { nn = h.byte(1u64) == 49u8 }
+        let c = byte_idx(h, 0u64, 58u8)
+        if c + 1u64 < h.len() { tm = parse_i64_or(h[c + 1u64..], -1i64).to_i32() }
+    }
+    let def = if ty.labels.len() > 1u64 { ty.labels[1u64].clone() } else { "" }
+    (nn, tm, move def)
+}
+
+/// Parse one length-prefixed domain CHECK entry `"<con_oid>|<v|n>|<name_len>:<name><sql>"`.
+@overflow(wrap)
+pub fn domain_parse_check(entry: str) -> (u32, bool, str, str) {
+    let p1 = byte_idx(entry, 0u64, 124u8)
+    let p2 = byte_idx(entry, p1 + 1u64, 124u8)
+    let co = parse_i64_or(entry[0u64..p1], 0i64).to_u32()
+    let val = p1 + 1u64 < entry.len() && entry.byte(p1 + 1u64) == 118u8
+    let col = byte_idx(entry, p2 + 1u64, 58u8)
+    let nlen = parse_i64_or(entry[p2 + 1u64..col], 0i64).to_u64()
+    let ns = col + 1u64
+    let ne = if ns + nlen <= entry.len() { ns + nlen } else { entry.len() }
+    (co, val, entry[ns..ne].clone(), entry[ne..].clone())
+}
+
+/// Composite relation TableDef index for `comp_oid`, or -1.
+pub fn find_comp_rel(st: EngineState, comp_oid: u32) -> i64 {
+    let at = find_type_by_oid(st, comp_oid)
+    if at < 0i64 || !text_is(st.types[at.to_u64()].typtype, "c") { return -1i64 }
+    let relid = st.types[at.to_u64()].typrelid
+    for i in 0u64..st.tables.len() {
+        if st.tables[i].oid == relid && st.tables[i].relkind == REL_COMPOSITE_TYPE { return i.to_i64() }
+    }
+    -1i64
+}
+
+/// Format a composite `Val.Array(ARR_COMP_BIT|oid, fields)` into PostgreSQL `record_out` text.
+@overflow(wrap)
+pub fn format_record_text(items: Vec<Val>, mut out: std.bytes.Bytes) {
+    out.push_byte(40u8)
+    let cell = std.bytes.Bytes.new()
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if val_is_null(items[i]) { continue }
+        cell.clear()
+        encode_val_text(items[i], mut cell)
+        let s = bs(cell)
+        let quote = s.len() == 0u64
+        if !quote {
+            for k in 0u64..s.len() {
+                let c = s.byte(k)
+                if c == 44u8 || c == 40u8 || c == 41u8 || c == 34u8 || c == 92u8 || c <= 32u8 { quote = true; break }
+            }
+        }
+        if !quote { out.push_str(s) }
+        else {
+            out.push_byte(34u8)
+            for k in 0u64..s.len() {
+                let c = s.byte(k)
+                if c == 34u8 || c == 92u8 { out.push_byte(c) }
+                out.push_byte(c)
+            }
+            out.push_byte(34u8)
+        }
+    }
+    out.push_byte(41u8)
+}
+
+/// Parse PG `record_in` text `"(f1,f2,...)"` into raw field strings + null flags.
+@overflow(wrap)
+pub fn parse_record_fields(raw: str) -> Vec<(bool, str)> fails { PgError } {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != 40u8 || s.byte(s.len() - 1u64) != 41u8 {
+        fail pg_err_of(SqlState.InvalidTextRep, "malformed record literal: \"%\"", raw)
+    }
+    let out: Vec<(bool, str)> = []
+    if s.len() == 2u64 { return move out }
+    let i: u64 = 1u64
+    let end = s.len() - 1u64
+    while true {
+        if i >= end { out.push((true, "")); break }
+        if s.byte(i) == 44u8 { out.push((true, "")); i += 1u64; continue }
+        let buf = std.bytes.Bytes.new()
+        let quoted = false
+        while i < end && s.byte(i) != 44u8 {
+            if s.byte(i) == 34u8 {
+                quoted = true; i += 1u64
+                let closed = false
+                while i < end {
+                    let c = s.byte(i)
+                    if c == 34u8 {
+                        if i + 1u64 < end && s.byte(i + 1u64) == 34u8 { buf.push_byte(34u8); i += 2u64 }
+                        else { i += 1u64; closed = true; break }
+                    } else if c == 92u8 && i + 1u64 < end {
+                        buf.push_byte(s.byte(i + 1u64)); i += 2u64
+                    } else { buf.push_byte(c); i += 1u64 }
+                }
+                if !closed { fail pg_err(SqlState.InvalidTextRep, "unterminated quoted string in record literal") }
+            } else {
+                if s.byte(i) == 92u8 && i + 1u64 < end { i += 1u64 }
+                buf.push_byte(s.byte(i)); i += 1u64
+            }
+        }
+        let txt = bs(buf)
+        out.push((!quoted && txt.len() == 0u64, move txt))
+        if i >= end { break }
+        i += 1u64
+    }
+    move out
+}
+
+/// Split PG multirange text `"{r1,r2,...}"` into raw range text strings.
+@overflow(wrap)
+pub fn mr_split_items(raw: str) -> Vec<str> fails { PgError } {
+    let s = raw.trim()
+    if s.len() < 2u64 || s.byte(0u64) != 123u8 || s.byte(s.len() - 1u64) != 125u8 {
+        fail pg_err_of(SqlState.InvalidTextRep, "malformed multirange literal: \"%\"", raw)
+    }
+    let out: Vec<str> = []
+    let i: u64 = 1u64
+    let end = s.len() - 1u64
+    while i < end && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+    if i >= end { return move out }
+    while i < end {
+        while i < end && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+        let buf = std.bytes.Bytes.new()
+        if i < end && s.byte(i) == 34u8 {
+            i += 1u64
+            let closed = false
+            while i < end {
+                let c = s.byte(i)
+                if c == 34u8 {
+                    if i + 1u64 < end && s.byte(i + 1u64) == 34u8 { buf.push_byte(34u8); i += 2u64 }
+                    else { i += 1u64; closed = true; break }
+                } else if c == 92u8 && i + 1u64 < end { buf.push_byte(s.byte(i + 1u64)); i += 2u64 }
+                else { buf.push_byte(c); i += 1u64 }
+            }
+            if !closed { fail pg_err(SqlState.InvalidTextRep, "unterminated quote in multirange literal") }
+            while i < end && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+            if i < end && s.byte(i) != 44u8 { fail pg_err(SqlState.InvalidTextRep, "malformed multirange literal") }
+        } else {
+            let depth: u64 = 0u64
+            while i < end {
+                let c = s.byte(i)
+                if c == 91u8 || c == 40u8 { depth += 1u64 }
+                else if (c == 93u8 || c == 41u8) && depth > 0u64 { depth -= 1u64 }
+                else if c == 44u8 && depth == 0u64 { break }
+                buf.push_byte(c); i += 1u64
+            }
+        }
+        let item = bs(buf).trim().clone()
+        if item.len() == 0u64 { fail pg_err(SqlState.InvalidTextRep, "malformed multirange literal") }
+        out.push(move item)
+        if i < end && s.byte(i) == 44u8 {
+            i += 1u64
+            if i >= end { fail pg_err(SqlState.InvalidTextRep, "malformed multirange literal") }
+        }
+    }
+    move out
+}
+
+/// Canonicalize a list of range texts into a sorted, merged, non-empty PG multirange text `"{...}"`.
+@overflow(wrap)
+pub fn mr_canonicalize_st(st: EngineState, mroid: u32, raw_items: Vec<str>) -> str fails { PgError } {
+    let roid = range_of_multirange_st(st, mroid)
+    if roid == 0u32 { fail pg_err(SqlState.InvalidTextRep, "unknown multirange type") }
+    let items: Vec<str> = []
+    for raw in raw_items {
+        let pr = parse_range_text_st(st, roid, raw)?
+        if !pr.empty { items.push(format_range(pr)) }
+    }
+    // Insertion sort ascending by range order
+    for i in 1u64..items.len() {
+        let cur = items[i].clone()
+        let j = i
+        while j > 0u64 && range_cmp_st(st, roid, items[j - 1u64], cur) > 0i32 {
+            items[j] = items[j - 1u64].clone()
+            j -= 1u64
+        }
+        items[j] = move cur
+    }
+    // Merge overlapping or adjacent ranges
+    let merged: Vec<str> = []
+    for it in items {
+        if merged.len() == 0u64 { merged.push(it.clone()); continue }
+        let last_i = merged.len() - 1u64
+        let a = parse_range_text_st(st, roid, merged[last_i])?
+        let b = parse_range_text_st(st, roid, it)?
+        if range_overlaps_parsed(a, b) || range_adjacent_parsed(a, b) {
+            let u = range_union_parsed(a, b)?
+            merged[last_i] = format_range(u)
+        } else {
+            merged.push(it.clone())
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    for k in 0u64..merged.len() {
+        if k > 0u64 { out.push_byte(44u8) }
+        out.push_str(merged[k])
+    }
+    out.push_byte(125u8)
+    bs(out)
+}
+
+/// Evaluate range / multirange / custom-range operators (including `&<`, `&>` and all multirange algebra).
+@overflow(wrap)
+pub fn eval_mr_range_op_st(st: EngineState, aux: u8, a: Val, b: Val) -> Val fails { PgError } {
+    if aux >= 32u8 { return eval_range_net_op(aux, a, b)? }
+    if val_is_null(a) || val_is_null(b) { return Val.Null }
+    if aux >= RN_NET_LT && aux <= RN_NET_OVERLAPS { return eval_range_net_op(aux, a, b)? }
+    let a_oid: u32 = if a is Val.Range(o, _) { o } else { 0u32 }
+    let b_oid: u32 = if b is Val.Range(o, _) { o } else { 0u32 }
+    let a_mr = a_oid != 0u32 && is_any_multirange_in(st, a_oid)
+    let b_mr = b_oid != 0u32 && is_any_multirange_in(st, b_oid)
+    if !a_mr && !b_mr {
+        // Single built-in or custom range op
+        if aux == RN_CONTAINS_ELEM || aux == RN_ELEM_CONTAINED {
+            let rv = if aux == RN_CONTAINS_ELEM { a } else { b }
+            let ev = if aux == RN_CONTAINS_ELEM { b } else { a }
+            let roid = if rv is Val.Range(o, _) { o } else { 0u32 }
+            let r = parse_range_text_st(st, roid, val_to_str(rv))?
+            let el = val_coerce(ev, range_subtype_st(st, roid))?
+            return Val.Bool(range_contains_elem_parsed(r, el))
+        }
+        let want = if a_oid != 0u32 { a_oid } else { b_oid }
+        let ra = parse_range_text_st(st, want, val_to_str(a))?
+        let rb = parse_range_text_st(st, want, val_to_str(b))?
+        if aux == RN_NOT_RIGHT { return Val.Bool(!ra.empty && !rb.empty && cmp_range_hi(ra, rb) <= 0i32) }
+        if aux == RN_NOT_LEFT { return Val.Bool(!ra.empty && !rb.empty && cmp_range_lo(ra, rb) >= 0i32) }
+        if aux == RN_CONTAINS_RANGE { return Val.Bool(range_contains_parsed(ra, rb)) }
+        if aux == RN_CONTAINED_RANGE { return Val.Bool(range_contains_parsed(rb, ra)) }
+        if aux == RN_OVERLAPS { return Val.Bool(range_overlaps_parsed(ra, rb)) }
+        if aux == RN_ADJACENT { return Val.Bool(range_adjacent_parsed(ra, rb)) }
+        if aux == RN_RANGE_LEFT { return Val.Bool(range_strictly_left(ra, rb)) }
+        if aux == RN_RANGE_RIGHT { return Val.Bool(range_strictly_left(rb, ra)) }
+        let res = if aux == RN_UNION { range_union_parsed(ra, rb)? }
+            else if aux == RN_INTERSECT { range_intersect_parsed(ra, rb)? }
+            else { range_diff_parsed(ra, rb)? }
+        return Val.Range(want, format_range(res))
+    }
+    // Multirange ops (mr op mr, mr op range, range op mr, mr @> elem, elem <@ mr)
+    let mroid = if a_mr { a_oid } else { b_oid }
+    let roid = range_of_multirange_st(st, mroid)
+    if aux == RN_CONTAINS_ELEM || aux == RN_ELEM_CONTAINED {
+        let mv = if aux == RN_CONTAINS_ELEM { a } else { b }
+        let ev = if aux == RN_CONTAINS_ELEM { b } else { a }
+        let el = val_coerce(ev, range_subtype_st(st, roid))?
+        for item in mr_split_items(val_to_str(mv))? {
+            if range_contains_elem_parsed(parse_range_text_st(st, roid, item)?, el) { return Val.Bool(true) }
+        }
+        return Val.Bool(false)
+    }
+    let la: Vec<str> = if a_mr { mr_split_items(val_to_str(a))? } else {
+        let r = parse_range_text_st(st, roid, val_to_str(a))?
+        if r.empty { [] } else { [format_range(r)] }
+    }
+    let lb: Vec<str> = if b_mr { mr_split_items(val_to_str(b))? } else {
+        let r = parse_range_text_st(st, roid, val_to_str(b))?
+        if r.empty { [] } else { [format_range(r)] }
+    }
+    if aux == RN_CONTAINED_RANGE { return eval_mr_range_op_st(st, RN_CONTAINS_RANGE, b, a)? }
+    if aux == RN_CONTAINS_RANGE {
+        for bs_it in lb {
+            let rb = parse_range_text_st(st, roid, bs_it)?
+            let hit = false
+            for as_it in la {
+                if range_contains_parsed(parse_range_text_st(st, roid, as_it)?, rb) { hit = true; break }
+            }
+            if !hit { return Val.Bool(false) }
+        }
+        return Val.Bool(true)
+    }
+    if aux == RN_OVERLAPS {
+        for as_it in la {
+            let ra = parse_range_text_st(st, roid, as_it)?
+            for bs_it in lb { if range_overlaps_parsed(ra, parse_range_text_st(st, roid, bs_it)?) { return Val.Bool(true) } }
+        }
+        return Val.Bool(false)
+    }
+    if aux == RN_RANGE_LEFT || aux == RN_RANGE_RIGHT || aux == RN_NOT_RIGHT || aux == RN_NOT_LEFT || aux == RN_ADJACENT {
+        if la.len() == 0u64 || lb.len() == 0u64 { return Val.Bool(false) }
+        let a_lo = parse_range_text_st(st, roid, la[0u64])?
+        let a_hi = parse_range_text_st(st, roid, la[la.len() - 1u64])?
+        let b_lo = parse_range_text_st(st, roid, lb[0u64])?
+        let b_hi = parse_range_text_st(st, roid, lb[lb.len() - 1u64])?
+        if aux == RN_RANGE_LEFT { return Val.Bool(range_strictly_left(a_hi, b_lo)) }
+        if aux == RN_RANGE_RIGHT { return Val.Bool(range_strictly_left(b_hi, a_lo)) }
+        if aux == RN_NOT_RIGHT { return Val.Bool(cmp_range_hi(a_hi, b_hi) <= 0i32) }
+        if aux == RN_NOT_LEFT { return Val.Bool(cmp_range_lo(a_lo, b_lo) >= 0i32) }
+        return Val.Bool(range_adjacent_parsed(a_hi, b_lo) || range_adjacent_parsed(b_hi, a_lo))
+    }
+    if aux == RN_UNION {
+        let all = la.clone()
+        for x in lb { all.push(x.clone()) }
+        return Val.Range(mroid, mr_canonicalize_st(st, mroid, all)?)
+    }
+    if aux == RN_INTERSECT {
+        let out: Vec<str> = []
+        for as_it in la {
+            let ra = parse_range_text_st(st, roid, as_it)?
+            for bs_it in lb {
+                let inter = range_intersect_parsed(ra, parse_range_text_st(st, roid, bs_it)?)?
+                if !inter.empty { out.push(format_range(inter)) }
+            }
+        }
+        return Val.Range(mroid, mr_canonicalize_st(st, mroid, out)?)
+    }
+    // RN_DIFF: subtract every range in lb from every range in la (may split a range into two!).
+    let cur = la.clone()
+    for bs_it in lb {
+        let rb = parse_range_text_st(st, roid, bs_it)?
+        let next: Vec<str> = []
+        for as_it in cur {
+            let ra = parse_range_text_st(st, roid, as_it)?
+            if !range_overlaps_parsed(ra, rb) { next.push(as_it.clone()); continue }
+            if cmp_range_lo(ra, rb) < 0i32 {
+                let left = ParsedRange { oid: roid, empty: false, lo_inf: ra.lo_inf, hi_inf: false, lo_inc: ra.lo_inc, hi_inc: !rb.lo_inc, lo: ra.lo.clone(), hi: rb.lo.clone() }
+                let cl = canonicalize_range_st(st, left)?
+                if !cl.empty { next.push(format_range(cl)) }
+            }
+            if cmp_range_hi(ra, rb) > 0i32 {
+                let right = ParsedRange { oid: roid, empty: false, lo_inf: false, hi_inf: ra.hi_inf, lo_inc: !rb.hi_inc, hi_inc: ra.hi_inc, lo: rb.hi.clone(), hi: ra.hi.clone() }
+                let cr = canonicalize_range_st(st, right)?
+                if !cr.empty { next.push(format_range(cr)) }
+            }
+        }
+        cur = move next
+    }
+    Val.Range(mroid, mr_canonicalize_st(st, mroid, cur)?)
+}
+
+/// Unified coercion for ALL user types (`'e'` enum, `'c'` composite, `'d'` domain, `'r'` custom range,
+/// `'m'` custom multirange, `'a'` user array) and built-in multiranges. Depth-capped at 16.
+@overflow(wrap)
+pub fn coerce_user_type(st: EngineState, snap: Snapshot, v: Val, oid: u32, depth: u64) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if depth >= 16u64 { fail pg_err(SqlState.ProgramLimitExceeded, "type coercion nesting limit exceeded") }
+    if is_multirange_oid(oid) {
+        if val_is_null(v) { return Val.Null }
+        if v is Val.Range(o, s) && o == oid { return Val.Range(oid, s.clone()) }
+        return Val.Range(oid, mr_canonicalize_st(st, oid, mr_split_items(val_to_str(v))?)?)
+    }
+    let kind = user_type_kind(st, oid)
+    if kind == 101u8 { return enum_coerce(st, v, oid)? }
+    if kind == 114u8 {
+        if val_is_null(v) { return Val.Null }
+        if v is Val.Range(o, s) && o == oid { return Val.Range(oid, s.clone()) }
+        return Val.Range(oid, format_range(parse_range_text_st(st, oid, val_to_str(v))?))
+    }
+    if kind == 109u8 {
+        if val_is_null(v) { return Val.Null }
+        if v is Val.Range(o, s) && o == oid { return Val.Range(oid, s.clone()) }
+        return Val.Range(oid, mr_canonicalize_st(st, oid, mr_split_items(val_to_str(v))?)?)
+    }
+    if kind == 97u8 {
+        if val_is_null(v) { return Val.Null }
+        let elem = array_elem_oid_st(st, oid)
+        if v is Val.Array(from, items) {
+            if (from & ARR_COMP_BIT) != 0u32 { fail pg_err(SqlState.InvalidTextRep, "cannot coerce composite to array") }
+            if (from & ARR_OID_MASK) == elem { return v.clone() }
+            let cast: Vec<Val> = Vec.with_capacity(items.len())
+            for it in items {
+                cast.push(if it is Val.Array(f2, _) && (f2 & ARR_COMP_BIT) == 0u32 {
+                    coerce_user_type(st, snap, it, oid, depth + 1u64)?
+                } else {
+                    coerce_any_type(st, snap, it, elem, depth + 1u64)?
+                })
+            }
+            return Val.Array(elem, move cast)
+        }
+        let raw_items = parse_pg_array_text(OID_TEXT, val_to_str(v))?
+        let out: Vec<Val> = Vec.with_capacity(raw_items.len())
+        for it in raw_items {
+            out.push(if it is Val.Array(_, _) { coerce_user_type(st, snap, it, oid, depth + 1u64)? } else { coerce_any_type(st, snap, it, elem, depth + 1u64)? })
+        }
+        return Val.Array(elem, move out)
+    }
+    if kind == 99u8 {
+        if val_is_null(v) { return Val.Null }
+        if v is Val.Array(tag, _) && (tag & ARR_COMP_BIT) != 0u32 && (tag & ARR_OID_MASK) == oid { return v.clone() }
+        let ti = find_comp_rel(st, oid)
+        if ti < 0i64 { fail pg_err(SqlState.UndefinedObject, "composite type definition not found") }
+        let cols: view Vec<ColumnDef> = st.tables[ti.to_u64()].cols
+        let live: Vec<u64> = []
+        for ci in 0u64..cols.len() { if cols[ci].oid != 0u32 { live.push(ci) } }
+        let out = null_row(cols.len())
+        if v is Val.Array(tag, items) && (tag == 0u32 || (tag & ARR_COMP_BIT) != 0u32) {
+            if items.len() != live.len() { fail pg_err(SqlState.InvalidTextRep, "wrong number of fields for composite type") }
+            for k in 0u64..live.len() {
+                let ci = live[k]
+                let fv = coerce_any_type(st, snap, items[k], cols[ci].oid, depth + 1u64)?
+                if cols[ci].oid == OID_NUMERIC { fv = numeric_apply_typmod(move fv, cols[ci].typmod)? }
+                else if is_bit_oid(cols[ci].oid) && cols[ci].typmod >= 0i32 { fv = extra_apply_typmod(fv, cols[ci].oid, cols[ci].typmod, true, 0u64)? }
+                out[ci] = move fv
+            }
+            return Val.Array(ARR_COMP_BIT | oid, move out)
+        }
+        let fields = parse_record_fields(val_to_str(v))?
+        if fields.len() != live.len() { fail pg_err(SqlState.InvalidTextRep, "wrong number of fields in composite literal") }
+        for k in 0u64..live.len() {
+            let ci = live[k]
+            if fields[k].0 { out[ci] = Val.Null; continue }
+            let fv = coerce_any_type(st, snap, Val.Text(fields[k].1.clone()), cols[ci].oid, depth + 1u64)?
+            if cols[ci].oid == OID_NUMERIC { fv = numeric_apply_typmod(move fv, cols[ci].typmod)? }
+            else if is_bit_oid(cols[ci].oid) && cols[ci].typmod >= 0i32 { fv = extra_apply_typmod(fv, cols[ci].oid, cols[ci].typmod, true, 0u64)? }
+            out[ci] = move fv
+        }
+        return Val.Array(ARR_COMP_BIT | oid, move out)
+    }
+    if kind == 100u8 {
+        // Domain: coerce to parent first (recursively handles nested domains!), then apply typmod, NOT NULL, CHECKs.
+        let at = find_type_by_oid(st, oid)
+        if at < 0i64 { fail pg_err(SqlState.UndefinedObject, "domain type does not exist") }
+        let ty = st.types[at.to_u64()].clone()
+        let out = coerce_any_type(st, snap, v, ty.typbasetype, depth + 1u64)?
+        let (nn, tm, _) = domain_meta(ty)
+        let root = domain_root_oid(st, ty.typbasetype)
+        if !val_is_null(out) && tm >= 0i32 {
+            if root == OID_NUMERIC { out = numeric_apply_typmod(move out, tm)? }
+            else if is_bit_oid(root) { out = extra_apply_typmod(out, root, tm, true, 0u64)? }
+            else if is_text_oid(root) && out is Val.Text(s) { out = Val.Text(fit_varchar(s, tm.to_u64())?) }
+            else if root == OID_VECTOR && out is Val.Vector(vs) && vs.len() != tm.to_u64() { fail pg_err(SqlState.InvalidTextRep, "wrong vector dimensions for domain") }
+        }
+        if val_is_null(out) && nn {
+            fail pg_err_of(SqlState.NotNullViolation, "domain % does not allow null values", ty.typname)
+        }
+        for ci in 2u64..ty.labels.len() {
+            let (_, _, cname, csql) = domain_parse_check(ty.labels[ci])
+            let pl = planner_new(st, snap, Vec.new(), false)
+            let sc = scope_new()
+            sc.cols.push(ScopeCol { rel: "", name: "value", label: "value", oid: ty.typbasetype, qualified_only: false })
+            pl.scopes.push(move sc)
+            let p = Parser { toks: lex_sql(csql)?, pos: 0u64 }
+            let prog = compile_expr(mut p, mut pl, st)?
+            let cx = exec_cx_for(st)
+            cx.call_depth = depth + 1u64
+            let res = eval_prog(prog, [out.clone()], st, pl.env, mut cx)?
+            if !val_is_null(res) && !val_is_true(res) {
+                fail pg_err_of(SqlState.CheckViolation, "value for domain violates check constraint \"%\"", cname)
+            }
+        }
+        return move out
+    }
+    val_coerce(v, oid)?
+}
+
+pub fn coerce_any_type(st: EngineState, snap: Snapshot, v: Val, oid: u32, depth: u64) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if is_user_type(oid) || is_multirange_oid(oid) { coerce_user_type(st, snap, v, oid, depth)? } else { val_coerce(v, oid)? }
+}
+
+/// State-aware wire Bind/COPY decoder (handles composites, domains, custom ranges/multiranges, user arrays).
+@overflow(wrap)
+pub fn decode_pg_param_st(st: EngineState, snap: Snapshot, oid: u32, format: u16, data: [u8]) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if is_multirange_oid(oid) || user_type_kind(st, oid) == 109u8 {
+        if format == 0u16 {
+            let s = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => fail pg_err(SqlState.InvalidTextRep, "invalid utf8") }
+            if s.contains("\0") { fail nul_error() }
+            return Val.Range(oid, mr_canonicalize_st(st, oid, mr_split_items(s)?)?)
+        }
+        if data.len() < 4u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary multirange") }
+        let cnt = read_u32_be(data, 0u64).to_u64()
+        if cnt > (data.len() - 4u64) / 5u64 { fail pg_err(SqlState.InvalidTextRep, "invalid binary multirange count") }
+        let roid = range_of_multirange_st(st, oid)
+        let pos: u64 = 4u64
+        let out_items: Vec<str> = Vec.with_capacity(cnt)
+        let prev = ""
+        for _ in 0u64..cnt {
+            if pos + 4u64 > data.len() { fail pg_err(SqlState.InvalidTextRep, "truncated binary multirange") }
+            let rlen = read_u32_be(data, pos).to_u64()
+            pos += 4u64
+            if rlen == 0u64 || pos + rlen > data.len() { fail pg_err(SqlState.InvalidTextRep, "truncated binary multirange element") }
+            let rv = decode_pg_range_binary_st(st, roid, data[pos..pos + rlen])?
+            pos += rlen
+            let rs = val_to_str(rv)
+            let pr = parse_range_text_st(st, roid, rs)?
+            if pr.empty { fail pg_err(SqlState.InvalidTextRep, "multirange cannot contain empty range") }
+            if prev.len() > 0u64 {
+                let pp = parse_range_text_st(st, roid, prev)?
+                if cmp_range_lo(pp, pr) >= 0i32 || range_overlaps_parsed(pp, pr) || range_adjacent_parsed(pp, pr) {
+                    fail pg_err(SqlState.InvalidTextRep, "multirange elements are not in strictly ascending disjoint order")
+                }
+            }
+            prev = rs.clone()
+            out_items.push(move rs)
+        }
+        if pos != data.len() { fail pg_err(SqlState.InvalidTextRep, "trailing bytes in binary multirange") }
+        return Val.Range(oid, mr_canonicalize_st(st, oid, out_items)?)
+    }
+    let kind = user_type_kind(st, oid)
+    if kind == 100u8 {
+        let root = domain_root_oid(st, oid)
+        let raw = decode_pg_param_st(st, snap, root, format, data)?
+        return coerce_user_type(st, snap, raw, oid, 0u64)?
+    }
+    if kind == 114u8 {
+        if format == 1u16 { return decode_pg_range_binary_st(st, oid, data)? }
+        let s = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => fail pg_err(SqlState.InvalidTextRep, "invalid utf8") }
+        if s.contains("\0") { fail nul_error() }
+        return Val.Range(oid, format_range(parse_range_text_st(st, oid, s)?))
+    }
+    if kind == 99u8 {
+        if format == 0u16 {
+            let s = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => fail pg_err(SqlState.InvalidTextRep, "invalid utf8") }
+            if s.contains("\0") { fail nul_error() }
+            return coerce_user_type(st, snap, Val.Text(move s), oid, 0u64)?
+        }
+        let ti = find_comp_rel(st, oid)
+        if ti < 0i64 { fail pg_err(SqlState.UndefinedObject, "composite type not found") }
+        let cols: view Vec<ColumnDef> = st.tables[ti.to_u64()].cols
+        let live: Vec<u64> = []
+        for ci in 0u64..cols.len() { if cols[ci].oid != 0u32 { live.push(ci) } }
+        if data.len() < 4u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary record") }
+        let ncols = read_i32_be(data, 0u64)
+        if ncols < 0i32 || ncols.to_u64() != live.len() || ncols.to_u64() > (data.len() - 4u64) / 8u64 {
+            fail pg_err(SqlState.InvalidTextRep, "invalid binary record field count")
+        }
+        let out = null_row(cols.len())
+        let pos: u64 = 4u64
+        for k in 0u64..live.len() {
+            if pos + 8u64 > data.len() { fail pg_err(SqlState.InvalidTextRep, "truncated binary record field") }
+            let foid = read_u32_be(data, pos); let flen = read_i32_be(data, pos + 4u64); pos += 8u64
+            let ci = live[k]
+            if foid != cols[ci].oid { fail pg_err(SqlState.DatatypeMismatch, "binary record field type mismatch") }
+            if flen == -1i32 { out[ci] = Val.Null; continue }
+            if flen < 0i32 || pos + flen.to_u64() > data.len() { fail pg_err(SqlState.InvalidTextRep, "invalid binary record field length") }
+            out[ci] = decode_pg_param_st(st, snap, foid, 1u16, data[pos..pos + flen.to_u64()])?
+            pos += flen.to_u64()
+        }
+        if pos != data.len() { fail pg_err(SqlState.InvalidTextRep, "trailing bytes in binary record") }
+        return Val.Array(ARR_COMP_BIT | oid, move out)
+    }
+    if kind == 97u8 {
+        if format == 0u16 {
+            let s = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => fail pg_err(SqlState.InvalidTextRep, "invalid utf8") }
+            if s.contains("\0") { fail nul_error() }
+            return coerce_user_type(st, snap, Val.Text(move s), oid, 0u64)?
+        }
+        let elem = array_elem_oid_st(st, oid)
+        if data.len() < 12u64 { fail pg_err(SqlState.InvalidTextRep, "truncated binary array") }
+        let ndim = read_i32_be(data, 0u64)
+        if ndim == 0i32 { return Val.Array(elem, []) }
+        if ndim < 0i32 || ndim.to_u64() > ARR_MAX_DIM { fail pg_err(SqlState.InvalidTextRep, "invalid binary array dimensions") }
+        let hdr = 12u64 + ndim.to_u64() * 8u64
+        if data.len() < hdr { fail pg_err(SqlState.InvalidTextRep, "truncated binary array header") }
+        let dims: Vec<i64> = []
+        let total: u64 = 1u64
+        for d in 0u64..ndim.to_u64() {
+            let sz = read_i32_be(data, 12u64 + d * 8u64)
+            let lb = read_i32_be(data, 16u64 + d * 8u64)
+            if sz < 0i32 || lb != 1i32 { fail pg_err(SqlState.FeatureNotSupported, "unsupported binary array bounds") }
+            dims.push(sz.to_i64())
+            total = total * sz.to_u64()
+        }
+        let flat: Vec<Val> = Vec.with_capacity(total)
+        let pos = hdr
+        for _ in 0u64..total {
+            if pos + 4u64 > data.len() { fail pg_err(SqlState.InvalidTextRep, "truncated binary array element") }
+            let elen = read_i32_be(data, pos); pos += 4u64
+            if elen == -1i32 { flat.push(Val.Null); continue }
+            if elen < 0i32 || pos + elen.to_u64() > data.len() { fail pg_err(SqlState.InvalidTextRep, "invalid binary array element length") }
+            flat.push(decode_pg_param_st(st, snap, elem, 1u16, data[pos..pos + elen.to_u64()])?)
+            pos += elen.to_u64()
+        }
+        let idx: u64 = 0u64
+        return Val.Array(elem, arr_nest_flat(elem, flat, dims, 0u64, mut idx))
+    }
+    decode_pg_param(oid, format, data)?
+}
+
+/// State-aware wire DataRow/COPY encoder (handles composites, domains, custom ranges/multiranges, user arrays).
+@overflow(wrap)
+pub fn encode_pg_cell_st(st: EngineState, v: Val, oid: u32, format: u16, mut out: std.bytes.Bytes) {
+    if val_is_null(v) { out.push_u32_be(4294967295u32); return }
+    if is_toast(v) { return encode_pg_cell_st(st, toast_unpack_or_null(v), oid, format, mut out) }
+    let eff = domain_root_oid(st, oid)
+    if eff != oid { return encode_pg_cell_st(st, v, eff, format, mut out) }
+    if format == 1u16 {
+        if is_multirange_oid(oid) || user_type_kind(st, oid) == 109u8 {
+            let len_at = out.len(); out.push_u32_be(0u32); let start = out.len()
+            let roid = range_of_multirange_st(st, oid)
+            let items = mr_split_items(val_to_str(v)) catch { PgError { .. } => [] }
+            out.push_u32_be(items.len().to_u32())
+            for it in items {
+                let rlen_at = out.len(); out.push_u32_be(0u32); let rstart = out.len()
+                encode_pg_range_binary_st(st, roid, it, mut out)
+                out.put_u32_be(rlen_at, (out.len() - rstart).to_u32())
+            }
+            out.put_u32_be(len_at, (out.len() - start).to_u32())
+            return
+        }
+        let kind = user_type_kind(st, oid)
+        if kind == 114u8 {
+            let len_at = out.len(); out.push_u32_be(0u32); let start = out.len()
+            encode_pg_range_binary_st(st, oid, val_to_str(v), mut out)
+            out.put_u32_be(len_at, (out.len() - start).to_u32())
+            return
+        }
+        if kind == 99u8 {
+            let len_at = out.len(); out.push_u32_be(0u32); let start = out.len()
+            let ti = find_comp_rel(st, oid)
+            if ti >= 0i64 {
+                let cols: view Vec<ColumnDef> = st.tables[ti.to_u64()].cols
+                let items: Vec<Val> = if v is Val.Array(_, xs) { xs } else { [] }
+                let live: Vec<u64> = []
+                for ci in 0u64..cols.len() { if cols[ci].oid != 0u32 { live.push(ci) } }
+                out.push_u32_be(live.len().to_u32())
+                for ci in live {
+                    out.push_u32_be(cols[ci].oid)
+                    let fv = if ci < items.len() { items[ci].clone() } else { Val.Null }
+                    encode_pg_cell_st(st, fv, cols[ci].oid, 1u16, mut out)
+                }
+            }
+            out.put_u32_be(len_at, (out.len() - start).to_u32())
+            return
+        }
+        if kind == 97u8 {
+            let len_at = out.len(); out.push_u32_be(0u32); let start = out.len()
+            let elem = array_elem_oid_st(st, oid)
+            let items: Vec<Val> = if v is Val.Array(_, xs) { xs } else { [] }
+            let dims = arr_dims_of(items)
+            if dims.len() == 0u64 {
+                out.push_u32_be(0u32); out.push_u32_be(0u32); out.push_u32_be(elem)
+            } else {
+                let flat: Vec<Val> = []
+                for it in items {
+                    if it is Val.Array(tg, _) && (tg & ARR_COMP_BIT) == 0u32 { arr_flatten(it, mut flat) }
+                    else { flat.push(it.clone()) }
+                }
+                let has_null: u32 = 0u32
+                for f in flat { if val_is_null(f) { has_null = 1u32; break } }
+                out.push_u32_be(dims.len().to_u32()); out.push_u32_be(has_null); out.push_u32_be(elem)
+                for d in dims { out.push_u32_be(d.to_u32()); out.push_u32_be(1u32) }
+                for f in flat { encode_pg_cell_st(st, f, elem, 1u16, mut out) }
+            }
+            out.put_u32_be(len_at, (out.len() - start).to_u32())
+            return
+        }
+    }
+    if format == 0u16 && user_type_kind(st, oid) == 99u8 {
+        let len_at = out.len(); out.push_u32_be(0u32); let start = out.len()
+        let ti = find_comp_rel(st, oid)
+        let items: Vec<Val> = if v is Val.Array(_, xs) { xs } else { [] }
+        let live_vals: Vec<Val> = []
+        if ti >= 0i64 {
+            let cols: view Vec<ColumnDef> = st.tables[ti.to_u64()].cols
+            for ci in 0u64..cols.len() {
+                if cols[ci].oid != 0u32 { live_vals.push(if ci < items.len() { items[ci].clone() } else { Val.Null }) }
+            }
+        }
+        format_record_text(live_vals, mut out)
+        out.put_u32_be(len_at, (out.len() - start).to_u32())
+        return
+    }
+    encode_pg_cell(v, oid, format, mut out)
+}
+
+/// Stateless built-in multirange three-way comparison (used by `val_cmp` / spill sort).
+@overflow(wrap)
+pub fn mr_cmp_builtin(mroid: u32, a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let roid = if mroid == OID_INT4MULTIRANGE { OID_INT4RANGE } else if mroid == OID_NUMMULTIRANGE { OID_NUMRANGE }
+        else if mroid == OID_TSMULTIRANGE { OID_TSRANGE } else if mroid == OID_TSTZMULTIRANGE { OID_TSTZRANGE }
+        else if mroid == OID_DATEMULTIRANGE { OID_DATERANGE } else { OID_INT8RANGE }
+    let la = mr_split_items(a) catch { PgError { .. } => return cmp_str(a, b) }
+    let lb = mr_split_items(b) catch { PgError { .. } => return cmp_str(a, b) }
+    let n = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0u64..n {
+        let c = range_cmp(roid, la[i], lb[i])
+        if c != 0i32 { return c }
+    }
+    if la.len() < lb.len() { -1i32 } else if la.len() > lb.len() { 1i32 } else { 0i32 }
+}
+
+/// State-aware multirange three-way comparison.
+@overflow(wrap)
+pub fn mr_cmp_st(st: EngineState, mroid: u32, a: str, b: str) -> i32 {
+    if a == b { return 0i32 }
+    let roid = range_of_multirange_st(st, mroid)
+    let la = mr_split_items(a) catch { PgError { .. } => return cmp_str(a, b) }
+    let lb = mr_split_items(b) catch { PgError { .. } => return cmp_str(a, b) }
+    let n = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0u64..n {
+        let c = range_cmp_st(st, roid, la[i], lb[i])
+        if c != 0i32 { return c }
+    }
+    if la.len() < lb.len() { -1i32 } else if la.len() > lb.len() { 1i32 } else { 0i32 }
+}
+
+/// State-aware value comparison supporting collations, custom ranges, and multiranges.
+pub fn val_cmp_spec_st(st: EngineState, a: Val, b: Val, spec: u8) -> i32 {
+    if is_toast(a) || is_toast(b) { return val_cmp_spec_st(st, toast_unpack_or_null(a), toast_unpack_or_null(b), spec) }
+    if a is Val.Range(oid, x) {
+        if is_any_multirange_in(st, oid) {
+            let y = match b { Val.Range(_, ys) => ys, _ => val_to_str(b) }
+            return mr_cmp_st(st, oid, x, y)
+        }
+        if is_user_type(oid) && user_type_kind(st, oid) == 114u8 {
+            let y = match b { Val.Range(_, ys) => ys, _ => val_to_str(b) }
+            return range_cmp_st(st, oid, x, y)
+        }
+    }
+    if b is Val.Range(oid, _) && (is_any_multirange_in(st, oid) || (is_user_type(oid) && user_type_kind(st, oid) == 114u8)) {
+        return -val_cmp_spec_st(st, b, a, spec)
+    }
+    val_cmp_spec(a, b, spec)
+}
+
+/// State-aware nullable comparison (NULL == NULL, NULL sorts last).
+pub fn val_cmp_nullable_spec_st(st: EngineState, a: Val, b: Val, spec: u8) -> i32 {
+    let an = val_is_null(a); let bn = val_is_null(b)
+    if an && bn { return 0i32 }
+    if an { return 1i32 }
+    if bn { return -1i32 }
+    val_cmp_spec_st(st, a, b, spec)
+}
+
+/// Snapshot helper for column coercion when no explicit snapshot is threaded.
+pub fn running_snap(st: EngineState) -> Snapshot {
+    let db = if st.running_db.len() > 0u64 { st.running_db.clone() } else { "postgres" }
+    engine_take_snapshot_in(st, st.running_xid, db)
+}
+
+/// Evaluate `FN_RANGE_MERGE`, `FN_TSRANGE`, multirange constructors, and custom range/multirange constructors.
+@overflow(wrap)
+pub fn eval_fn10_ext(st: EngineState, fn_id: u32, args: Vec<Val>) -> Val fails { PgError } {
+    if fn_id == FN_TSRANGE { return range_ctor_st(st, OID_TSRANGE, args)? }
+    if fn_id == FN_CUSTOM_RANGE_CTOR {
+        if args.len() == 0u64 { return Val.Null }
+        let roid = val_as_i64(args[0u64]).to_u32()
+        let rest: Vec<Val> = []
+        for i in 1u64..args.len() { rest.push(args[i].clone()) }
+        return range_ctor_st(st, roid, rest)?
+    }
+    if (fn_id >= FN_INT4MULTIRANGE && fn_id <= FN_INT8MULTIRANGE) || fn_id == FN_CUSTOM_MR_CTOR {
+        let (mroid, start_i) = if fn_id == FN_CUSTOM_MR_CTOR { (val_as_i64(args[0u64]).to_u32(), 1u64) }
+            else if fn_id == FN_INT4MULTIRANGE { (OID_INT4MULTIRANGE, 0u64) }
+            else if fn_id == FN_NUMMULTIRANGE { (OID_NUMMULTIRANGE, 0u64) }
+            else if fn_id == FN_TSMULTIRANGE { (OID_TSMULTIRANGE, 0u64) }
+            else if fn_id == FN_TSTZMULTIRANGE { (OID_TSTZMULTIRANGE, 0u64) }
+            else if fn_id == FN_DATEMULTIRANGE { (OID_DATEMULTIRANGE, 0u64) }
+            else { (OID_INT8MULTIRANGE, 0u64) }
+        let n = args.len() - start_i
+        if n == 0u64 { return Val.Range(mroid, "{}") }
+        if n == 1u64 && val_is_null(args[start_i]) { return Val.Null }
+        let items: Vec<str> = []
+        for i in start_i..args.len() {
+            if val_is_null(args[i]) { fail pg_err(custom_state("22004"), "multirange cannot contain null values") }
+            items.push(val_to_str(args[i]))
+        }
+        return Val.Range(mroid, mr_canonicalize_st(st, mroid, items)?)
+    }
+    if fn_id == FN_RANGE_MERGE {
+        for a in args { if val_is_null(a) { return Val.Null } }
+        if args.len() == 1u64 {
+            let Val.Range(mroid, s) = args[0u64] else { fail pg_err(SqlState.DatatypeMismatch, "expected multirange") }
+            let roid = range_of_multirange_st(st, mroid)
+            let items = mr_split_items(s)?
+            if items.len() == 0u64 { return Val.Range(roid, "empty") }
+            let first = parse_range_text_st(st, roid, items[0u64])?
+            let last = parse_range_text_st(st, roid, items[items.len() - 1u64])?
+            let span = ParsedRange { oid: roid, empty: false, lo_inf: first.lo_inf, hi_inf: last.hi_inf, lo_inc: first.lo_inc, hi_inc: last.hi_inc, lo: first.lo.clone(), hi: last.hi.clone() }
+            return Val.Range(roid, format_range(span))
+        }
+        let Val.Range(roid, _) = args[0u64] else { fail pg_err(SqlState.DatatypeMismatch, "expected range") }
+        let a = parse_range_text_st(st, roid, val_to_str(args[0u64]))?
+        let b = parse_range_text_st(st, roid, val_to_str(args[1u64]))?
+        if a.empty { return Val.Range(roid, format_range(b)) }
+        if b.empty { return Val.Range(roid, format_range(a)) }
+        let lo_a = cmp_range_lo(a, b) <= 0i32
+        let hi_a = cmp_range_hi(a, b) >= 0i32
+        let span = ParsedRange {
+            oid: roid, empty: false,
+            lo_inf: if lo_a { a.lo_inf } else { b.lo_inf }, hi_inf: if hi_a { a.hi_inf } else { b.hi_inf },
+            lo_inc: if lo_a { a.lo_inc } else { b.lo_inc }, hi_inc: if hi_a { a.hi_inc } else { b.hi_inc },
+            lo: if lo_a { a.lo.clone() } else { b.lo.clone() }, hi: if hi_a { a.hi.clone() } else { b.hi.clone() },
+        }
+        return Val.Range(roid, format_range(span))
+    }
+    eval_fn10(fn_id, args)?
+}
