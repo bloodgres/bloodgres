@@ -51,6 +51,7 @@ pub struct FromItem {
     pub locked_sub: bool = false // a derived table that locked its own rows
     pub sys_cols: u8 = 0u8       // SRC_TABLE: SYS_XMIN / SYS_TABLEOID before any trailing row id
     pub guarded: bool = false    // SRC_SUB: what policies let through of table `index`
+    pub priv_ti: i64 = -1i64     // >= 0: relation index needing deferred column-level SELECT check
 }
 
 pub struct GroupKey {
@@ -676,7 +677,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
     drop_unread_windows(mut from, targets, where_prog, having, group, aggs, post, width + aggs.len())
     let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
 
-    CorePlan {
+    let core = CorePlan {
         from: move from,
         where_prog: move where_prog,
         has_agg,
@@ -691,6 +692,46 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
         const_rows: Vec.new(),
         post: move post,
     }
+    if !pl.describe && pl.env.snap.role != ROLE_POSTGRES {
+        for fi in 0u64..core.from.len() {
+            let item: view FromItem = core.from[fi]
+            if item.priv_ti < 0i64 { continue }
+            let ti = item.priv_ti.to_u64()
+            let lo = item.offset
+            let hi = lo + item.width
+            let used: Vec<u64> = []
+            for fj in 0u64..core.from.len() {
+                collect_prog_loads(core.from[fj].on, 0u64, lo, hi, mut used)
+                for call in core.from[fj].call { for a in call.args { collect_prog_loads(a, 0u64, lo, hi, mut used) } }
+                if fj != fi {
+                    for sub in core.from[fj].sub { collect_plan_loads(sub, 0u64, lo, hi, mut used) }
+                }
+            }
+            collect_prog_loads(core.where_prog, 0u64, lo, hi, mut used)
+            for g in core.group { collect_prog_loads(g.prog, 0u64, lo, hi, mut used) }
+            for a in core.aggs {
+                for e in a.args { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+                collect_prog_loads(a.filter, 0u64, lo, hi, mut used)
+                for e in a.order { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+            }
+            collect_prog_loads(core.having, 0u64, lo, hi, mut used)
+            for t in core.targets { collect_prog_loads(t, 0u64, lo, hi, mut used) }
+            for op in core.post {
+                for e in op.args { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+                for e in op.partition { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+                for e in op.order { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+                for e in op.doc { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+                for a in op.agg {
+                    for e in a.args { collect_prog_loads(e, 0u64, lo, hi, mut used) }
+                    collect_prog_loads(a.filter, 0u64, lo, hi, mut used)
+                }
+                for call in op.srf { for e in call.args { collect_prog_loads(e, 0u64, lo, hi, mut used) } }
+            }
+            need_cols(st, pl.env.snap, ti, PRIV_SELECT, used)?
+            if item.lock != 0u8 { need_cols(st, pl.env.snap, ti, PRIV_UPDATE, [])? }
+        }
+    }
+    move core
 }
 
 /// A bare output column name or 1-based position (ORDER BY / GROUP BY shorthand); -1 otherwise.
@@ -1119,6 +1160,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     let call: Vec<SrfCall> = Vec.new()
     let ordinality = false
     let locked_sub = false
+    let priv_ti: i64 = -1i64
 
     if p_is_sym(p, "(") {
         if !(p_kw_at(p, p.pos + 1u64, "select") || p_kw_at(p, p.pos + 1u64, "with") || p_kw_at(p, p.pos + 1u64, "values") || p_sym_at(p, p.pos + 1u64, "(")) {
@@ -1213,20 +1255,21 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
                 pgdump_vrel_op(st, 0u8, p.toks, full, 0u64, mut vcols, mut vrows)
                 pl.env.vrels.push(VRel { key: full.clone(), cols: move vcols, rows: move vrows })
             } else {
+                if schema.len() > 0u64 && !pl.describe { need_schema_usage(st, pl.env.snap, schema)? }
                 let tidx = if schema.len() > 0u64 { find_table_in_schema(st, pl.env.snap, schema, name) } else { find_table_in_path(st, pl.env.snap, name) }
                 let is_serial_seq = false
-                if tidx < 0i64 && (schema.len() == 0u64 || text_is(schema, "public")) {
-                    tidx = serial_sequence_table(st, pl.env.snap, name)
+                if tidx < 0i64 {
+                    tidx = serial_sequence_table_in(st, pl.env.snap, schema, name)
                     is_serial_seq = tidx >= 0i64
                 }
                 if tidx < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", full) }
                 let ti = tidx.to_u64()
                 refuse_altered_table(mut pl, st, ti)?
                 pl.deps.push(st.tables[ti].oid)
-                if is_serial_seq {
+                if is_serial_seq || st.tables[ti].relkind == REL_SEQUENCE {
                     if !pl.describe { need_sequence(st, pl.env.snap, ti, PRIV_SELECT)? }
-                } else {
-                    need_table(pl, st, ti, PRIV_SELECT)?
+                } else if !pl.describe {
+                    priv_ti = ti.to_i64()
                 }
                 if !is_serial_seq && st.tables[ti].relkind == REL_VIEW {
                     let plan = plan_view(mut pl, st, ti)?
@@ -1292,13 +1335,11 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     let width = current_width(pl) - offset
     let guarded = false
     if src == SRC_TABLE && !pl.describe {
-        // What is locked must be such that it could be changed.
-        if lock != 0u8 { need_table(pl, st, index, PRIV_UPDATE)? }
         sub = guarded_table(mut pl, st, index, [PRIV_SELECT, if lock != 0u8 { PRIV_UPDATE } else { 0u32 }], sys_cols, lock)?
         guarded = sub.len() > 0u64
         if guarded { src = SRC_SUB }
     }
-    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width, offset, call: move call, ordinality, lateral, lock, locked_sub, sys_cols, guarded })
+    from.push(FromItem { join, on: empty_prog(), src, index, sub: move sub, width, offset, call: move call, ordinality, lateral, lock, locked_sub, sys_cols, guarded, priv_ti })
 }
 
 pub fn refuse_table_lock(mut pl: Planner, st: EngineState, ti: u64, mode: u8) fails { PgError } {

@@ -146,16 +146,9 @@ fn find_index_where(st: EngineState, snap: Snapshot, raw_name: str, claimed: boo
     let path = active_search_path(st, snap, st.running_gucs)
     for sp in path {
         if text_is(sp, "pg_catalog") || sp.starts_with("pg_temp") { continue }
+        if !has_schema_usage(st, snap, sp) { continue }
         let hit = find_index_in_schema(st, snap, sp, raw_name, claimed)
         if hit >= 0i64 { return hit }
-    }
-    for i in 0u64..st.indexes.len() {
-        if st.indexes[i].name != raw_name || index_dropped_by(st.indexes[i], snap.self_xid) { continue }
-        if st.indexes[i].dropped_horizon != 0u64 && !index_visible(st, snap, st.indexes[i]) { continue }
-        if !claimed && !index_visible(st, snap, st.indexes[i]) { continue }
-        for t in st.tables {
-            if t.oid == st.indexes[i].table_oid && t.db_name == snap.db_name && relation_visible(st, snap, t) { return i.to_i64() }
-        }
     }
     -1i64
 }
@@ -736,7 +729,9 @@ pub fn parse_qualified_object(mut p: Parser) -> (str, str) fails { PgError } {
 /// Validate/resolve the target schema for CREATE TABLE/VIEW/SEQUENCE/TYPE/FUNCTION.
 pub fn resolve_create_schema(st: EngineState, snap: Snapshot, schema: str, move name: str) -> (str, str) fails { PgError } {
     if schema.len() == 0u64 {
-        return (first_writable_schema(st, snap), move name)
+        let target = first_writable_schema(st, snap)
+        if target.len() == 0u64 { fail pg_err(SqlState.UndefinedSchema, "no schema has been selected to create in") }
+        return (move target, move name)
     }
     if text_is(schema, "pg_catalog") || text_is(schema, "information_schema") {
         fail pg_err_of(custom_state("42501"), "permission denied to create \"%\" in system schema", name)
@@ -949,7 +944,63 @@ fn type_held_by_other(st: EngineState, oid: u32, xid: u64) -> u64 {
     0u64
 }
 
-/// `ALTER TYPE name { ADD VALUE [IF NOT EXISTS] 'label' | RENAME TO name | OWNER TO role }`.
+/// Validate target schema for `ALTER ... SET SCHEMA <new_schema>` and check PRIV_CREATE on it.
+pub fn check_set_schema_target(st: EngineState, snap: Snapshot, new_schema: str) -> (str, u32) fails { PgError } {
+    let lo = ascii_lower(new_schema)
+    if text_is(lo, "pg_catalog") || text_is(lo, "information_schema") || lo.starts_with("pg_toast") || lo.starts_with("pg_temp") {
+        fail pg_err_of(custom_state("42501"), "cannot move objects into system schema \"%\"", new_schema)
+    }
+    let soid = schema_oid_in(st, snap, new_schema)
+    if soid == 0i64 { fail pg_err_of(SqlState.UndefinedSchema, "schema \"%\" does not exist", new_schema) }
+    need_right(st, snap, SEC_SCHEMA, soid.to_u32(), PRIV_CREATE)?
+    (schema_name_in(st, snap, soid), soid.to_u32())
+}
+
+/// Move relation `ti` (plus its indexes and any owned sequences) to `new_schema`.
+fn set_relation_schema(mut st: EngineState, mut tx: TxnState, ti: u64, new_schema: str) -> u64 needs { std.sys.Fs } fails { PgError } {
+    need_right(st, tx.snapshot, SEC_RELATION, st.tables[ti].oid, PRIV_OWNER)?
+    let (target_sc, _) = check_set_schema_target(st, tx.snapshot, new_schema)?
+    if ascii_lower(table_schema(st.tables[ti])) == ascii_lower(target_sc) { return 0u64 }
+    let holder = foreign_writer(st, ti, tx.xid)
+    if holder != 0u64 { return holder }
+    refuse_committed_dropped_table(st, ti)?
+    refuse_table_in_use(st, tx, st.tables[ti].oid, "ALTER TABLE")?
+    let oid = st.tables[ti].oid
+    if relation_name_taken_in(st, tx.snapshot, target_sc, st.tables[ti].name) {
+        fail pg_err_of(SqlState.DuplicateTable, "relation \"%\" already exists in target schema", st.tables[ti].name)
+    }
+    // Check index name collisions in target schema.
+    for ix in st.indexes {
+        if ix.table_oid == oid && index_visible(st, tx.snapshot, ix) {
+            if relation_name_taken_in(st, tx.snapshot, target_sc, ix.name) {
+                fail pg_err_of(SqlState.DuplicateTable, "relation \"%\" already exists in target schema", ix.name)
+            }
+        }
+    }
+    // Collect owned sequences to move atomically with their owning table.
+    let owned_seqs: Vec<u64> = []
+    for si in 0u64..st.tables.len() {
+        if st.tables[si].relkind == REL_SEQUENCE && st.tables[si].owner_table_oid == oid && relation_visible(st, tx.snapshot, st.tables[si]) {
+            let sh = foreign_writer(st, si, tx.xid)
+            if sh != 0u64 { return sh }
+            if relation_name_taken_in(st, tx.snapshot, target_sc, st.tables[si].name) {
+                fail pg_err_of(SqlState.DuplicateTable, "relation \"%\" already exists in target schema", st.tables[si].name)
+            }
+            owned_seqs.push(si)
+        }
+    }
+    ensure_ddl_backup(mut st, mut tx)
+    begin_alter(mut st, mut tx, ti)?
+    st.tables[ti].schema = target_sc.clone()
+    for si in owned_seqs {
+        begin_alter(mut st, mut tx, si)?
+        st.tables[si].schema = target_sc.clone()
+    }
+    catalog_changed(mut st, mut tx)
+    0u64
+}
+
+/// `ALTER TYPE name { ADD VALUE [IF NOT EXISTS] 'label' | RENAME TO name | OWNER TO role | SET SCHEMA schema }`.
 /// The change is a new version of the type, which others see once it commits.
 @overflow(wrap)
 fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput fails { PgError } {
@@ -978,6 +1029,16 @@ fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
         next.typname = move new_name
     } else if p_eat_kw(mut p, "owner") {
         change_owner(mut st, mut tx, mut p, SEC_TYPE, next.oid)?
+    } else if p_eat_kw(mut p, "set") {
+        p_require_kw(mut p, "schema")?
+        let new_sc = p_expect_ident(mut p)?
+        let (target_sc, _) = check_set_schema_target(st, tx.snapshot, new_sc)?
+        if ascii_lower(next.nspname) != ascii_lower(target_sc) {
+            if find_user_type_in_schema(st, tx.snapshot, target_sc, next.typname) >= 0i64 || find_table_in_schema(st, tx.snapshot, target_sc, next.typname) >= 0i64 {
+                fail pg_err_of(SqlState.DuplicateObject, "type \"%\" already exists", next.typname)
+            }
+            next.nspname = move target_sc
+        }
     } else {
         fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER TYPE action")
     }
@@ -2074,6 +2135,7 @@ fn begin_alter(mut st: EngineState, mut tx: TxnState, ti: u64) needs { std.sys.F
     if table_is_paged(st, ti) { bp_materialize_table(mut st, ti)? }
     refresh_table_copies(st, mut tx, ti)
     if st.tables[ti].altered_xid != tx.xid {
+        st.tables[ti].prior_schema = table_schema(st.tables[ti])
         st.tables[ti].prior_name = st.tables[ti].name.clone()
         st.tables[ti].prior_cols = st.tables[ti].cols.clone()
         st.tables[ti].prior_checks = st.tables[ti].checks.clone()
@@ -2183,7 +2245,7 @@ fn drop_schemas(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
 }
 
 /// `ALTER SCHEMA name { RENAME TO new_name | OWNER TO role }`.
-fn alter_schema(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput fails { PgError } {
+fn alter_schema(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
     let name = p_expect_ident(mut p)?
     let soid = schema_oid_in(st, tx.snapshot, name)
     if soid == 0i64 { fail pg_err_of(SqlState.UndefinedSchema, "schema \"%\" does not exist", name) }
@@ -2212,6 +2274,20 @@ fn alter_schema(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     let holder = schema_held_by_other(st, db, name, tx.xid)
     if holder != 0u64 { return exec_would_block(holder) }
     let old_lo = ascii_lower(name)
+    let move_tis: Vec<u64> = []
+    for ti in 0u64..st.tables.len() {
+        if st.tables[ti].db_name == db && ascii_lower(table_schema(st.tables[ti])) == old_lo && relation_visible(st, tx.snapshot, st.tables[ti]) {
+            let th = foreign_writer(st, ti, tx.xid)
+            if th != 0u64 { return exec_would_block(th) }
+            move_tis.push(ti)
+        }
+    }
+    for ty in st.types {
+        if ty.db_name == db && is_user_type(ty.oid) && ascii_lower(ty.nspname) == old_lo && type_visible(st, tx.snapshot, ty) {
+            let tyh = type_held_by_other(st, ty.oid, tx.xid)
+            if tyh != 0u64 { return exec_would_block(tyh) }
+        }
+    }
     let fn_count = st.functions.len()
     for fi in 0u64..fn_count {
         if st.functions[fi].db_name == db && ascii_lower(fn_schema(st.functions[fi])) == old_lo && function_seen(st, tx.snapshot, fi) {
@@ -2223,8 +2299,9 @@ fn alter_schema(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     for sc in mut st.schemas {
         if sc.oid == soid.to_u32() && sc.db_name == db && sc.dropped_xid == 0u64 { sc.name = new_name.clone() }
     }
-    for t in mut st.tables {
-        if t.db_name == db && ascii_lower(table_schema(t)) == old_lo { t.schema = new_name.clone() }
+    for ti in move_tis {
+        begin_alter(mut st, mut tx, ti)?
+        st.tables[ti].schema = new_name.clone()
     }
     for ty in mut st.types {
         if ty.db_name == db && is_user_type(ty.oid) && ascii_lower(ty.nspname) == old_lo { ty.nspname = new_name.clone() }
@@ -2323,14 +2400,23 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
     if p_eat_kw(mut p, "function") || p_eat_kw(mut p, "routine") { return alter_function(mut st, mut tx, mut p)? }
     let materialized = p_eat_kw(mut p, "materialized")
     if p_eat_kw(mut p, "view") {
-        // The owner is all that may be changed of a view.
         let if_exists = parse_if_exists(mut p)
         let name = parse_object_name(mut p)?
-        if !p_eat_kw(mut p, "owner") { fail pg_err(SqlState.FeatureNotSupported, "ALTER VIEW is not supported") }
+        let is_owner = p_eat_kw(mut p, "owner")
+        let is_set_sc = !is_owner && p_eat_kw(mut p, "set")
+        if !is_owner && !is_set_sc { fail pg_err(SqlState.FeatureNotSupported, "ALTER VIEW is not supported") }
         let tag = if materialized { "ALTER MATERIALIZED VIEW" } else { "ALTER VIEW" }
         let at = find_table_idx(st, tx.snapshot, name)
         if at < 0i64 { return skip_or_fail(if_exists, tag, pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name))? }
         if st.tables[at.to_u64()].relkind != (if materialized { REL_MATVIEW } else { REL_VIEW }) { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a view", name) }
+        if is_set_sc {
+            p_require_kw(mut p, "schema")?
+            let new_sc = p_expect_ident(mut p)?
+            expect_statement_end(p)?
+            let wait = set_relation_schema(mut st, mut tx, at.to_u64(), new_sc)?
+            if wait != 0u64 { return exec_would_block(wait) }
+            return exec_tag_only(move tag)
+        }
         let oid = st.tables[at.to_u64()].oid
         change_owner(mut st, mut tx, mut p, SEC_RELATION, oid)?
         expect_statement_end(p)?
@@ -2485,6 +2571,15 @@ fn alter_sequence(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecO
             st.tables[ot].cols[oci].auto_inc = false
         }
         catalog_changed(mut st, mut tx)
+    } else if p_eat_kw(mut p, "set") {
+        p_require_kw(mut p, "schema")?
+        let new_sc = p_expect_ident(mut p)?
+        expect_statement_end(p)?
+        if st.tables[ti].relkind == REL_SEQUENCE && st.tables[ti].owner_table_oid != 0u32 {
+            fail pg_err(SqlState.FeatureNotSupported, "cannot move sequence because it is owned by a table column")
+        }
+        let wait = set_relation_schema(mut st, mut tx, ti, new_sc)?
+        if wait != 0u64 { return exec_would_block(wait) }
     } else {
         fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER SEQUENCE action")
     }
@@ -2594,6 +2689,14 @@ fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) n
         let had = st.tables[ti].cols[ci.to_u64()].oid
         alter_column(mut st, mut tx, mut p, ti, ci.to_u64())?
         if st.tables[ti].cols[ci.to_u64()].oid != had { recheck_policies(st, tx.snapshot, ti)? }
+    } else if p_eat_kw(mut p, "set") {
+        if p_eat_kw(mut p, "schema") {
+            let new_sc = p_expect_ident(mut p)?
+            let wait = set_relation_schema(mut st, mut tx, ti, new_sc)?
+            if wait != 0u64 { fail pg_err(SqlState.WouldBlock(wait), "") }
+            return
+        }
+        fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER TABLE SET action")
     } else if p_eat_kw(mut p, "rename") {
         if p_eat_kw(mut p, "to") {
             let new_name = p_expect_ident(mut p)?
@@ -2978,6 +3081,7 @@ fn drop_column(mut st: EngineState, mut tx: TxnState, ti: u64, col: u64, cascade
         }
     }
     drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), oid, att_drop)
+    drop_col_acl(mut st, mut tx, oid, att_drop.to_u32())?
     ensure_prior_rows(mut st, ti, tx.xid)
     let _ = try st.tables[ti].cols.remove(ci)
     stats_forget_column(mut st, tx, ti, ci, true)

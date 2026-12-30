@@ -3267,7 +3267,7 @@ fn parse_image_meta(
                 }
             }
             b"BGSC" => {
-                let _ver = r.u8()?;
+                let ver = r.u8()?;
                 let nroles = usize::try_from(r.uv()?)?;
                 for _ in 0..nroles {
                     let oid = r.u32_le()?;
@@ -3277,6 +3277,14 @@ fn parse_image_meta(
                     let password = r.str()?;
                     let _member_of = r.oids()?;
                     let _admin_of = r.oids()?;
+                    if ver == 2 {
+                        let ncfg = usize::try_from(r.uv()?)?;
+                        for _ in 0..ncfg {
+                            let _db = r.str()?;
+                            let _param = r.str()?;
+                            let _val = r.str()?;
+                        }
+                    }
                     roles.push(MetaRole { oid, password });
                 }
                 let nsecs = usize::try_from(r.uv()?)?;
@@ -3293,11 +3301,14 @@ fn parse_image_meta(
                         let privs = r.u32_le()?;
                         let grantable = r.u32_le()?;
                         let _grantor = r.u32_le()?;
-                        acl.push(MetaAcl {
-                            grantee,
-                            privs,
-                            grantable,
-                        });
+                        let attnum = if ver == 2 { r.u32_le()? } else { 0u32 };
+                        if attnum == 0 {
+                            acl.push(MetaAcl {
+                                grantee,
+                                privs,
+                                grantable,
+                            });
+                        }
                     }
                     let npol = usize::try_from(r.uv()?)?;
                     for _ in 0..npol {
