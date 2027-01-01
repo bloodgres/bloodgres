@@ -1,10 +1,13 @@
-//! Live differential oracle comparing Bloodgres against real PostgreSQL 16 across
+//! Live differential oracle comparing Bloodgres against real PostgreSQL 18 across
 //! Phases 14, 15, 16, 17, and 18.
 //!
-//! Spawns a temporary local PostgreSQL 16 cluster (with `max_prepared_transactions = 16`)
-//! when `/usr/lib/postgresql/16/bin/postgres` and `initdb` are present, and executes
-//! identical SQL workloads against both PostgreSQL 16 and Bloodgres, asserting exact
-//! parity on rows and SQLSTATE codes. Skips cleanly if PostgreSQL 16 is not installed.
+//! Spawns a temporary local PostgreSQL 18 cluster (with `max_prepared_transactions = 16`):
+//! - First checks native `/usr/lib/postgresql/18/bin/postgres` and `initdb`.
+//! - Otherwise spawns an ephemeral Docker container from `pgvector/pgvector:pg18`.
+//! - Never falls back to PostgreSQL 16; skips cleanly if neither PG18 source is available.
+//!
+//! Executes identical SQL workloads against both PostgreSQL 18 and Bloodgres, asserting
+//! exact parity on rows and SQLSTATE codes.
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -17,33 +20,61 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-struct Pg16Instance {
-    child: Child,
-    dir: PathBuf,
+const PG18_DOCKER_IMAGE: &str = "pgvector/pgvector:pg18";
+
+enum Pg18Backend {
+    Native { child: Child, dir: PathBuf },
+    Docker { container_id: String },
+}
+
+struct Pg18Instance {
+    backend: Pg18Backend,
     port: u16,
 }
 
-impl Pg16Instance {
+impl Pg18Instance {
     fn try_start() -> Option<Self> {
-        let initdb = Path::new("/usr/lib/postgresql/16/bin/initdb");
-        let postgres = Path::new("/usr/lib/postgresql/16/bin/postgres");
+        if let Some(native) = Self::try_start_native() {
+            return Some(native);
+        }
+        Self::try_start_docker()
+    }
+
+    fn try_start_native() -> Option<Self> {
+        let initdb = Path::new("/usr/lib/postgresql/18/bin/initdb");
+        let postgres = Path::new("/usr/lib/postgresql/18/bin/postgres");
         if !initdb.exists() || !postgres.exists() {
             return None;
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("bg_pg16_oracle_{}_{}", std::process::id(), seq));
+        let dir = std::env::temp_dir().join(format!("bg_pg18_oracle_{}_{}", std::process::id(), seq));
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         let sock = dir.join("sock");
         std::fs::create_dir_all(&sock).expect("create sock dir");
 
         let out = Command::new(initdb)
-            .args(["-D", data.to_str().unwrap(), "-U", "postgres", "-A", "trust", "--no-locale", "-E", "UTF8"])
+            .args([
+                "-D",
+                data.to_str().unwrap(),
+                "-U",
+                "postgres",
+                "-A",
+                "trust",
+                "--no-locale",
+                "--no-sync",
+                "-E",
+                "UTF8",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .expect("run initdb");
-        assert!(out.status.success(), "initdb failed: {}", String::from_utf8_lossy(&out.stderr));
+            .expect("run PG18 initdb");
+        assert!(
+            out.status.success(),
+            "PG18 initdb failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
 
         // Pick a free loopback TCP port.
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
@@ -52,51 +83,202 @@ impl Pg16Instance {
 
         let child = Command::new(postgres)
             .args([
-                "-D", data.to_str().unwrap(),
-                "-k", sock.to_str().unwrap(),
-                "-h", "127.0.0.1",
-                "-p", &port.to_string(),
-                "-c", "max_prepared_transactions=16",
-                "-c", "fsync=off",
-                "-c", "listen_addresses=127.0.0.1",
-                "-c", "lc_monetary=C",
+                "-D",
+                data.to_str().unwrap(),
+                "-k",
+                sock.to_str().unwrap(),
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port.to_string(),
+                "-c",
+                "max_prepared_transactions=16",
+                "-c",
+                "fsync=off",
+                "-c",
+                "listen_addresses=127.0.0.1",
+                "-c",
+                "lc_monetary=C",
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .expect("spawn postgres");
+            .expect("spawn PG18 postgres");
 
-        Some(Self { child, dir, port })
+        Some(Self {
+            backend: Pg18Backend::Native { child, dir },
+            port,
+        })
+    }
+
+    fn try_start_docker() -> Option<Self> {
+        let image_ok = Command::new("docker")
+            .args(["image", "inspect", PG18_DOCKER_IMAGE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !image_ok {
+            return None;
+        }
+
+        let run = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--tmpfs",
+                "/var/lib/postgresql:rw,size=256m",
+                "-e",
+                "POSTGRES_USER=postgres",
+                "-e",
+                "POSTGRES_HOST_AUTH_METHOD=trust",
+                "-e",
+                "POSTGRES_INITDB_ARGS=--no-sync --no-locale -E UTF8",
+                "-p",
+                "127.0.0.1:0:5432",
+                PG18_DOCKER_IMAGE,
+                "postgres",
+                "-c",
+                "max_prepared_transactions=16",
+                "-c",
+                "fsync=off",
+                "-c",
+                "synchronous_commit=off",
+                "-c",
+                "full_page_writes=off",
+                "-c",
+                "lc_monetary=C",
+            ])
+            .output()
+            .expect("spawn docker run for PG18");
+        assert!(
+            run.status.success(),
+            "docker run {PG18_DOCKER_IMAGE} failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let container_id = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+        assert!(!container_id.is_empty(), "docker run returned empty container id");
+
+        // Construct self immediately so Drop always cleans up the container on any error below.
+        let mut inst = Self {
+            backend: Pg18Backend::Docker {
+                container_id: container_id.clone(),
+            },
+            port: 0,
+        };
+
+        let port_out = Command::new("docker")
+            .args(["port", &container_id, "5432"])
+            .output()
+            .expect("run docker port");
+        assert!(
+            port_out.status.success(),
+            "docker port failed: {}",
+            String::from_utf8_lossy(&port_out.stderr)
+        );
+        let port_text = String::from_utf8_lossy(&port_out.stdout);
+        let port: u16 = port_text
+            .lines()
+            .find_map(|line| line.trim().rsplit_once(':').and_then(|(_, p)| p.parse().ok()))
+            .unwrap_or_else(|| panic!("failed to parse docker port output: {port_text:?}"));
+        inst.port = port;
+        Some(inst)
+    }
+
+    fn backend_label(&self) -> &'static str {
+        match self.backend {
+            Pg18Backend::Native { .. } => "native PG18",
+            Pg18Backend::Docker { .. } => "docker pgvector/pgvector:pg18",
+        }
     }
 
     fn url(&self) -> String {
-        format!("postgres://postgres@127.0.0.1:{}/postgres", self.port)
+        format!("postgres://postgres@127.0.0.1:{}/postgres?sslmode=disable", self.port)
+    }
+
+    fn diagnostics(&self) -> String {
+        match &self.backend {
+            Pg18Backend::Native { .. } => String::new(),
+            Pg18Backend::Docker { container_id } => Command::new("docker")
+                .args(["logs", container_id])
+                .output()
+                .ok()
+                .map(|o| {
+                    format!(
+                        "\nstdout:\n{}\nstderr:\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                })
+                .unwrap_or_default(),
+        }
     }
 
     async fn wait_ready(&self) -> Client {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            match tokio_postgres::connect(&self.url(), NoTls).await {
+            let last_err = match tokio_postgres::connect(&self.url(), NoTls).await {
                 Ok((client, conn)) => {
                     tokio::spawn(async move {
                         let _ = conn.await;
                     });
-                    return client;
+                    match client
+                        .query_one(
+                            "SELECT 1, current_setting('server_version_num')::int, version()",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(row) => {
+                            let one: i32 = row.get(0);
+                            let ver_num: i32 = row.get(1);
+                            let ver_str: String = row.get(2);
+                            assert_eq!(one, 1);
+                            assert!(
+                                ver_num >= 180_000,
+                                "expected PostgreSQL 18+, got server_version_num={ver_num} ({ver_str})"
+                            );
+                            eprintln!(
+                                "PG18 differential oracle connected ({}): {ver_str}",
+                                self.backend_label()
+                            );
+                            return client;
+                        }
+                        Err(e) => format!("readiness query failed: {e}"),
+                    }
                 }
-                Err(_) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(e) => panic!("postgres 16 did not become ready: {e}"),
+                Err(e) => format!("connect failed: {e}"),
+            };
+            if Instant::now() >= deadline {
+                panic!(
+                    "PostgreSQL 18 ({}) did not become ready within 60s: {last_err}{}",
+                    self.backend_label(),
+                    self.diagnostics()
+                );
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
 
-impl Drop for Pg16Instance {
+impl Drop for Pg18Instance {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        match &mut self.backend {
+            Pg18Backend::Native { child, dir } => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            Pg18Backend::Docker { container_id } => {
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", container_id])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
     }
 }
 
@@ -141,9 +323,11 @@ async fn check_parity(pg: &Client, bg: &Client, stmts: &[&str], diffs: &mut Vec<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v060_differential_oracle_vs_postgres16() {
-    let Some(pg_inst) = Pg16Instance::try_start() else {
-        eprintln!("skipping PG16 differential oracle: /usr/lib/postgresql/16/bin/postgres not found");
+async fn pg18_differential_oracle_v060_phases_14_to_18() {
+    let Some(pg_inst) = Pg18Instance::try_start() else {
+        eprintln!(
+            "skipping PG18 differential oracle: neither /usr/lib/postgresql/18/bin/postgres nor Docker image {PG18_DOCKER_IMAGE} is available"
+        );
         return;
     };
     let pg = pg_inst.wait_ready().await;
@@ -168,7 +352,7 @@ async fn v060_differential_oracle_vs_postgres16() {
         "SELECT id, name, qty FROM p14_t ORDER BY id",
         "CREATE TABLE p14_src (id int, name text, qty int)",
         "INSERT INTO p14_src VALUES (2, 'b2', 25), (5, 'e', 50)",
-        // MERGE on table with rules must fail 0A000 in both PG16 and Bloodgres
+        // MERGE on table with rules must fail 0A000 in both PG18 and Bloodgres
         "MERGE INTO p14_t t USING p14_src s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = s.name, qty = s.qty",
         // MERGE on plain table
         "CREATE TABLE p14_m (id int PRIMARY KEY, name text, qty int)",
@@ -261,7 +445,7 @@ async fn v060_differential_oracle_vs_postgres16() {
 
     assert!(
         diffs.is_empty(),
-        "PG16 vs Bloodgres differential oracle found {} mismatch(es):\n\n{}",
+        "PG18 vs Bloodgres differential oracle found {} mismatch(es):\n\n{}",
         diffs.len(),
         diffs.join("\n\n")
     );
