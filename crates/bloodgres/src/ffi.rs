@@ -43,8 +43,9 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Largest buffered response [`Session::feed`] will allocate for.
-const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// Output buffer a response is sent in, piece by piece, if the engine hands it out in pieces. An
+/// engine that hands out only whole responses asks for more, and gets what it asks for.
+pub(crate) const RESPONSE_CHUNK_BYTES: usize = 1024 * 1024;
 /// Maximum consecutive `BLOODGRES_BUF_SMALL` retries in [`Session::feed`] when concurrent
 /// async notifications arrive while draining a growing response buffer.
 const MAX_BUF_SMALL_RETRIES: u32 = 16;
@@ -1278,21 +1279,61 @@ impl Session {
         Ok((status, written))
     }
 
+    /// Like [`feed`](Self::feed), but what is ready may be only the first part of the response: a
+    /// buffer that comes back full means that there may be more, to be had by feeding nothing.
+    pub(crate) fn feed_chunk(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<FeedStatus> {
+        self.last_written = 0;
+        let (status, written) = self.feed_once(input, out, 0)?;
+        self.last_written = written;
+        Ok(status)
+    }
+
     fn feed_raw(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(FeedStatus, usize)> {
+        let (mut status, mut written) = self.feed_once(input, out, 0)?;
+        while written >= RESPONSE_CHUNK_BYTES
+            && written == out.len()
+            && matches!(status, FeedStatus::Ok(_))
+        {
+            let more = written.saturating_mul(2);
+            out.try_reserve_exact(more - out.len())
+                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+            out.resize(more, 0);
+            match self.feed_once(&[], out, written)? {
+                (FeedStatus::Ok(n), _) if n > 0 => {
+                    written += n;
+                    status = FeedStatus::Ok(written);
+                }
+                (FeedStatus::Terminated, n) => return Ok((FeedStatus::Terminated, written + n)),
+                // Nothing more. Whatever a later statement waits for, the next call finds out.
+                _ => break,
+            }
+        }
+        Ok((status, written))
+    }
+
+    /// One turn of the engine, whose output goes to `out[at..]`. Returns how much that is.
+    fn feed_once(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        at: usize,
+    ) -> Result<(FeedStatus, usize)> {
         self.engine.check_not_poisoned()?;
         let _thread = ensure_blood_thread();
 
-        if out.len() < 4096 {
-            out.resize(4096, 0);
+        if out.len() < at + 4096 {
+            out.resize(at + 4096, 0);
         }
         let mut needed: u64 = 0;
+        let room = &mut out[at..];
+        // SAFETY: both slices are valid for their lengths during the call.
         let mut status = unsafe {
             sys::bloodgres_session_feed(
                 self.handle,
                 input.as_ptr(),
                 input.len(),
-                out.as_mut_ptr(),
-                out.len(),
+                room.as_mut_ptr(),
+                room.len(),
                 &mut needed,
             )
         };
@@ -1307,8 +1348,9 @@ impl Session {
                 .into());
             }
             retries += 1;
-            grow_response(out, needed)?;
+            grow_response(out, at, needed)?;
             needed = 0;
+            let room = &mut out[at..];
             // Drain buffered response without re-feeding `input`
             let empty: [u8; 0] = [];
             status = unsafe {
@@ -1316,8 +1358,8 @@ impl Session {
                     self.handle,
                     empty.as_ptr(),
                     0,
-                    out.as_mut_ptr(),
-                    out.len(),
+                    room.as_mut_ptr(),
+                    room.len(),
                     &mut needed,
                 )
             };
@@ -1329,7 +1371,7 @@ impl Session {
                 Err(read_thread_trap())
             }
             sys::BLOODGRES_OK => match usize::try_from(needed) {
-                Ok(written) if written <= out.len() => Ok((FeedStatus::Ok(written), written)),
+                Ok(written) if written <= out.len() - at => Ok((FeedStatus::Ok(written), written)),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "engine reported more response bytes than the buffer holds",
@@ -1341,7 +1383,7 @@ impl Session {
             sys::BLOODGRES_TERMINATED => {
                 let written = usize::try_from(needed)
                     .ok()
-                    .filter(|&n| n <= out.len())
+                    .filter(|&n| n <= out.len() - at)
                     .unwrap_or(0);
                 Ok((FeedStatus::Terminated, written))
             }
@@ -1350,20 +1392,29 @@ impl Session {
     }
 }
 
-/// Grow `out` to the `needed` bytes of a buffered response, up to [`MAX_RESPONSE_BYTES`].
-fn grow_response(out: &mut Vec<u8>, needed: u64) -> io::Result<()> {
-    let needed = usize::try_from(needed)
-        .ok()
-        .filter(|&n| n <= MAX_RESPONSE_BYTES)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("response of {needed} bytes exceeds the 64 MiB limit"),
-            )
-        })?;
-    out.try_reserve_exact(needed.saturating_sub(out.len()))
-        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-    out.resize(needed, 0);
+/// Make room after `out[..at]` for a buffered response of `needed` bytes: for a piece of it first, which
+/// is enough for an engine that hands it out in pieces, then for all of it.
+///
+/// There is no limit but memory. PostgreSQL has none either.
+fn grow_response(out: &mut Vec<u8>, at: usize, needed: u64) -> io::Result<()> {
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            format!("out of memory for a response of {needed} bytes"),
+        )
+    };
+    let needed = usize::try_from(needed).map_err(|_| too_large())?;
+    let room = if out.len() - at < RESPONSE_CHUNK_BYTES {
+        needed.min(RESPONSE_CHUNK_BYTES)
+    } else {
+        needed
+    };
+    let len = at.checked_add(room).ok_or_else(too_large)?;
+    if len > out.len() {
+        out.try_reserve_exact(len - out.len())
+            .map_err(|_| too_large())?;
+        out.resize(len, 0);
+    }
     Ok(())
 }
 
