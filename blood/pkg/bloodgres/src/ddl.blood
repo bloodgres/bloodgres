@@ -36,12 +36,45 @@ fn validate_include_cols(cols: Vec<ColumnDef>, method: str, key_cols: Vec<str>, 
 /// Create and fill a unique btree index; 23505 when existing rows collide. The caller has ruled
 /// out other transactions' uncommitted rows (see foreign_writer).
 fn add_unique_index_inc(mut st: EngineState, xid: u64, table_oid: u32, move name: str, move cols: Vec<str>, move inc: Vec<str>, opts: KeyOpts) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let ti = table_with_oid(st, table_oid)
+    for c in cols {
+        let ci = find_col_idx(st.tables[ti].cols, c)
+        if ci >= 0i64 && st.tables[ti].cols[ci.to_u64()].gen_virtual { fail pg_err_of(SqlState.FeatureNotSupported, "% constraints on virtual generated columns are not supported", if opts.primary { "primary key" } else { "unique" }) }
+    }
     let oid = allocate_oid(mut st)?
+    if opts.without_overlaps {
+        add_temporal_key(mut st, xid, ti, name, cols, opts)?
+        st.indexes.push(IndexDef { oid, name: move name, table_oid, col_names: move cols, unique: false, method: "gist", created_xid: xid, deferrable: opts.deferrable, initially_deferred: opts.initially_deferred, is_constraint: true, primary: opts.primary, without_overlaps: true })
+        st.catalog_epoch = st.catalog_epoch + 1u64
+        return
+    }
     add_index(mut st, xid, IndexDef {
         oid, name: move name, table_oid, col_names: move cols, unique: true, method: "btree", created_xid: xid,
         nulls_not_distinct: opts.nulls_not_distinct, deferrable: opts.deferrable, initially_deferred: opts.initially_deferred, is_constraint: true, primary: opts.primary,
         include_cols: move inc,
     })?
+}
+
+/// The EXCLUDE constraint that enforces PRIMARY KEY or UNIQUE (..., r WITHOUT OVERLAPS). Its index is there for the
+/// catalog only.
+fn add_temporal_key(mut st: EngineState, xid: u64, ti: u64, name: str, cols: Vec<str>, opts: KeyOpts) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if cols.len() < 2u64 { fail pg_err(SqlState.SyntaxError, "constraint using WITHOUT OVERLAPS needs at least two columns") }
+    if st.tables[ti].relkind == REL_PARTITIONED_TABLE { fail pg_err(SqlState.FeatureNotSupported, "WITHOUT OVERLAPS constraints are not supported on partitioned tables") }
+    let elems: Vec<ExcludeElem> = []
+    for i in 0u64..cols.len() {
+        let at = find_col_idx(st.tables[ti].cols, cols[i])
+        if at < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column \"%\" named in key does not exist", cols[i]) }
+        let oid = st.tables[ti].cols[at.to_u64()].oid
+        let last = i + 1u64 == cols.len()
+        let ranged = is_any_range_in(st, oid) || is_any_multirange_in(st, oid)
+        if last && !ranged { fail pg_err_of(SqlState.DatatypeMismatch, "column \"%\" in WITHOUT OVERLAPS is not a range or multirange type", cols[i]) }
+        if !ranged && !has_extension(st, st.tables[ti].db_name, "btree_gist") { fail pg_err_of(SqlState.UndefinedObject, "data type % has no default operator class for access method \"gist\"", pg_type_display_name(oid)) }
+        elems.push(ExcludeElem { col_name: cols[i].clone(), expr_toks: [], op: if last { "&&" } else { "=" } })
+    }
+    let ex = ExcludeDef { oid: allocate_oid(mut st)?, name: name.clone(), method: "gist", elems: move elems, where_toks: [], deferrable: opts.deferrable, initially_deferred: opts.initially_deferred, created_xid: xid }
+    let fresh = engine_take_snapshot_in(st, xid, st.tables[ti].db_name)
+    validate_exclude_existing(st, fresh, ti, ex)?
+    st.tables[ti].excludes.push(move ex)
 }
 
 fn add_unique_index(mut st: EngineState, xid: u64, table_oid: u32, move name: str, move cols: Vec<str>, opts: KeyOpts) needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -66,6 +99,7 @@ struct KeyOpts {
     nulls_not_distinct: bool = false
     deferrable: bool = false
     initially_deferred: bool = false
+    without_overlaps: bool = false
 }
 
 /// `[NOT] DEFERRABLE` and `INITIALLY {DEFERRED | IMMEDIATE}`, if one is next.
@@ -663,6 +697,25 @@ struct ColumnSpec {
     has_seq_opts: bool = false
 }
 
+/// `NOT NULL` or `NULL` of column `cname`: two that contradict each other, or other names for the same.
+fn note_nullness(mut said: Option<bool>, not_null: bool, mut name: str, given: str, cname: str, table: str) fails { PgError } {
+    if said is .Some(before) && before != not_null { fail pg_err(SqlState.SyntaxError, "conflicting NULL/NOT NULL declarations for column \"${cname}\" of table \"${table}\"") }
+    if name.len() > 0u64 && given.len() > 0u64 && name != given { fail pg_err(SqlState.InternalError, "conflicting not-null constraint names \"${name}\" and \"${given}\"") }
+    if given.len() > 0u64 { name = given.clone() }
+    said = .Some(not_null)
+}
+
+/// `NO INHERIT`, if it is next.
+@overflow(wrap)
+fn eat_no_inherit(mut p: Parser) -> bool {
+    if !(p_kw_at(p, p.pos, "no") && p_kw_at(p, p.pos + 1u64, "inherit")) { return false }
+    p.pos = p.pos + 2u64
+    true
+}
+
+/// `[VIRTUAL | STORED]` after a generation expression: is it virtual, as it is if nothing is said?
+fn eat_virtual(mut p: Parser) -> bool { !p_eat_kw(mut p, "stored") && (p_eat_kw(mut p, "virtual") || true) }
+
 @overflow(wrap)
 fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str, move cname: str) -> ColumnSpec needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let (oid, auto_inc, typmod) = parse_column_type(mut p, st, snap)?
@@ -680,6 +733,10 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
     let pk_auto = false
     let unique_auto = false
     let given = ""
+    let said: Option<bool> = .None
+    let nn_name = ""
+    let nn_no_inherit = false
+    let gen_virtual = false
     let checks: Vec<Vec<Token>> = Vec.new()
     let pk_opts = KeyOpts {}
     let unique_opts = KeyOpts {}
@@ -693,7 +750,9 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
             given = p_expect_ident(mut p)?
         } else if p_kw_at(p, p.pos, "not") && p_kw_at(p, p.pos + 1u64, "null") {
             p.pos = p.pos + 2u64
+            note_nullness(mut said, true, mut nn_name, std.mem.replace(mut given, ""), cname, table)?
             not_null = true
+            if eat_no_inherit(mut p) { nn_no_inherit = true }
         } else if p_eat_kw(mut p, "not") {
             p_require_kw(mut p, "deferrable")?
         } else if p_eat_kw(mut p, "deferrable") {
@@ -703,10 +762,13 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
         } else if p_eat_kw(mut p, "collate") {
             col_coll_oid = resolve_collation_oid(st, snap, p_parse_qualified_name(mut p)?)?
         } else if p_eat_kw(mut p, "null") {
+            note_nullness(mut said, false, mut nn_name, "", cname, table)?
+            given = ""
             not_null = false
         } else if p_eat_kw(mut p, "primary") {
             p_require_kw(mut p, "key")?
             is_pk = true
+            note_nullness(mut said, true, mut nn_name, "", cname, table)?
             not_null = true
             pk_auto = given.len() == 0u64
             pk_name = if given.len() > 0u64 { std.mem.replace(mut given, "") } else { "pkey" }
@@ -720,6 +782,7 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
         } else if p_eat_kw(mut p, "check") {
             checks.push(paren_tokens(mut p)?)
             check_names.push(std.mem.replace(mut given, ""))
+            let _ = eat_no_inherit(mut p) || p_eat_kw(mut p, "enforced")
         } else if p_eat_kw(mut p, "default") {
             default = parse_default(mut p, st, snap, table, cname, oid)?
             if default.own_seq { auto_inc = true }
@@ -731,13 +794,14 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
             }
             p_require_kw(mut p, "as")?
             if p_is_sym(p, "(") {
-                if !is_always { fail pg_err(SqlState.SyntaxError, "generated columns must be GENERATED ALWAYS") }
+                if !is_always { fail pg_err(SqlState.SyntaxError, "for a generated column, GENERATED ALWAYS must be specified") }
                 generated = paren_tokens(mut p)?
-                p_require_kw(mut p, "stored")?
+                gen_virtual = eat_virtual(mut p)
                 continue
             }
             p_require_kw(mut p, "identity")?
             auto_inc = true
+            note_nullness(mut said, true, mut nn_name, "", cname, table)?
             not_null = true
             identity = if is_always { 97u8 } else { 100u8 }
             seq_opts = SeqOpts {}
@@ -763,7 +827,7 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
             fail pg_err_of(SqlState.SyntaxError, "unsupported column option near '%'", p_peek(p).text)
         }
     }
-    let col = ColumnDef { name: move cname, oid, typmod, not_null, is_pk, auto_inc, default_val: Val.Null, identity, collation_oid: col_coll_oid }
+    let col = ColumnDef { name: move cname, oid, typmod, not_null, is_pk, auto_inc, default_val: Val.Null, identity, collation_oid: col_coll_oid, gen_virtual, nn_name: move nn_name, nn_no_inherit }
     default.own_seq = auto_inc
     set_default(mut col, move default)
     if generated.len() > 0u64 && has_default(col) { fail pg_err_of(SqlState.SyntaxError, "both default and generation expression specified for column \"%\"", col.name) }
@@ -771,7 +835,7 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
     ColumnSpec { col: move col, pk_name: move pk_name, unique_name: move unique_name, pk_auto, unique_auto, pk_opts, unique_opts, fks: move fks, checks: move checks, check_names: move check_names, start, seq_opts, has_seq_opts }
 }
 
-/// A table-level constraint. `kind`: 'p' primary, 'u' unique, 'c' check, 'f' foreign, 'x' exclude.
+/// A table-level constraint. `kind`: 'p' primary, 'u' unique, 'c' check, 'f' foreign, 'x' exclude, 'n' not null.
 struct TableConstraint {
     kind: u8
     name: str
@@ -784,6 +848,7 @@ struct TableConstraint {
     fk: Vec<FkSpec>         // CON_FOREIGN: the one
     exclude: Vec<ExcludeDef> = [] // CON_EXCLUDE: the one
     not_valid: bool
+    no_inherit: bool = false
 }
 
 const CON_PRIMARY: u8 = 112u8
@@ -791,9 +856,27 @@ const CON_UNIQUE: u8 = 117u8
 const CON_CHECK: u8 = 99u8
 const CON_FOREIGN: u8 = 102u8
 const CON_EXCLUDE: u8 = 120u8
+const CON_NOT_NULL: u8 = 110u8
+
+/// `(a, b [WITHOUT OVERLAPS])` of a PRIMARY KEY or UNIQUE constraint.
+fn parse_unique_columns(mut p: Parser, mut opts: KeyOpts) -> Vec<str> fails { PgError } {
+    p_require_sym(mut p, "(")?
+    let out: Vec<str> = []
+    while true {
+        out.push(p_expect_ident(mut p)?)
+        if p_eat_kw(mut p, "without") {
+            p_require_kw(mut p, "overlaps")?
+            opts.without_overlaps = true
+            break
+        }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    p_require_sym(mut p, ")")?
+    move out
+}
 
 fn at_table_constraint(p: Parser) -> bool {
-    p_is_kw(p, "constraint") || p_is_kw(p, "primary") || p_is_kw(p, "foreign") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "exclude")
+    p_is_kw(p, "constraint") || p_is_kw(p, "primary") || p_is_kw(p, "foreign") || p_is_kw(p, "unique") || p_is_kw(p, "check") || p_is_kw(p, "exclude") || (p_is_kw(p, "not") && p_kw_at(p, p.pos + 1u64, "null"))
 }
 
 @overflow(wrap)
@@ -812,22 +895,30 @@ fn parse_table_constraint(mut p: Parser, table: str) -> TableConstraint fails { 
     if p_eat_kw(mut p, "primary") {
         p_require_kw(mut p, "key")?
         kind = CON_PRIMARY
-        cols = parse_name_list(mut p)?
+        cols = parse_unique_columns(mut p, mut opts)?
         name_auto = name.len() == 0u64
         opts.primary = true
     } else if p_eat_kw(mut p, "unique") {
         kind = CON_UNIQUE
         eat_nulls_distinct(mut p, mut opts)?
-        cols = parse_name_list(mut p)?
+        cols = parse_unique_columns(mut p, mut opts)?
         name_auto = name.len() == 0u64
     } else if p_eat_kw(mut p, "check") {
         kind = CON_CHECK
         check = paren_tokens(mut p)?
     } else if p_eat_kw(mut p, "foreign") {
         p_require_kw(mut p, "key")?
-        cols = parse_name_list(mut p)?
+        let period = false
+        cols = parse_key_columns(mut p, mut period)?
         p_require_kw(mut p, "references")?
-        fk.push(parse_references(mut p, name.clone(), cols.clone())?)
+        let spec = parse_references(mut p, name.clone(), cols.clone())?
+        if period != spec.period && spec.ref_cols.len() > 0u64 { fail pg_err(SqlState.InvalidForeignKey, "foreign key uses PERIOD on the ${if period { "referencing table but not the referenced" } else { "referenced table but not the referencing" }} table") }
+        spec.period = period
+        fk.push(move spec)
+    } else if p_eat_kw(mut p, "not") {
+        p_require_kw(mut p, "null")?
+        kind = CON_NOT_NULL
+        cols.push(p_expect_ident(mut p)?)
     } else if p_eat_kw(mut p, "exclude") {
         kind = CON_EXCLUDE
         name_auto = name.len() == 0u64
@@ -837,25 +928,33 @@ fn parse_table_constraint(mut p: Parser, table: str) -> TableConstraint fails { 
     } else {
         fail pg_err(SqlState.FeatureNotSupported, "unsupported table constraint")
     }
+    let no_inherit = false
     while !at_element_end(p) {
-        if (kind == CON_PRIMARY || kind == CON_UNIQUE) && p_eat_kw(mut p, "include") {
-            include_cols = parse_name_list(mut p)?
-            continue
+        if kind == CON_PRIMARY || kind == CON_UNIQUE {
+            if p_eat_kw(mut p, "include") { include_cols = parse_name_list(mut p)?; continue }
+            // How the index is stored is of no consequence here.
+            if p_eat_kw(mut p, "with") { let _ = paren_tokens(mut p)?; continue }
+            if p_eat_kw(mut p, "using") { p_require_kw(mut p, "index")?; p_require_kw(mut p, "tablespace")?; let _ = p_expect_ident(mut p)?; continue }
+        } else if kind == CON_CHECK || kind == CON_NOT_NULL {
+            if eat_no_inherit(mut p) { no_inherit = true; continue }
         }
+        if p_eat_kw(mut p, "enforced") { continue }
+        if p_kw_at(p, p.pos, "not") && p_kw_at(p, p.pos + 1u64, "enforced") { fail pg_err(SqlState.FeatureNotSupported, "NOT ENFORCED constraints are not supported") }
         if eat_deferral(mut p, mut opts)? { continue }
         if p_kw_at(p, p.pos, "not") && p_kw_at(p, p.pos + 1u64, "valid") {
             p.pos = p.pos + 2u64
             not_valid = true
             continue
         }
-        if p_is_sym(p, "(") { let _ = paren_tokens(mut p)? } else { p.pos = p.pos + 1u64 }
+        fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text)
     }
+    if not_valid && (kind == CON_PRIMARY || kind == CON_UNIQUE) { fail pg_err_of(SqlState.FeatureNotSupported, "% constraints cannot be marked NOT VALID", if kind == CON_PRIMARY { "PRIMARY KEY" } else { "UNIQUE" }) }
     if kind == CON_EXCLUDE && exclude.len() > 0u64 {
         if not_valid { fail pg_err(SqlState.FeatureNotSupported, "EXCLUDE constraints cannot be marked NOT VALID") }
         exclude[0u64].deferrable = opts.deferrable
         exclude[0u64].initially_deferred = opts.initially_deferred
     }
-    TableConstraint { kind, name: move name, name_auto, cols: move cols, include_cols: move include_cols, check: move check, opts, fk: move fk, exclude: move exclude, not_valid }
+    TableConstraint { kind, name: move name, name_auto, cols: move cols, include_cols: move include_cols, check: move check, opts, fk: move fk, exclude: move exclude, not_valid, no_inherit }
 }
 
 /// Reject CHECK expressions that do not compile against the table's columns.
@@ -1643,7 +1742,8 @@ fn set_relation_schema(mut st: EngineState, mut tx: TxnState, ti: u64, new_schem
 /// `ALTER TYPE name { ADD VALUE [IF NOT EXISTS] 'label' | RENAME TO name | OWNER TO role | SET SCHEMA schema }`.
 /// The change is a new version of the type, which others see once it commits.
 @overflow(wrap)
-fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
+fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if p_is_kw(p, "if") && p_kw_at(p, p.pos + 1u64, "exists") { fail pg_err(SqlState.SyntaxError, "syntax error at or near \"exists\"") }
     let name = parse_object_name(mut p)?
     let at = find_user_type(st, tx.snapshot, name)
     if at < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "type \"%\" does not exist", name) }
@@ -1659,6 +1759,7 @@ fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
     let next = st.types[ti].clone()
     let renamed_to = ""
     let moved_schema = ""
+    let relabeled: Vec<str> = []
     if p_eat_kw(mut p, "add") {
         p_require_kw(mut p, "value")?
         if next.typtype != "e" { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not an enum", next.typname) }
@@ -1713,6 +1814,9 @@ fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
         }
         next.labels.insert(ins_pos, move new_label) catch { NotFound => {} }
         next.label_ords.insert(ins_pos, new_ord) catch { NotFound => {} }
+    } else if p_is_kw(p, "rename") && p_kw_at(p, p.pos + 1u64, "value") {
+        p.pos = p.pos + 2u64
+        relabeled = rename_enum_label(mut next, mut p)?
     } else if p_eat_kw(mut p, "rename") {
         p_require_kw(mut p, "to")?
         let new_name = p_expect_ident(mut p)?
@@ -1736,6 +1840,12 @@ fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
         fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER TYPE action")
     }
     expect_statement_end(p)?
+    let holding: Vec<u64> = if relabeled.len() > 0u64 { tables_with_enum(st, tx.snapshot, next.oid) } else { [] }
+    for t in holding {
+        let h = foreign_writer(st, t, tx.xid)
+        if h != 0u64 { return exec_would_block(h) }
+        refuse_table_in_use(st, tx, st.tables[t].oid, "ALTER TYPE")?
+    }
     ensure_ddl_backup(mut st, mut tx)
     let ty_oid = next.oid
     let is_comp = text_is(next.typtype, "c")
@@ -1746,6 +1856,7 @@ fn alter_type(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOutpu
         st.types[ti].dropped_xid = tx.xid
         st.types.push(move next)
     }
+    if relabeled.len() > 0u64 { relabel_tables(mut st, mut tx, holding, ty_oid, relabeled[0u64], relabeled[1u64])? }
     if renamed_to.len() > 0u64 || moved_schema.len() > 0u64 {
         if is_comp {
             let rti = find_comp_rel(st, ty_oid)
@@ -1892,6 +2003,7 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
     let expr_oids: Vec<u32> = Vec.new()
     let where_toks: Vec<Token> = Vec.new()
     let opts = KeyOpts {}
+    let key_opts: Vec<u8> = Vec.new()
     p_require_sym(mut p, "(")?
     while true {
         let key_slot = idx_cols.len()
@@ -1915,14 +2027,14 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
             if ks != COLL_SPEC_DEFAULT { key_coll_specs = key_coll_specs | (((ks | 64u8).to_u64()) << (key_slot * 8u64)) }
         }
         if p.toks[p.pos].kind == TOK_IDENT && !p_is_kw(p, "asc") && !p_is_kw(p, "desc") && !p_is_kw(p, "nulls") { opclass = ascii_lower(strip_schema(p_parse_qualified_name(mut p)?)) }
-        let _ = p_eat_kw(mut p, "asc") || p_eat_kw(mut p, "desc")
-        if p_eat_kw(mut p, "nulls") && !p_eat_kw(mut p, "first") { p_require_kw(mut p, "last")? }
+        key_opts.push(parse_key_order(mut p, method)?)
         if !p_eat_sym(mut p, ",") { break }
     }
     p_require_sym(mut p, ")")?
     let included: Vec<str> = Vec.new()
     let with_toks: Vec<Token> = Vec.new()
     let expression = idx_cols.contains("")
+    if !key_opts.contains(KEY_DESC) && !key_opts.contains(KEY_NULLS_FIRST) && !key_opts.contains(KEY_DESC | KEY_NULLS_FIRST) { key_opts = Vec.new() }
     if !expression { expr_toks = Vec.new() }
     while !p_at_end(p) && !p_is_sym(p, ";") {
         if p_is_kw(p, "nulls") { eat_nulls_distinct(mut p, mut opts)? }
@@ -1937,40 +2049,20 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
         fail pg_err(SqlState.FeatureNotSupported, "access method does not support unique indexes")
     }
     let clean_inc = validate_include_cols(st.tables[ti].cols, method, idx_cols, included)?
+    let used_cols = expr_cols.clone()
     let brin_ppr: u32 = 128u32
     let brin_auto = false
     let ivf_lists: u32 = 0u32
-    if with_toks.len() > 0u64 {
-        let wp = Parser { toks: move with_toks, pos: 0u64 }
-        while !p_at_end(wp) {
-            let opt_k = ascii_lower(p_expect_ident(mut wp)?)
-            p_require_sym(mut wp, "=")?
-            let neg = p_eat_sym(mut wp, "-")
-            if text_is(opt_k, "pages_per_range") {
-                if neg || p_peek(wp).kind != TOK_INT { fail pg_err(SqlState.InvalidArgument, "invalid value for pages_per_range") }
-                let v = p_peek(wp).num; wp.pos += 1u64
-                if v < 1i64 || v > 131072i64 { fail pg_err(SqlState.InvalidArgument, "pages_per_range must be between 1 and 131072") }
-                brin_ppr = v.to_u32()
-            } else if text_is(opt_k, "autosummarize") {
-                if neg { fail pg_err(SqlState.InvalidArgument, "invalid value for autosummarize") }
-                let raw_b = ascii_lower(p_peek(wp).text); wp.pos += 1u64
-                if text_is(raw_b, "on") || text_is(raw_b, "true") || text_is(raw_b, "1") { brin_auto = true }
-                else if text_is(raw_b, "off") || text_is(raw_b, "false") || text_is(raw_b, "0") { brin_auto = false }
-                else { fail pg_err(SqlState.InvalidArgument, "invalid value for autosummarize") }
-            } else if text_is(opt_k, "lists") {
-                if neg || p_peek(wp).kind != TOK_INT { fail pg_err(SqlState.InvalidArgument, "invalid value for lists") }
-                let v = p_peek(wp).num; wp.pos += 1u64
-                if v < 1i64 || v > 32768i64 { fail pg_err(SqlState.InvalidArgument, "lists must be between 1 and 32768") }
-                ivf_lists = v.to_u32()
-            } else if text_is(opt_k, "fillfactor") {
-                if neg || p_peek(wp).kind != TOK_INT { fail pg_err(SqlState.InvalidArgument, "invalid value for fillfactor") }
-                let v = p_peek(wp).num; wp.pos += 1u64
-                if v < 10i64 || v > 100i64 { fail pg_err(SqlState.InvalidArgument, "fillfactor must be between 10 and 100") }
-            } else {
-                if !p_at_end(wp) { wp.pos += 1u64 }
-            }
-            if !p_eat_sym(mut wp, ",") { break }
-        }
+    for name in idx_cols { if name.len() > 0u64 { used_cols.push(name.clone()) } }
+    for name in used_cols {
+        let ci = find_col_idx(st.tables[ti].cols, name)
+        if ci >= 0i64 && st.tables[ti].cols[ci.to_u64()].gen_virtual { fail pg_err(SqlState.FeatureNotSupported, "indexes on virtual generated columns are not supported") }
+    }
+    let reloptions: Vec<(str, str)> = if with_toks.len() > 0u64 { parse_reloptions(method, with_toks)? } else { [] }
+    for o in reloptions {
+        if text_is(o.0, "pages_per_range") { brin_ppr = parse_i64_or(o.1, 128i64).to_u32() }
+        else if text_is(o.0, "autosummarize") { brin_auto = text_is(o.1, "on") || text_is(o.1, "true") || text_is(o.1, "1") }
+        else if text_is(o.0, "lists") { ivf_lists = parse_i64_or(o.1, 0i64).to_u32() }
     }
     if text_is(method, "hash") && idx_cols.len() != 1u64 {
         fail pg_err(SqlState.FeatureNotSupported, "access method \"hash\" does not support multicolumn indexes")
@@ -2050,12 +2142,65 @@ fn create_index(mut st: EngineState, mut tx: TxnState, mut p: Parser, unique: bo
         key_coll_specs,
         include_cols: move clean_inc,
         ivf_lists,
+        key_opts: move key_opts,
+        reloptions: move reloptions,
     })?
     if st.tables[ti].relkind == REL_PARTITIONED_TABLE && !only_parent {
         let _ = part_handle_index(mut st, mut tx, ti, (st.indexes.len() - 1u64).to_i64())?
     }
     wal_catalog_change(mut tx)
     exec_tag_only("CREATE INDEX")
+}
+
+/// `[ASC | DESC] [NULLS {FIRST | LAST}]` of an index key: KEY_*.
+fn parse_key_order(mut p: Parser, method: str) -> u8 fails { PgError } {
+    let at = p.pos
+    let opts: u8 = if p_eat_kw(mut p, "desc") { KEY_DESC | KEY_NULLS_FIRST } else { let _ = p_eat_kw(mut p, "asc"); 0u8 }
+    let directed = p.pos != at
+    let nulls = p_eat_kw(mut p, "nulls")
+    if nulls {
+        if p_eat_kw(mut p, "first") { opts = opts | KEY_NULLS_FIRST } else { p_require_kw(mut p, "last")?; opts = opts & KEY_DESC }
+    }
+    if (directed || nulls) && !text_is(method, "btree") { fail pg_err(SqlState.FeatureNotSupported, "access method \"${method}\" does not support ${if directed { "ASC/DESC" } else { "NULLS FIRST/LAST" }} options") }
+    opts
+}
+
+/// What WITH may set of an index, by method: `method.name`, and the least and greatest value of a number.
+const INDEX_OPTIONS: [(str, i64, i64); 15] = [
+    ("btree.fillfactor", 10i64, 100i64), ("btree.deduplicate_items", 0i64, 0i64), ("hash.fillfactor", 10i64, 100i64), ("gist.fillfactor", 10i64, 100i64), ("gist.buffering", 0i64, 0i64), ("spgist.fillfactor", 10i64, 100i64),
+    ("gin.fastupdate", 0i64, 0i64), ("gin.gin_pending_list_limit", 64i64, 2147483647i64), ("brin.pages_per_range", 1i64, 131072i64), ("brin.autosummarize", 0i64, 0i64),
+    ("hnsw.m", 2i64, 100i64), ("hnsw.ef_construction", 4i64, 1000i64), ("ivfflat.lists", 1i64, 32768i64), ("btree.vacuum_cleanup_index_scale_factor", 0i64, 2147483647i64), ("gin.fillfactor", 10i64, 100i64),
+]
+
+/// The options in `WITH (name = value, ...)` of an index, checked. Numbers may be quoted.
+fn parse_reloptions(method: str, toks: Vec<Token>) -> Vec<(str, str)> fails { PgError } {
+    let p = Parser { toks: toks.clone(), pos: 0u64 }
+    let out: Vec<(str, str)> = []
+    while !p_at_end(p) {
+        let name = ascii_lower(p_expect_ident(mut p)?)
+        let value = "on"
+        if p_eat_sym(mut p, "=") {
+            value = if p_eat_sym(mut p, "-") { "-" } else { "" }
+            value.push(p_peek(p).text)
+            p.pos = p.pos + 1u64
+        }
+        let known = false
+        for o in INDEX_OPTIONS {
+            if o.0 != "${method}.${name}" { continue }
+            known = true
+            if o.2 == 0i64 {
+                value = ascii_lower(value)
+                if !word_in_lines("on\noff\ntrue\nfalse\n1\n0\nauto", value) { fail pg_err(SqlState.InvalidArgument, "invalid value for boolean option \"${name}\": ${value}") }
+            } else {
+                let n = val_coerce(Val.Text(value.clone()), OID_INT8) catch { PgError { .. } => fail pg_err(SqlState.InvalidArgument, "invalid value for integer option \"${name}\": ${value}") }
+                if val_as_i64(n) < o.1 || val_as_i64(n) > o.2 { fail pg_err_detail(SqlState.InvalidArgument, "value ${value} out of bounds for option \"${name}\"", "Valid values are between \"${o.1}\" and \"${o.2}\".") }
+            }
+        }
+        if !known { fail pg_err_of(SqlState.InvalidArgument, "unrecognized parameter \"%\"", name) }
+        out.push((move name, move value))
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    move out
 }
 
 /// Check an index key expression or predicate against table `ti`, note the columns it uses and
@@ -2236,7 +2381,8 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
                     c.default_toks = []
                     c.auto_inc = false
                 }
-                if (lopts & LIKE_GENERATED) == 0u8 { c.generated_toks = [] }
+                if (lopts & LIKE_GENERATED) == 0u8 { c.generated_toks = []; c.gen_virtual = false }
+                c.raw_attnum = 0i16
                 specs.push(ColumnSpec {
                     col: move c,
                     pk_name: "",
@@ -2262,14 +2408,14 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
                     let ix: view IndexDef = st.indexes[ix_i]
                     if ix.table_oid != src_oid || !index_visible(st, tx.snapshot, ix) { continue }
                     if ix.primary || (ix.is_constraint && ix.expr_toks.len() == 0u64 && ix.where_toks.len() == 0u64) {
-                        let ko = KeyOpts { primary: ix.primary, nulls_not_distinct: ix.nulls_not_distinct, deferrable: ix.deferrable, initially_deferred: ix.initially_deferred }
+                        let ko = KeyOpts { primary: ix.primary, nulls_not_distinct: ix.nulls_not_distinct, deferrable: ix.deferrable, initially_deferred: ix.initially_deferred, without_overlaps: ix.without_overlaps }
                         constraints.push(TableConstraint { kind: if ix.primary { CON_PRIMARY } else { CON_UNIQUE }, name: "", name_auto: true, cols: ix.col_names.clone(), include_cols: ix.include_cols.clone(), opts: ko, check: [], fk: [], exclude: [], after: specs.len(), not_valid: false })
                     } else {
                         like_extra_idx.push(ix_i)
                     }
                 }
                 for ex in st.tables[src_ti].excludes {
-                    if ex.dropped_xid == 0u64 || !xid_visible(st, tx.snapshot, ex.dropped_xid) {
+                    if (ex.dropped_xid == 0u64 || !xid_visible(st, tx.snapshot, ex.dropped_xid)) && !is_temporal_key(st, src_ti, ex.name) {
                         let ex2 = ex.clone()
                         ex2.name = ""
                         constraints.push(TableConstraint { kind: CON_EXCLUDE, name: "", name_auto: true, cols: [], opts: KeyOpts {}, check: [], fk: [], exclude: [move ex2], after: specs.len(), not_valid: false })
@@ -2312,11 +2458,12 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     let fks: Vec<FkSpec> = Vec.new()
     let excludes: Vec<ExcludeDef> = Vec.new()
     let exclude_autos: Vec<bool> = Vec.new()
+    let bound_checks: Vec<u64> = Vec.new()      // those NO INHERIT
     let nth: u64 = 0u64
     for s in specs {
         nth = nth + 1u64
         if s.pk_name.len() > 0u64 {
-            if pk_cols.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "multiple primary keys are not allowed") }
+            if pk_cols.len() > 0u64 { fail pg_err_of(custom_state("42P16"), "multiple primary keys for table \"%\" are not allowed", tbl_name) }
             pk_cols.push(s.col.name.clone())
             unique_names.push(s.pk_name.clone())
             unique_autos.push(s.pk_auto)
@@ -2348,6 +2495,16 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
             checks.push(c.check.clone())
             check_names.push(c.name.clone())
             check_order.push(2u64 * c.after)
+            if c.no_inherit { bound_checks.push(checks.len() - 1u64) }
+            continue
+        }
+        if c.kind == CON_NOT_NULL {
+            let at = find_col_idx(cols, c.cols[0u64])
+            if at < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column \"%\" of relation \"${tbl_name}\" does not exist", c.cols[0u64]) }
+            let said: Option<bool> = .None
+            note_nullness(mut said, true, mut cols[at.to_u64()].nn_name, c.name, c.cols[0u64], tbl_name)?
+            cols[at.to_u64()].not_null = true
+            cols[at.to_u64()].nn_no_inherit = c.no_inherit
             continue
         }
         if c.kind == CON_FOREIGN {
@@ -2361,7 +2518,7 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
         let _ = column_positions(cols, c.cols)?
         let cinc = validate_include_cols(cols, "btree", c.cols, c.include_cols)?
         if c.kind == CON_PRIMARY {
-            if pk_cols.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "multiple primary keys are not allowed") }
+            if pk_cols.len() > 0u64 { fail pg_err_of(custom_state("42P16"), "multiple primary keys for table \"%\" are not allowed", tbl_name) }
             pk_cols = c.cols.clone()
             pk_deferrable = c.opts.deferrable
         }
@@ -2416,6 +2573,8 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
                 } else {
                     let c2 = pc.clone()
                     c2.is_pk = false
+                    c2.raw_attnum = 0i16
+                    if c2.nn_no_inherit { c2.nn_no_inherit = false; c2.not_null = pc.is_pk; c2.nn_name = "" }
                     merged.push(move c2)
                     merged_specs.push(ColumnSpec { col: pc.clone(), pk_name: "", unique_name: "", pk_opts: KeyOpts {}, unique_opts: KeyOpts {}, fks: [], checks: [], check_names: [], start: 1i64 })
                 }
@@ -2467,19 +2626,7 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     let ti = st.tables.len() - 1u64
     // Create independent owned sequences for identity columns with options (or without an int PK).
     for ci in 0u64..specs.len() {
-        let s: view ColumnSpec = specs[ci]
-        if s.col.identity != 0u8 && (s.has_seq_opts || pk_col < 0i32) {
-            let sname = pick_name(st, ti, s.col.name, "seq", false, true, [])
-            let srel = new_relation_in(mut st, mut tx, schema.clone(), move sname, REL_SEQUENCE, [], -1i32, 0u32)?
-            srel.next_seq = s.start
-            srel.seq_start = s.start
-            srel.seq_opts = s.seq_opts
-            srel.owner_table_oid = toid
-            srel.owner_attnum = (ci + 1u64).to_i32()
-            let soid = srel.oid
-            st.tables.push(move srel)
-            st.tables[ti].cols[ci].default_seq = soid
-        }
+        if specs[ci].col.identity != 0u8 && (specs[ci].has_seq_opts || pk_col < 0i32) { let _ = own_sequence(mut st, mut tx, ti, ci, specs[ci].start, specs[ci].seq_opts)? }
     }
     if has_part {
         part_spec.parent_oid = toid
@@ -2504,6 +2651,7 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     for i in in_order {
         if check_names[i].len() > 0u64 && constraint_name_used(st, ti, check_names[i]) { fail pg_err_of(SqlState.DuplicateObject, "check constraint \"%\" already exists", check_names[i]) }
         push_check(mut st, ti, checks[i], check_names[i])?
+        if bound_checks.contains(i) { let last = st.tables[ti].check_defs.len() - 1u64; st.tables[ti].check_defs[last].no_inherit = true }
     }
     for i in 0u64..excludes.len() {
         let ex = excludes[i].clone()
@@ -2571,6 +2719,8 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
             key_coll_specs: src_ix.key_coll_specs,
             include_cols: src_ix.include_cols,
             ivf_lists: src_ix.ivf_lists,
+            key_opts: src_ix.key_opts,
+            reloptions: src_ix.reloptions,
         }
         st.indexes.push(move ni)
     }
@@ -3220,8 +3370,10 @@ fn drop_indexes(mut st: EngineState, mut tx: TxnState, mut p: Parser, implicit_t
         if idx < 0i64 {
             if !if_exists { fail pg_err_of(SqlState.UndefinedObject, "index '%' does not exist", name) }
         } else {
-            if is_primary_index(st.indexes[idx.to_u64()]) {
-                fail pg_err_of(SqlState.DependentObjectsStillExist, "index '%' backs a primary key constraint", name)
+            if st.indexes[idx.to_u64()].is_constraint || is_primary_index(st.indexes[idx.to_u64()]) {
+                let ix = st.indexes[idx.to_u64()].name.clone()
+                let of = "constraint ${ix} on table ${st.tables[table_with_oid(st, st.indexes[idx.to_u64()].table_oid)].name}"
+                fail pg_err(SqlState.DependentObjectsStillExist, with_field("cannot drop index ${ix} because ${of} requires it", F_HINT, "You can drop ${of} instead."))
             }
             need_right(st, tx.snapshot, SEC_RELATION, st.indexes[idx.to_u64()].table_oid, PRIV_OWNER)?
             doomed.push(st.indexes[idx.to_u64()].oid)
@@ -3497,6 +3649,8 @@ fn begin_alter(mut st: EngineState, mut tx: TxnState, ti: u64) needs { std.sys.F
         st.tables[ti].prior_cols = st.tables[ti].cols.clone()
         st.tables[ti].prior_checks = st.tables[ti].checks.clone()
         st.tables[ti].prior_check_names = st.tables[ti].check_names.clone()
+        st.tables[ti].prior_check_defs = st.tables[ti].check_defs.clone()
+        st.tables[ti].prior_max_attnum = st.tables[ti].max_attnum
         st.tables[ti].prior_fks = st.tables[ti].fks.clone()
         st.tables[ti].prior_excludes = st.tables[ti].excludes.clone()
         st.tables[ti].prior_populated = st.tables[ti].populated
@@ -3876,6 +4030,7 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
     let is_view_trig = st.tables[ti].relkind == REL_VIEW && (p_is_kw(p, "enable") || p_is_kw(p, "disable"))
     if !is_table_rel(st.tables[ti].relkind) && !is_view_trig { fail pg_err_of(SqlState.WrongObjectType, "'%' is not a table", name) }
     if p_is_kw(p, "attach") || p_is_kw(p, "detach") {
+        if p_is_kw(p, "detach") { check_detached_keys(st, tx, ti, p)? }
         return exec_alter_partition(mut st, mut tx, mut p, ti)?
     }
     let holder = foreign_writer(st, ti, tx.xid)
@@ -3887,6 +4042,7 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
     if holder != 0u64 { return exec_would_block(holder) }
     refuse_committed_dropped_table(st, ti)?
     refuse_table_in_use(st, tx, st.tables[ti].oid, "ALTER TABLE")?
+    refuse_pending_events(st, tx, ti, "ALTER TABLE")?
     guard_statement(mut st, mut tx)?
     ensure_ddl_backup(mut st, mut tx)
     begin_alter(mut st, mut tx, ti)?
@@ -3897,6 +4053,20 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
     expect_statement_end(p)?
     catalog_changed(mut st, mut tx)
     exec_tag_only("ALTER TABLE")
+}
+
+/// The sequence of column `ci` of table `ti`, which is to be an identity column. Its relation's place.
+fn own_sequence(mut st: EngineState, mut tx: TxnState, ti: u64, ci: u64, start: i64, opts: SeqOpts) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let rel = new_relation_in(mut st, mut tx, table_schema(st.tables[ti]), pick_name(st, ti, st.tables[ti].cols[ci].name, "seq", true, true, []), REL_SEQUENCE, [], -1i32, 0u32)?
+    rel.next_seq = start
+    rel.seq_start = start
+    rel.seq_opts = opts
+    rel.owner_table_oid = st.tables[ti].oid
+    rel.owner_attnum = (ci + 1u64).to_i32()
+    st.tables[ti].cols[ci].default_seq = rel.oid
+    st.tables[ti].cols[ci].auto_inc = true
+    st.tables.push(move rel)
+    st.tables.len() - 1u64
 }
 
 /// The relation whose counter is the sequence called `name`: a sequence, or the table of the
@@ -4007,6 +4177,13 @@ fn alter_sequence(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecO
         return exec_tag_only("ALTER SEQUENCE")
     }
 
+    alter_sequence_opts(mut st, mut tx, mut p, ti, name)?
+}
+
+/// The `<sequence options>...` of sequence `ti`, called `name`.
+@overflow(wrap)
+fn alter_sequence_opts(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, name: str) -> ExecOutput needs { std.sys.Fs } fails { PgError } {
+    let sequence_oid = st.tables[ti].oid
     let old_opts = st.tables[ti].seq_opts
     let new_opts = old_opts
     let new_start = st.tables[ti].seq_start
@@ -4199,14 +4376,14 @@ fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) n
             let cname = p_expect_ident(mut p)?
             if find_col_idx(st.tables[ti].cols, cname) >= 0i64 {
                 if if_not_exists { skip_element(mut p); return }
-                fail pg_err_of(SqlState.DuplicateTable, "column '%' already exists", cname)
+                fail pg_err(custom_state("42701"), "column \"${cname}\" of relation \"${table}\" already exists")
             }
             refuse_policy_use(st, tx.snapshot, ti, "", cname)?
             add_column(mut st, mut tx, mut p, ti, move cname)?
         }
     } else if p_eat_kw(mut p, "drop") {
         if p_eat_kw(mut p, "constraint") {
-            no_part_alter(st, tx.snapshot, ti)?
+            if st.tables[ti].relkind != REL_PARTITIONED_TABLE || find_part_rec(st, tx.snapshot, st.tables[ti].oid, true) is .Some(_) { no_part_alter(st, tx.snapshot, ti)? }
             drop_constraint(mut st, mut tx, ti, mut p)?
         } else {
             no_part_alter(st, tx.snapshot, ti)?
@@ -4244,12 +4421,25 @@ fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) n
             if wait != 0u64 { fail pg_err(SqlState.WouldBlock(wait), "") }
             return
         }
+        if p_eat_kw(mut p, "without") {
+            p_require_kw(mut p, "cluster")?
+            mark_clustered(mut st, ti, st.indexes.len())
+            return
+        }
         fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER TABLE SET action")
+    } else if p_eat_kw(mut p, "cluster") {
+        p_require_kw(mut p, "on")?
+        let index = p_expect_ident(mut p)?
+        mark_clustered(mut st, ti, clusterable_index(st, tx.snapshot, ti, index)?)
+    } else if p_eat_kw(mut p, "validate") {
+        p_require_kw(mut p, "constraint")?
+        validate_constraint(mut st, mut tx, ti, p_expect_ident(mut p)?)?
     } else if p_eat_kw(mut p, "rename") {
         if p_eat_kw(mut p, "to") {
             let new_name = p_expect_ident(mut p)?
             if relation_name_taken_in(st, tx.snapshot, table_schema(st.tables[ti]), new_name) { fail pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", new_name) }
             rename_in_policies(mut st, mut tx, ti, -1i64, new_name)?
+            keep_null_names(mut st, ti)
             st.tables[ti].name = move new_name
             recheck_policies(st, tx.snapshot, ti)?
         } else if p_eat_kw(mut p, "constraint") {
@@ -4257,12 +4447,14 @@ fn alter_action(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64) n
             p_require_kw(mut p, "to")?
             let new_name = p_expect_ident(mut p)?
             let idx = find_index(st, tx.snapshot, old)
-            if idx >= 0i64 && st.indexes[idx.to_u64()].table_oid == st.tables[ti].oid {
+            if idx >= 0i64 && st.indexes[idx.to_u64()].table_oid == st.tables[ti].oid && (st.indexes[idx.to_u64()].is_constraint || is_primary_index(st.indexes[idx.to_u64()])) {
                 if relation_name_taken_in(st, tx.snapshot, table_schema(st.tables[ti]), new_name) { fail pg_err_of(SqlState.DuplicateTable, "relation '%' already exists", new_name) }
+                if st.indexes[idx.to_u64()].without_overlaps { for ex in mut st.tables[ti].excludes { if exclude_live(ex) && ex.name == old { ex.name = new_name.clone() } } }
                 st.indexes[idx.to_u64()].name = move new_name
                 return
             }
             if constraint_on_table(st, ti, new_name) { fail constraint_exists(st, ti, new_name) }
+            if null_constraint(st.tables[ti], old) is .Some(c) { st.tables[ti].cols[c].nn_name = move new_name; return }
             for fk in mut st.tables[ti].fks {
                 if fk_live(fk) && fk.name == old {
                     fk.name = new_name.clone()
@@ -4405,6 +4597,10 @@ fn add_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableCons
         }
         return
     }
+    if con.kind == CON_NOT_NULL {
+        add_null_constraint(mut st, mut tx, ti, con)?
+        return
+    }
     if con.kind == CON_CHECK {
         let targets: Vec<u64> = if is_part_parent { part_target_tis(st, tx, ti, true) } else { [ti] }
         let table = st.tables[ti].name.clone()
@@ -4435,6 +4631,9 @@ fn add_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableCons
                 if dti != ti { begin_alter(mut st, mut tx, dti)? }
                 let nm = if dti == ti { con.name.clone() } else if cname.len() > 0u64 && !constraint_name_used(st, dti, cname) { cname.clone() } else { "" }
                 push_check(mut st, dti, con.check, nm)?
+                let last = st.tables[dti].check_defs.len() - 1u64
+                st.tables[dti].check_defs[last].validated = !con.not_valid
+                st.tables[dti].check_defs[last].no_inherit = con.no_inherit
             }
         }
         flush_reads(mut st, mut cx)
@@ -4450,7 +4649,7 @@ fn add_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableCons
     if con.kind == CON_PRIMARY {
         for ix in st.indexes {
             if ix.table_oid == st.tables[ti].oid && is_primary_index(ix) && ix.dropped_horizon == 0u64 && !index_dropped_by(ix, tx.xid) {
-                fail pg_err(SqlState.SyntaxError, "multiple primary keys are not allowed")
+                fail pg_err_of(custom_state("42P16"), "multiple primary keys for table \"%\" are not allowed", st.tables[ti].name)
             }
         }
         let targets: Vec<u64> = if is_part_parent { part_target_tis(st, tx, ti, true) } else { [ti] }
@@ -4469,6 +4668,7 @@ fn add_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableCons
             for c in positions {
                 st.tables[dti].cols[c].is_pk = true
                 st.tables[dti].cols[c].not_null = true
+                st.tables[dti].cols[c].nn_valid = true
             }
         }
     } else if is_part_parent {
@@ -4484,6 +4684,9 @@ fn add_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableCons
 fn add_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, move cname: str) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let table = st.tables[ti].name.clone()
     let spec = parse_column_spec(mut p, st, tx.snapshot, table, move cname)?
+    if spec.pk_name.len() > 0u64 {
+        for i in indexes_of(st, ti, tx.xid) { if is_primary_index(st.indexes[i]) { fail pg_err_of(custom_state("42P16"), "multiple primary keys for table \"%\" are not allowed", table) } }
+    }
     // Rows that exist already all get the value of this moment, or one each.
     let fill = constant_default(st, spec.col)?
     let counted = spec.col.auto_inc || spec.col.default_seq != 0u32 || spec.col.default_toks.len() > 0u64
@@ -4499,11 +4702,13 @@ fn add_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, mov
         }
     }
     ensure_prior_rows(mut st, ti, tx.xid)
+    if max_attnum_of(st.tables[ti]).to_u64() > st.tables[ti].cols.len() { spec.col.raw_attnum = max_attnum_of(st.tables[ti]) + 1i16 }
     st.tables[ti].cols.push(spec.col.clone())
     st.tables[ti].rewrite_xid = tx.xid
     let ci = st.tables[ti].cols.len() - 1u64
+    if spec.col.identity != 0u8 { let _ = own_sequence(mut st, mut tx, ti, ci, spec.start, spec.seq_opts)? }
     if spec.col.generated_toks.len() > 0u64 { validate_generated(st, tx.snapshot, table, st.tables[ti].cols)? }
-    if spec.start != 1i64 {
+    if spec.start != 1i64 && spec.col.identity == 0u8 {
         restart_sequence(mut st, mut tx, ti, spec.start)
         st.tables[ti].seq_start = spec.start
     }
@@ -4529,6 +4734,7 @@ fn add_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, mov
         validate_check(st, tx.snapshot, table, st.tables[ti].cols, spec.checks[c])?
         push_check(mut st, ti, spec.checks[c], spec.check_names[c])?
     }
+    check_rows(st, tx, ti, st.tables[ti].checks.len() - spec.checks.len())?
     let table_oid = st.tables[ti].oid
     let one: Vec<str> = Vec.new()
     one.push(spec.col.name.clone())
@@ -4691,6 +4897,9 @@ fn drop_column(mut st: EngineState, mut tx: TxnState, ti: u64, col: u64, cascade
     drop_comments_for(mut st, tx, CLASS_PG_CLASS.to_u32(), oid, att_drop)
     drop_col_acl(mut st, mut tx, oid, att_drop.to_u32())?
     ensure_prior_rows(mut st, ti, tx.xid)
+    // The others keep their attribute numbers, and its own is not used again.
+    st.tables[ti].max_attnum = max_attnum_of(st.tables[ti])
+    for c in 0u64..st.tables[ti].cols.len() { st.tables[ti].cols[c].raw_attnum = attnum_of(st.tables[ti], c) }
     let _ = try st.tables[ti].cols.remove(ci)
     stats_forget_column(mut st, tx, ti, ci, true)
     st.tables[ti].rewrite_xid = tx.xid
@@ -4717,7 +4926,8 @@ fn index_uses_col(cols: Vec<ColumnDef>, ix: IndexDef, ci: u64) -> bool {
 fn rename_column(mut st: EngineState, mut tx: TxnState, ti: u64, old: str, move new_name: str) needs { std.sys.Fs } fails { PgError } {
     let ci = find_col_idx(st.tables[ti].cols, old)
     if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", old) }
-    if find_col_idx(st.tables[ti].cols, new_name) >= 0i64 { fail pg_err_of(SqlState.DuplicateTable, "column '%' already exists", new_name) }
+    if find_col_idx(st.tables[ti].cols, new_name) >= 0i64 { fail pg_err(custom_state("42701"), "column \"${new_name}\" of relation \"${st.tables[ti].name}\" already exists") }
+    keep_null_names(mut st, ti)
     rename_key_column(mut st, mut tx, ti, ci, new_name)?
     rename_column_in_excludes(mut st, ti, ci, new_name)
     let oid = st.tables[ti].oid
@@ -4942,6 +5152,7 @@ fn alter_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, c
         }
         st.tables[ti].cols[ci].oid = new_oid
         st.tables[ti].cols[ci].typmod = new_typmod
+        st.tables[ti].cols[ci].collation_oid = new_coid
         st.tables[ti].cols[ci].default_val = move new_def_val
         st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti])
         stats_forget_column(mut st, tx, ti, ci, false)
@@ -4975,101 +5186,504 @@ fn alter_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, c
                 rebuild_all_idx = true
             }
         }
-        // Re-validate table CHECK constraints on transformed rows.
-        if st.tables[ti].checks.len() > 0u64 {
-            let fresh = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
-            let cpl = planner_new(st, fresh, Vec.new(), true)
-            cpl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
-            let cprogs = compile_checks(mut cpl, st, ti)?
-            let ccx = exec_cx_for(st)
-            for r in 0u64..st.tables[ti].rows.len() {
-                if row_visible_cols(st, fresh, st.tables[ti].rows[r]) is .Some(vals) {
-                    enforce_checks(ti, cprogs, vals, st, cpl.env, mut ccx)?
-                }
-            }
-        }
+        // What is known of the rows has to be found out again, as they are now.
+        check_rows(st, tx, ti, 0u64)?
         // Rebuild affected (or all, if clustered row_ids changed) indexes first, then validate FK rows if USING changed values.
         for i in 0u64..st.indexes.len() {
             if st.indexes[i].table_oid == tbl_oid && st.indexes[i].dropped_xid == 0u64 && (rebuild_all_idx || index_uses_col(st.tables[ti].cols, st.indexes[i], ci)) {
                 build_index(mut st, i, tx.xid)?
             }
         }
-        if has_using {
-            let fresh = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
-            for fk in st.tables[ti].fks {
-                if !fk.validated || (fk.dropped_xid != 0u64 && xid_visible(st, fresh, fk.dropped_xid)) { continue }
-                let pt = live_table(st, fk.ref_oid, tx.xid)
-                if pt < 0i64 { continue }
-                let .Some(child_at) = fk_positions(st, ti, fk.cols) else { continue }
-                let .Some(ref_at) = fk_positions(st, pt.to_u64(), fk.ref_cols) else { continue }
-                for r in 0u64..st.tables[ti].rows.len() {
-                    if row_visible_cols(st, fresh, st.tables[ti].rows[r]) is .Some(vals) {
-                        let key: Vec<Val> = []
-                        for k in 0u64..child_at.len() {
-                            if val_is_null(vals[child_at[k]]) { break }
-                            key.push(val_coerce(detoast_val(st, vals[child_at[k]])?, st.tables[pt.to_u64()].cols[ref_at[k]].oid)?)
-                        }
-                        if key.len() < child_at.len() { continue }
-                        let (live, _) = table_rows_holding(st, pt.to_u64(), ref_at, key, tx.xid)?
-                        if live.len() == 0u64 { fail fk_violation(st, ti, fk, pt.to_u64(), key, false, false) }
-                    }
-                }
-            }
-            for ot in 0u64..st.tables.len() {
-                if st.tables[ot].db_name != fresh.db_name || !relation_visible(st, fresh, st.tables[ot]) { continue }
-                for fk in st.tables[ot].fks {
-                    if fk.ref_oid != tbl_oid || !fk.validated || (fk.dropped_xid != 0u64 && xid_visible(st, fresh, fk.dropped_xid)) { continue }
-                    let .Some(child_at) = fk_positions(st, ot, fk.cols) else { continue }
-                    let .Some(ref_at) = fk_positions(st, ti, fk.ref_cols) else { continue }
-                    for r in 0u64..st.tables[ot].rows.len() {
-                        if row_visible_cols(st, fresh, st.tables[ot].rows[r]) is .Some(vals) {
-                            let key: Vec<Val> = []
-                            for k in 0u64..child_at.len() {
-                                if val_is_null(vals[child_at[k]]) { break }
-                                key.push(val_coerce(detoast_val(st, vals[child_at[k]])?, st.tables[ti].cols[ref_at[k]].oid)?)
-                            }
-                            if key.len() < child_at.len() { continue }
-                            let (live, _) = table_rows_holding(st, ti, ref_at, key, tx.xid)?
-                            if live.len() == 0u64 { fail fk_violation(st, ot, fk, ti, key, false, false) }
-                        }
-                    }
-                }
-            }
+        let fresh = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
+        for ex in st.tables[ti].excludes {
+            if !exclude_live(ex) { continue }
+            validate_exclude_def(st, fresh, st.tables[ti].name, st.tables[ti].cols, ex)?
+            validate_exclude_existing(st, fresh, ti, ex)?
         }
+        if has_using { recheck_keys(st, tx, ti)? }
+    } else if p_is_kw(p, "add") || p_is_kw(p, "restart") || (p_is_kw(p, "set") && !p_kw_at(p, p.pos + 1u64, "not") && !p_kw_at(p, p.pos + 1u64, "default") && !p_kw_at(p, p.pos + 1u64, "expression")) {
+        alter_identity(mut st, mut tx, mut p, ti, ci)?
     } else if p_eat_kw(mut p, "set") {
         if p_eat_kw(mut p, "not") {
             no_part_alter(st, tx.snapshot, ti)?
             p_require_kw(mut p, "null")?
-            for row in st.tables[ti].rows {
-                if row_visible_cols(st, tx.snapshot, row) is .Some(values) {
-                    if val_is_null(values[ci]) { fail null_values_error(st, ti, st.tables[ti].cols[ci].name) }
-                }
-            }
+            need_no_nulls(st, tx, ti, ci)?
             st.tables[ti].cols[ci].not_null = true
+            st.tables[ti].cols[ci].nn_valid = true
+        } else if p_eat_kw(mut p, "expression") {
+            set_expression(mut st, mut tx, mut p, ti, ci)?
         } else {
             p_require_kw(mut p, "default")?
-            if st.tables[ti].cols[ci].generated_toks.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "column \"${st.tables[ti].cols[ci].name}\" of relation \"${st.tables[ti].name}\" is a generated column") }
+            refuse_own_default(st, ti, ci)?
             let d = parse_default(mut p, st, tx.snapshot, st.tables[ti].name, st.tables[ti].cols[ci].name, st.tables[ti].cols[ci].oid)?
             set_default(mut st.tables[ti].cols[ci], move d)
         }
     } else if p_eat_kw(mut p, "drop") {
+        let cname = st.tables[ti].cols[ci].name.clone()
+        let of = "column \"${cname}\" of relation \"${st.tables[ti].name}\""
         if p_eat_kw(mut p, "not") {
             no_part_alter(st, tx.snapshot, ti)?
             p_require_kw(mut p, "null")?
-            let cname = st.tables[ti].cols[ci].name.clone()
-            if st.tables[ti].cols[ci].identity != 0u8 { fail pg_err(SqlState.SyntaxError, "column \"${cname}\" of relation \"${st.tables[ti].name}\" is an identity column") }
-            for ix in st.indexes {
-                if ix.table_oid == st.tables[ti].oid && is_primary_index(ix) && index_visible(st, tx.snapshot, ix) && ix.col_names.contains(cname) { fail pg_err_of(custom_state("42P16"), "column \"%\" is in a primary key", cname) }
-            }
-            st.tables[ti].cols[ci].not_null = false
+            drop_not_null(mut st, tx, ti, ci)?
         } else if p_eat_kw(mut p, "default") {
+            refuse_own_default(st, ti, ci)?
             set_default(mut st.tables[ti].cols[ci], DefaultExpr {})
+        } else if p_eat_kw(mut p, "identity") {
+            let if_exists = parse_if_exists(mut p)
+            if st.tables[ti].cols[ci].identity == 0u8 {
+                if if_exists { return }
+                fail pg_err_of(custom_state("55000"), "% is not an identity column", of)
+            }
+            let own = st.tables[ti].cols[ci].default_seq
+            for t in mut st.tables { if t.relkind == REL_SEQUENCE && t.oid == own { t.dropped_xid = tx.xid } }
+            st.tables[ti].cols[ci].identity = 0u8
+            set_default(mut st.tables[ti].cols[ci], DefaultExpr {})
+        } else if p_eat_kw(mut p, "expression") {
+            let if_exists = parse_if_exists(mut p)
+            if st.tables[ti].cols[ci].gen_virtual { fail pg_err_detail(SqlState.FeatureNotSupported, "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", "Column \"${cname}\" of relation \"${st.tables[ti].name}\" is a virtual generated column.") }
+            if st.tables[ti].cols[ci].generated_toks.len() == 0u64 && !if_exists { fail pg_err_of(custom_state("55000"), "% is not a generated column", of) }
+            st.tables[ti].cols[ci].generated_toks = []
         } else {
             fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER COLUMN ... DROP action")
         }
     } else {
         fail pg_err(SqlState.FeatureNotSupported, "unsupported ALTER COLUMN action")
     }
+}
+
+/// The value of an identity or generated column is not a matter of its default.
+fn refuse_own_default(st: EngineState, ti: u64, ci: u64) fails { PgError } {
+    let c: view ColumnDef = st.tables[ti].cols[ci]
+    if c.identity != 0u8 || c.generated_toks.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "column \"${c.name}\" of relation \"${st.tables[ti].name}\" is ${if c.identity != 0u8 { "an identity" } else { "a generated" }} column") }
+}
+
+/// `SET EXPRESSION AS (...)` for a generated column: all rows follow it.
+fn set_expression(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, ci: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    p_require_kw(mut p, "as")?
+    let toks = paren_tokens(mut p)?
+    if st.tables[ti].cols[ci].generated_toks.len() == 0u64 { fail pg_err(custom_state("55000"), "column \"${st.tables[ti].cols[ci].name}\" of relation \"${st.tables[ti].name}\" is not a generated column") }
+    st.tables[ti].cols[ci].generated_toks = move toks
+    validate_generated(st, tx.snapshot, st.tables[ti].name, st.tables[ti].cols)?
+    ensure_prior_rows(mut st, ti, tx.xid)
+    st.tables[ti].rewrite_xid = tx.xid
+    let pl = planner_new(st, tx.snapshot, Vec.new(), false)
+    let cx = exec_cx_for(st)
+    regenerate_rows(mut st, tx, ti, pl.env, mut cx)?
+    check_rows(st, tx, ti, 0u64)?
+    for i in indexes_of(st, ti, tx.xid) { if index_uses_col(st.tables[ti].cols, st.indexes[i], ci) { build_index(mut st, i, tx.xid)? } }
+    stats_forget_column(mut st, tx, ti, ci, false)
+    recheck_keys(st, tx, ti)?
+}
+
+/// ADD GENERATED ... AS IDENTITY, or SET GENERATED, SET <sequence option> and RESTART, any of them in a row.
+@overflow(wrap)
+fn alter_identity(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, ci: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let col = st.tables[ti].cols[ci].clone()
+    let of = "column \"${col.name}\" of relation \"${st.tables[ti].name}\""
+    if p_eat_kw(mut p, "add") {
+        p_require_kw(mut p, "generated")?
+        let kind = parse_identity_kind(mut p)?
+        p_require_kw(mut p, "as")?
+        p_require_kw(mut p, "identity")?
+        if !is_int_oid(col.oid) { fail pg_err(SqlState.InvalidArgument, "identity column type must be smallint, integer, or bigint") }
+        let opts = SeqOpts { typid: col.oid }
+        let start: i64 = 1i64
+        let seen: u16 = 0u16
+        if p_eat_sym(mut p, "(") {
+            let (none, tbl, name) = (0i64, "", "")
+            parse_seq_opts_clause(mut p, false, mut opts, mut start, mut none, mut tbl, mut name, mut seen)?
+            p_require_sym(mut p, ")")?
+        }
+        validate_seq_opts(mut opts, mut start, true, seen, opts)?
+        if col.identity != 0u8 { fail pg_err_of(custom_state("55000"), "% is already an identity column", of) }
+        if !col.not_null { fail pg_err_of(custom_state("55000"), "% must be declared NOT NULL before identity can be added", of) }
+        if has_default(col) { fail pg_err_of(custom_state("55000"), "% already has a default value", of) }
+        let _ = own_sequence(mut st, mut tx, ti, ci, start, opts)?
+        st.tables[ti].cols[ci].identity = kind
+        return
+    }
+    // What is left of it are the options of ALTER SEQUENCE.
+    let opts: Vec<Token> = []
+    let kind: u8 = 0u8
+    while !at_element_end(p) {
+        if !p_is_kw(p, "restart") {
+            p_require_kw(mut p, "set")?
+            if p_eat_kw(mut p, "generated") {
+                if kind != 0u8 { fail pg_err(SqlState.SyntaxError, "conflicting or redundant options") }
+                kind = parse_identity_kind(mut p)?
+                continue
+            }
+        }
+        opts.push(p_peek(p))
+        p.pos = p.pos + 1u64
+        while !at_element_end(p) && !p_is_kw(p, "set") && !p_is_kw(p, "restart") {
+            opts.push(p_peek(p))
+            p.pos = p.pos + 1u64
+        }
+    }
+    if col.identity == 0u8 { fail pg_err_of(custom_state("55000"), "% is not an identity column", of) }
+    if kind != 0u8 { st.tables[ti].cols[ci].identity = kind }
+    if opts.len() == 0u64 { return }
+    // One that has counted with the table so far gets a sequence of its own.
+    let si = live_table(st, col.default_seq, tx.xid)
+    if col.default_seq == 0u32 || si < 0i64 {
+        let (next, called) = (st.tables[ti].next_seq, st.tables[ti].seq_called)
+        let own = SeqOpts { typid: col.oid, max_val: seq_type_bounds(col.oid).1 }
+        si = own_sequence(mut st, mut tx, ti, ci, st.tables[ti].seq_start, own)?.to_i64()
+        st.tables[si.to_u64()].next_seq = next
+        st.tables[si.to_u64()].seq_called = called
+    }
+    opts.push(Token { kind: TOK_EOF, text: "", num: 0i64 })
+    let q = Parser { toks: move opts, pos: 0u64 }
+    let out = alter_sequence_opts(mut st, mut tx, mut q, si.to_u64(), st.tables[si.to_u64()].name.clone())?
+    if out.would_block { fail pg_err(SqlState.WouldBlock(out.wait_xid), "") }
+}
+
+/// `{ALWAYS | BY DEFAULT}`, as ColumnDef.identity has it.
+fn parse_identity_kind(mut p: Parser) -> u8 fails { PgError } {
+    if p_eat_kw(mut p, "always") { return 97u8 }
+    p_require_kw(mut p, "by")?
+    p_require_kw(mut p, "default")?
+    100u8
+}
+
+// --- What is known of the rows of a table ---
+
+/// 23514 if a row of table `ti` fails one of its CHECKs, from number `from` on, that are known to hold.
+fn check_rows(st: EngineState, tx: TxnState, ti: u64, from: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if from >= st.tables[ti].checks.len() { return }
+    let fresh = engine_take_snapshot_in(st, tx.xid, tx.snapshot.db_name)
+    let pl = planner_new(st, fresh, Vec.new(), true)
+    pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+    let progs = compile_checks(mut pl, st, ti)?
+    let cx = exec_cx_for(st)
+    for row in fk_rows_now(st, ti, tx.xid)? {
+        for i in from..progs.len() {
+            if !check_def(st.tables[ti], i).validated { continue }
+            tick_cx(mut cx)?
+            let v = eval_prog(progs[i], row, st, pl.env, mut cx)?
+            if val_is_null(v) || val_is_true(v) { continue }
+            let name = check_name(st.tables[ti], i)
+            fail table_error(st, ti, SqlState.CheckViolation, "check constraint \"${name}\" of relation \"${st.tables[ti].name}\" is violated by some row", "", F_CONSTRAINT, name)
+        }
+    }
+}
+
+/// 23503 if a row of table `ti` or one that refers to it breaks a foreign key that is known to hold.
+fn recheck_keys(st: EngineState, tx: TxnState, ti: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    for fk in st.tables[ti].fks { if fk_live(fk) && fk.validated { fk_validate(st, ti, fk, tx.xid)? } }
+    for key in keys_referencing(st, st.tables[ti].oid, tx.xid) {
+        if key.ti == ti || st.tables[key.ti].relkind != REL_TABLE { continue }
+        for fk in st.tables[key.ti].fks { if fk.oid == key.oid && fk.validated { fk_validate(st, key.ti, fk, tx.xid)? } }
+    }
+}
+
+fn need_no_nulls(st: EngineState, tx: TxnState, ti: u64, ci: u64) needs { std.sys.Fs } fails { PgError } {
+    for row in fk_rows_now(st, ti, tx.xid)? { if val_is_null(row[ci]) { fail null_values_error(st, ti, st.tables[ti].cols[ci].name) } }
+}
+
+// --- NOT NULL constraints ---
+//
+// ColumnDef.not_null says that there is no NULL in the column. While a constraint is NOT VALID it is false and
+// `nn_valid` too; new rows have to have a value either way (must_have_value).
+
+/// What the NOT NULL constraint of column `ci` is called.
+pub fn null_constraint_name(t: TableDef, ci: u64) -> str {
+    if t.cols[ci].nn_name.len() > 0u64 { t.cols[ci].nn_name.clone() } else { pg_make_object_name(t.name, t.cols[ci].name, "not_null") }
+}
+
+/// The column whose NOT NULL constraint is called `name`.
+fn null_constraint(t: TableDef, name: str) -> Option<u64> {
+    for ci in 0u64..t.cols.len() { if must_have_value(t.cols[ci]) && null_constraint_name(t, ci) == name { return .Some(ci) } }
+    .None
+}
+
+/// Table `ti` or a column of it is about to get another name, which does not change those of its constraints.
+fn keep_null_names(mut st: EngineState, ti: u64) {
+    for ci in 0u64..st.tables[ti].cols.len() { if must_have_value(st.tables[ti].cols[ci]) { st.tables[ti].cols[ci].nn_name = null_constraint_name(st.tables[ti], ci) } }
+}
+
+/// `ADD [CONSTRAINT name] NOT NULL column [NO INHERIT] [NOT VALID]`.
+fn add_null_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, con: TableConstraint) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    no_part_alter(st, tx.snapshot, ti)?
+    let at = find_col_idx(st.tables[ti].cols, con.cols[0u64])
+    let table = st.tables[ti].name.clone()
+    if at < 0i64 { fail pg_err(SqlState.UndefinedColumn, "column \"${con.cols[0u64]}\" of relation \"${table}\" does not exist") }
+    let ci = at.to_u64()
+    if must_have_value(st.tables[ti].cols[ci]) {
+        let have = null_constraint_name(st.tables[ti], ci)
+        let refused = "cannot create not-null constraint \"${con.name}\" on column \"${con.cols[0u64]}\" of table \"${table}\""
+        if con.name.len() > 0u64 && con.name != have { fail pg_err_detail(custom_state("55000"), refused, "A not-null constraint named \"${have}\" already exists for this column.") }
+        if !con.not_valid && !st.tables[ti].cols[ci].nn_valid { fail pg_err(custom_state("55000"), with_field("incompatible NOT VALID constraint \"${have}\" on relation \"${table}\"", F_HINT, "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.")) }
+        return
+    }
+    if con.name.len() > 0u64 && constraint_on_table(st, ti, con.name) { fail constraint_exists(st, ti, con.name) }
+    if !con.not_valid { need_no_nulls(st, tx, ti, ci)? }
+    st.tables[ti].cols[ci].nn_name = con.name.clone()
+    st.tables[ti].cols[ci].nn_no_inherit = con.no_inherit
+    st.tables[ti].cols[ci].nn_valid = !con.not_valid
+    st.tables[ti].cols[ci].not_null = !con.not_valid
+}
+
+fn drop_not_null(mut st: EngineState, tx: TxnState, ti: u64, ci: u64) fails { PgError } {
+    let cname = st.tables[ti].cols[ci].name.clone()
+    if st.tables[ti].cols[ci].identity != 0u8 { fail pg_err(SqlState.SyntaxError, "column \"${cname}\" of relation \"${st.tables[ti].name}\" is an identity column") }
+    for i in indexes_of(st, ti, tx.xid) { if is_primary_index(st.indexes[i]) && any_names_col(st.tables[ti].cols, st.indexes[i].col_names, ci) { fail pg_err_of(custom_state("42P16"), "column \"%\" is in a primary key", cname) } }
+    st.tables[ti].cols[ci].not_null = false
+    st.tables[ti].cols[ci].nn_valid = true
+    st.tables[ti].cols[ci].nn_no_inherit = false
+    st.tables[ti].cols[ci].nn_name = ""
+}
+
+/// `VALIDATE CONSTRAINT name`: look for rows that break it, of partitions too, unless that has been done.
+fn validate_constraint(mut st: EngineState, mut tx: TxnState, ti: u64, move name: str) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let found = false
+    for dti in part_target_tis(st, tx, ti, true) {
+        let holds_rows = st.tables[dti].relkind == REL_TABLE
+        for i in 0u64..st.tables[dti].checks.len() {
+            if check_name(st.tables[dti], i) != name { continue }
+            found = true
+            if check_def(st.tables[dti], i).validated { continue }
+            if dti != ti { begin_alter(mut st, mut tx, dti)? }
+            st.tables[dti].check_defs[i].validated = true
+            if holds_rows { check_rows(st, tx, dti, i)? }
+        }
+        for f in 0u64..st.tables[dti].fks.len() {
+            if !fk_live(st.tables[dti].fks[f]) || st.tables[dti].fks[f].name != name { continue }
+            found = true
+            if st.tables[dti].fks[f].validated { continue }
+            if dti != ti { begin_alter(mut st, mut tx, dti)? }
+            if holds_rows { fk_validate(st, dti, st.tables[dti].fks[f], tx.xid)? }
+            st.tables[dti].fks[f].validated = true
+        }
+        if null_constraint(st.tables[dti], name) is .Some(ci) {
+            found = true
+            if st.tables[dti].cols[ci].nn_valid { continue }
+            need_no_nulls(st, tx, dti, ci)?
+            st.tables[dti].cols[ci].nn_valid = true
+            st.tables[dti].cols[ci].not_null = true
+        }
+    }
+    if found { return }
+    let of = "constraint \"${name}\" of relation \"${st.tables[ti].name}\""
+    if constraint_on_table(st, ti, name) { fail pg_err_detail(SqlState.WrongObjectType, "cannot validate ${of}", "This operation is not supported for this type of constraint.") }
+    fail pg_err_of(SqlState.UndefinedObject, "% does not exist", of)
+}
+
+// --- REINDEX and CLUSTER ---
+
+/// `(option [value], ...)` and CONCURRENTLY, as REINDEX and CLUSTER take them: whether `flag` is among them and on.
+@overflow(wrap)
+fn utility_options(mut p: Parser, what: str, known: str, flag: str) -> bool fails { PgError } {
+    let on = false
+    if p_eat_sym(mut p, "(") {
+        while true {
+            let name = ascii_lower(p_expect_ident(mut p)?)
+            if !word_in_lines(known, name) { fail pg_err(SqlState.SyntaxError, "unrecognized ${what} option \"${name}\"") }
+            let value = ""
+            if !p_is_sym(p, ",") && !p_is_sym(p, ")") { value = ascii_lower(p_peek(p).text); p.pos = p.pos + 1u64 }
+            if name == flag { on = !(text_is(value, "off") || text_is(value, "false") || text_is(value, "0")) }
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        p_require_sym(mut p, ")")?
+    }
+    on
+}
+
+/// The indexes of table `ti` that transaction `xid` has.
+fn indexes_of(st: EngineState, ti: u64, xid: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..st.indexes.len() { if st.indexes[i].table_oid == st.tables[ti].oid && st.indexes[i].dropped_horizon == 0u64 && !index_dropped_by(st.indexes[i], xid) { out.push(i) } }
+    move out
+}
+
+/// `REINDEX [(options)] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [CONCURRENTLY] [name]`: fill the indexes anew.
+@overflow(wrap)
+pub fn exec_reindex(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, implicit_tx: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let concurrently = utility_options(mut p, "REINDEX", "verbose\nconcurrently\ntablespace", "concurrently")?
+    let kind = ascii_lower(p_expect_ident(mut p)?)
+    if !word_in_lines("index\ntable\nschema\ndatabase\nsystem", kind) { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", kind) }
+    if p_eat_kw(mut p, "concurrently") { concurrently = true }
+    let whole = text_is(kind, "database") || text_is(kind, "system")
+    let name = if whole && p_at_end(p) { tx.snapshot.db_name.clone() } else if whole || text_is(kind, "schema") { p_expect_ident(mut p)? } else { parse_object_name(mut p)? }
+    expect_statement_end(p)?
+    let tables: Vec<u64> = []
+    let one: i64 = -1i64
+    let many = !text_is(kind, "index") && !text_is(kind, "table")
+    if whole {
+        if name != tx.snapshot.db_name { fail pg_err(SqlState.FeatureNotSupported, "can only reindex the currently open database") }
+    } else if text_is(kind, "schema") {
+        if ns_oid(st, tx.snapshot, name) == 0i64 { fail pg_err_of(SqlState.UndefinedSchema, "schema \"%\" does not exist", name) }
+    } else if text_is(kind, "index") {
+        one = find_index(st, tx.snapshot, name)
+        if one < 0i64 {
+            if find_rel(st, tx.snapshot, name) >= 0i64 { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not an index", name) }
+            fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", name)
+        }
+        tables.push(table_with_oid(st, st.indexes[one.to_u64()].table_oid))
+    } else {
+        let at = find_rel(st, tx.snapshot, name)
+        if at < 0i64 && find_index(st, tx.snapshot, name) < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", name) }
+        if at < 0i64 || (!is_table_rel(st.tables[at.to_u64()].relkind) && st.tables[at.to_u64()].relkind != REL_MATVIEW) { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table or materialized view", name) }
+        tables.push(at.to_u64())
+    }
+    if many {
+        for ti in 0u64..st.tables.len() {
+            let t: view TableDef = st.tables[ti]
+            if (t.relkind != REL_TABLE && t.relkind != REL_MATVIEW) || !relation_visible(st, tx.snapshot, t) || (!whole && table_schema(t) != name) { continue }
+            if rights_of(st, tx.snapshot, tx.snapshot.role, SEC_RELATION, t.oid, false) == PRIV_OWNER { tables.push(ti) }
+        }
+    } else {
+        need_right(st, tx.snapshot, SEC_RELATION, st.tables[tables[0u64]].oid, PRIV_OWNER)?
+    }
+    let parted = !many && st.tables[tables[0u64]].relkind == REL_PARTITIONED_TABLE
+    if !implicit_tx && (many || concurrently || parted) { fail pg_err(SqlState.ActiveSqlTransaction, "REINDEX ${if concurrently && !many { "CONCURRENTLY" } else { ascii_upper(kind) }} cannot run inside a transaction block") }
+    // Of a partitioned index those it consists of.
+    let only: Vec<u32> = []
+    if one >= 0i64 {
+        only.push(st.indexes[one.to_u64()].oid)
+        let i: u64 = 0u64
+        while i < only.len() {
+            for r in st.partitions { if r.kind == PART_IDX_LINK && r.parent_oid == only[i] && rec_vis(st, tx.snapshot, r) && !only.contains(r.child_oid) { only.push(r.child_oid) } }
+            i = i + 1u64
+        }
+    }
+    let leaves: Vec<u64> = []
+    for ti in tables { for leaf in fk_leaves(st, ti, tx.xid) { if !leaves.contains(leaf) { leaves.push(leaf) } } }
+    for ti in leaves {
+        let holder = foreign_writer(st, ti, tx.xid)
+        if holder != 0u64 { return exec_would_block(holder) }
+        refuse_table_in_use(st, tx, st.tables[ti].oid, "REINDEX")?
+    }
+    for ti in leaves { for i in indexes_of(st, ti, tx.xid) { if only.len() == 0u64 || only.contains(st.indexes[i].oid) { build_index(mut st, i, tx.xid)? } } }
+    exec_tag_only("REINDEX")
+}
+
+/// The index called `name` of table `ti`, which can give its rows an order.
+fn clusterable_index(st: EngineState, snap: Snapshot, ti: u64, name: str) -> u64 fails { PgError } {
+    let at = find_index(st, snap, name)
+    let table = st.tables[ti].name.clone()
+    if at < 0i64 { fail pg_err(SqlState.UndefinedObject, "index \"${name}\" for table \"${table}\" does not exist") }
+    let ix: view IndexDef = st.indexes[at.to_u64()]
+    if ix.table_oid != st.tables[ti].oid { fail pg_err(SqlState.WrongObjectType, "\"${name}\" is not an index for table \"${table}\"") }
+    if !text_is(ix.method, "btree") && !text_is(ix.method, "gist") { fail pg_err_of(SqlState.FeatureNotSupported, "cannot cluster on index \"%\" because access method does not support clustering", name) }
+    if ix.where_toks.len() > 0u64 { fail pg_err_of(SqlState.FeatureNotSupported, "cannot cluster on partial index \"%\"", name) }
+    at.to_u64()
+}
+
+/// Index number `at`, or none of table `ti` if that is not one of its, is the one CLUSTER goes by from now on.
+fn mark_clustered(mut st: EngineState, ti: u64, at: u64) {
+    let oid = st.tables[ti].oid
+    for i in 0u64..st.indexes.len() { if st.indexes[i].table_oid == oid { st.indexes[i].is_clustered = i == at } }
+}
+
+/// `CLUSTER [VERBOSE] [table [USING index]]` and `CLUSTER index ON table`.
+@overflow(wrap)
+pub fn exec_cluster(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, implicit_tx: bool) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let _ = utility_options(mut p, "CLUSTER", "verbose", "verbose")? || p_eat_kw(mut p, "verbose")
+    let todo: Vec<(u64, u64)> = []
+    if p_at_end(p) || p_is_sym(p, ";") {
+        if !implicit_tx { fail pg_err(SqlState.ActiveSqlTransaction, "CLUSTER cannot run inside a transaction block") }
+        for i in 0u64..st.indexes.len() {
+            if !st.indexes[i].is_clustered || !index_visible(st, tx.snapshot, st.indexes[i]) { continue }
+            let ti = table_with_oid(st, st.indexes[i].table_oid)
+            if ti < st.tables.len() && relation_visible(st, tx.snapshot, st.tables[ti]) && rights_of(st, tx.snapshot, tx.snapshot.role, SEC_RELATION, st.tables[ti].oid, false) == PRIV_OWNER { todo.push((ti, i)) }
+        }
+    } else {
+        let name = parse_object_name(mut p)?
+        let index = ""
+        if p_eat_kw(mut p, "on") { index = std.mem.replace(mut name, parse_object_name(mut p)?) } else if p_eat_kw(mut p, "using") { index = p_expect_ident(mut p)? }
+        let at = find_rel(st, tx.snapshot, name)
+        if at < 0i64 { fail pg_err_of(SqlState.UndefinedTable, "relation \"%\" does not exist", name) }
+        let ti = at.to_u64()
+        if !is_table_rel(st.tables[ti].relkind) && st.tables[ti].relkind != REL_MATVIEW { fail pg_err_of(SqlState.WrongObjectType, "\"%\" is not a table or materialized view", name) }
+        need_right(st, tx.snapshot, SEC_RELATION, st.tables[ti].oid, PRIV_OWNER)?
+        if index.len() > 0u64 { todo.push((ti, clusterable_index(st, tx.snapshot, ti, index)?)) }
+        else { for i in indexes_of(st, ti, tx.xid) { if st.indexes[i].is_clustered { todo.push((ti, i)) } } }
+        if todo.len() == 0u64 { fail pg_err_of(SqlState.UndefinedObject, "there is no previously clustered index for table \"%\"", name) }
+        if st.tables[ti].relkind == REL_PARTITIONED_TABLE { fail pg_err(SqlState.FeatureNotSupported, "cannot cluster a partitioned table") }
+    }
+    expect_statement_end(p)?
+    for e in todo {
+        let holder = foreign_writer(st, e.0, tx.xid)
+        if holder != 0u64 { return exec_would_block(holder) }
+        refuse_committed_dropped_table(st, e.0)?
+        refuse_table_in_use(st, tx, st.tables[e.0].oid, "CLUSTER")?
+        refuse_pending_events(st, tx, e.0, "CLUSTER")?
+    }
+    if todo.len() == 0u64 { return exec_tag_only("CLUSTER") }
+    ensure_ddl_backup(mut st, mut tx)
+    for e in todo {
+        begin_alter(mut st, mut tx, e.0)?
+        order_rows(mut st, tx, e.0, e.1)?
+        mark_clustered(mut st, e.0, e.1)
+    }
+    catalog_changed(mut st, mut tx)
+    exec_tag_only("CLUSTER")
+}
+
+/// Give the rows of table `ti` the order of index `at`. They are kept in that of their row ids, so those are given
+/// out anew; only an index on the integer primary key has nothing to do but to have its values for them again.
+@overflow(wrap)
+fn order_rows(mut st: EngineState, tx: TxnState, ti: u64, at: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let ix = index_def_only(st.indexes[at])
+    let first = resolve_col(st.tables[ti].cols, ix.col_names[0u64])
+    let by_pk = is_primary_index(ix) && !ix.deferrable && ix.col_names.len() == 1u64 && first >= 0i64 && is_int_oid(st.tables[ti].cols[first.to_u64()].oid)
+    if by_pk && st.tables[ti].pk_col == first.to_i32() { return }
+    let pl = planner_new(st, tx.snapshot, Vec.new(), false)
+    pl.scopes.push(scope_of_columns(st.tables[ti].name, st.tables[ti].cols))
+    let progs: Vec<ExprProg> = []
+    for k in 0u64..ix.col_names.len() {
+        let p = Parser { toks: if k < ix.expr_toks.len() && ix.expr_toks[k].len() > 0u64 { ix.expr_toks[k].clone() } else { [Token { kind: TOK_IDENT, text: ix.col_names[k].clone(), num: 1i64 }, Token { kind: TOK_EOF, text: "", num: 0i64 }] }, pos: 0u64 }
+        progs.push(compile_expr(mut p, mut pl, st)?)
+    }
+    let cx = exec_cx_for(st)
+    let keys: Vec<Vec<Val>> = []
+    for row in st.tables[ti].rows {
+        tick_cx(mut cx)?
+        let cols = row.cols.clone()
+        detoast_row(st, mut cols)?
+        let key: Vec<Val> = []
+        for prog in progs { key.push(eval_prog(prog, cols, st, pl.env, mut cx)?) }
+        keys.push(move key)
+    }
+    let pat = is_pattern_opclass(ix.opclass)
+    let order = merge_order(keys.len()) { a, b => key_before(ix, pat, keys[a], keys[b]) }
+    ensure_prior_rows(mut st, ti, tx.xid)
+    st.tables[ti].rewrite_xid = tx.xid
+    let old = std.mem.take(mut st.tables[ti].rows)
+    let rows: Vec<RowRecord> = Vec.with_capacity(old.len())
+    for i in order {
+        let row = old[i].clone()
+        row.row_id = if by_pk { val_as_i64(row.cols[first.to_u64()]) } else { rows.len().to_i64() + 1i64 }
+        rows.push(move row)
+    }
+    st.tables[ti].rows = move rows
+    st.tables[ti].pk_col = if by_pk { first.to_i32() } else { -1i32 }
+    for i in indexes_of(st, ti, tx.xid) { build_index(mut st, i, tx.xid)? }
+}
+
+/// Does `a` come before `b` in index `ix`?
+fn key_before(ix: IndexDef, pat: bool, a: Vec<Val>, b: Vec<Val>) -> bool {
+    for k in 0u64..a.len() {
+        let opts = if k < ix.key_opts.len() { ix.key_opts[k] } else { 0u8 }
+        let (an, bn) = (val_is_null(a[k]), val_is_null(b[k]))
+        if an || bn {
+            if an && bn { continue }
+            return an == ((opts & KEY_NULLS_FIRST) != 0u8)
+        }
+        let c = if a[k] is Val.Text(x) && b[k] is Val.Text(y) { cmp_str_with_spec(x, y, if pat { COLL_SPEC_C } else { idx_key_coll_spec(ix.key_coll_specs, k, "") }) } else { val_cmp(a[k], b[k]) }
+        if c != 0i32 { return (c < 0i32) == ((opts & KEY_DESC) == 0u8) }
+    }
+    false
+}
+
+/// What `tx` has deferred on table `ti` goes by its constraints and rows as they are: 55006 if there is anything.
+fn refuse_pending_events(st: EngineState, tx: TxnState, ti: u64, what: str) fails { PgError } {
+    let oid = st.tables[ti].oid
+    for c in tx.pending_checks { if c.table_oid == oid { fail pg_err(SqlState.ObjectInUse, "cannot ${what} \"${st.tables[ti].name}\" because it has pending trigger events") } }
 }
 
 /// Check whether another open transaction is modifying rules on `table_oid`.
