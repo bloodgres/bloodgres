@@ -203,22 +203,14 @@ pub fn pitr_set_archive_dir(mut st: EngineState, raw: str) needs { std.sys.Fs } 
 
 // --- Self-Contained TOAST Materialization for Streamed & Archived WAL v3 Frames ---
 
-/// Replace leading OP_TOAST_PUT ops (flags=0) AND materialize any pre-base external Val.Toast
-/// pointers referenced anywhere inside `frame` (flags=1) into OP_TOAST_INLINE ops at the front.
-/// Fast path: O(1) copy when `!is_durable(st)` or `st.toast_spots.len() == 0` and no leading OP_TOAST_PUT.
+/// `frame` with every value it stores or refers to in it, as OP_TOAST_INLINE in front. Their flags say what
+/// each stands for: 0 an OP_TOAST_PUT, 2 an OP_TOAST_REF, 1 nothing (a frame from before there were such).
 @overflow(wrap)
 pub fn pitr_inline_toast_frame(st: EngineState, frame: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
-    if frame.len() < FRAME_MIN_BYTES {
-        let out = std.bytes.Bytes.with_capacity(frame.len())
-        out.push_bytes(frame)
-        return std.bytes.Bytes.into_vec(move out)
-    }
-    let has_leading_put = frame[FRAME_HEADER_BYTES] == OP_TOAST_PUT
-    let scan_refs = is_durable(st) && st.toast_spots.len() > 0u64
-    if !has_leading_put && !scan_refs {
-        let out = std.bytes.Bytes.with_capacity(frame.len())
-        out.push_bytes(frame)
-        return std.bytes.Bytes.into_vec(move out)
+    let whole = std.bytes.Bytes.with_capacity(frame.len())
+    whole.push_bytes(frame)
+    if frame.len() < FRAME_MIN_BYTES || !(is_toast_place(frame[FRAME_HEADER_BYTES]) || (is_durable(st) && st.toast_spots.len() > 0u64)) {
+        return std.bytes.Bytes.into_vec(move whole)
     }
     let op_count = std.bytes.load_u32_le(frame, 12u64)
     let end = frame.len() - 4u64
@@ -226,56 +218,29 @@ pub fn pitr_inline_toast_frame(st: EngineState, frame: [u8]) -> Vec<u8> needs { 
     let prefix = std.bytes.Bytes.new()
     let emitted: Vec<u64> = []
     let replaced: u32 = 0u32
-    while replaced < op_count && pos < end && frame[pos] == OP_TOAST_PUT {
+    while replaced < op_count && pos < end && is_toast_place(frame[pos]) {
         if end - pos < 21u64 { fail corrupted("truncated OP_TOAST_PUT in WAL frame") }
         let id = std.bytes.load_u64_le(frame, pos + 1u64)
-        let at = std.bytes.load_u64_le(frame, pos + 9u64)
         let stored = std.bytes.load_u32_le(frame, pos + 17u64)
-        let raw = toast_read_raw_spot(st.path, id, at, stored)?
-        prefix.push_byte(OP_TOAST_INLINE)
-        prefix.push_byte(0u8) // flags=0: replaced 21-byte OP_TOAST_PUT
-        prefix.push_u64_le(id)
-        prefix.push_u32_le(stored)
-        prefix.push_bytes(raw.view_of())
+        let flags = if frame[pos] == OP_TOAST_PUT { 0u8 } else if (stored & TOAST_REF_ADDED) != 0u32 { 1u8 } else { 2u8 }
+        pitr_put_inline(st, mut prefix, flags, id, std.bytes.load_u64_le(frame, pos + 9u64), if flags == 0u8 { stored } else { stored & (TOAST_REF_ADDED - 1u32) })?
         emitted.push(id)
         pos = pos + 21u64
         replaced = replaced + 1u32
     }
-    // C2: Also materialize any pre-base external Val.Toast pointers reused by UPDATE / PK-change / ALTER TABLE.
     let extra_ops: u32 = 0u32
-    if scan_refs {
-        let i = pos
-        while i + 23u64 <= end {
-            if frame[i] == TAG_TOAST_PTR && frame[i + 2u64] == 20u8 {
-                let fl = frame[i + 1u64]
-                let kind = fl & 15u8
-                if (fl & TOAST_EXTERNAL) != 0u8 && (fl & 192u8) == 0u8 && (kind == 5u8 || kind == 6u8 || kind == 10u8 || kind == 11u8) {
-                    let id = std.bytes.load_u64_le(frame, i + 3u64)
-                    let stored = std.bytes.load_u32_le(frame, i + 15u64)
-                    if !emitted.contains(id) {
-                        if toast_find(st.toast_spots, id) is .Some(spot) && spot.at >= TOAST_HEADER_BYTES && spot.stored == stored {
-                            let raw = toast_read_raw_spot(st.path, spot.id, spot.at, spot.stored)?
-                            prefix.push_byte(OP_TOAST_INLINE)
-                            prefix.push_byte(1u8) // flags=1: added for pre-base external TOAST ref
-                            prefix.push_u64_le(spot.id)
-                            prefix.push_u32_le(spot.stored)
-                            prefix.push_bytes(raw.view_of())
-                            emitted.push(id)
-                            extra_ops = extra_ops + 1u32
-                            i = i + 23u64
-                            continue
-                        }
-                    }
-                }
-            }
-            i = i + 1u64
+    if is_durable(st) && st.toast_spots.len() > 0u64 {
+        let used: Vec<u64> = []
+        note_frame_toasts(frame[pos..end], op_count - replaced, mut used)?
+        for id in used {
+            if emitted.contains(id) { continue }
+            let .Some(spot) = toast_find(st.toast_spots, id) else { fail corrupted("a toasted value of the log is missing") }
+            pitr_put_inline(st, mut prefix, 1u8, id, spot.at, spot.stored)?
+            emitted.push(id)
+            extra_ops = extra_ops + 1u32
         }
     }
-    if replaced == 0u32 && extra_ops == 0u32 {
-        let out = std.bytes.Bytes.with_capacity(frame.len())
-        out.push_bytes(frame)
-        return std.bytes.Bytes.into_vec(move out)
-    }
+    if emitted.len() == 0u64 { return std.bytes.Bytes.into_vec(move whole) }
     let out = std.bytes.Bytes.with_capacity(FRAME_HEADER_BYTES + prefix.len() + (end - pos) + 4u64)
     out.push_bytes(frame[0u64..FRAME_HEADER_BYTES])
     out.push_bytes(prefix.view_of())
@@ -289,50 +254,50 @@ pub fn pitr_inline_toast_frame(st: EngineState, frame: [u8]) -> Vec<u8> needs { 
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Original un-inlined WAL frame length (used for exact gap-free LSN continuity verification).
+priv fn pitr_put_inline(st: EngineState, mut out: std.bytes.Bytes, flags: u8, id: u64, at: u64, stored: u32) needs { std.sys.Fs } fails { PgError } {
+    let raw = toast_read_raw_spot(st.path, id, at, stored)?
+    out.push_byte(OP_TOAST_INLINE)
+    out.push_byte(flags)
+    out.push_u64_le(id)
+    out.push_u32_le(stored)
+    out.push_bytes(raw.view_of())
+}
+
+/// The length a frame had when it was first written, which is what LSNs count.
 @overflow(wrap)
 pub fn pitr_orig_frame_len(frame: [u8]) -> u64 fails { PgError } {
-    if frame.len() < FRAME_MIN_BYTES || frame[FRAME_HEADER_BYTES] != OP_TOAST_INLINE {
-        return frame.len()
-    }
+    if frame.len() < FRAME_MIN_BYTES { return frame.len() }
     let op_count = std.bytes.load_u32_le(frame, 12u64)
     let end = frame.len() - 4u64
     let pos = FRAME_HEADER_BYTES
-    let extra: u64 = 0u64
+    let len = frame.len()
     let seen: u32 = 0u32
-    let replaced_puts: u64 = 0u64
-    while seen < op_count && pos < end && frame[pos] == OP_TOAST_INLINE {
-        if end - pos < 14u64 { fail corrupted("truncated OP_TOAST_INLINE in WAL frame") }
-        let fl = frame[pos + 1u64]
-        if fl > 1u8 { fail corrupted("invalid OP_TOAST_INLINE flags") }
-        let stored = std.bytes.load_u32_le(frame, pos + 10u64).to_u64()
-        if stored == 0u64 || end - pos < 14u64 + stored { fail corrupted("invalid OP_TOAST_INLINE length") }
-        extra = extra + 14u64 + stored
-        if fl == 0u8 { replaced_puts = replaced_puts + 1u64 }
-        pos = pos + 14u64 + stored
+    while seen < op_count && pos < end && (frame[pos] == OP_TOAST_INLINE || is_toast_place(frame[pos])) {
+        let n: u64 = 21u64
+        let was: u64 = 21u64
+        if frame[pos] == OP_TOAST_INLINE {
+            if end - pos < 14u64 { fail corrupted("truncated OP_TOAST_INLINE in WAL frame") }
+            let fl = frame[pos + 1u64]
+            if fl > 2u8 { fail corrupted("invalid OP_TOAST_INLINE flags") }
+            n = 14u64 + std.bytes.load_u32_le(frame, pos + 10u64).to_u64()
+            if n == 14u64 { fail corrupted("invalid OP_TOAST_INLINE length") }
+            if fl == 1u8 { was = 0u64 }
+        } else if end - pos >= 21u64 && frame[pos] == OP_TOAST_REF && (std.bytes.load_u32_le(frame, pos + 17u64) & TOAST_REF_ADDED) != 0u32 { was = 0u64 }
+        if end - pos < n { fail corrupted("invalid OP_TOAST_INLINE length") }
+        len = len + was - n
+        pos = pos + n
         seen = seen + 1u32
     }
-    let replaced_bytes = replaced_puts * 21u64
-    if frame.len() + replaced_bytes < extra + FRAME_MIN_BYTES {
-        fail corrupted("inconsistent OP_TOAST_INLINE original length")
-    }
-    frame.len() + replaced_bytes - extra
+    if len < FRAME_MIN_BYTES { fail corrupted("inconsistent OP_TOAST_INLINE original length") }
+    len
 }
 
-/// Rewrite leading OP_TOAST_INLINE ops in a standby WAL frame into compact OP_TOAST_PUT ops pointing
-/// to local `toast.bg` spots, and re-seal for standby's own `wal.bg` (M2: zero TOAST duplication on reopen).
+/// A streamed frame for the standby's own wal.bg, at `offset` of it: what is in front of it as OP_TOAST_INLINE
+/// is in the local toast.bg by now, and the operations that say where take no more room than those of the primary.
 @overflow(wrap)
 pub fn pitr_rewrite_inline_to_put(st: EngineState, frame: [u8], salt: u64, offset: u64) -> std.bytes.Bytes fails { PgError } {
     if frame.len() < FRAME_MIN_BYTES { fail corrupted("truncated WAL frame") }
     let end = frame.len() - 4u64
-    if frame[FRAME_HEADER_BYTES] != OP_TOAST_INLINE {
-        let local = std.bytes.Bytes.with_capacity(frame.len())
-        local.push_bytes(frame[0u64..end])
-        local.put_u64_le(FRAME_SALT_AT, salt)
-        local.put_u64_le(FRAME_OFFSET_AT, offset)
-        local.push_u32_le(crc32c(local.view_of()))
-        return move local
-    }
     let op_count = std.bytes.load_u32_le(frame, 12u64)
     let pos = FRAME_HEADER_BYTES
     let local = std.bytes.Bytes.with_capacity(frame.len())
@@ -340,15 +305,16 @@ pub fn pitr_rewrite_inline_to_put(st: EngineState, frame: [u8], salt: u64, offse
     let seen: u32 = 0u32
     while seen < op_count && pos < end && frame[pos] == OP_TOAST_INLINE {
         if end - pos < 14u64 { fail corrupted("truncated OP_TOAST_INLINE in WAL frame") }
+        let flags = frame[pos + 1u64]
         let id = std.bytes.load_u64_le(frame, pos + 2u64)
         let stored = std.bytes.load_u32_le(frame, pos + 10u64)
         if stored == 0u32 || end - pos < 14u64 + stored.to_u64() { fail corrupted("invalid OP_TOAST_INLINE length") }
         let .Some(spot) = toast_find(st.toast_spots, id) else { fail corrupted("missing local TOAST spot for standby WAL") }
         if spot.at < TOAST_HEADER_BYTES { fail corrupted("unpersisted local TOAST spot for standby WAL") }
-        local.push_byte(OP_TOAST_PUT)
+        local.push_byte(if flags == 0u8 { OP_TOAST_PUT } else { OP_TOAST_REF })
         local.push_u64_le(spot.id)
         local.push_u64_le(spot.at)
-        local.push_u32_le(spot.stored)
+        local.push_u32_le(if flags == 1u8 { spot.stored | TOAST_REF_ADDED } else { spot.stored })
         pos = pos + 14u64 + stored.to_u64()
         seen = seen + 1u32
     }
@@ -508,7 +474,7 @@ fn frame_has_tx_markers(body: [u8], op_count: u32) -> bool {
     let seen: u32 = 0u32
     while seen < op_count && pos < body.len() {
         let tag = body[pos]
-        if tag == OP_TOAST_PUT {
+        if is_toast_place(tag) {
             if body.len() - pos < 21u64 { return false }
             pos = pos + 21u64
             seen = seen + 1u32
@@ -668,6 +634,7 @@ pub fn pitr_restore_dir_watched(
                 fail corrupted("gap detected in WAL archive between LSN ${format_lsn(expected_prev_lsn)} and ${format_lsn(f.lsn)}")
             }
 
+            repl_stamp_logical(mut st, st.wal_lsn)
             if frame_has_tx_markers(body, f.op_count) {
                 // C8: Group-commit frame with intra-frame OP_TX_MARKER boundaries!
                 let hit = false
@@ -725,6 +692,7 @@ pub fn pitr_restore_dir_watched(
         fail pg_err(SqlState.InvalidArgument, "PITR recovery target was not reached in WAL archive")
     }
 
+    repl_stamp_logical(mut st, st.wal_lsn)
     toast_check_rows(st)?
     finish_recovery_watched(mut st)?
 

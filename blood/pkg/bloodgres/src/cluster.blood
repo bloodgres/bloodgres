@@ -80,6 +80,8 @@ pub struct ClusterPart {
     pub routine_epoch: u64 = 0u64
     pub routine_count: u64 = 0u64
     pub routine_hit: bool = false
+    pub prepared: Vec<PgTypeEntry> = []     // prepared transactions of the other states
+    pub prepared_changed: bool = false      // or of this one, since the last cluster_settle
 }
 
 pub linear struct ShardSlot {
@@ -116,6 +118,7 @@ pub linear struct ClusterReg {
     pub gone: Vec<ShardSlot>                // of dropped databases, to be released with no lock held
     pub sessions: Vec<ClusterSession> = []
     pub gone_wal: u64 = 0u64                // what dropped databases had written
+    pub prepared: Vec<(u64, PgTypeEntry)> = []      // prepared transactions, and the ids of their states
 }
 
 pub fn cluster_reg_new() -> ClusterReg {
@@ -174,6 +177,7 @@ pub fn cluster_begin(mut st: EngineState, mut r: ClusterReg) {
     r.autovacuum_state = st.bufpool.autovacuum_state
     r.secured = has_security(st)
     r.next_oid = st.next_oid
+    for p in st.prepared_xacts { r.prepared.push((SHARD_PRIMARY, p.clone())) }
     st.cl = ClusterPart { on: true, ver: 1u64, secured: r.secured, oid_limit: st.next_oid }
 }
 
@@ -236,6 +240,8 @@ priv fn cluster_pull(mut st: EngineState, mut r: ClusterReg) needs { std.sys.Fs 
     }
     st.bufpool.autovacuum_state = r.autovacuum_state
     st.cl.secured = r.secured
+    st.cl.prepared.truncate(0u64)
+    for p in r.prepared { if p.0 != st.cl.id { st.cl.prepared.push(p.1.clone()) } }
     st.cl.ver = r.ver
     // Plans may depend on any of this.
     st.catalog_epoch = st.catalog_epoch + 1u64
@@ -371,7 +377,7 @@ pub fn cluster_settle(
     if !st.cl.on { return false }
     st.cl.view = .None
     let secures = !st.cl.secured && has_committed_security(st)
-    if !(st.cl.owner || secures || st.cl.settings_changed || st.cl.added.len() > 0u64) { return false }
+    if !(st.cl.owner || secures || st.cl.settings_changed || st.cl.prepared_changed || st.cl.added.len() > 0u64) { return false }
     std.sync.Shared.with_mutex(reg) { mut r =>
         let was = r.ver
         let news = false
@@ -403,6 +409,12 @@ pub fn cluster_settle(
             news = true
             r.shared_buffers_bytes = st.bufpool.shared_buffers_bytes
             r.autovacuum_state = st.bufpool.autovacuum_state
+        }
+        if std.mem.replace(mut st.cl.prepared_changed, false) {
+            news = true
+            let me = st.cl.id
+            r.prepared.retain { p => p.0 != me }
+            for p in st.prepared_xacts { r.prepared.push((me, p.clone())) }
         }
         if secures { st.cl.secured = true; if !r.secured { news = true; r.secured = true } }
         if news {
@@ -478,6 +490,22 @@ pub fn need_database_free(mut st: EngineState, xid: u64, name: str, force: bool)
     if st.cl.view is .Some(v) && v.slot_dbs.contains(name) {
         fail pg_err_of(SqlState.ObjectInUse, "database \"%\" is being used by a logical replication slot", name)
     }
+    for p in st.cl.prepared { if p.db_name == name { fail pg_err_of(SqlState.ObjectInUse, "database \"%\" is being used by prepared transactions", name) } }
+}
+
+/// Has another state a transaction prepared as `gid`? All of them share these names.
+pub fn cluster_has_gid(st: EngineState, gid: str) -> bool {
+    for p in st.cl.prepared { if p.typname == gid { return true } }
+    false
+}
+
+/// Transaction `xid` is to be prepared as `gid`: 0, or what it has to wait for, as only the owner of the cluster
+/// can be sure that nobody else takes the name.
+pub fn cluster_gid_wait(mut st: EngineState, xid: u64, gid: str) -> u64 fails { PgError } {
+    let wait = cluster_own(mut st, xid)
+    if wait != 0u64 { cluster_ask(mut st, wait) }
+    else if cluster_has_gid(st, gid) { fail pg_err_of(SqlState.DuplicateObject, "transaction identifier \"%\" is already in use", gid) }
+    wait
 }
 
 /// Note what a statement that waits for `wait_xid` asks for.
@@ -542,6 +570,7 @@ priv fn note_role(mut list: Vec<u32>, oid: u32) { if !list.contains(oid) { list.
 
 /// Move database `name` with all that is in it from the primary to a new state. Nobody may be using it.
 pub fn split_database(mut st: EngineState, name: str, id: u64) -> EngineState needs { std.sys.Fs } {
+    let prepared = provide { QueryWatch.None } { p2pc_take(mut st, name) }
     let gucs = db_gucs_copy(st)
     // take_database forgets what is about things that are gone.
     let out_comments: Vec<PgTypeEntry> = []
@@ -616,6 +645,11 @@ pub fn split_database(mut st: EngineState, name: str, id: u64) -> EngineState ne
     // Tables have moved up.
     st.catalog_epoch = st.catalog_epoch + 1u64
     out.cl = ClusterPart { on: true, id, db: name.clone(), ver: st.cl.ver, secured: st.cl.secured, oid_limit: st.cl.oid_limit }
+    out.cl.prepared = st.cl.prepared.clone()
+    for p in st.prepared_xacts { out.cl.prepared.push(p.clone()) }
+    for p in move prepared { let _ = try p2pc_add(mut out, move p) }
+    provide { QueryWatch.None } { let _ = try p2pc_recover_prepared(mut out) }
+    for p in out.prepared_xacts { st.cl.prepared.push(p.clone()) }
     move out
 }
 
@@ -629,7 +663,7 @@ pub fn merge_copies(move copies: Vec<DbSnapshot>) -> Option<DbSnapshot> {
         match move std.mem.take(mut all) {
             .None => all = .Some(move c),
             .Some(m) => {
-                let DbSnapshot { catalog_epoch, tables, types, indexes, extensions, functions, triggers, stats, secs, partitions, repl_slots, wal_lsn, comments, rules, collations, fdw_meta, schemas, .. } = move c
+                let DbSnapshot { catalog_epoch, tables, types, indexes, extensions, functions, triggers, stats, secs, partitions, repl_slots, wal_lsn, comments, rules, collations, fdw_meta, schemas, prepared_xacts, prepared_payloads, .. } = move c
                 m.tables.append_move(move tables)
                 for ty in move types {
                     // The built-in ones are the same everywhere, but `vector` is only where it was wanted.
@@ -649,6 +683,8 @@ pub fn merge_copies(move copies: Vec<DbSnapshot>) -> Option<DbSnapshot> {
                 m.rules.append_move(move rules)
                 m.collations.append_move(move collations)
                 m.fdw_meta.append_move(move fdw_meta)
+                m.prepared_xacts.append_move(move prepared_xacts)
+                m.prepared_payloads.append_move(move prepared_payloads)
                 if catalog_epoch > m.catalog_epoch { m.catalog_epoch = catalog_epoch }
                 if wal_lsn > m.wal_lsn { m.wal_lsn = wal_lsn }
                 all = .Some(move m)
@@ -725,6 +761,13 @@ pub fn cluster_copy(mut st: EngineState, reg: view std.sync.Shared<std.sync.Mute
     release_shards(move shards)
     if move res is .Err(PgError { state, message }) { fail PgError { state, message: move message } }
     let .Some(all) = merge_copies(move copies) else { fail pg_err(SqlState.InternalError, "nothing to copy") }
+    // The XID of one that is prepared in one state may be that of a commit in another.
+    for i in 0u64..all.prepared_xacts.len() {
+        let Val.Bytes(b) = all.prepared_payloads[i] else { continue }
+        all.prepared_payloads[i] = Val.Bytes(p2pc_with_xid(b.view_of(), st.next_xid)?)
+        all.prepared_xacts[i].created_xid = st.next_xid
+        st.next_xid = st.next_xid + 1u64
+    }
     move all
 }
 
@@ -789,6 +832,7 @@ pub fn cluster_seat_new(
     let slot = ShardSlot { id, db: db.clone(), state: std.sync.Shared.new_mutex(move shard) }
     // DROP DATABASE ... WITH (FORCE) may have come between, and then the client is told so.
     std.sync.Shared.with_mutex(reg) { mut r =>
+        for p in mut r.prepared { if p.0 == SHARD_PRIMARY && p.1.db_name == db { p.0 = id } }
         if r.databases.contains(db) { std.Vec.push_linear(mut r.slots, move slot) } else { std.Vec.push_linear(mut r.gone, move slot) }
     }
     Seating.Shard(id)

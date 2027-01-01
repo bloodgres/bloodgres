@@ -13,6 +13,9 @@ const WAL_RING_MAX_BYTES: u64 = 8388608u64       // 8 MiB
 const WAL_STREAM_MAX_BYTES: u64 = 4194304u64     // 4 MiB per read_since call
 const LOGICAL_LOG_MAX_BYTES: u64 = 16777216u64   // 16 MiB
 const LOGICAL_LOG_MAX_TXNS: u64 = 4096u64
+pub const LOGICAL_MAGIC: str = "BGLC"             // section with what logical slots have yet to confirm
+pub const OP_LOGICAL: u8 = 23u8                   // a change as logical slots show it, logged while there are any
+const LSN_OF_FRAME: u64 = std.u64.MAX             // LogicalTx.lsn while its frame is replayed (see repl_stamp_logical)
 
 // Built-in SQL function IDs (disjoint 600..609 range, above FN_SESSION_BASE = 400).
 pub const FN_REPL_BASE: u32 = 600u32
@@ -24,6 +27,7 @@ pub const FN_CREATE_LOGICAL_SLOT: u32 = 604u32
 pub const FN_CREATE_PHYSICAL_SLOT: u32 = 605u32
 pub const FN_DROP_REPL_SLOT: u32 = 606u32
 pub const FN_SWITCH_WAL: u32 = 607u32
+pub const FN_ACQUIRE_SLOT: u32 = 608u32
 
 // FROM-clause SRF kinds (above SRF_USER = 5u8).
 pub const SRF_LOGICAL_PEEK: u8 = 6u8
@@ -40,6 +44,7 @@ pub const REPL_OP_DROP_SLOT: u8 = 3u8
 pub const REPL_OP_ADVANCE_FLUSH: u8 = 4u8
 pub const REPL_OP_SWITCH_WAL: u8 = 5u8
 pub const REPL_OP_BRIN_SUM: u8 = 6u8
+pub const REPL_OP_ACQUIRE: u8 = 7u8
 
 pub struct WalRingFrame {
     pub lsn: u64
@@ -55,7 +60,7 @@ pub struct ReplSlot {
     pub confirmed_flush_lsn: u64
     pub partial_lsn: u64 = 0u64     // C6: LSN partially emitted by upto_nchanges (> confirmed_flush_lsn)
     pub partial_skip: u64 = 0u64    // C6: rows already emitted from partial_lsn
-    pub active_pid: i32 = 0i32
+    pub active_pid: i32 = 0i32      // who streams from it, as long as that session lasts (see repl_slot_holder)
     pub created_xid: u64 = 1u64
     pub dropped_xid: u64 = 0u64
     pub created_seq: u64 = 0u64
@@ -114,16 +119,19 @@ pub fn check_not_standby(st: EngineState, what: str) fails { PgError } {
 
 /// Does any open transaction currently hold uncommitted writes (blocks `set_standby(1)`, H6)?
 pub fn repl_has_uncommitted_writes(st: EngineState) -> bool {
-    if st.ddl_xids.len() > 0u64 || st.locks.len() > 0u64 || st.committing.len() > 0u64 || st.toast_held_ids.len() > 0u64 {
-        return true
-    }
-    if st.active_xids.len() == 0u64 { return false }
+    if st.ddl_xids.len() > 0u64 || st.committing.len() > 0u64 || st.toast_held_ids.len() > 0u64 { return true }
+    // What prepared transactions did is in the log, and a standby has them like its primary.
+    let prepared = p2pc_xids(st)
+    for lk in st.locks { if !prepared.contains(lk.owner_xid) { return true } }
+    let open: Vec<u64> = []
+    for x in st.active_xids { if !prepared.contains(x) { open.push(x) } }
+    if open.len() == 0u64 { return false }
     for s in st.repl_slots {
-        if st.active_xids.contains(s.created_xid) || (s.dropped_xid != 0u64 && st.active_xids.contains(s.dropped_xid)) { return true }
+        if open.contains(s.created_xid) || (s.dropped_xid != 0u64 && open.contains(s.dropped_xid)) { return true }
     }
     for t in st.tables {
         for r in t.rows {
-            if st.active_xids.contains(r.xmin) || (r.xmax != 0u64 && st.active_xids.contains(r.xmax)) { return true }
+            if open.contains(r.xmin) || (r.xmax != 0u64 && open.contains(r.xmax)) { return true }
         }
     }
     false
@@ -205,7 +213,7 @@ fn repl_collect_wal_file(
         if !dup { seen_lsns.push(f.lsn); seen_crcs.push(bcrc) }
         if f.lsn > last_lsn {
             let raw = view[f.start..f.start + f.len]
-            let orig_len = if inline_toast { f.len } else { pitr_orig_frame_len(raw)? }
+            let orig_len = pitr_orig_frame_len(raw)?
             if last_lsn + orig_len != f.lsn {
                 fail pg_err(SqlState.IoError, "WAL gap between LSN ${format_lsn(last_lsn)} and ${format_lsn(f.lsn)}")
             }
@@ -323,6 +331,22 @@ priv struct StandbyBackup {
     repl_slots: Vec<ReplSlot>
     next_oid: u32
     catalog_epoch: u64
+    comments: Vec<PgTypeEntry>
+    rules: Vec<PgTypeEntry>
+    collations: Vec<PgTypeEntry>
+    fdw_meta: Vec<PgTypeEntry>
+    schemas: Vec<SchemaDef>
+    db_gucs: Vec<(str, str, str)>
+    prepared_xacts: Vec<PgTypeEntry>
+    prepared_payloads: Vec<Val>
+    // What goes with prepared transactions, and with tables in pages.bg.
+    active_xids: Vec<u64>
+    xid_dbs: Vec<(u64, str)>
+    xid_horizons: Vec<(u64, u64)>
+    aborted_xids: Vec<AbortedXid>
+    locks: Vec<RowLock>
+    advisory: Vec<AdvisoryLock>
+    paged: Vec<PagedTableMeta>
 }
 
 priv fn standby_capture_backup(st: EngineState) -> StandbyBackup {
@@ -340,11 +364,26 @@ priv fn standby_capture_backup(st: EngineState) -> StandbyBackup {
         repl_slots: st.repl_slots.clone(),
         next_oid: st.next_oid,
         catalog_epoch: st.catalog_epoch,
+        comments: st.comments.clone(),
+        rules: st.rules.clone(),
+        collations: st.collations.clone(),
+        fdw_meta: st.fdw_meta.clone(),
+        schemas: st.schemas.clone(),
+        db_gucs: st.db_gucs.clone(),
+        prepared_xacts: st.prepared_xacts.clone(),
+        prepared_payloads: st.prepared_payloads.clone(),
+        active_xids: st.active_xids.clone(),
+        xid_dbs: st.xid_dbs.clone(),
+        xid_horizons: st.xid_horizons.clone(),
+        aborted_xids: st.aborted_xids.clone(),
+        locks: st.locks.clone(),
+        advisory: st.advisory.clone(),
+        paged: st.bufpool.tables.clone(),
     }
 }
 
 priv fn standby_restore_backup(mut st: EngineState, move b: StandbyBackup) {
-    let StandbyBackup { tables, types, indexes, extensions, databases, functions, triggers, roles, secs, partitions, repl_slots, next_oid, catalog_epoch } = move b
+    let StandbyBackup { tables, types, indexes, extensions, databases, functions, triggers, roles, secs, partitions, repl_slots, next_oid, catalog_epoch, comments, rules, collations, fdw_meta, schemas, db_gucs, prepared_xacts, prepared_payloads, active_xids, xid_dbs, xid_horizons, aborted_xids, locks, advisory, paged } = move b
     st.tables = move tables
     st.types = move types
     st.indexes = move indexes
@@ -358,6 +397,24 @@ priv fn standby_restore_backup(mut st: EngineState, move b: StandbyBackup) {
     st.repl_slots = move repl_slots
     st.next_oid = next_oid
     st.catalog_epoch = catalog_epoch
+    st.comments = move comments
+    st.rules = move rules
+    st.collations = move collations
+    st.fdw_meta = move fdw_meta
+    st.schemas = move schemas
+    st.db_gucs = move db_gucs
+    st.prepared_xacts = move prepared_xacts
+    st.prepared_payloads = move prepared_payloads
+    st.active_xids = move active_xids
+    st.xid_dbs = move xid_dbs
+    st.xid_horizons = move xid_horizons
+    st.aborted_xids = move aborted_xids
+    st.locks = move locks
+    rebuild_lock_index(mut st)
+    st.advisory = move advisory
+    st.bufpool.tables = move paged
+    let open = st.active_xids.clone()
+    st.ssi.retain { t => t.end_seq != 0u64 || open.contains(t.xid) }
 }
 
 priv fn standby_undo_dml(mut st: EngineState, applied_xids: Vec<u64>, saved_seqs: Vec<(u32, i64)>) needs { std.sys.Fs, QueryWatch } {
@@ -461,13 +518,20 @@ pub fn engine_apply_wal_frames_watched(mut st: EngineState, frames: [u8]) -> u64
                 let d_x: u64 = 0u64
                 let ddl = apply_frame_inner(mut st, body, f.op_count, apply_xid, allow_ddl, mut staged_toasts, true, -1i32, 0i64, true, mut d_r, mut d_t, mut d_x)?
                 if ddl { any_ddl = true }
+                repl_stamp_logical(mut st, f.lsn)
             }
             // All frames validated & applied cleanly in RAM! Now commit TOAST & WAL durably (M2).
             if is_durable(st) {
                 toast_commit_staged(mut st, staged_toasts)?
+                let before = wal_end(st)
                 for f in parsed {
                     let local = pitr_rewrite_inline_to_put(st, frames[f.start..f.start + f.len], st.wal_salt, st.wal_file_bytes)?
-                    append_wal(mut st, mut local)?
+                    append_wal(mut st, mut local) catch { PgError { state, message } => {
+                        // Those of the batch that are in the log must go like those in memory: the next append cuts them off.
+                        before.tail_dirty = true
+                        set_wal_end(mut st, before)
+                        fail PgError { state, message: move message }
+                    } }
                 }
             }
             Result.Ok(())
@@ -482,6 +546,10 @@ pub fn engine_apply_wal_frames_watched(mut st: EngineState, frames: [u8]) -> u64
                     standby_restore_backup(mut st, move b)
                 } else {
                     standby_undo_dml(mut st, applied_xids, saved_seqs)
+                }
+                while st.logical_log.len() > 0u64 && st.logical_log[st.logical_log.len() - 1u64].lsn > st.wal_lsn {
+                    let gone = st.logical_log.pop() catch { NotFound => break }
+                    st.logical_log_bytes = st.logical_log_bytes - gone.est_bytes
                 }
                 st.next_xid = saved_next_xid
                 st.toast_spots = saved_toast_spots.clone()
@@ -509,6 +577,7 @@ pub fn engine_apply_wal_frames_watched(mut st: EngineState, frames: [u8]) -> u64
     st.last_receive_lsn = prev_lsn
     st.last_replay_lsn = prev_lsn
     st.wal_lsn = prev_lsn
+    repl_evict_logical_log(mut st)
     st.wal_last_xid = parsed[parsed.len() - 1u64].xid
     st.wal_durable_lsn = st.wal_durable_lsn + parsed.len()
     st.wal_bytes_written = st.wal_bytes_written + frames.len()
@@ -518,9 +587,10 @@ pub fn engine_apply_wal_frames_watched(mut st: EngineState, frames: [u8]) -> u64
     }
 
     // H2: Cancel conflicting open standby transactions (40001) on DDL/catalog replay, recompile routines.
+    let prepared = p2pc_xids(st)
     if any_ddl {
         for ax in st.active_xids {
-            if !st.standby_conflict_xids.contains(ax) { st.standby_conflict_xids.push(ax) }
+            if !prepared.contains(ax) && !st.standby_conflict_xids.contains(ax) { st.standby_conflict_xids.push(ax) }
         }
         recompile_routines(mut st)
         st.catalog_epoch = st.catalog_epoch + 1u64
@@ -531,8 +601,12 @@ pub fn engine_apply_wal_frames_watched(mut st: EngineState, frames: [u8]) -> u64
         }
     }
     // H2 + C3: Prune row.undo chains and dead/shadowed tombstones whenever no standby snapshot is open!
-    if st.active_xids.len() == 0u64 {
+    let snapshots: u64 = 0u64
+    for ax in st.active_xids { if !prepared.contains(ax) { snapshots = snapshots + 1u64 } }
+    if snapshots == 0u64 {
         for ti in 0u64..st.tables.len() {
+            // Prepared transactions may yet be rolled back.
+            if prepared.len() > 0u64 && repl_written_by(st.tables[ti].rows, prepared) { continue }
             if !table_is_paged(st, ti) {
                 st.tables[ti].rows.retain { row => row.xmax == 0u64 }
                 for row in mut st.tables[ti].rows { row.undo.truncate(0u64) }
@@ -553,6 +627,14 @@ pub fn engine_apply_wal_frames_watched(mut st: EngineState, frames: [u8]) -> u64
     }
     st.suppress_interrupt = prev_sup
     st.last_replay_lsn
+}
+
+priv fn repl_written_by(rows: Vec<RowRecord>, xids: Vec<u64>) -> bool {
+    for r in rows {
+        if xids.contains(r.xmin) || (r.xmax != 0u64 && xids.contains(r.xmax)) { return true }
+        for u in r.undo { if u.xmax != 0u64 && xids.contains(u.xmax) { return true } }
+    }
+    false
 }
 
 // --- Replication Slot Persistence (`OP_REPL_SLOT = 12`, `"BGRP"` v1 Trailer) & MVCC ---
@@ -766,13 +848,13 @@ fn repl_build_change(st: EngineState, ti: u64, op: u8, cols: Vec<Val>, key_only:
 
 pub fn repl_record_dml(st: EngineState, mut tx: TxnState, ti: u64, op: u8, cols: Vec<Val>) needs { std.sys.Fs } {
     if !repl_has_logical_slots(st) { return }
-    tx.logical_ops.push(repl_build_change(st, ti, op, cols, op == 68u8))
+    repl_note_change(st, mut tx, repl_build_change(st, ti, op, cols, op == 68u8))
 }
 
 pub fn repl_record_truncate(st: EngineState, mut tx: TxnState, ti: u64) {
     if !repl_has_logical_slots(st) { return }
     let t: view TableDef = st.tables[ti]
-    tx.logical_ops.push(LogicalChange {
+    repl_note_change(st, mut tx, LogicalChange {
         table_oid: t.oid,
         table_alters: t.alters,
         op: 84u8,
@@ -783,11 +865,110 @@ pub fn repl_record_truncate(st: EngineState, mut tx: TxnState, ti: u64) {
     })
 }
 
+fn repl_note_change(st: EngineState, mut tx: TxnState, move c: LogicalChange) {
+    if is_durable(st) {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(tx.xid)
+        put_str(mut b, tx.snapshot.db_name)
+        put_change(mut b, c)
+        push_wal_op(mut tx, OP_LOGICAL, 0u32, move b)
+    }
+    tx.logical_ops.push(move c)
+}
+
+pub fn put_change(mut b: std.bytes.Bytes, c: LogicalChange) {
+    b.push_u32_le(c.table_oid); b.push_u64_le(c.table_alters); b.push_byte(c.op)
+    put_str(mut b, c.qual_name); put_str(mut b, c.col_spec); put_str(mut b, c.td_body); put_str(mut b, c.pgo_body)
+}
+
+pub fn get_change(mut r: std.bytes.Reader) -> LogicalChange fails { PgError } {
+    LogicalChange {
+        table_oid: get_u32(mut r)?, table_alters: get_u64(mut r)?, op: get_u8(mut r)?,
+        qual_name: get_str(mut r)?, col_spec: get_str(mut r)?, td_body: get_str(mut r)?, pgo_body: get_str(mut r)?,
+    }
+}
+
+/// Replay OP_LOGICAL.
+pub fn repl_replay_change(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let xid = get_u64(mut r)?
+    let db = get_str(mut r)?
+    let change = get_change(mut r)?
+    repl_replay_changes(mut st, xid, db, [move change])
+}
+
+/// Take note of changes of transaction `xid` in the frame that is being replayed.
+@overflow(wrap)
+pub fn repl_replay_changes(mut st: EngineState, xid: u64, db: str, move changes: Vec<LogicalChange>) {
+    if changes.len() == 0u64 || !repl_has_logical_slots(st) { return }
+    let est = repl_changes_bytes(changes)
+    let at = st.logical_log.len()
+    if at == 0u64 || st.logical_log[at - 1u64].lsn != LSN_OF_FRAME || st.logical_log[at - 1u64].xid != xid {
+        st.logical_log.push(LogicalTx { lsn: LSN_OF_FRAME, xid, db_name: db.clone(), changes: [], est_bytes: 64u64 })
+        est = est + 64u64
+        at = at + 1u64
+    }
+    st.logical_log[at - 1u64].changes.append_move(move changes)
+    st.logical_log[at - 1u64].est_bytes = st.logical_log[at - 1u64].est_bytes + est
+    st.logical_log_bytes = st.logical_log_bytes + est
+}
+
+/// The frame that was being replayed ends at `lsn`.
+pub fn repl_stamp_logical(mut st: EngineState, lsn: u64) {
+    let i = st.logical_log.len()
+    while i > 0u64 && st.logical_log[i - 1u64].lsn == LSN_OF_FRAME { i = i - 1u64; st.logical_log[i].lsn = lsn }
+}
+
+/// Of a commit that is in the log, before a checkpoint can replace that.
+pub fn repl_commit_logged(mut st: EngineState, pending: Vec<PendingWalOp>, xid: u64) {
+    if !repl_has_logical_slots(st) { return }
+    let ops: Vec<LogicalChange> = []
+    let db = ""
+    for op in pending {
+        if op.op_tag != OP_LOGICAL { continue }
+        let r = std.bytes.Reader.new(op.body.view_of())
+        try { let _ = get_u64(mut r)?; db = get_str(mut r)?; ops.push(get_change(mut r)?) } catch { PgError { .. } => {} }
+    }
+    repl_commit_logical(mut st, st.wal_lsn, xid, move db, move ops)
+}
+
+pub fn put_logical_section(st: EngineState, mut out: std.bytes.Bytes) {
+    put_uv(mut out, st.logical_log.len())
+    for t in st.logical_log {
+        out.push_u64_le(t.lsn)
+        out.push_u64_le(t.xid)
+        put_str(mut out, t.db_name)
+        put_uv(mut out, t.changes.len())
+        for c in t.changes { put_change(mut out, c) }
+    }
+}
+
+pub fn apply_logical_section(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
+    let last: u64 = 0u64
+    for _ in 0u64..get_count(mut r, 18u64)? {
+        let t = LogicalTx { lsn: get_u64(mut r)?, xid: get_u64(mut r)?, db_name: get_str(mut r)?, changes: [], est_bytes: 64u64 }
+        if t.lsn < last || t.lsn >= XID_LIMIT { fail corrupted("logical changes have an invalid LSN") }
+        last = t.lsn
+        for _ in 0u64..get_count(mut r, 17u64)? { t.changes.push(get_change(mut r)?) }
+        t.est_bytes = t.est_bytes + repl_changes_bytes(t.changes)
+        st.logical_log_bytes = st.logical_log_bytes + t.est_bytes
+        st.logical_log.push(move t)
+    }
+}
+
+@overflow(wrap)
+fn repl_changes_bytes(ops: Vec<LogicalChange>) -> u64 {
+    let est: u64 = 0u64
+    for c in ops { est = est + 64u64 + c.qual_name.len() + c.col_spec.len() + c.td_body.len() + c.pgo_body.len() }
+    est
+}
+
 @overflow(wrap)
 pub fn repl_commit_logical(mut st: EngineState, lsn: u64, xid: u64, move db_name: str, move ops: Vec<LogicalChange>) {
     if ops.len() == 0u64 || !repl_has_logical_slots(st) { return }
-    let est: u64 = 64u64
-    for c in ops { est = est + 64u64 + c.qual_name.len() + c.col_spec.len() + c.td_body.len() + c.pgo_body.len() }
+    // repl_commit_logged was here before.
+    let n = st.logical_log.len()
+    if n > 0u64 && st.logical_log[n - 1u64].xid == xid && st.logical_log[n - 1u64].lsn == lsn { return }
+    let est = 64u64 + repl_changes_bytes(ops)
     st.logical_log.push(LogicalTx { lsn, xid, db_name: move db_name, changes: move ops, est_bytes: est })
     st.logical_log_bytes = st.logical_log_bytes + est
     repl_evict_logical_log(mut st)
@@ -848,6 +1029,18 @@ fn find_live_slot(st: EngineState, self_xid: u64, name: str) -> i64 {
     -1i64
 }
 
+/// The session that streams from a slot, or 0. It need not say when it is done: it is when it ends.
+fn repl_slot_holder(st: EngineState, s: ReplSlot) -> i32 {
+    if s.active_pid != 0i32 { for a in st.activity { if a.pid == s.active_pid.to_u32() { return s.active_pid } } }
+    0i32
+}
+
+fn repl_need_free(st: EngineState, name: str, at: i64) fails { PgError } {
+    if at < 0i64 { return }
+    let pid = repl_slot_holder(st, st.repl_slots[at.to_u64()])
+    if pid != 0i32 && pid.to_u32() != st.running_session { fail pg_err(SqlState.ObjectInUse, "replication slot \"${name}\" is active for PID ${pid}") }
+}
+
 fn pending_slot_exists(st: EngineState, snap: Snapshot, cx: ExecCx, name: str) -> bool {
     let exists = find_live_slot(st, snap.self_xid, name) >= 0i64
     for op in st.pending_repl_ops {
@@ -874,12 +1067,13 @@ pub fn resolve_repl_fn(lo: str) -> u32 {
     if text_is(lo, "pg_create_physical_replication_slot") { return FN_CREATE_PHYSICAL_SLOT }
     if text_is(lo, "pg_drop_replication_slot") { return FN_DROP_REPL_SLOT }
     if text_is(lo, "pg_switch_wal") { return FN_SWITCH_WAL }
+    if text_is(lo, "bg_replication_slot_acquire") { return FN_ACQUIRE_SLOT }
     0u32
 }
 
 pub fn repl_fn_arity(fn_id: u32) -> (u64, u64) {
     if fn_id == FN_CREATE_LOGICAL_SLOT { return (2u64, 2u64) }
-    if fn_id == FN_CREATE_PHYSICAL_SLOT || fn_id == FN_DROP_REPL_SLOT { return (1u64, 1u64) }
+    if fn_id == FN_CREATE_PHYSICAL_SLOT || fn_id == FN_DROP_REPL_SLOT || fn_id == FN_ACQUIRE_SLOT { return (1u64, 1u64) }
     (0u64, 0u64)
 }
 
@@ -944,7 +1138,18 @@ fn repl_queue_drop(st: EngineState, env: QueryEnv, mut cx: ExecCx, name: str) fa
     if !pending_slot_exists(st, env.snap, cx, name) {
         fail pg_err_of(SqlState.UndefinedObject, "replication slot \"%\" does not exist", name)
     }
+    repl_need_free(st, name, find_live_slot(st, env.snap.self_xid, name))?
     cx.repl_ops.push(ReplExecOp { kind: REPL_OP_DROP_SLOT, name: name.clone() })
+}
+
+/// For START_REPLICATION: nobody else may use the slot as long as this session lasts.
+fn repl_queue_acquire(st: EngineState, env: QueryEnv, mut cx: ExecCx, name: str) fails { PgError } {
+    need_superuser(st, env.snap, "use a replication slot")?
+    wait_repl_slot(st, name, env.snap.self_xid)?
+    let at = find_live_slot(st, env.snap.self_xid, name)
+    if at < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "replication slot \"%\" does not exist", name) }
+    repl_need_free(st, name, at)?
+    cx.repl_ops.push(ReplExecOp { kind: REPL_OP_ACQUIRE, name: name.clone(), lsn: st.running_session.to_u64() })
 }
 
 fn repl_queue_switch(st: EngineState, env: QueryEnv, mut cx: ExecCx) -> str fails { PgError } {
@@ -986,7 +1191,8 @@ pub fn eval_repl_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, 
         let (sn, lsn_s) = repl_queue_create(st, env, mut cx, val_to_str(args[0u64]), "", false)?
         return Val.Text("(${sn},${lsn_s})")
     }
-    repl_queue_drop(st, env, mut cx, val_to_str(args[0u64]))?
+    if fn_id == FN_ACQUIRE_SLOT { repl_queue_acquire(st, env, mut cx, val_to_str(args[0u64]))? }
+    else { repl_queue_drop(st, env, mut cx, val_to_str(args[0u64]))? }
     Val.Text("")
 }
 
@@ -1005,6 +1211,7 @@ fn repl_eval_logical_changes(st: EngineState, env: QueryEnv, mut cx: ExecCx, val
     if !text_is(slot.slot_type, "logical") {
         fail pg_err_of(SqlState.WrongObjectType, "replication slot \"%\" is not a logical slot", name)
     }
+    repl_need_free(st, name, at)?
     // M4: Enforce PostgreSQL same-database restriction on logical slot consumption (SQLSTATE 55000).
     if slot.database != env.snap.db_name {
         fail pg_err(custom_state("55000"), "logical replication slot \"${name}\" cannot be accessed from database \"${env.snap.db_name}\"")
@@ -1164,6 +1371,7 @@ pub fn apply_pending_repl_ops(mut st: EngineState, mut tx: TxnState) needs { std
         let at = find_live_slot(st, tx.xid, op.name)
         if at < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "replication slot \"%\" does not exist", op.name) }
         let idx = at.to_u64()
+        if op.kind == REPL_OP_ACQUIRE { st.repl_slots[idx].active_pid = op.lsn.to_i32(); continue }
         let seq = next_seq_mark(mut st)
         if op.kind == REPL_OP_DROP_SLOT {
             st.repl_slots[idx].dropped_xid = tx.xid
@@ -1210,8 +1418,8 @@ pub fn repl_catalog_table(st: EngineState, snap: Snapshot, name: str) -> Option<
                 if is_log { Val.Text(s.plugin.clone()) } else { Val.Null },
                 Val.Text(s.slot_type.clone()),
                 if is_log { Val.Text(s.database.clone()) } else { Val.Null },
-                Val.Bool(s.active_pid != 0i32),
-                if s.active_pid != 0i32 { Val.Int(s.active_pid.to_i64()) } else { Val.Null },
+                Val.Bool(repl_slot_holder(st, s) != 0i32),
+                if repl_slot_holder(st, s) != 0i32 { Val.Int(s.active_pid.to_i64()) } else { Val.Null },
                 Val.Text(format_lsn(s.restart_lsn)),
                 if is_log { Val.Text(format_lsn(s.confirmed_flush_lsn)) } else { Val.Null },
             ])
