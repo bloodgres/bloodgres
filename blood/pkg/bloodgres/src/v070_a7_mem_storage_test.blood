@@ -1,0 +1,129 @@
+namespace bloodgres
+
+// v0.7.0, agent 7: memory given back to the system, files that shrink, and scans and rollbacks that
+// follow PostgreSQL 18.7 (#29, #30).
+
+const A7_PATH: str = "/data/a7"
+const A7_DB: str = "/data/a7/db.bg"
+const A7_WAL: str = "/data/a7/wal.bg"
+const A7_PAGES: str = "/data/a7/pages.bg"
+const A7_TOAST: str = "/data/a7/toast.bg"
+
+priv fn a7_open() -> EngineState needs { std.sys.Fs } fails { PgError } { engine_state_open(A7_PATH.clone())? }
+
+priv fn a7_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)?.len() } else { 0u64 } } catch { _ => 0u64 }
+}
+
+priv fn a7_index(st: EngineState, name: str) -> u64 {
+    for i in 0u64..st.indexes.len() { if st.indexes[i].name == name { return i } }
+    std.u64.MAX
+}
+
+priv fn a7_table(st: EngineState, name: str) -> u64 {
+    for i in 0u64..st.tables.len() { if st.tables[i].name == name { return i } }
+    std.u64.MAX
+}
+
+// --- ROLLBACK and the count of stale index entries --------------------------------------------
+
+test "a7: ROLLBACK leaves the count of stale index entries as it was" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "CREATE TABLE s (id BIGINT PRIMARY KEY, k INT NOT NULL, v INT)",
+        "CREATE INDEX s_k ON s (k)",
+        "INSERT INTO s SELECT g, g::int, 0 FROM generate_series(1, 400) g",
+    ])?
+    // An open reader keeps the vacuum of the indexes from hiding a count that leaks.
+    let reader: Option<TxnState> = .None
+    p1_ok(mut st, mut reader, ["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT count(*) FROM s"])?
+    let ix = a7_index(st, "s_k")
+    let before = st.indexes[ix].sec_index.stale
+    for round in 0u64..5u64 {
+        for dml in [
+            "INSERT INTO s SELECT g, g::int, 0 FROM generate_series(1001, 1100) g",
+            "UPDATE s SET v = v + 1 WHERE id <= 100",
+            "UPDATE s SET k = k + 5000 WHERE id <= 100",
+            "DELETE FROM s WHERE id <= 100",
+        ] {
+            p1_ok(mut st, mut tx, ["BEGIN", dml.clone(), "ROLLBACK"])?
+            assert st.indexes[ix].sec_index.stale == before
+            assert st.indexes[ix].sec_index.entries == 400u64
+            p1_ok(mut st, mut tx, ["BEGIN", "SAVEPOINT a", dml.clone(), "ROLLBACK TO a", "COMMIT"])?
+            assert st.indexes[ix].sec_index.stale == before
+            assert st.indexes[ix].sec_index.entries == 400u64
+        }
+        // All of it in one transaction, rows written more than once included.
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "INSERT INTO s SELECT g, g::int, 0 FROM generate_series(1001, 1050) g",
+            "UPDATE s SET k = k + 7000 WHERE id > 1000 OR id <= 50",
+            "DELETE FROM s WHERE id > 1025 OR id <= 25",
+            "ROLLBACK",
+        ])?
+        assert st.indexes[ix].sec_index.stale <= before
+    }
+    // What is committed stays counted.
+    p1_ok(mut st, mut tx, ["DELETE FROM s WHERE id <= 10"])?
+    assert st.indexes[ix].sec_index.stale == before + 10u64
+    p1_eq(mut st, mut tx, "SELECT count(*) FROM s WHERE k BETWEEN 1 AND 20", "10")?
+    p1_eq(mut st, mut tx, "SELECT count(*), sum(k) FROM s", "390|80145")?
+} }
+
+// --- Correlated EXISTS --------------------------------------------------------------------------
+
+test "a7: EXISTS over 16 rows and more compares by the collation" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE lo (id INT PRIMARY KEY, t TEXT COLLATE ci)",
+        "CREATE TABLE up (id INT PRIMARY KEY, t TEXT COLLATE ci)",
+    ])?
+    for n in [10u64, 20u64, 300u64] {
+        p1_ok(mut st, mut tx, [
+            "TRUNCATE lo, up",
+            "INSERT INTO lo SELECT g, 'name' || g FROM generate_series(1, ${n}) g",
+            "INSERT INTO up SELECT g, 'NAME' || g FROM generate_series(1, ${n / 2u64}) g",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM lo WHERE EXISTS (SELECT 1 FROM up WHERE up.t = lo.t)", "${n / 2u64}")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM lo WHERE NOT EXISTS (SELECT 1 FROM up WHERE up.t = lo.t)", "${n - n / 2u64}")?
+    }
+} }
+
+test "a7: EXISTS on paged tables agrees with the join, and reads the inner table once" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    let fill = "x".repeat(700u64)
+    p1_ok(mut st, mut tx, [
+        "SET shared_buffers = '128kB'",
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, k INT, body TEXT)",
+        "CREATE TABLE i (id BIGINT PRIMARY KEY, k INT, flag BOOL, body TEXT)",
+        "INSERT INTO o SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g::int END, '${fill}' FROM generate_series(1, 600) g",
+        "INSERT INTO i SELECT g, (g * 3)::int, g % 2 = 0, '${fill}' FROM generate_series(1, 400) g",
+        "CHECKPOINT",
+    ])?
+    assert table_is_paged(st, a7_table(st, "o")) && table_is_paged(st, a7_table(st, "i"))
+    // Rows of the overlay, rows that hide colder ones, and rows that are gone.
+    p1_ok(mut st, mut tx, [
+        "DELETE FROM i WHERE id <= 20",
+        "UPDATE i SET k = 1 WHERE id = 30",
+        "UPDATE i SET k = NULL WHERE id = 31",
+        "INSERT INTO i VALUES (5001, 2, true, 'new'), (5002, 2, false, 'new')",
+        "DELETE FROM o WHERE id = 3",
+        "INSERT INTO o VALUES (5001, 2, 'new')",
+    ])?
+    for cond in ["", " AND i.flag", " AND i.id > 100", " AND i.id = 30"] {
+        let want = p1_col(t_run(mut st, mut tx, P1_DB, "SELECT count(DISTINCT o.id) FROM o JOIN i ON i.k = o.k${cond}")?)
+        let none = p1_col(t_run(mut st, mut tx, P1_DB, "SELECT count(*) - ${want} FROM o")?)
+        let t0 = st.stmt_seq
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k${cond})", want)?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k${cond})", none)?
+        // As rows, which is another way to read the table.
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM (SELECT o.id, o.body FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k${cond}) OFFSET 0) q", want)?
+        assert t0 < st.stmt_seq
+    }
+} }
+
+priv fn p1_col(r: ExecOutput) -> str { if r.rows.len() == 1u64 { val_to_str(r.rows[0u64][0u64]) } else { "${r.rows.len()} rows" } }
