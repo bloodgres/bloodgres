@@ -1,0 +1,635 @@
+namespace bloodgres
+
+// Issue #38: HNSW and IVFFlat tuning, expression and partial GIN, `array <@`, pg_trgm limits, key order of
+// btrees, pgcrypto additions, sequences of a session and PL/pgSQL settings. What is expected is what
+// PostgreSQL 18.7 with pgvector 1.0.0 answers.
+
+/// Run the statements, and name the one that fails.
+fn a6_ok(mut s: Session, mut st: EngineState, sqls: Vec<str>) needs { std.sys.Fs } {
+    for sql in sqls {
+        let err = p6_err(mut s, mut st, sql)
+        if err.len() > 0u64 { let _ = dbg(sql.clone()); let _ = dbg(err.clone()) }
+        assert err.len() == 0u64
+    }
+}
+
+/// Each query with its answer, or the SQLSTATE behind "!".
+fn a6_eq(mut s: Session, mut st: EngineState, cases: Vec<(str, str)>) needs { std.sys.Fs } {
+    let bad: u64 = 0u64
+    for (sql, want) in cases {
+        let got = if want.starts_with("!") { pgdump_cat2("!", p6_err(mut s, mut st, sql)) } else { p6_q(mut s, mut st, sql) }
+        if got != want { let _ = dbg("${sql}\n   want ${want}\n   got  ${got}"); bad += 1u64 }
+    }
+    assert bad == 0u64
+}
+
+fn a6_open(dir: str) -> (EngineState, Session) needs { std.sys.Fs } fails { PgError } {
+    let st = p6_open(dir)?
+    let s = session_new(1u32)
+    w_connect(mut s, mut st, "app")
+    (move st, move s)
+}
+
+fn a6_index(st: EngineState, name: str) -> u64 {
+    for i in 0u64..st.indexes.len() { if st.indexes[i].name == name && st.indexes[i].dropped_xid == 0u64 { return i } }
+    assert false
+    0u64
+}
+
+fn a6_plan_uses(mut s: Session, mut st: EngineState, sql: str, index: str) -> bool needs { std.sys.Fs } {
+    p6_q(mut s, mut st, pgdump_cat2("EXPLAIN (COSTS OFF) ", sql)).contains(index)
+}
+
+test "v070 a6: hnsw options and their limits" {
+    let o = hnsw_parse_opts([("m", "40"), ("ef_construction", "100")]) catch { PgError { .. } => HnswOpts {} }
+    assert o.m == 40u32 && o.ef_construction == 100u32
+    let p = hnsw_parse_opts([("m", "2.5"), ("ef_construction", " 64 ")]) catch { PgError { .. } => HnswOpts {} }
+    assert p.m == 2u32 && p.ef_construction == 64u32
+    for (name, value, want) in [
+        ("m", "1", "value 1 out of bounds for option \"m\""), ("m", "101", "value 101 out of bounds for option \"m\""), ("m", "-4", "value -4 out of bounds for option \"m\""),
+        ("ef_construction", "3", "value 3 out of bounds for option \"ef_construction\""), ("ef_construction", "1001", "value 1001 out of bounds for option \"ef_construction\""),
+        ("m", "40", "ef_construction must be greater than or equal to 2 * m"), ("m", "abc", "invalid value for integer option \"m\": abc"), ("bogus", "2", "unrecognized parameter \"bogus\""),
+    ] {
+        let got = ""
+        let _ = hnsw_parse_opts([(name.clone(), value.clone())]) catch { PgError { state, message } => { assert state == SqlState.InvalidArgument; got = err_text(message); HnswOpts {} } }
+        assert got == want
+    }
+    assert (try hnsw_parse_opts([("m", "4"), ("m", "5")])) is .Err(_)
+}
+
+test "v070 a6: hnsw by inner product, m and ef_construction, and the graph on disk" {
+    let seed: u64 = 88172645463325252u64
+    for (m, ef, floor) in [(16u32, 64u32, 190u64), (4u32, 8u32, 60u64), (40u32, 100u32, 195u64)] {
+        let idx = hnsw_new_opts(16u64, IVF_METRIC_IP, HnswOpts { m, ef_construction: ef })
+        let vecs: Vec<Vec<f32>> = []
+        for i in 0u64..400u64 {
+            let v = hnsw_test_vec(mut seed, 16u64)
+            hnsw_insert(mut idx, i.to_i64(), v)
+            vecs.push(move v)
+        }
+        for n in idx.nodes { for l in 0u64..n.links.len() { assert n.links[l].len() <= (if l == 0u64 { m.to_u64() * 2u64 } else { m.to_u64() }) } }
+        let hits: u64 = 0u64
+        for _ in 0u64..20u64 {
+            let q = hnsw_test_vec(mut seed, 16u64)
+            let all: Vec<(i64, f64)> = []
+            for i in 0u64..vecs.len() { all.push((i.to_i64(), fast_neg_dot_slice(q.view_of(), vecs[i].view_of()))) }
+            let got = hnsw_search(idx, q, 10u64, 40u64)
+            let n: u64 = 0u64
+            for at in hnsw_row_order(all) {
+                if n < 10u64 { for g in got { if g.0 == all[at].0 && g.1 == all[at].1 { hits += 1u64 } } }
+                n += 1u64
+            }
+        }
+        let _ = dbg("m ${m}: recall ${hits}/200")
+        assert hits >= floor
+    }
+}
+
+test "v070 a6: a zero vector has no cosine distance and is in no cosine index" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6zero")?
+    a6_eq(mut s, mut st, [
+        ("select '[0,0,0]'::vector <=> '[1,0,0]'::vector, '[0,0,0]'::vector <=> '[0,0,0]'::vector", "NaN|NaN"),
+    ])
+    a6_ok(mut s, mut st, [
+        "create table z (id int primary key, v vector(4))",
+        "insert into z select i, '[0,0,0,0]' from generate_series(1, 5) i",
+        "insert into z select i, ('[-1,0,0,' || (i * 0.001)::text || ']')::vector from generate_series(6, 405) i",
+        "create index z_h on z using hnsw (v vector_cosine_ops)",
+        "create index z_i on z using ivfflat (v vector_cosine_ops) with (lists = 2)",
+        "create table z0 (id int primary key, v vector(4))",
+        "insert into z0 values (1, '[0,0,0,0]'), (2, '[0,0,0,0]')",
+        "create index z0_h on z0 using hnsw (v vector_cosine_ops)",
+    ])
+    assert hnsw_len(st.indexes[a6_index(st, "z_h")].sec_index.hnsw) == 400u64 && st.indexes[a6_index(st, "z_i")].sec_index.ivf.rids.len() == 400u64
+    let near = "select id from z order by v <=> '[1,0,0,0]' limit 5"
+    assert p6_q(mut s, mut st, near) == "405;404;403;402;401"
+    // The index is read back from an image that does not count them either, a graph with nothing in it included.
+    let back = engine_state_from_image(engine_image(st)?.view_of())?
+    assert hnsw_len(back.indexes[a6_index(back, "z_h")].sec_index.hnsw) == 400u64 && back.indexes[a6_index(back, "z0_h")].sec_index.built
+    let t = session_new(1u32)
+    w_connect(mut t, mut back, "app")
+    a6_ok(mut t, mut back, ["insert into z0 values (3, '[0,1,0,0]')", "update z set v = '[0,0,0,0]' where id = 405"])
+    assert p6_q(mut t, mut back, near) == "404;403;402;401;400"
+    assert p6_q(mut t, mut back, "select id from z0 order by v <=> '[0,1,0,0]' limit 1") == "3"
+} }
+
+test "v070 a6: a graph by inner product and with options of its own is the same after a restart" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6ip")?
+    a6_ok(mut s, mut st, [
+        "create table p (id int primary key, v vector(3))",
+        "insert into p select i, ('[' || (i % 17) || ',' || (i % 23) || ',' || i || ']')::vector from generate_series(1, 300) i",
+        "create index p_h on p using hnsw (v vector_cosine_ops)",
+    ])
+    let at = a6_index(st, "p_h")
+    st.indexes[at].opclass = "vector_ip_ops"
+    index_refill(mut st, at)
+    assert hnsw_metric(st.indexes[at].sec_index.hnsw) == IVF_METRIC_IP
+    // What looks for cosine distances does not get them from here.
+    assert index_search_knn(st.indexes[at], [1.0f32, 0.0f32, 0.0f32], false, 5u64, 40u64) is .None
+    let q: Vec<f32> = [0.0f32, 1.0f32, 1.0f32]
+    let want = hnsw_search(st.indexes[at].sec_index.hnsw, q, 5u64, 40u64)
+    assert want[0u64].1 == -320.0f64
+    for (m, ef) in [(HNSW_M, HNSW_EF_CONSTRUCTION), (5u32, 20u32)] {
+        st.indexes[at].sec_index.hnsw.m = m
+        st.indexes[at].sec_index.hnsw.ef_construction = ef
+        let g = hnsw_compact(st.indexes[at].sec_index.hnsw)
+        let raw = std.bytes.Bytes.new()
+        hnsw_encode_graph(g, 1u32, mut raw)
+        let r = std.bytes.Reader.new(raw.view_of())
+        let _ = r.u32_le()
+        let ti = sidx_table_of(st, st.indexes[at].table_oid).to_u64()
+        let got = hnsw_decode_graph(mut r, st, st.tables[ti], st.indexes[at], 1u64, 3u64)?
+        assert got.metric_ip && got.m == m && got.ef_construction == ef && hnsw_search(got, q, 5u64, 300u64) == want
+    }
+    // persist.blood builds the graph of a changed index knowing only of metric_l2: it is linked again on the way in.
+    let plain = std.bytes.Bytes.new()
+    st.indexes[at].sec_index.hnsw.metric_ip = false
+    hnsw_encode_graph(hnsw_compact(st.indexes[at].sec_index.hnsw), 1u32, mut plain)
+    let r = std.bytes.Reader.new(plain.view_of())
+    let _ = r.u32_le()
+    let ti = sidx_table_of(st, st.indexes[at].table_oid).to_u64()
+    let got = hnsw_decode_graph(mut r, st, st.tables[ti], st.indexes[at], 1u64, 3u64)?
+    assert got.metric_ip && hnsw_search(got, q, 5u64, 300u64) == want
+} }
+
+test "v070 a6: ivfflat by inner product finds rows whatever their length" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6ivfip")?
+    a6_ok(mut s, mut st, [
+        "create table r (id int primary key, v vector(4))",
+        "insert into r values (1, '[5,5,5,5]')",
+        "insert into r select g, ('[' || (1.0 + (g % 5) * 0.1) || ',' || (1.0 + ((g * 3) % 5) * 0.1) || ',1.0,1.0]')::vector from generate_series(2, 200) g",
+        "create index r_i on r using ivfflat (v vector_ip_ops) with (lists = 20)",
+    ])
+    for probes in ["1", "5", "10", "20"] {
+        a6_ok(mut s, mut st, [pgdump_cat2("set ivfflat.probes = ", probes.clone())])
+        let got = p6_q(mut s, mut st, "select id from r order by v <#> '[1,1,1,1]' limit 5")
+        let _ = dbg("probes ${probes}: ${got}")
+        assert got.len() > 0u64
+    }
+    assert p6_q(mut s, mut st, "select id from r order by v <#> '[1,1,1,1]' limit 1") == "1"
+    let c: view Vec<f32> = st.indexes[a6_index(st, "r_i")].sec_index.ivf.centroids
+    for i in 0u64..c.len() / 4u64 { assert std.f64.abs(f32_norm_sq_slice(c[i * 4u64..i * 4u64 + 4u64]) - 1.0f64) < 0.0001f64 }
+} }
+
+test "v070 a6: rows deleted and changed take no places from the nearest ones" { provide { std.sys.MemFs } {
+    for (method, table) in [("ivfflat", "ti"), ("hnsw", "th")] {
+        let (st, s) = a6_open("/a6stale_${method}")?
+        let with = if text_is(method, "ivfflat") { " with (lists = 2)" } else { "" }
+        a6_ok(mut s, mut st, [
+            "create table ${table} (id int primary key, v vector(4))",
+            "insert into ${table} select i, ('[1,' || (i * 0.0001)::numeric || ',0,0]')::vector from generate_series(1, 500) i",
+            "insert into ${table} select i, ('[0,1,' || (i * 0.0001)::numeric || ',0]')::vector from generate_series(501, 600) i",
+            "create index ${table}_x on ${table} using ${method} (v vector_cosine_ops)${with}",
+            "update ${table} set v = '[-1,0,0,0]' where id <= 40",
+        ])
+        let near = "select id from ${table} order by v <=> '[1,0,0,0]' limit 5"
+        assert p6_q(mut s, mut st, near) == "41;42;43;44;45"
+        // Another transaction keeps the old versions, and sees them.
+        let other = session_new(2u32)
+        w_connect(mut other, mut st, "app")
+        a6_ok(mut other, mut st, ["begin isolation level repeatable read"])
+        assert p6_q(mut other, mut st, near) == "41;42;43;44;45"
+        a6_ok(mut s, mut st, ["delete from ${table} where id <= 100"])
+        assert p6_q(mut s, mut st, near) == "101;102;103;104;105"
+        assert p6_q(mut other, mut st, near) == "41;42;43;44;45"
+        a6_ok(mut other, mut st, ["commit"])
+        a6_ok(mut s, mut st, ["vacuum ${table}", "begin", "update ${table} set v = '[0,0,1,0]' where id < 300", "rollback"])
+        assert p6_q(mut s, mut st, near) == "101;102;103;104;105"
+        let at = a6_index(st, pgdump_cat2(table, "_x"))
+        let held = if text_is(method, "ivfflat") { st.indexes[at].sec_index.ivf.rids.len() } else { st.indexes[at].sec_index.hnsw.nodes.len() }
+        let _ = dbg("${method} holds ${held}")
+        assert held <= 720u64
+        a6_ok(mut s, mut st, ["insert into ${table} values (0, '[1,0,0,0]')"])
+        assert p6_q(mut s, mut st, near) == "0;101;102;103;104"
+        // The search that hooks use reads the settings, and judges each version it finds.
+        let snap = engine_take_snapshot_in(st, 0u64, "app")
+        let none: Vec<TxnGuc> = []
+        let hits = provide { QueryWatch.None } { index_search_vector(st, snap, none, at, [1.0f32, 0.0f32, 0.0f32, 0.0f32], IVF_METRIC_COSINE, 5u64, 0u64)? ?? [] }
+        let ids: Vec<i64> = []
+        for h in hits { ids.push(h.0) }
+        assert ids == [0i64, 101i64, 102i64, 103i64, 104i64]
+    }
+} }
+
+test "v070 a6: only what outdates a node of an hnsw index counts as that" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6count")?
+    a6_ok(mut s, mut st, ["create table n (id int primary key, x int, v vector(2))", "insert into n select i, 0, ('[1,' || i || ']')::vector from generate_series(1, 300) i", "create index n_v on n using hnsw (v vector_l2_ops)"])
+    let at = a6_index(st, "n_v")
+    for i in 1u64..101u64 { a6_ok(mut s, mut st, ["update n set x = x + 1 where id = ${i}"]) }
+    assert st.indexes[at].sec_index.stale == 0u64 && st.indexes[at].sec_index.hnsw.nodes.len() == 300u64
+    a6_ok(mut s, mut st, ["update n set v = '[5,5]' where id = 1", "update n set v = null where id = 2", "delete from n where id = 3", "update n set v = '[1,1]' where id = 1"])
+    assert st.indexes[at].sec_index.stale == 4u64
+    assert p6_q(mut s, mut st, "select id from n order by v <-> '[1,0]' limit 3") == "1;4;5"
+    a6_ok(mut s, mut st, ["update n set v = '[9,9]' where id > 280"])
+    assert st.indexes[at].sec_index.stale == 0u64 && hnsw_len(st.indexes[at].sec_index.hnsw) == 298u64
+    assert p6_q(mut s, mut st, "select id from n order by v <-> '[1,0]' limit 3") == "1;4;5"
+} }
+
+test "v070 a6: a partial vector index holds the rows of its WHERE clause and answers no other query" { provide { std.sys.MemFs } {
+    for method in ["ivfflat", "hnsw"] {
+        let (st, s) = a6_open("/a6part_${method}")?
+        let with = if text_is(method, "ivfflat") { " with (lists = 2)" } else { "" }
+        a6_ok(mut s, mut st, [
+            "create table t (id int primary key, active bool, v vector(3))",
+            "insert into t select i, false, ('[1,' || (i * 0.001) || ',0]')::vector from generate_series(1, 50) i",
+            "insert into t select i, true, ('[0,1,' || (i * 0.001) || ']')::vector from generate_series(51, 450) i",
+            "create index t_x on t using ${method} (v vector_cosine_ops)${with} where active",
+        ])
+        let at = a6_index(st, "t_x")
+        let live = if text_is(method, "ivfflat") { st.indexes[at].sec_index.ivf.rids.len() } else { hnsw_len(st.indexes[at].sec_index.hnsw) }
+        assert live == 400u64
+        a6_eq(mut s, mut st, [
+            ("select count(*) from (select id from t where active order by v <=> '[1,0,0]' limit 5) s", "5"),
+            ("select id from t order by v <=> '[1,0,0]' limit 2", "1;2"),
+            ("select id from t where not active order by v <=> '[1,0,0]' limit 2", "1;2"),
+        ])
+        a6_ok(mut s, mut st, ["update t set active = true where id = 1", "insert into t values (1000, false, '[1,0,0]'), (1001, true, '[1,0,0]')", "update t set active = false where id = 51"])
+        let now = if text_is(method, "ivfflat") { st.indexes[at].sec_index.ivf.rids.len() } else { hnsw_len(st.indexes[at].sec_index.hnsw) }
+        assert now == 402u64
+        assert p6_q(mut s, mut st, "select id from t where active order by v <=> '[1,0,0]' limit 2") == "1001;1"
+        // Who asks for an index by its condition gets it for that one only.
+        a6_ok(mut s, mut st, ["create index t_true on t using ${method} (v vector_l2_ops)${with} where active = true and id < 2000"])
+        let ti = sidx_table_of(st, st.indexes[at].table_oid).to_u64()
+        for (cond, plain, both) in [("active", true, false), ("id < 2000 and active = true", false, true), ("active = true", false, false), ("active = false and id < 2000", false, false), ("active and id > 3", true, false)] {
+            let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, "app"), Vec.new(), false)
+            pl.scopes.push(scope_of_columns("t", st.tables[ti].cols))
+            let p = Parser { toks: lex_sql(cond)?, pos: 0u64 }
+            let filter = compile_expr(mut p, mut pl, st)?
+            assert index_serves_knn(st, st.indexes[at], ti, 2u64, filter) == plain && index_serves_knn(st, st.indexes[a6_index(st, "t_true")], ti, 2u64, filter) == both
+        }
+    }
+} }
+
+test "v070 a6: GIN indexes on expressions, with a WHERE clause, and for <@" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6gin")?
+    a6_ok(mut s, mut st, [
+        "create extension pg_trgm",
+        "create table d (id int primary key, cat text, body text, doc jsonb, tags text[], nums int[])",
+        "insert into d select i, case when i % 3 = 0 then 'books' else 'films' end, case when i % 50 = 0 then 'a rare quasar shines' else 'plain words ' || i end, jsonb_build_object('n', i, 'vip', i % 40 = 0, 'meta', jsonb_build_object('code', 'c' || i)), case when i % 10 = 0 then '{}'::text[] when i % 10 = 1 then array['a'] when i % 10 = 2 then array['a', 'b'] when i % 10 = 3 then array['a', null] when i = 7 then null else array['x' || i, 'a'] end, array[i, i % 7] from generate_series(1, 400) i",
+        "create index d_fts on d using gin (to_tsvector('english', body))",
+        "create index d_low on d using gin (lower(body) gin_trgm_ops)",
+        "create index d_part on d using gin (doc) where cat = 'books'",
+        "create index d_both on d using gin (to_tsvector('simple', body)) where cat = 'films'",
+        "create index d_tags on d using gin (tags)",
+        "create index d_nums on d using gin (nums)",
+        "alter table d add column hot boolean", "update d set hot = id % 50 <> 0",
+        "create index d_hot on d using gin (tags) where hot = true", "create index d_cold on d using gin (body gin_trgm_ops) where hot = false",
+        "create index d_path on d ((doc #>> '{meta,code}'))",
+        "analyze d",
+    ])
+    let cases: Vec<(str, str, str)> = [
+        ("select id from d where to_tsvector('english', body) @@ to_tsquery('english', 'quasars')", "50;100;150;200;250;300;350;400", "d_fts"),
+        ("select count(*) from d where to_tsvector('english', body) @@ plainto_tsquery('english', 'quasar')", "8", "d_fts"),
+        ("select count(*) from d where lower(body) like '%quasar%'", "8", "d_low"),
+        ("select id from d where cat = 'books' and doc @> '{\"vip\": true}'", "120;240;360", "d_part"),
+        ("select id from d where doc @> '{\"vip\": true}' order by id limit 3", "40;80;120", ""),
+        ("select count(*) from d where hot = true and tags @> array['x34']", "1", "d_hot"), ("select count(*) from d where hot = false and tags @> array['x34']", "0", "d_tags"), ("select count(*) from d where hot = false and body like '%quasar%'", "8", "d_cold"),
+        ("select id from d where cat = 'films' and to_tsvector('simple', body) @@ 'quasar'::tsquery", "50;100;200;250;350;400", "d_both"),
+        ("select id from d where to_tsvector('simple', body) @@ 'quasar'::tsquery order by id limit 3", "50;100;150", ""),
+        ("select count(*) from d where tags <@ array['a', 'b']", "120", "d_tags"),
+        ("select count(*) from d where array['a', 'b', null] @> tags", "120", "d_tags"),
+        ("select count(*) from d where tags <@ '{}'::text[]", "40", "d_tags"),
+        ("select count(*) from d where tags <@ null::text[]", "0", "d_tags"),
+        ("select id from d where nums <@ array[15, 1, 8]", "1;8;15", "d_nums"),
+        ("select id from d where nums @> array[15]", "15", "d_nums"),
+        ("select id from d where (doc #>> array['meta', 'code']) = 'c42'", "42", "d_path"),
+        ("select id from d where (doc #>> '{meta,code}'::text[]) = 'c43'", "43", "d_path"),
+        ("select id from d where (doc #>> array['meta', 'cod']) = 'c43'", "", ""),
+        ("select id from d where doc ?& array['n', 'vip', 'nope']", "", ""),
+    ]
+    for (sql, want, index) in cases {
+        let got = p6_q(mut s, mut st, sql)
+        let plan = p6_q(mut s, mut st, pgdump_cat2("explain (costs off) ", sql))
+        if got != want || (index.len() > 0u64 && !plan.contains(index)) || (index.len() == 0u64 && plan.contains("Bitmap")) { let _ = dbg("${sql}\n  want ${want} by ${index}\n  got  ${got} by ${plan}") }
+        assert got == want
+        assert if index.len() > 0u64 { plan.contains(index) } else { !plan.contains("Bitmap") }
+    }
+    a6_ok(mut s, mut st, [
+        "insert into d values (1001, 'films', 'quasar', '{\"vip\": true}', '{}', '{}', true)", "update d set cat = 'books' where id = 50", "update d set body = 'nothing' where id = 100",
+        "begin", "insert into d values (1002, 'films', 'quasar', '{\"vip\": true}', '{}', '{}', true)", "update d set cat = 'films' where id = 120", "rollback", "delete from d where id = 200",
+    ])
+    a6_eq(mut s, mut st, [
+        ("select id from d where cat = 'films' and to_tsvector('simple', body) @@ 'quasar'::tsquery order by id", "250;350;400;1001"),
+        ("select id from d where to_tsvector('english', body) @@ to_tsquery('english', 'quasar') order by id", "50;150;250;300;350;400;1001"),
+        ("select id from d where cat = 'books' and doc @> '{\"vip\": true}' order by id", "120;240;360"),
+        ("select count(*) from d where tags <@ '{}'", "40"),
+    ])
+    // The limit of % is that of the session. What the index proposes vm.blood still judges by 0.3.
+    a6_ok(mut s, mut st, ["create table w (id int primary key, t text)", "insert into w values (1, 'word'), (2, 'two words'), (3, 'other')", "create index w_t on w using gin (t gin_trgm_ops)", "set pg_trgm.similarity_threshold = 0.9"])
+    assert p6_q(mut s, mut st, "select id from w where t % 'word'") == "1"
+    a6_ok(mut s, mut st, ["reset pg_trgm.similarity_threshold"])
+    assert p6_q(mut s, mut st, "select id from w where t % 'word' order by id") == "1;2"
+} }
+
+test "v070 a6: show_limit and set_limit" { provide { std.sys.MemFs } {
+    let st = p6_open("/a6limit")?
+    let cx = exec_cx_for(st)
+    assert val_to_str(eval_show_limit(st, cx)?) == "0.3"
+    assert val_to_str(eval_set_limit(Val.Float(0.5f64), st, mut cx)?) == "0.5" && val_to_str(eval_show_limit(st, cx)?) == "0.5" && active_similarity_threshold(st, cx.gucs) == 0.5f64
+    assert (try eval_set_limit(Val.Float(1.5f64), st, mut cx)) is .Err(PgError { state: SqlState.InvalidArgument, .. })
+    assert val_is_null(eval_set_limit(Val.Null, st, mut cx)?)
+} }
+
+test "v070 a6: entries equal by the collation stay current, and gist on text goes by it" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6coll")?
+    a6_ok(mut s, mut st, [
+        "create collation ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "create table c (id int primary key, s text collate ci)",
+        "insert into c select g, 'val_' || lpad(g::text, 4, '0') from generate_series(1, 300) g",
+        "create index c_s on c (s)",
+        "update c set s = 'VAL_0001' where id = 1", "update c set s = 'val_9999' where id = 2",
+        "set enable_seqscan = off",
+        "create extension btree_gist",
+        "create table g (id int primary key, s text, f float8, n numeric)",
+        "insert into g values (1, 'apple', 1, 1), (2, 'Zebra', 10, 1e400), (3, 'banana', 'NaN', 'Infinity'), (4, 'Aardvark', '-Infinity', '-Infinity'), (5, 'été', null, 'NaN')",
+        "create index g_s on g using gist (s)", "create index g_f on g using gist (f)", "create index g_n on g using gist (n)",
+        "create type trange as range (subtype = text)",
+        "create table r (id int, tr trange)",
+        "insert into r values (1, '[apple,banana)'), (2, '[banana,Zebra)'), (3, '[A,B)'), (4, '[a,z)')",
+        "create index r_t on r using gist (tr)",
+    ])
+    a6_eq(mut s, mut st, [
+        ("select id, s from c order by s limit 5", "1|VAL_0001;3|val_0003;4|val_0004;5|val_0005;6|val_0006"),
+        ("select id from g where s < 'Zebra' order by id", "1;3;4;5"),
+        ("select id from g where s >= 'banana' order by id", "2;3;5"),
+        ("select id from g where s = 'Zebra'", "2"),
+        ("select id from g where s < 'Zebra' collate \"C\" order by id", "4"),
+        ("select id from g where f > 5 order by id", "2;3"),
+        ("select id from g where n > 5 order by id", "2;3;5"),
+        ("select id from g where n = 'Infinity'", "3"),
+        ("select id from g where n = 1e400", "2"),
+        ("select id from g where n <= '-Infinity'", "4"),
+        ("select id from r where tr @> 'mango'::text order by id", "2;4"),
+        ("select id from r where tr && '[X,Zebra)'::trange order by id", "2;4"),
+    ])
+} }
+
+/// Where a key part comes among others with option `o`.
+fn a6_rank(v: Val, o: u8) -> i64 {
+    if val_is_null(v) { return if (o & ORD_NULLS_FIRST) != 0u8 { -1000i64 } else { 1000i64 } }
+    if (o & ORD_DESC) != 0u8 { 0i64 - val_as_i64(v) } else { val_as_i64(v) }
+}
+
+test "v070 a6: a btree in the order of its key options" {
+    let specs: [(u8, u8); 4] = [(0u8, 0u8), (ORD_DESC, ORD_NULLS_FIRST), (ORD_DESC | ORD_NULLS_FIRST, 0u8), (ORD_NULLS_FIRST, ORD_DESC)]
+    for (oa, ob) in specs {
+        let ix = IndexDef { oid: 1u32, name: "k", table_oid: 1u32, col_names: ["a", "b"], unique: false, method: "btree" }
+        ix.sec_index = SecondaryIndex { built: true, key_oids: [OID_INT4, OID_INT4], i10_head_mode: 2u8, key_opts: [oa, ob] }
+        let id: i64 = 0i64
+        for n in 0i64..600i64 {
+            let x = (n * 367i64) % 600i64
+            let a = if x % 30i64 == 29i64 { Val.Null } else { Val.Int(x % 30i64) }
+            let b = if x / 30i64 == 19i64 { Val.Null } else { Val.Int(x / 30i64) }
+            assert sidx_insert(mut ix.sec_index, [move a, move b], x)
+            id += 1i64
+        }
+        assert ix.sec_index.entries == 600u64
+        // Every pair of neighbours is in the order asked for.
+        let keys: Vec<Vec<Val>> = []
+        for l in ix.sec_index.leaves { for k in l.keys { keys.push(k.clone()) } }
+        for i in 1u64..keys.len() {
+            let after = false
+            for c in 0u64..2u64 {
+                if after { continue }
+                let o = if c == 0u64 { oa } else { ob }
+                let (p, q) = (keys[i - 1u64][c].clone(), keys[i][c].clone())
+                assert a6_rank(p, o) <= a6_rank(q, o)
+                if a6_rank(p, o) < a6_rank(q, o) { after = true }
+            }
+        }
+        // Ranges find the same rows whatever the order.
+        provide { QueryWatch.None } {
+            let found = index_lookup_range(ix, KeyRange { lo: .Some(Val.Int(5i64)), hi: .Some(Val.Int(7i64)), hi_inclusive: true }, 0u64)? ?? []
+            assert found.len() == 40u64
+            for r in found { assert r % 30i64 == 6i64 || r % 30i64 == 7i64 }
+            assert (index_lookup_range(ix, KeyRange { hi: .Some(Val.Int(2i64)) }, 0u64)? ?? []).len() == 40u64
+            assert (index_lookup_range(ix, KeyRange { eq: [Val.Int(3i64)], lo: .Some(Val.Int(10i64)), lo_inclusive: true }, 0u64)? ?? []).len() == 9u64
+            assert (index_lookup_range(ix, KeyRange { eq: [Val.Int(3i64)] }, 0u64)? ?? []).len() == 20u64
+            assert (index_lookup_in(ix, [Val.Int(3i64)], [Val.Int(4i64), Val.Int(5i64)], 0u64)? ?? []) == [123i64, 153i64]
+            let range = KeyRange { eq: [Val.Int(3i64)] }
+            let walk = index_walk(ix, range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
+            let (vals, nulls) = i10_index_split_null(ix, range, walk) ?? (walk, walk)
+            assert index_walk_len(ix.sec_index, vals) == 19u64 && i10_walk_row_ids(ix.sec_index, nulls, 0u64)? == [573i64]
+        }
+        assert sidx_remove(mut ix.sec_index, [Val.Int(3i64), Val.Int(4i64)], 123i64) && ix.sec_index.entries == 599u64
+    }
+}
+
+// Made by gpg for this test: an RSA subkey of 1024 bits, and an ElGamal one; the first half public, and RSA again with the password "sesame".
+const A6_RSAPUB: str = "988d046b382685010400a41ea79f800dd6b59c928a35a259d6f6aa594f7a073be9566e20ddc50066237918c3143b66a55a714685effa0c147f90b337712413a3f3914e923b1d26e63f602cb24c885a8c19245e763e4e055aeac4ee566c595087197e332153ceb8cfb9a90b3d4bf1553eae22edaa25a920a733004471a6544ecf702b071b09b376d691ed0011010001b4017488d10413010a003b162104196f0928809a9d7febd5559862ec3b17eb03566a05026b382685021b03050b0908070202220206150a09080b020416020301021e07021780000a091062ec3b17eb03566aeb2503fa024487655f3672c8ea7795911246d6b2af82f15db9ef6a7c8ce9cf9a2a170b65467354345a9767344ca17165b5be54fa13fb6aa181305a6df85fb9bad975f45b8cc01b79a1aa8960b27380a4c7eb1cc4f68e80a24ff067d8812b90e19a2eb3a2a0e6d0a7aaa1c96ed350dab054a8998a8eb8e9373d454d4b7536083e4af63e21b88d046b382685010400bfe0d7e36c76b5d11627da703a955432d496c553f3e41639d3e2a27171d63e128652f28bffc48a1101df6411ab807bfe394f70051ae525b1379dd2cae0f910942484d0e9137be526dca3874028ed43318bcbf7ea7d377cceaf54d3c3b10609c90c515aed6f4f4ff762487fb05e381180c3dbba8306cf4287a170a5ed2771ac8d001101000188b60418010a0020162104196f0928809a9d7febd5559862ec3b17eb03566a05026b382685021b0c000a091062ec3b17eb03566afbd803ff780cab9d57bc77f32e50ef2013ec69158acff9eb08029c3741a524a33546222466db7bb2e90555c24645589bf6e28317a49affb31ff4a636da4683a052b7344bafc94960c1b5e8bf27f8582eadb9d63be6230fae7ac1bbb8233f88c31dfbc74feedc16e0f9810fb9556bcf8f134c907c1c1ff772425f4718f2923d445fa49e72"
+const A6_RSASEC: str = "9501d8046b382685010400a41ea79f800dd6b59c928a35a259d6f6aa594f7a073be9566e20ddc50066237918c3143b66a55a714685effa0c147f90b337712413a3f3914e923b1d26e63f602cb24c885a8c19245e763e4e055aeac4ee566c595087197e332153ceb8cfb9a90b3d4bf1553eae22edaa25a920a733004471a6544ecf702b071b09b376d691ed00110100010003fb073b72978cc50f59217533b1f95d8c23828e3cfa5ba7403916d14bf48a77f5c8385720651db8dbab723824c318152f29e93be0387ec512ceac6fb53b2ba3a9d7390f93a867531d963dc87e25c6856069200a41d1434af9c6452e1b2190d65b0765a91f6a9881694b1c6b1facf984a2566a140e55998646e6df1f64079e326ae10200c97756910a2f2321da6c85f271a4f4e0fc10544bee1f4a0f49f42b8bc62d02c6fb23cb19f63b983cd7a5f70425bf03b77034bb8981074d64ac83b848ab9a768b0200d08b62776773ed613df1f8557d72afd178006ef6f2b1d228cc6c3e4624484f8c3217a28ceb111be15328b1d3ad77cc71915c1531a44ed5bb2ec7429cf20ea067020099b8660e8bac4f6e35495b8c209f8ae72f690a3dc538ad039e73ab9eb79b6b3d05e40b98ef84f9024b8c63b1f67df88a549c8f5c8f3de3833ccfe517cb5afffe9808b4017488d10413010a003b162104196f0928809a9d7febd5559862ec3b17eb03566a05026b382685021b03050b0908070202220206150a09080b020416020301021e07021780000a091062ec3b17eb03566aeb2503fa024487655f3672c8ea7795911246d6b2af82f15db9ef6a7c8ce9cf9a2a170b65467354345a9767344ca17165b5be54fa13fb6aa181305a6df85fb9bad975f45b8cc01b79a1aa8960b27380a4c7eb1cc4f68e80a24ff067d8812b90e19a2eb3a2a0e6d0a7aaa1c96ed350dab054a8998a8eb8e9373d454d4b7536083e4af63e219d01d8046b382685010400bfe0d7e36c76b5d11627da703a955432d496c553f3e41639d3e2a27171d63e128652f28bffc48a1101df6411ab807bfe394f70051ae525b1379dd2cae0f910942484d0e9137be526dca3874028ed43318bcbf7ea7d377cceaf54d3c3b10609c90c515aed6f4f4ff762487fb05e381180c3dbba8306cf4287a170a5ed2771ac8d00110100010003fc0c8bd9e9f5bd646195d288cab655edd1be0b56bf48cf04f2068c06e5a69524ed66a99550f8aa2401fd2e9b773950d72ab61a1edfc294b1ac7f0fbb8907015a274c9f5612df1f04ecce96d2c37982967d086f0f094e3122b387f30d191a25ea0a7894e03c204b5df3d6a28d38573a1e2959d864673587dfb0b9f787ab986ec6f10200d28f9a57a4fe1ab5f70940cd0129e48d5a9b10fc50affff48ed7a6d31cfd7b32f2d85733b8847334395640b239332972a86691e32de8fcb3bd2f213c82635ed10200e9491ef55d5a41fda0ca1ee25fdebb096562197e485776996b714ca7061b090002c7ddfc154d1c393ed14ee7a7dde35a3af4b4093f460d65c07c80d07adb78fd01ff6ed08cfb5508549cae9da2b912cabcac0e70b71459407bd781f706f92bda4b881a3e4fd930890c28fbcd69af9da4e788581146bce91861c58fcc7ffe9a1bc409a04e88b60418010a0020162104196f0928809a9d7febd5559862ec3b17eb03566a05026b382685021b0c000a091062ec3b17eb03566afbd803ff780cab9d57bc77f32e50ef2013ec69158acff9eb08029c3741a524a33546222466db7bb2e90555c24645589bf6e28317a49affb31ff4a636da4683a052b7344bafc94960c1b5e8bf27f8582eadb9d63be6230fae7ac1bbb8233f88c31dfbc74feedc16e0f9810fb9556bcf8f134c907c1c1ff772425f4718f2923d445fa49e72"
+const A6_ELGPUB: str = "9901a2046b382685110400d0afa4070f3b1603a3a562fe49c72828302e6e7eff415969848c64fdafdeaa363818627694ab2a9f7e37bc1518d0a390290d7d8968faab3809a0b7c30919562e15a854ad6715cdd268619330eafbd15d60c2f0e750cc6321a3d38b1a98bd6faded359035a0de32fc5421da9c99b6f6eaa6f6c8d21c4822bac5c5921b44edcea300a0a536802228b02d271afb369f4465b49c8afabd7903fe38591143aa1b8c3c714103816c7c57682b0a4a974badcd7dd727fb70969f6342d2ac922854100bc5c011deb764bc3474b522351b8390aeabfce711b4bc7f1463a9253f9ba99e54d7d0a11bf8a7de92394e3789a97768557e37552c3f968111590df6447754472ccf20b2918b93895763c41e2ee0f79dace410fe20b9ad2b92f503fc08299870407f142b7575ebba4a623404ec8bd3a510819b37693f4c9c9bc329a82a07fe35665e84f538a1b3a7c27af857d496a1568037c0724657e4daac49d40b3d3dbf506f08e5e34df3952bd8682c0b866c8c77d7e31a9a2a2c813618e1bc39598d7a3c77cf2fd274961487ebb61031e24881cefdfe86fc97a60357b52fb2dab40165887b04131102003b162104fa06a21a9a65454a355c03ad490d3b644bca4ff205026b382685021b23050b0908070202220206150a09080b020416020301021e07021780000a0910490d3b644bca4ff27cc500a0904bd99a70aaf53539b66449ce7707865e38eefe009e214b0843ff35dabce9b8c0cb766a4a207efe29beb9010d046b382685100400fed0ce6150db2d03e40654f524833d4b06b327f3acd35ca39963b677b94e835a9dac4b1e6f857fcdabeab9dfac3e3f8c1fea5c8bcb5ed4665bce893ac0f88c88f9f05e583a684109324a79e980255c785dc59ab3966f70bc1c164579bebcc4305d368f72d51e7397b788506227df3c91298ed28391bc6ce5b77281d582af110300030503ff62c2e5e348b2c18d7790309d35b52620f8143fe120022cdf424ba39cba198bc151d289d6764e3355d286d087d2ea646dcfb2cb73e2bcfb12f1b2f72a47bf8136098e42c208b49539c405509b25c7feeca8b9f8ba73951cd0949ead54fda685dec6c2f9f10ec3b717f0d3e382935bac8a28bf39dd61ed9555861f5e8b32899e978860041811020020162104fa06a21a9a65454a355c03ad490d3b644bca4ff205026b382685021b0c000a0910490d3b644bca4ff2030b009f5b14759f107e0809225758de7baa5875937d2d0c009d10a6da4e8d88e580618ccc87cfb33d3dbf9b969e"
+const A6_ELGSEC: str = "9501bb046b382685110400d0afa4070f3b1603a3a562fe49c72828302e6e7eff415969848c64fdafdeaa363818627694ab2a9f7e37bc1518d0a390290d7d8968faab3809a0b7c30919562e15a854ad6715cdd268619330eafbd15d60c2f0e750cc6321a3d38b1a98bd6faded359035a0de32fc5421da9c99b6f6eaa6f6c8d21c4822bac5c5921b44edcea300a0a536802228b02d271afb369f4465b49c8afabd7903fe38591143aa1b8c3c714103816c7c57682b0a4a974badcd7dd727fb70969f6342d2ac922854100bc5c011deb764bc3474b522351b8390aeabfce711b4bc7f1463a9253f9ba99e54d7d0a11bf8a7de92394e3789a97768557e37552c3f968111590df6447754472ccf20b2918b93895763c41e2ee0f79dace410fe20b9ad2b92f503fc08299870407f142b7575ebba4a623404ec8bd3a510819b37693f4c9c9bc329a82a07fe35665e84f538a1b3a7c27af857d496a1568037c0724657e4daac49d40b3d3dbf506f08e5e34df3952bd8682c0b866c8c77d7e31a9a2a2c813618e1bc39598d7a3c77cf2fd274961487ebb61031e24881cefdfe86fc97a60357b52fb2da00009b06a023bc49b18426c08621c9f132d7bdb8f8a9b90bbdb40165887b04131102003b162104fa06a21a9a65454a355c03ad490d3b644bca4ff205026b382685021b23050b0908070202220206150a09080b020416020301021e07021780000a0910490d3b644bca4ff27cc500a0904bd99a70aaf53539b66449ce7707865e38eefe009e214b0843ff35dabce9b8c0cb766a4a207efe29be9d0132046b382685100400fed0ce6150db2d03e40654f524833d4b06b327f3acd35ca39963b677b94e835a9dac4b1e6f857fcdabeab9dfac3e3f8c1fea5c8bcb5ed4665bce893ac0f88c88f9f05e583a684109324a79e980255c785dc59ab3966f70bc1c164579bebcc4305d368f72d51e7397b788506227df3c91298ed28391bc6ce5b77281d582af110300030503ff62c2e5e348b2c18d7790309d35b52620f8143fe120022cdf424ba39cba198bc151d289d6764e3355d286d087d2ea646dcfb2cb73e2bcfb12f1b2f72a47bf8136098e42c208b49539c405509b25c7feeca8b9f8ba73951cd0949ead54fda685dec6c2f9f10ec3b717f0d3e382935bac8a28bf39dd61ed9555861f5e8b32899e970000fa029a52d730252a2e326b7e3a82274ff45a1c767516fece223d5614b21ddfa0230d2a8860041811020020162104fa06a21a9a65454a355c03ad490d3b644bca4ff205026b382685021b0c000a0910490d3b644bca4ff2030b009f5b14759f107e0809225758de7baa5875937d2d0c009d10a6da4e8d88e580618ccc87cfb33d3dbf9b969e"
+const A6_RSAPSEC: str = "950206046b382698010400d46da9dddf1b7bdc0c678d2e6def6cd90c47e40f38a4b741fb5610a208f89ca9c40c8e30bdbe5a3a24f49241f644e2bd5d25d8ba9d99e825e324c9eaf93c5b726b930813bd4b809d42de1eca1d36fad26c11f6a41bf7859f0ecde43c01da59013929ecfd3b58360f5abbacf3e87685540d6e120ae9de319cc5bafa977f8799a50011010001fe070302e2fcc59204923346ff7b5e1fdfb0ade076c95713c12a14fcd7d3b8af985288713c0292e97a9689806f54190be0685ae165d273b24a5f2b49e7e911f0a0e139de7dbb59d86b1b89493671c970d061e9a9371f3fac8a11ac6a181dd7ed95bd804e6753510db6e77dc0d9a0b6c7cd8ab795bf5b54389498b2562d0792e6dcca0ff440414865ae724c4fe00b0ba17545b5865f3cdeade858a8694c0ae59464580032e00f270c38de8d5275ca13f5d5c391dee695f1877e36ff67e41246478b511a5b152976d6c53e55e1f3ad26cbf537858b09bad21586dd4f6705345e906aeb3b0cf5a47968fb59d11cfa12857510620652ceb66b393dfea6273d81b78d358fbd11a5aacfeece26e9f85aedc72fc24b44112766e56726e8108f7b65d920aeedfa68e2997d24616cbea2ea5389eef657794fa66b86c78a17589fd477bfb2f9e873850ebeed76b50688dd1a5f507108788396f6b42c498ba233f87185983323ccde8a0b6fb9dfed58e5c32845db12d00120f91196f1bb37b4017488d10413010a003b1621044159647c7166e9a82044fb38c021f43fe02dde6605026b382698021b03050b0908070202220206150a09080b020416020301021e07021780000a0910c021f43fe02dde66160f03fc0b74a0ab933167de60d920e3c3c5037fe8f1fc7ac477e45fc554f95176e4000a092c40229593121b9d31eed47c3896d3384aa4badba52a8ab9ee2831009732bcdac12d972fd22bfd2a0edea30c0aea317c2d71bd2727a0ad95df08a68a6d84e183a860c45e0d3fb2722bc232b20b6b8baa0f44021d3efb07446102850f833e6b9d0206046b382698010400eab971cba09e54d1367b9c8d0200e514039117728ab45d817a68d69cfcb1f392971fe717efff1296dcc0ebbff62d2c1fc12c7cb5c5118ed1a133bf70d46f2e511cc46e3cf286c9d7e1e147ea78158269a4ca1e0765182a8414c526b4df6486927c9fc69198415ca87d2c982c73188cf4af77cbfdb577ea5513ffa71f5466ad7f0011010001fe0703021d828c3dfbd49181ff8a1af4ad9b968673d0ece93a2231d8dce8f09f0808457b2da2bfcbac1097a926a69775f10e67afca46af8b5916b192f4dfe67759770700e1b42554a1c05080692f76915e2cb493f9142139251b6a2998e3b19eeb8dc49a1ad7d3fa2ac14d8ae4776e389ba001ce23b1584f6eaa69e3059f65aa364915d1f7a2f6bbac3b133db6ffb6cccbed07717df24af094692f087c470c23085238712798bbc3b4faa9a621548c382c10ea3da358e004af911e9f1cab71c68d0c10f1f66e92c2aa7035acf7e02eb8323eb83568b1225e4237f4ce01b24c7fc3b9de082d0703fb69ac6499fa823797968c59540563414e0b2ed6302b0ea049dbfdc2a3da238e06fe837cb565e1e7779b9e14755672b0dfa372d39115609328d2838cf66af31b91c74da81f3e9f2d009ac05a4882891baad742325ac21ff103208f60bd7e0db1f1f2186db441aaf7226b48ad2dae8be298946d7d135b802f184f5cf1075febf02b614d77e7543c0801ebf675e41634af46a488b60418010a00201621044159647c7166e9a82044fb38c021f43fe02dde6605026b382698021b0c000a0910c021f43fe02dde66f4ca0400cce64ede6d1027053a5c5c4574af4666547a4f12024203a5b7e5f9adbc105fb35854a3c605b55ea95ef4c460ff22a83f36f5f24b5f5c05f7aff2995a7cb83ddada643407ae22d84b58479d0f41266fa182f140c63bfbb02b8be65c436a9e77be7d3fa4f0b41d8b936274b5db6bc3226d273bc31d80af4b84a1c133c3867b1616"
+
+/// The function's value as text, or the SQLSTATE behind "!".
+fn a6_call(st: EngineState, mut cx: ExecCx, name: str, args: Vec<Val>) -> str needs { std.sys.Fs } {
+    let env = QueryEnv { snap: engine_take_snapshot_in(st, 0u64, "app"), now_pg_us: 0i64, params: [], param_oids: [], vrels: [] }
+    let fn_id = resolve_fn_a6(name)
+    let (lo, hi) = (fn_a6_sig(fn_id, 0u8, 0u64) >> 8u64, fn_a6_sig(fn_id, 0u8, 0u64) & 255u64)
+    assert is_fn_a6(fn_id) && args.len() >= lo && args.len() <= hi
+    provide { QueryWatch.None } {
+        match try eval_fn_a6(fn_id, args, st, env, mut cx) {
+            .Ok(v) => val_to_str(v),
+            .Err(PgError { state, message }) => "!${sqlstate_code(state)} ${err_text(message)}",
+        }
+    }
+}
+
+fn a6_hex(s: str) -> Val { Val.Bytes(provide { QueryWatch.None } { a6_unhex(s) }) }
+
+fn a6_unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() / 2u64 { out.push((hex_nibble_c17(s.byte(i * 2u64)) << 4u8) | hex_nibble_c17(s.byte(i * 2u64 + 1u64))) }
+    move out
+}
+
+fn a6_t(s: str) -> Val { Val.Text(s.clone()) }
+
+test "v070 a6: OpenPGP messages of PostgreSQL 18.7 and of this engine" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6pgp")?
+    a6_ok(mut s, mut st, ["create extension pgcrypto"])
+    let cx = exec_cx_for(st)
+    let fox = "The quick brown fox. "
+    let big = fox.repeat(4000u64)
+    let md5s = p6_q(mut s, mut st, "select string_agg(md5(i::text), '') from generate_series(1, 20) i")
+    // What PostgreSQL has encrypted: the function, the message, the text in it.
+    for (name, hex, want) in [
+        ("pgp_sym_decrypt", "c30d0407030256d1ca7131ad4c3200d23a01a9bcbc94c19537d05a635f56694b8feaef94bfb5ce867f286cd3f56b63b89945d3239367924d8b8d944a337164e05dcd4597dd9087dda3d43a", "secret é"),
+        ("pgp_sym_decrypt", "c30404080002d23701be2d9328d9160977acdb6ea486c35c8c607a7ecb085966422e170fe5cd2062dfa4d581af6d213a27c7d3a1699b5acc3e3db21de80547", "secret"),
+        ("pgp_sym_decrypt", "c30c040901014830866c6f92bf75c92075caea605b9b799c9cf9c2e3ae121a91d776611078aba1cdafb0ea5bc1b9f89c", "secret"),
+        ("pgp_sym_decrypt", "c32e040703025c358bfeab2e8bf8004ed699d4a347c46ae1739bc89a331f3f6ce98649e2018571f260cad77839cbbe1dd2370123994b7b35ba4770051d63e33dc31fe58fbfcff860dd72b9cebd467a188b741df641ef547b01481761dbcd5a8fd6b0b185b9116b0418", "secret"),
+        ("pgp_sym_decrypt", "c30d040703028158cb4029211e9200d2c089013609ded95a515e5b0258bc2e762f3c3ef53e9549e2b263da783579fba7a69abb48cbef0cf545ee8565f3e8c2aa4347a08bbee7535709cd3538362d3e9f4e1b5e153d5f2d1cc1cc9ab1e6ab945c43e1f60ac1f4f72c02125875ad4ce0cdd34bbfa54531e9fffe8f2e7ad68b8ef93bb7efb61f6aed579f4f07c73b727dc6f0109834680021a0cf59778dacbb81bbc3fb52244d8e219f2b047708e17d6c56845c48568df2c4f97641c0f780a7856774e1672af6dfa5b4cfa38c759eeb7db7fb6632144e9da00ab536e18ce6bbae8b42220b563cc4ffe06ae7b27c64cf5ed857d808b15af7e0d9a4f95ede1af732de1caf6b5ba5eaa94ff2bf782fa696fe21bc3a53c68c0d73746f1e0ef0a2c98715d02704ce0efd2a2b70439e2b178cd918080092fc793aa205a0a69c6a9c86ba42ca3b7cd83c19d845e98bfe97b7492a939d85e8db367bddd0c2618e", big.clone()),
+        ("pgp_sym_decrypt", "c30d040703027ac2bc95e7c90e3900d2c0e9012acfd9e1dee4900e70eb780336def24346ef3dd543424f486ad97a6cdfb4522f23efbb75cb2edb5b7b68690af6845c93727837f1d8e4ee7c54e8adb04d4d8d4104eeb43fd76fd3ef951b807e32bcce7f98baaff9d0f26f8a6b3a34f8fe4df23306c87c7f746c12e55c9ba2c7dd95951e88ba22104c627ebdc846ff92a40e6e750fd325ff9f0b1e0a278341fe91ba323255ec20ddf8f590327155e2c99fb55b6dafbc19ba8766097adf248f746ebf16d916f92ce9b8413b65f47a078e4a1c7bb7f5b3a8f01cd0a6e3f8b44e497ec4538fed802df2ba2307332f4d456735eb22bb6ddba8eb879ea2906e25d83b9afd0c8fff469b07e0a31b40960d9317de2496a415b23eca68a3c7992c7255bfdab2713455d1178b1bcd9d39faac4ec4f3e072635c86a4f9bff000e39d9c75c2ea5488a3f873d209d4f8441d762e16241724693855b9ce9ee24b7cf1a90bfe8eb121fb6975f938506bd1079a408686c2dea222eba8f419fb5999957186c78288d5fedfbe023252d7c61c7097764fb5f741bc1564b61b8dc87a3588760daf1c8fcf7807333a60b962aad69c454dba9e3da79b8af9b451fdd348364b32", md5s.clone()),
+        ("pgp_sym_decrypt_bytea", "c30d0407030af3f1fea6187f9b5e00d23401c211da9ee0db51fc522380656904126d0a14335ed8507d27a149b52e83960ad84a6223d303b8f2f262ecdef69e88000f1d351e", "\\x00ff10"),
+        ("pgp_sym_decrypt", "c30d0407030af3f1fea6187f9b5e00d23401c211da9ee0db51fc522380656904126d0a14335ed8507d27a149b52e83960ad84a6223d303b8f2f262ecdef69e88000f1d351e", "!39000 Not text data"),
+        ("pgp_sym_decrypt_bytea", "c30d04070302fa1e15b0d44af68000d23501788218ae0f60e92c279979985f2fa6255abb91e8ab74f15f5a72bd4376e5db329f3de329a71ca8840eef3bd69ba9a7014f248e23", "\\x610d0a62"),
+        ("pgp_sym_decrypt", "00", "!39000 Wrong key or corrupt data"), ("pgp_sym_decrypt", "", "!39000 Wrong key or corrupt data"),
+    ] {
+        let got = a6_call(st, mut cx, name, [a6_hex(hex), a6_t("pw")])
+        if got != want { let _ = dbg(hex.clone()); let _ = dbg(got.clone()) }
+        assert got == want
+    }
+    assert a6_call(st, mut cx, "pgp_sym_decrypt", [a6_hex("c30d04070302fa1e15b0d44af68000d23501788218ae0f60e92c279979985f2fa6255abb91e8ab74f15f5a72bd4376e5db329f3de329a71ca8840eef3bd69ba9a7014f248e23"), a6_t("pw"), a6_t("convert-crlf=1")]) == "a\nb"
+    assert a6_call(st, mut cx, "pgp_sym_decrypt", [a6_hex("c30d0407030256d1ca7131ad4c3200d23a01a9bcbc94c19537d05a635f56694b8feaef94bfb5ce867f286cd3f56b63b89945d3239367924d8b8d944a337164e05dcd4597dd9087dda3d43a"), a6_t("bad")]) == "!39000 Wrong key or corrupt data"
+    assert a6_call(st, mut cx, "pgp_key_id", [a6_hex("c30d0407030256d1ca7131ad4c3200d23a01a9bcbc94c19537d05a635f56694b8feaef94bfb5ce867f286cd3f56b63b89945d3239367924d8b8d944a337164e05dcd4597dd9087dda3d43a")]) == "SYMKEY" && a6_call(st, mut cx, "pgp_key_id", [a6_hex("c1c04e03c694906b4bbd5eab100400da56f0ffac57fe2b4b0a43ae6c92cf58ced4c2c5721e0d55b14ccea6f8133af66b1687cf54173bafbe25a48251e3c780ad83a9c078b6037ef5ccf7826b5ac812c7b31efda0746800b5b3d51ea8b8d9b4f52e658b7389745d6e1298b0033c646557c563a0182848b1df9f1d53538a790176bf56c1fe47efdb23595e04afd35b1703fa03ffadf69f80cb16651a86d74099cdcad4af0fb72e754c67d814a1cb2af05d23f8e06b7501d3eb915ab9e945fb95e79ffe187a950619da69e3c4d08c189955565828bcec13be133a540c7e1221ff9d76b036b3ef1b538b2a2979b655d6f1a63bfe2670dd108a37227dc2e0f8786235b97600c37756f7966a2555e52193120a1bd23a0136c05925d2cdbe7a0f27cf6e75e382e2063ce6947cbb80108670258edd72e810a54a79d6fd35edc74b3765255e7a12cba04b85cdea56397ffb")]) == "C694906B4BBD5EAB"
+    assert a6_call(st, mut cx, "pgp_key_id", [a6_hex(A6_RSASEC)]) == "607A87BF625E30C5" && a6_call(st, mut cx, "pgp_key_id", [a6_hex(A6_ELGPUB)]) == "C694906B4BBD5EAB" && a6_call(st, mut cx, "pgp_key_id", [a6_hex("")]) == "!39000 No encryption key found"
+    assert a6_call(st, mut cx, "pgp_pub_decrypt", [a6_hex("c18c03607a87bf625e30c5010400b84ede11f92e363f90a8ced2f3bccb2257225ecec9fb5bbeddce0dbbabcae5fc671b9257047ffc8cfcb0f078e7a4fedbb06e7468a8b7cb9ce0e7524439ae9495c61f5014ffe7ad4f0418e2e87f7165d6ee4d3b5762b4b26d8fb5c4929b6e64a7417590b7a3fa42883d2cdec500fce962e1b9f1b7f1fb4fce7603ec8620ec81fed23a010e9841e9706ccfc84bbbe2c218caf112030771d24c081d7dfbbfe59e93385312858f9f915b37ed12cd74e4c4bff2935eb6d95131c1a2237acc"), a6_hex(A6_RSASEC)]) == "hello rsa"
+    assert a6_call(st, mut cx, "pgp_pub_decrypt", [a6_hex("c1c04e03c694906b4bbd5eab100400da56f0ffac57fe2b4b0a43ae6c92cf58ced4c2c5721e0d55b14ccea6f8133af66b1687cf54173bafbe25a48251e3c780ad83a9c078b6037ef5ccf7826b5ac812c7b31efda0746800b5b3d51ea8b8d9b4f52e658b7389745d6e1298b0033c646557c563a0182848b1df9f1d53538a790176bf56c1fe47efdb23595e04afd35b1703fa03ffadf69f80cb16651a86d74099cdcad4af0fb72e754c67d814a1cb2af05d23f8e06b7501d3eb915ab9e945fb95e79ffe187a950619da69e3c4d08c189955565828bcec13be133a540c7e1221ff9d76b036b3ef1b538b2a2979b655d6f1a63bfe2670dd108a37227dc2e0f8786235b97600c37756f7966a2555e52193120a1bd23a0136c05925d2cdbe7a0f27cf6e75e382e2063ce6947cbb80108670258edd72e810a54a79d6fd35edc74b3765255e7a12cba04b85cdea56397ffb"), a6_hex(A6_ELGSEC)]) == "hello elg"
+    assert a6_call(st, mut cx, "pgp_pub_decrypt", [a6_hex("c18c03607a87bf625e30c5010400b84ede11f92e363f90a8ced2f3bccb2257225ecec9fb5bbeddce0dbbabcae5fc671b9257047ffc8cfcb0f078e7a4fedbb06e7468a8b7cb9ce0e7524439ae9495c61f5014ffe7ad4f0418e2e87f7165d6ee4d3b5762b4b26d8fb5c4929b6e64a7417590b7a3fa42883d2cdec500fce962e1b9f1b7f1fb4fce7603ec8620ec81fed23a010e9841e9706ccfc84bbbe2c218caf112030771d24c081d7dfbbfe59e93385312858f9f915b37ed12cd74e4c4bff2935eb6d95131c1a2237acc"), a6_hex(A6_ELGSEC)]) == "!39000 Wrong key"
+    // A password on the key, which gpg has made slow to try.
+    assert a6_call(st, mut cx, "pgp_pub_decrypt_bytea", [a6_hex("c18c0386dedb309df385d40103fe34461f187b5343273a6fd44f8ae804e53c4a4642c580e3c7ec9fed63cf91ef5fa40409c06d960fcc893dd7ae5a45421569f018cd212f3f7dc88f0421d0d704b44d264ca6754a6c73fec4c4908f09c9ab88fe55d72f983787678eabcb8da9413cc32e6df218b8c45f591e7b58971e2eed0127de3fab07c443165db6edcac1ddd9d233019b5148a3523a40290074015c302c7a360f4744150530c9999ccd854af6d49b061cceabe31a57c79111a012d48eccf48d551c"), a6_hex(A6_RSAPSEC), a6_t("sesame")]) == "\\x0102"
+    assert a6_call(st, mut cx, "pgp_pub_decrypt", [a6_hex("c18c0386dedb309df385d40103fe34461f187b5343273a6fd44f8ae804e53c4a4642c580e3c7ec9fed63cf91ef5fa40409c06d960fcc893dd7ae5a45421569f018cd212f3f7dc88f0421d0d704b44d264ca6754a6c73fec4c4908f09c9ab88fe55d72f983787678eabcb8da9413cc32e6df218b8c45f591e7b58971e2eed0127de3fab07c443165db6edcac1ddd9d233019b5148a3523a40290074015c302c7a360f4744150530c9999ccd854af6d49b061cceabe31a57c79111a012d48eccf48d551c"), a6_hex(A6_RSAPSEC)]) == "!39000 Need password for secret key"
+    // There and back.
+    for opts in ["", "cipher-algo=aes192, s2k-mode=0", "cipher-algo=aes256,s2k-mode=1,s2k-digest-algo=sha256", "sess-key=1,s2k-count=1024", "disable-mdc=1,s2k-count=70000", "compress-algo=1,compress-level=6", "compress-algo=2,unicode-mode=1"] {
+        for text in ["", "x", "é secret", big.clone()] {
+            let Val.Bytes(msg) = Val.Bytes(a6_unhex(a6_call(st, mut cx, "pgp_sym_encrypt", [a6_t(text), a6_t("pw"), a6_t(opts)])[2u64..])) else { assert false; return }
+            assert a6_call(st, mut cx, "pgp_sym_decrypt", [Val.Bytes(move msg), a6_t("pw")]) == text
+        }
+    }
+    for (public, secret) in [(A6_RSAPUB, A6_RSASEC), (A6_ELGPUB, A6_ELGSEC)] {
+        for opts in ["", "cipher-algo=aes256,compress-algo=1"] {
+            let msg = a6_call(st, mut cx, "pgp_pub_encrypt", [a6_t("an é"), a6_hex(public), a6_t(opts)])
+            assert a6_call(st, mut cx, "pgp_pub_decrypt", [a6_hex(msg[2u64..]), a6_hex(secret)]) == "an é"
+        }
+    }
+    for (args, want) in [
+        ([a6_t("x"), a6_t(""), a6_t("")], "Illegal argument to function"), ([a6_t("x"), a6_t("pw"), a6_t("nope=1")], "Illegal argument to function"), ([a6_t("x"), a6_t("pw"), a6_t("cipher-algo")], "Illegal argument to function"),
+        ([a6_t("x"), a6_t("pw"), a6_t("s2k-count=10")], "Illegal argument to function"), ([a6_t("x"), a6_t("pw"), a6_t("s2k-mode=2")], "Illegal argument to function"), ([a6_t("x"), a6_t("pw"), a6_t("cipher-algo=nope")], "Unsupported cipher algorithm"),
+    ] { assert a6_call(st, mut cx, "pgp_sym_encrypt", args.to_vec()) == pgdump_cat2("!39000 ", want) }
+    assert a6_call(st, mut cx, "pgp_pub_encrypt", [a6_t("x"), a6_hex(A6_RSASEC)]) == "!39000 Refusing to encrypt with secret key" && a6_call(st, mut cx, "pgp_pub_encrypt", [a6_t("x"), a6_hex("")]) == "!39000 No encryption key found"
+    assert a6_call(st, mut cx, "pgp_pub_decrypt", [a6_hex("c18c03607a87bf625e30c5010400b84ede11f92e363f90a8ced2f3bccb2257225ecec9fb5bbeddce0dbbabcae5fc671b9257047ffc8cfcb0f078e7a4fedbb06e7468a8b7cb9ce0e7524439ae9495c61f5014ffe7ad4f0418e2e87f7165d6ee4d3b5762b4b26d8fb5c4929b6e64a7417590b7a3fa42883d2cdec500fce962e1b9f1b7f1fb4fce7603ec8620ec81fed23a010e9841e9706ccfc84bbbe2c218caf112030771d24c081d7dfbbfe59e93385312858f9f915b37ed12cd74e4c4bff2935eb6d95131c1a2237acc"), a6_hex(A6_RSAPUB)]) == "!39000 Cannot decrypt with public key"
+    // Armor.
+    assert a6_call(st, mut cx, "armor", [a6_hex("6869")]) == "-----BEGIN PGP MESSAGE-----\n\naGk=\n=Um4c\n-----END PGP MESSAGE-----\n"
+    let wide = a6_call(st, mut cx, "armor", [a6_hex("ab".repeat(100u64)), Val.Array(OID_TEXT, [a6_t("Version"), a6_t("Foo")]), Val.Array(OID_TEXT, [a6_t("1"), a6_t("b a r")])])
+    assert wide == "-----BEGIN PGP MESSAGE-----\nVersion: 1\nFoo: b a r\n\nq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur\nq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urqw==\n=LwXV\n-----END PGP MESSAGE-----\n"
+    assert a6_call(st, mut cx, "dearmor", [a6_t(wide)]) == pgdump_cat2("\\x", "ab".repeat(100u64)) && a6_call(st, mut cx, "dearmor", [a6_t("-----BEGIN PGP MESSAGE-----\n\n=twTO\n-----END PGP MESSAGE-----\n")]) == "\\x"
+    for bad in ["nope", "-----BEGIN PGP MESSAGE-----\n\naGk=\n=AAAA\n-----END PGP MESSAGE-----\n", "-----BEGIN PGP MESSAGE-----\n\naGk=\n-----END PGP MESSAGE-----\n"] { assert a6_call(st, mut cx, "dearmor", [a6_t(bad)]) == "!39000 Corrupt ascii-armor" }
+    for (k, v, want) in [(a6_t("a\nb"), a6_t("v"), "!22023 header key must not contain newlines"), (a6_t("a: b"), a6_t("v"), "!22023 header key must not contain \": \""), (a6_t("é"), a6_t("v"), "!22023 header key must not contain non-ASCII characters"), (Val.Null, a6_t("v"), "!22004 null value not allowed for header key")] {
+        assert a6_call(st, mut cx, "armor", [a6_hex("61"), Val.Array(OID_TEXT, [k.clone()]), Val.Array(OID_TEXT, [v.clone()])]) == want
+    }
+} }
+
+test "v070 a6: crypt, digests and hstore as in PostgreSQL 18.7" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6crypt")?
+    a6_ok(mut s, mut st, ["create extension pgcrypto", "create extension hstore"])
+    a6_eq(mut s, mut st, [
+        ("select encode(digest('hello','sha224'),'hex'), encode(digest('hello','ripemd160'),'hex'), encode(digest('','rmd160'),'hex')", "ea09ae9cc6768c50fcee903ed054556e5bfc8347907f12598aa24193|108f07b8382412612c048d07d13f814118445acd|9c1185a5c5e9fc54612808977ee8f548b2258d31"),
+        ("select encode(digest('','ripemd160'),'hex')", "9c1185a5c5e9fc54612808977ee8f548b2258d31"),
+        ("select encode(digest('hello','RIPEMD160'),'hex')", "108f07b8382412612c048d07d13f814118445acd"),
+        ("select encode(hmac('data','key','sha224'),'hex'), encode(hmac('data','key','ripemd160'),'hex')", "19424d4210e50d7a4521b5f0d54b4b0cff3060deddccfd894fda5b3b|ce21db67993ef780d55c61bde46dcf53ecf0e138"),
+        ("select crypt('Hello world!','$$5$$saltstring')", "$$5$$saltstring$$5B8vYYiY.CVt1RlTTf8KbXBH3hsxY/GNooZaBBGWEc5"),
+        ("select crypt('Hello world!','$$5$$rounds=10000$$saltstringsaltstring')", "$$5$$rounds=10000$$saltstringsaltst$$3xv.VbSHBb41AL9AvLeujZkZRBAwqFMz2.opqey6IcA"),
+        ("select crypt('This is just a test','$$5$$rounds=5000$$toolongsaltstring')", "$$5$$rounds=5000$$toolongsaltstrin$$Un/5jzAHMgOGZ5.mWJpuVolil07guHPvOW8mGRcvxa5"),
+        ("select crypt('a very much longer text to encrypt.  This one even stretches over morethan one line.','$$5$$rounds=1400$$anotherlongsaltstring')", "$$5$$rounds=1400$$anotherlongsalts$$Rx.j8H.h8HjEDGomFU8bDkXm3XIUnzyxf12oP84Bnq1"),
+        ("select crypt('a short string','$$5$$rounds=10$$roundstoolow')", "$$5$$rounds=1000$$roundstoolow$$4Dh5ncx3fNWw8XMpz6wjl0.pJMw5rx9noc5Yd.7f9k5"),
+        ("select crypt('Hello world!','$$6$$saltstring')", "$$6$$saltstring$$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"),
+        ("select crypt('the minimum number is still observed','$$6$$rounds=10$$roundstoolow')", "$$6$$rounds=1000$$roundstoolow$$kUMsbe306n21p9R.FRkW3IGn.S9NPN0x50YhH1xhLsPuWGsUSklZt58jaTfF4ZEQpyUNGc0dqbpBYYBaHHrsX."),
+        ("select crypt('x','$$6$$rounds=1000$$')", "$$6$$rounds=1000$$$$MwL1ngOSTyhRTmswE6q2bTvDqHdFuhV10m2l0x3JOy.OEau0xfOpeR/0OC9iLEfgib0feJ9KJveLUAQeA8NXr1"),
+        ("select crypt('x','$$5$$')", "$$5$$$$0Uor7kq6CTPY0DtjOiw.I2DuJSUfiZxCqkrafMVjNc8"),
+        ("select crypt('','$$5$$ab')", "$$5$$ab$$qRq/oZkUn9lJUSIcgVT3NbpSDsjn.r137TBSoCt2kCA"),
+        ("select crypt('x','$$5$$a b')", "!22023"),
+        ("select crypt('x','$$5$$a:b')", "!22023"),
+        ("select crypt('x','$$5$$ab$$restisignored')", "$$5$$ab$$5ydlOaPxAq0VpamGFK.BZgHF7HlR0erJsH.F7VB19f0"),
+        ("select crypt('x','$$5$$rounds=1000')", "!42601"),
+        ("select crypt('x','$$5$$rounds=$$abc')", "$$5$$rounds=1000$$abc$$UxKib5kobt2BZp/yfOEWbjik.BPMiS9MzbXyO6zXMC0"),
+        ("select crypt('x','$$5$$rounds=1000x$$abc')", "!42601"),
+        ("select crypt('x','$$5$$rounds=01000$$abc')", "$$5$$rounds=1000$$abc$$UxKib5kobt2BZp/yfOEWbjik.BPMiS9MzbXyO6zXMC0"),
+        ("select crypt('x','$$5$$rounds=5000$$abc')", "$$5$$rounds=5000$$abc$$sCOGUciM.GdmYMCUvmUcgu03oRH87O0clF96.9mwWGB"),
+        ("select crypt('x','$$5$$rounds=-5$$abc')", "$$5$$rounds=1000$$abc$$UxKib5kobt2BZp/yfOEWbjik.BPMiS9MzbXyO6zXMC0"),
+        ("select crypt('x','$$5$$rounds=1000$$é')", "!22023"),
+        ("select crypt('pässwörd€','$$6$$rounds=1000$$abcdefghijklmnopqrst')", "$$6$$rounds=1000$$abcdefghijklmnop$$CAkz5SsJ0iXf7VzFo4iU7kwHlecdFwvH0zdIyaTayG0q7BMhyFhGS5kbSKuQflNLzbKIvmRLqCiDRgBSXFGdJ."),
+        ("select digest('hello', ' sha256 ')", "!22023"),
+        ("select gen_salt('md5', 10)", "!22023"),
+        ("select gen_salt('sha256crypt', 999)", "!22023"),
+        ("select gen_salt('sha512crypt', 1000000000)", "!22023"),
+        ("select gen_salt('nope')", "!22023"),
+        ("select gen_salt(' md5 ')", "!22023"),
+        ("select length(gen_salt('md5', 1000)), length(gen_salt('sha256crypt')), length(gen_salt('sha512crypt', 1000)), left(gen_salt('sha256crypt', 1234), 15)", "11|31|31|$$5$$rounds=1234$$"),
+        ("select crypt('pw', crypt('pw', gen_salt('sha512crypt', 1000))) like '$$6$$rounds=1000$$%'", "t"),
+        ("select encode(decode(repeat('ab', 57), 'hex'), 'base64') || '|' || encode(decode(repeat('ab', 58), 'hex'), 'base64')", "q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur\n|q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6ur\nqw=="),
+        ("select hstore(array['a','1','a','2']), hstore(array['a','a'], array['1','2'])", "\"a\"=>\"1\"|\"a\"=>\"1\""),
+        ("select hstore_to_json_loose('a=>+1,b=>01,c=>.5,d=>1.,e=>1e5,f=>-0,g=>1E+3,h=>-,i=>1e,k=>t,l=>f,m=>\" 1 \",n=>-5.50,o=>nan,p=>\"\",q=>12345678901234567890123.5,r=>0,s=>-01,t=>1e5x,u=>0x10,v=>1_0,w=>null'::hstore)", "{\"a\": \"+1\", \"b\": \"01\", \"c\": \".5\", \"d\": \"1.\", \"e\": 1e5, \"f\": -0, \"g\": 1E+3, \"h\": \"-\", \"i\": \"1e\", \"k\": true, \"l\": false, \"m\": \" 1 \", \"n\": -5.50, \"o\": \"nan\", \"p\": \"\", \"q\": 12345678901234567890123.5, \"r\": 0, \"s\": \"-01\", \"t\": \"1e5x\", \"u\": \"0x10\", \"v\": \"1_0\", \"w\": null}"),
+        ("select hstore_to_jsonb_loose('a=>+1,b=>01,c=>.5,d=>1.,e=>7,f=>t'::hstore)", "{\"a\": \"+1\", \"b\": \"01\", \"c\": \".5\", \"d\": \"1.\", \"e\": 7, \"f\": true}"),
+        ("select 'a=>1'::hstore ?& array['a', null], 'a=>1'::hstore ?& array['a', 'b'], 'a=>1'::hstore ?| array[null]::text[]", "t|f|f"),
+        ("select hstore(array['a','b'], null::text[])", "\"a\"=>NULL, \"b\"=>NULL"),
+        ("select 'a=>1,b=>2'::hstore || 'a=>3'::hstore", "\"a\"=>\"3\", \"b\"=>\"2\""),
+    ])
+} }
+
+test "v070 a6: currval, lastval and pg_sequence_last_value are those of the session" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6seq")?
+    let other = session_new(2u32)
+    w_connect(mut other, mut st, "app")
+    a6_ok(mut s, mut st, ["create sequence s1", "create sequence s2", "create table nt (a int)", "create view v as select 1 as x"])
+    a6_eq(mut s, mut st, [
+        ("select currval('s1')", "!55000"), ("select lastval()", "!55000"), ("select pg_sequence_last_value('s1') is null", "t"),
+        ("select setval('s1', 5)", "5"), ("select currval('s1')", "5"), ("select lastval()", "!55000"),
+        ("select nextval('s2')", "1"), ("select lastval()", "1"),
+        ("select setval('s1', 9, false)", "9"), ("select currval('s1')", "5"), ("select lastval()", "1"), ("select pg_sequence_last_value('s1') is null", "t"),
+        ("select nextval('s1')", "9"), ("select pg_sequence_last_value('s1')", "9"),
+        ("select nextval('s1'), currval('s1'), lastval()", "10|10|10"), ("select currval('s1') + nextval('s1')", "21"),
+        ("select currval('nt')", "!42809"), ("select nextval('nt'::regclass)", "!42809"), ("select setval('nt'::regclass, 50)", "!42809"), ("select nextval('v'::regclass)", "!42809"), ("select currval('nowhere')", "!42P01"),
+        ("select pg_typeof(lastval()), pg_typeof(currval('s1'))", "bigint|bigint"),
+    ])
+    a6_ok(mut s, mut st, ["begin"])
+    assert p6_q(mut s, mut st, "select nextval('s1')") == "12"
+    a6_ok(mut s, mut st, ["rollback"])
+    a6_eq(mut s, mut st, [("select currval('s1')", "12"), ("select 1 / (nextval('s1') - 13)", "!22012"), ("select nextval('s1')", "14")])
+    a6_eq(mut other, mut st, [("select currval('s1')", "!55000"), ("select lastval()", "!55000"), ("select pg_sequence_last_value('s1'::regclass)", "14"), ("select nextval('s2'), lastval()", "2|2")])
+    a6_eq(mut s, mut st, [("select currval('s2')", "1")])
+    // Of a dropped sequence there is no value, and no client can set one.
+    a6_ok(mut s, mut st, ["drop sequence s1"])
+    a6_eq(mut s, mut st, [("select lastval()", "!55000"), ("do $$$$ declare a bigint; begin a := nextval('s2'); if currval('s2') <> a or lastval() <> a then raise exception 'no'; end if; end $$$$", "")])
+    a6_ok(mut s, mut st, ["discard all"])
+    a6_eq(mut s, mut st, [("select currval('s2')", "!55000")])
+} }
+
+test "v070 a6: settings and volatility of PL/pgSQL functions" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6pl")?
+    a6_ok(mut s, mut st, [
+        "create table t (a int, b int)",
+        "create function fi() returns int language plpgsql immutable as $$$$ begin insert into t values (1, 1); return 1; end $$$$",
+        "create function fs1() returns int language plpgsql stable as $$$$ begin execute 'delete from t'; return 1; end $$$$",
+        "create function fs2() returns int language plpgsql stable as $$$$ begin create table zzz (a int); return 1; end $$$$",
+        "create function fs3() returns int language plpgsql stable as $$$$ begin perform 1 from t for update; return 1; end $$$$",
+        "create function fs4() returns int language plpgsql stable as $$$$ declare x int; begin with w as (insert into t values (7, 7) returning a) select a into x from w; return x; end $$$$",
+        "create function fs5() returns int language plpgsql stable as $$$$ begin set local work_mem = '6MB'; return 1; end $$$$",
+        "create function fs6() returns int language sql stable as 'insert into t values (1, 1) returning a'",
+        "create function fv() returns int language plpgsql as $$$$ begin insert into t values (9, 9); return 1; end $$$$",
+        "create function fs7() returns int language plpgsql stable as $$$$ begin perform fv(); return (select count(*) from t); end $$$$",
+        "create function fs8() returns int language plpgsql stable as $$$$ declare n int; begin execute 'select count(*) from t' into n; for n in execute 'select 5' loop return n; end loop; end $$$$",
+        "create procedure pr() language plpgsql as $$$$ begin null; end $$$$",
+        "create function vs1() returns int language plpgsql stable as $$$$ begin call pr(); return 1; end $$$$",
+        "create function vs2() returns text language plpgsql stable as $$$$ declare x text; begin execute 'show work_mem' into x; return x; end $$$$",
+        "create function vs3() returns text language plpgsql stable as $$$$ declare x text; begin execute 'explain select 1' into x; return x; end $$$$",
+        "create function vs4() returns int language plpgsql stable as $$$$ begin perform pg_advisory_xact_lock(1); return 1; end $$$$",
+        "create function fc1() returns int language plpgsql as $$$$ declare c cursor for select 1; x int; begin fetch c into x; return x; end $$$$",
+        "create function fc2() returns int language plpgsql as $$$$ declare c cursor for select 1; x int; begin open c; close c; fetch c into x; return x; end $$$$",
+        "create function fc3() returns int language plpgsql as $$$$ declare c cursor for select 1; begin move c; return 1; end $$$$",
+    ])
+    a6_eq(mut s, mut st, [
+        ("select fi()", "!0A000"), ("select fs1()", "!0A000"), ("select fs2()", "!0A000"), ("select fs3()", "!0A000"), ("select fs4()", "!0A000"), ("select fs5()", "!0A000"), ("select fs6()", "!0A000"),
+        ("select count(*) from t", "0"), ("select fs7()", "1"), ("select fs8()", "5"), ("select vs1()", "!0A000"), ("select vs2()", "!0A000"), ("select vs3()", "!0A000"), ("select vs4()", "1"),
+        ("select fc1()", "!22004"), ("select fc2()", "!34000"), ("select fc3()", "!22004"),
+        ("create function fr() returns int language plpgsql as $$$$ begin return next 1; end $$$$", "!42804"),
+        ("create function fr() returns int language plpgsql as $$$$ begin return query select 1; end $$$$", "!42804"),
+        ("do $$$$ begin assert false, 'x'; end $$$$", "!P0004"),
+        ("set plpgsql.check_asserts = off", ""), ("do $$$$ begin assert false, 'x'; assert 1 / 0 = 1; assert fv() = 2; end $$$$", ""), ("select count(*) from t", "1"),
+        ("set plpgsql.check_asserts = on", ""), ("do $$$$ begin assert null; end $$$$", "!P0004"), ("do $$$$ begin assert true; end $$$$", ""),
+        ("create function b1() returns int language sql as 'select nope from nowhere'", "!42P01"),
+        ("set check_function_bodies = off", ""),
+        ("create function b1() returns int language sql as 'select nope from nowhere'", ""),
+        ("create function b2() returns int language plpgsql as $$$$ begin retur 1; end $$$$", ""),
+        ("create function b3() returns int language plpgsql as $$$$ declare r nowhere%rowtype; begin select * into r from nowhere; return r.nope; end $$$$", ""),
+        ("select b1()", "!42P01"), ("select b2()", "!42601"), ("select b3()", "!42P01"),
+        ("create table nowhere (nope int)", ""), ("insert into nowhere values (42)", ""), ("select b1(), b3()", "42|42"), ("select b3()", "42"),
+    ])
+} }
+
+test "v070 a6: answers kept until the tests that ask for them change" { provide { std.sys.MemFs } {
+    let (st, s) = a6_open("/a6old")?
+    a6_ok(mut s, mut st, ["create extension hstore"])
+    assert p6_q(mut s, mut st, "select 'a=>1, a=>2'::hstore -> 'a', hstore_to_json_loose('j=>true') -> 'j'") == (if OLD_ANSWERS { "2|true" } else { "1|\"true\"" })
+    assert p6_err(mut s, mut st, "do $$$$ declare c refcursor; begin close c; end $$$$") == (if OLD_ANSWERS { "34000" } else { "22004" })
+} }

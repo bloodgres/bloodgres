@@ -57,23 +57,77 @@ text_bytes() {
     fi
 }
 
+# The names of the global symbols that the members of a Mach-O archive define.
+macho_globals() {
+    nm -g -U "$1" 2>/dev/null | awk 'NF == 3 { print $3 }' | sort
+}
+
+# Drop the names of local symbols from the members of a Mach-O archive with the `strip -x` of
+# macOS, which keeps global symbols and relocations. The archive is replaced only if the new one
+# defines the same globals, links and is smaller; whatever goes wrong before that leaves it as it was.
+compact_macho_archive() {
+    local archive=$1 abs_archive tmp_dir before after
+    abs_archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
+    before=$(wc -c <"$abs_archive" | tr -d ' ')
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-compact.XXXXXX")
+    if strip_macho_members "$abs_archive" "$tmp_dir" && [ "$(wc -c <"$tmp_dir/new.a")" -lt "$before" ]; then
+        cat "$tmp_dir/new.a" >"$abs_archive"
+        # The index may not be older than the file.
+        ranlib "$abs_archive"
+        after=$(wc -c <"$abs_archive" | tr -d ' ')
+        echo "compact : $before -> $after bytes (Mach-O, local symbols stripped)"
+    else
+        echo "compact : Mach-O archive left as it was" >&2
+    fi
+    rm -rf "$tmp_dir"
+}
+
+# Write archive $1 without local symbols to $2/new.a. In a subshell, and each step is checked:
+# `set -e` does nothing in what an `if` calls.
+strip_macho_members() (
+    abs_archive=$1 tmp_dir=$2
+    skip() { echo "compact : Mach-O: $*" >&2; exit 1; }
+    mkdir "$tmp_dir/members" && cd "$tmp_dir/members" || skip "no directory for the members"
+    ar t "$abs_archive" | grep -v '^__\.SYMDEF' >"$tmp_dir/names" || skip "ar lists no members"
+    # Two members of one name would overwrite each other here.
+    [ -z "$(sort "$tmp_dir/names" | uniq -d)" ] || skip "two members have the same name"
+    ar x "$abs_archive" || skip "ar cannot extract the members"
+    set --
+    while IFS= read -r member; do
+        dst="$tmp_dir/members/$member"
+        chmod u+rw "$dst" && strip -x "$dst" || skip "strip refuses $member"
+        nm -g -U "$dst" >/dev/null || skip "nm cannot read the stripped $member"
+        set -- "$@" "$member"
+    done <"$tmp_dir/names"
+    ar rcs "$tmp_dir/new.a" "$@" && ranlib "$tmp_dir/new.a" || skip "ar or ranlib fails"
+    macho_globals "$abs_archive" >"$tmp_dir/globals.old" && macho_globals "$tmp_dir/new.a" >"$tmp_dir/globals.new" || skip "nm fails"
+    [ -s "$tmp_dir/globals.old" ] && cmp -s "$tmp_dir/globals.old" "$tmp_dir/globals.new" || skip "the global symbols are not the same"
+    # A relocation whose local symbol is gone shows in no list of symbols, but no linker takes it. It is
+    # given the members, from which it learns the architecture, and not the archive.
+    ld -r -o "$tmp_dir/linked.o" "$@" >"$tmp_dir/ld.log" 2>&1 || skip "the stripped members do not link: $(head -3 "$tmp_dir/ld.log")"
+)
+
 # Compact Linux/ELF static archives by merging `.text.*`, `.rodata.__blood_*`, `.rodata..*` /
 # `.rodata.qconst_*`, and `.data.rel.ro.*` micro-sections with `ld -r --force-group-allocation`
 # (dissolving ~2,100 STB_LOCAL COMDAT groups that cannot deduplicate outside this archive),
 # and stripping unneeded local symbols and `.llvm_addrsig`. On x86-64, compact_elf.py then merges
 # strings and applies the relocations within a section, which are most of them; elsewhere, or if it
 # meets something it does not know, only the names of local symbols go. Exports and undefined
-# symbols stay as they are, and so do the strings in trap messages. Skips Mach-O and degrades
-# gracefully on cross-targets whose arch the host linker cannot process.
+# symbols stay as they are, and so do the strings in trap messages. Mach-O archives go to
+# compact_macho_archive. Degrades gracefully on cross-targets whose arch the host linker cannot process.
 compact_archive() {
     local archive=$1 abs_archive before after saved tmp_dir members member
     [ -f "$archive" ] || return 0
     case "$TARGET" in
-        *darwin* | *windows*) return 0 ;;
+        *windows*) return 0 ;;
+        "" | *darwin*)
+            if [ "$(uname -s)" = Darwin ]; then
+                compact_macho_archive "$archive"
+                return 0
+            fi
+            [ -z "$TARGET" ] || return 0
+            ;;
     esac
-    if [ -z "$TARGET" ] && [ "$(uname -s)" = Darwin ]; then
-        return 0
-    fi
 
     local archiver=""
     if command -v ar >/dev/null 2>&1; then
