@@ -525,6 +525,10 @@ fn provision(
         if let Some(role) = &role {
             let grant = format!("GRANT USAGE, CREATE ON SCHEMA public TO {role}");
             run_setup(&mut session, &grant, "GRANT ON SCHEMA public", None)?;
+            if dbs.iter().any(|d| d == db) {
+                let own = format!("ALTER SCHEMA public OWNER TO {role}");
+                run_setup(&mut session, &own, "ALTER SCHEMA public OWNER", None)?;
+            }
         }
         for ext in extensions {
             let create = format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext));

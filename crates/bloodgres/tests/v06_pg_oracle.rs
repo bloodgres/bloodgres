@@ -195,7 +195,11 @@ impl Pg18Instance {
     }
 
     fn url(&self) -> String {
-        format!("postgres://postgres@127.0.0.1:{}/postgres?sslmode=disable", self.port)
+        self.url_for_user("postgres")
+    }
+
+    fn url_for_user(&self, user: &str) -> String {
+        format!("postgres://{user}@127.0.0.1:{}/postgres?sslmode=disable", self.port)
     }
 
     fn diagnostics(&self) -> String {
@@ -446,6 +450,198 @@ async fn pg18_differential_oracle_v060_phases_14_to_18() {
     assert!(
         diffs.is_empty(),
         "PG18 vs Bloodgres differential oracle found {} mismatch(es):\n\n{}",
+        diffs.len(),
+        diffs.join("\n\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg18_differential_oracle_v061_issues_11_12_14() {
+    let Some(pg_inst) = Pg18Instance::try_start() else {
+        eprintln!(
+            "skipping PG18 differential oracle (v0.6.1 #11/#12/#14): neither /usr/lib/postgresql/18/bin/postgres nor Docker image {PG18_DOCKER_IMAGE} is available"
+        );
+        return;
+    };
+    let pg = pg_inst.wait_ready().await;
+
+    let bg_srv = Server::in_memory().expect("start bloodgres");
+    let bg = connect_url(&bg_srv.url("postgres")).await;
+
+    let mut diffs = Vec::new();
+
+    // -------------------------------------------------------------------------
+    // Issue #11: Schema, extension, and FDW/SERVER/USER MAPPING privilege checks
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "CREATE ROLE plain LOGIN",
+            "CREATE ROLE srv_own LOGIN",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    let pg_plain = connect_url(&pg_inst.url_for_user("plain")).await;
+    let bg_plain = connect_url(&bg_srv.url_for_user("plain", "postgres")).await;
+    let pg_srv_own = connect_url(&pg_inst.url_for_user("srv_own")).await;
+    let bg_srv_own = connect_url(&bg_srv.url_for_user("srv_own", "postgres")).await;
+
+    // Non-superuser `plain` must be denied 42501 on CREATE SCHEMA and CREATE EXTENSION
+    check_parity(
+        &pg_plain,
+        &bg_plain,
+        &[
+            "CREATE SCHEMA extra",
+            "CREATE SCHEMA IF NOT EXISTS extra",
+            "CREATE EXTENSION pgcrypto",
+            "CREATE EXTENSION file_fdw",
+            "CREATE EXTENSION vector",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // Superuser creates FDWs & servers, transfers one server to non-superuser `srv_own`
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "CREATE EXTENSION file_fdw",
+            "CREATE FOREIGN DATA WRAPPER dummy_fdw",
+            "CREATE SERVER fsrv FOREIGN DATA WRAPPER file_fdw",
+            "CREATE SERVER dsrv FOREIGN DATA WRAPPER dummy_fdw",
+            "ALTER SERVER dsrv OWNER TO srv_own",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // Non-superuser `plain` denied 42501 on FDW, SERVER, USER MAPPING, and DROP EXTENSION DDL;
+    // already-installed extension checks (IF NOT EXISTS skip, 42710 duplicate, 0A000 unknown) match PG 18.7
+    check_parity(
+        &pg_plain,
+        &bg_plain,
+        &[
+            "CREATE EXTENSION IF NOT EXISTS file_fdw",
+            "CREATE EXTENSION file_fdw",
+            "CREATE EXTENSION IF NOT EXISTS nosuch",
+            "DROP EXTENSION file_fdw",
+            "CREATE FOREIGN DATA WRAPPER plain_fdw",
+            "CREATE SERVER plain_srv FOREIGN DATA WRAPPER file_fdw",
+            "CREATE SERVER plain_dsrv FOREIGN DATA WRAPPER dummy_fdw",
+            "ALTER SERVER fsrv VERSION '2.0'",
+            "DROP SERVER fsrv",
+            "CREATE USER MAPPING FOR current_user SERVER fsrv OPTIONS (user 'x')",
+            "CREATE USER MAPPING FOR current_user SERVER dsrv OPTIONS (user 'x')",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // Server owner `srv_own` can manage user mappings on `dsrv`, not on `fsrv`
+    check_parity(
+        &pg_srv_own,
+        &bg_srv_own,
+        &[
+            "CREATE USER MAPPING FOR current_user SERVER dsrv OPTIONS (user 'own_secret')",
+            "CREATE USER MAPPING FOR public SERVER dsrv OPTIONS (user 'pub_opt')",
+            "CREATE USER MAPPING FOR current_user SERVER fsrv OPTIONS (user 'denied')",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // Superuser adds mappings for `postgres` and `plain` on `dsrv`
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "CREATE USER MAPPING FOR postgres SERVER dsrv OPTIONS (user 'pg_secret')",
+            "CREATE USER MAPPING FOR plain SERVER dsrv OPTIONS (user 'plain_secret')",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // `pg_user_mappings` option masking parity:
+    // - non-superuser server owner sees own + public options, masks other users' options to NULL
+    // - non-superuser without USAGE on server sees all options masked to NULL
+    // - superuser sees all options unmasked
+    let um_query = "SELECT usename, coalesce(umoptions::text, 'MASKED') FROM pg_user_mappings WHERE srvname = 'dsrv' ORDER BY usename";
+    check_parity(&pg_srv_own, &bg_srv_own, &[um_query], &mut diffs).await;
+    check_parity(&pg_plain, &bg_plain, &[um_query], &mut diffs).await;
+    check_parity(&pg, &bg, &[um_query], &mut diffs).await;
+
+    // -------------------------------------------------------------------------
+    // Issue #12: Regex bracket escapes (\x, \u) & POSIX classes (cntrl/graph/print)
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            r"SELECT 'A' ~ '\x41', 'A' ~ '[\x41]', 'x' ~ '[\x41]', '4' ~ '[\x41]', '1' ~ '[\x41]'",
+            "SELECT 'Sketch map' ~ '[\\x01-\\x1f]', 'Sketch map' !~ '[\\x01-\\x1f]', '\x01' ~ '[\\x01-\\x1f]', '\x1f' ~ '[\\x01-\\x1f]', ' ' ~ '[\\x01-\\x1f]'",
+            r"SELECT 'A' ~ '[\u0041]', 'M' ~ '[\u0041-\u005a]', 'm' ~ '[\u0041-\u005a]', 'é' ~ '[\u00e9]'",
+            "SELECT 'x' ~ '[[:cntrl:]]', E'\\t' ~ '[[:cntrl:]]', '\x01' ~ '[[:cntrl:]]', '\x1f' ~ '[[:cntrl:]]', ' ' ~ '[[:cntrl:]]'",
+            "SELECT 'x' ~ '[[:graph:]]', '!' ~ '[[:graph:]]', '~' ~ '[[:graph:]]', ' ' ~ '[[:graph:]]', E'\\t' ~ '[[:graph:]]', '\x01' ~ '[[:graph:]]'",
+            "SELECT 'x' ~ '[[:print:]]', ' ' ~ '[[:print:]]', '~' ~ '[[:print:]]', E'\\t' ~ '[[:print:]]', '\x01' ~ '[[:print:]]', '\x1f' ~ '[[:print:]]'",
+            "SELECT 'a' ~ '[^\\x01-\\x1f]', '\x01' ~ '[^\\x01-\\x1f]', 'a' ~ '[^[:cntrl:]]', E'\\t' ~ '[^[:cntrl:]]'",
+            r"SELECT 'a' ~* '[\x41]', 'm' ~* '[\x41-\x5a]'",
+            "SELECT regexp_replace('a\x01b\x1fc', '[\\x01-\\x1f]', '', 'g'), regexp_replace('a b\x01c', '[^[:graph:]]', '.', 'g'), regexp_replace('a b\x01c', '[^[:print:]]', '.', 'g')",
+            r"CREATE TABLE i12_docs (id int PRIMARY KEY, title text CHECK (title !~ '[\x01-\x1f]'))",
+            "INSERT INTO i12_docs VALUES (1, 'Sketch map')",
+            "INSERT INTO i12_docs VALUES (2, 'Clean ASCII 0x20 ~!')",
+            "INSERT INTO i12_docs VALUES (3, 'bad\x01title')",
+            r"INSERT INTO i12_docs VALUES (4, E'bad\ttitle')",
+            "INSERT INTO i12_docs VALUES (5, 'bad\x1ftitle')",
+            r"INSERT INTO i12_docs VALUES (6, E'bad\ntitle')",
+            "SELECT id, title FROM i12_docs ORDER BY id",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // -------------------------------------------------------------------------
+    // Issue #14: SQL-standard POSITION(substring IN string)
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "SELECT position('b' IN 'abc')",
+            "SELECT position(',' || 'b' || ',' IN ',' || 'a,b,c' || ','), position(',' || 'b' || ',' IN ',' || 'a,b,c' || ',') > 0",
+            "CREATE TABLE i14_tags (id int PRIMARY KEY, tags text)",
+            "INSERT INTO i14_tags VALUES (1, 'a,b'), (2, 'a,c')",
+            "UPDATE i14_tags SET tags = CASE WHEN position(',' || 'b' || ',' IN ',' || tags || ',') > 0 THEN tags ELSE tags || ',b' END",
+            "SELECT id, tags FROM i14_tags ORDER BY id",
+            "SELECT position('é' IN 'aéb'), position('b' IN 'aéb'), position('😀' IN 'a😀b'), position('b' IN 'a😀b'), position('世界' IN '你好世界!')",
+            "SELECT position(NULL IN 'abc'), position('a' IN NULL), position(NULL IN NULL)",
+            "SELECT position('' IN 'abc'), position('' IN ''), position('a' IN ''), position('z' IN 'abc'), position('a' IN 'abc'), position('c' IN 'abc')",
+            "SELECT pg_typeof(position('b' IN 'abc')), pg_catalog.position('abc', 'b'), \"position\"('abc', 'b')",
+            "SELECT position(CASE WHEN true THEN 'b' ELSE 'c' END IN 'abc'), position((SELECT 'b') IN 'abc'), position(b'10' IN b'0101')",
+            // Syntax errors (42601)
+            "SELECT position('b')",
+            "SELECT position('b', 'abc')",
+            "SELECT position()",
+            "SELECT position('b' IN)",
+            "SELECT pg_catalog.position('b' IN 'abc')",
+            "SELECT \"position\"('b' IN 'abc')",
+            // Type mismatch & undefined function errors (42883)
+            "SELECT position(1 IN '123')",
+            "SELECT position('1' IN 123)",
+            "SELECT position(true IN 'true')",
+            "SELECT public.position('abc', 'b')",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    assert!(
+        diffs.is_empty(),
+        "PG18 vs Bloodgres differential oracle (v0.6.1 #11/#12/#14) found {} mismatch(es):\n\n{}",
         diffs.len(),
         diffs.join("\n\n")
     );
