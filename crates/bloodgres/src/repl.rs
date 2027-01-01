@@ -35,10 +35,16 @@ const MAX_WALSENDER_MSG_BYTES: usize = 1024 * 1024;
 const MAX_WALRECV_FRAME_BYTES: usize = 64 * 1024 * 1024 + 4096;
 /// Maximum SCRAM PBKDF2 iterations accepted by the WAL receiver client (caps DoS latency).
 const MAX_CLIENT_SCRAM_ITERATIONS: u32 = 1_000_000;
-/// Maximum rows peeked per logical streaming batch.
+/// Rows of a logical slot that the first peek asks for. Later ones ask for more; see
+/// [`LogicalCursor`].
 const LOGICAL_STREAM_BATCH_ROWS: usize = 256;
-/// Maximum unacknowledged logical rows kept in flight before pausing for standby `'r'` acks.
-const MAX_UNACKED_LOGICAL_ROWS: usize = 4096;
+/// Bytes of logical changes gathered into one write.
+const LOGICAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
+/// How long reading or advancing a logical slot may take. A transaction with very many changes
+/// takes a while, and the slot may be locked.
+const LOGICAL_SLOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Look at a logical slot this often even if the WAL has not grown.
+const LOGICAL_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval between idle Primary Keepalive (`'k'`) messages sent by the walsender.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Interval between periodic Standby Status Updates (`'r'`) sent by the WAL receiver when idle.
@@ -282,12 +288,24 @@ pub(crate) fn query_wal_lsn(engine: &Engine) -> Result<Option<u64>> {
     let Admin::Session(mut session) = open_admin(engine, "postgres", deadline, &shutdown)? else {
         return Ok(None);
     };
-    let query = build_simple_query_frame(
-        "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END",
-    );
+    let query = build_simple_query_frame(WAL_POSITION_SQL);
     Ok(query_rows(&mut session, &query, deadline, &shutdown)?
         .and_then(std::result::Result::ok)
-        .and_then(|rows| parse_lsn_strict(rows.first()?.first()?.as_deref()?)))
+        .and_then(|rows| first_lsn(&rows)))
+}
+
+/// How far the WAL was written, or replayed on a standby.
+const WAL_POSITION_SQL: &str = "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END";
+
+fn first_lsn(rows: &[Vec<Option<String>>]) -> Option<u64> {
+    parse_lsn_strict(rows.first()?.first()?.as_deref()?)
+}
+
+/// A row of `SELECT lsn, data`.
+fn logical_row(row: Vec<Option<String>>) -> Option<LogicalRow> {
+    let mut cells = row.into_iter();
+    let lsn = parse_lsn_strict(cells.next()??.as_str())?;
+    Some((lsn, cells.next()?.unwrap_or_default()))
 }
 
 fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
@@ -1720,14 +1738,78 @@ fn run_physical_streaming(
     }
 }
 
-/// H3: Delivery-safe, bounded logical streaming:
-/// - Peeks at most `LOGICAL_STREAM_BATCH_ROWS` (256) new rows per poll via
-///   `pg_logical_slot_peek_changes` (capped at `MAX_UNACKED_LOGICAL_ROWS` in flight).
-/// - Emits `XLogData ('w')` frames without prematurely advancing `confirmed_flush_lsn`.
-/// - Advances the slot via `pg_logical_slot_get_changes($1, $2, NULL)` ONLY when the client
-///   acknowledges `flush_lsn` via Standby Status Update (`'r'`), so disconnects before `'r'`
-///   preserve unacknowledged events intact in the slot.
-/// - Aborts cleanly on `exchange_internal` timeout so a desynchronized session is never reused.
+/// One change of a logical slot: the commit LSN of its transaction, and the decoded text.
+type LogicalRow = (u64, String);
+
+/// What a logical walsender has done with the changes of its slot.
+///
+/// Changes stay in the slot until the client acknowledges them, so every peek returns those that
+/// were sent already again. They are told apart by LSN and not by counting them: another consumer
+/// or the size limit of the slot may have removed some meanwhile. All changes of a transaction
+/// have the LSN of its commit, which is why an LSN is only ever sent, and may only be
+/// acknowledged, as a whole.
+struct LogicalCursor {
+    /// The client has everything before this and does not want it again.
+    start_lsn: u64,
+    /// All changes up to this LSN were sent or skipped.
+    done_lsn: u64,
+    confirmed_lsn: u64,
+    /// How many rows to peek at.
+    limit: usize,
+}
+
+impl LogicalCursor {
+    fn new(start_lsn: u64) -> Self {
+        Self {
+            start_lsn,
+            done_lsn: 0,
+            confirmed_lsn: 0,
+            limit: LOGICAL_STREAM_BATCH_ROWS,
+        }
+    }
+
+    /// The changes to send now out of `rows`, which a peek at `self.limit` rows returned, and
+    /// whether the slot has more.
+    fn take(&mut self, mut rows: Vec<LogicalRow>) -> (Vec<LogicalRow>, bool) {
+        let seen = rows.len();
+        let more = seen >= self.limit;
+        if more {
+            // The limit may have cut off the last transaction. Leave it for the next peek.
+            let last = rows.last().map_or(0, |row| row.0);
+            while rows.last().is_some_and(|row| row.0 == last) {
+                rows.pop();
+            }
+        }
+        // Growing in proportion keeps the cost of peeking at the same changes again linear, and
+        // gets past a transaction of any size.
+        self.limit = (seen * 2 + LOGICAL_STREAM_BATCH_ROWS).min(i32::MAX as usize);
+        let done = self.done_lsn;
+        if let Some(row) = rows.last() {
+            self.done_lsn = done.max(row.0);
+        }
+        rows.retain(|row| row.0 > done && row.0 >= self.start_lsn);
+        (rows, more)
+    }
+
+    /// Where the client is told the stream is.
+    fn position(&self) -> u64 {
+        self.done_lsn.max(self.start_lsn)
+    }
+
+    /// How far to advance the slot now that the client has flushed up to `flush_lsn`: never past
+    /// changes it has not been sent.
+    fn acknowledge(&self, flush_lsn: u64) -> Option<u64> {
+        let lsn = flush_lsn.min(self.done_lsn);
+        (lsn > self.confirmed_lsn).then_some(lsn)
+    }
+}
+
+/// Stream the changes of a logical slot, whole transactions at a time and without waiting for
+/// acknowledgements, as PostgreSQL does. What limits a fast stream is how fast the client reads.
+///
+/// The slot advances only when the client reports in a Standby Status Update (`'r'`) that it has
+/// flushed something, so that whatever it has not is sent again after a disconnect. The stream
+/// ends if the slot does not answer in time, because its session cannot be used afterwards.
 fn run_logical_streaming(
     state: &mut WalsenderState<'_>,
     slot_name: &str,
@@ -1781,10 +1863,10 @@ fn run_logical_streaming(
         return Ok(WalsenderStep::Abort);
     }
 
-    let mut cursor_lsn = start_lsn;
-    let mut confirmed_lsn = 0u64;
-    let mut sent_skip = 0usize;
+    let mut cursor = LogicalCursor::new(start_lsn);
     let mut last_keepalive = Instant::now();
+    // The position of the WAL before the last peek that returned everything, and its time.
+    let mut peeked: Option<(u64, Instant)> = None;
 
     loop {
         if state.shutdown.load(Ordering::Acquire) {
@@ -1795,56 +1877,70 @@ fn run_logical_streaming(
             return Ok(WalsenderStep::Abort);
         }
 
-        let mut sent_any = false;
-        if sent_skip < MAX_UNACKED_LOGICAL_ROWS {
-            let limit = (sent_skip + LOGICAL_STREAM_BATCH_ROWS).min(MAX_UNACKED_LOGICAL_ROWS);
-            let peek_sql = format!(
-                "SELECT lsn, xid, data FROM pg_logical_slot_peek_changes($1, NULL, {limit})"
-            );
-            let peek_pipeline = build_param_query_pipeline(&peek_sql, &[slot_name], 0);
-            let deadline = deadline_after(Duration::from_secs(5));
-            let Some(reply) =
-                exchange_internal(&mut slot_sess, &peek_pipeline, deadline, state.shutdown)?
-            else {
-                // H3: never reuse a timed-out/desynced internal session.
-                return Ok(WalsenderStep::Abort);
-            };
-            if let Some((code, msg)) = extract_pg_error(&reply) {
+        // Without a new commit there is nothing new in the slot, and the unacknowledged changes in
+        // it may be many.
+        let deadline = deadline_after(LOGICAL_SLOT_TIMEOUT);
+        let position = build_simple_query_frame(WAL_POSITION_SQL);
+        let wal_lsn = match query_rows(&mut slot_sess, &position, deadline, state.shutdown)? {
+            Some(Ok(rows)) => first_lsn(&rows),
+            Some(Err((code, msg))) => {
                 let _ = state.send_error_and_ready(&code, &msg);
                 return Ok(WalsenderStep::Continue);
             }
-            if let Some(rows) = parse_data_rows(&reply) {
-                for row in rows.into_iter().skip(sent_skip) {
-                    let lsn = row
-                        .first()
-                        .and_then(|v| v.as_deref())
-                        .and_then(parse_lsn_strict)
-                        .unwrap_or(cursor_lsn);
-                    sent_skip += 1;
-                    if start_lsn > 0 && lsn < start_lsn {
-                        continue;
-                    }
-                    let data = row.get(2).and_then(|v| v.as_deref()).unwrap_or("");
-                    let frame = build_xlog_data_frame(lsn, lsn, now_pg_micros(), data.as_bytes());
-                    if !state.io.write_all_checked(&frame, state.shutdown) {
+            None => return Ok(WalsenderStep::Abort),
+        };
+        let idle = peeked.is_some_and(|(lsn, at)| {
+            Some(lsn) == wal_lsn && at.elapsed() < LOGICAL_RECHECK_INTERVAL
+        });
+        let mut more = false;
+        if !idle {
+            let peek = build_param_query_pipeline(
+                &format!(
+                    "SELECT lsn, data FROM pg_logical_slot_peek_changes($1, NULL, {})",
+                    cursor.limit
+                ),
+                &[slot_name],
+                0,
+            );
+            let rows = match query_rows(&mut slot_sess, &peek, deadline, state.shutdown)? {
+                Some(Ok(rows)) => rows,
+                Some(Err((code, msg))) => {
+                    let _ = state.send_error_and_ready(&code, &msg);
+                    return Ok(WalsenderStep::Continue);
+                }
+                None => return Ok(WalsenderStep::Abort),
+            };
+            let Some(rows) = rows.into_iter().map(logical_row).collect() else {
+                let _ = state.send_error_and_ready("XX000", "unexpected change in logical slot");
+                return Ok(WalsenderStep::Continue);
+            };
+            let (changes, rest) = cursor.take(rows);
+            more = rest;
+            peeked = wal_lsn.filter(|_| !more).map(|lsn| (lsn, Instant::now()));
+
+            let mut out = Vec::new();
+            for (i, (lsn, data)) in changes.iter().enumerate() {
+                let frame = build_xlog_data_frame(*lsn, *lsn, now_pg_micros(), data.as_bytes());
+                out.extend_from_slice(&frame);
+                if out.len() >= LOGICAL_WRITE_BATCH_BYTES || i + 1 == changes.len() {
+                    if !state.io.write_all_checked(&out, state.shutdown) {
                         return Ok(WalsenderStep::Abort);
                     }
-                    cursor_lsn = cursor_lsn.max(lsn);
+                    out.clear();
                     last_keepalive = Instant::now();
-                    sent_any = true;
                 }
             }
         }
 
         if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            let ka = build_keepalive_frame(cursor_lsn, now_pg_micros(), false);
+            let ka = build_keepalive_frame(cursor.position(), now_pg_micros(), false);
             if !state.io.write_all_checked(&ka, state.shutdown) {
                 return Ok(WalsenderStep::Abort);
             }
             last_keepalive = Instant::now();
         }
 
-        let wait = if sent_any {
+        let wait = if more {
             Duration::from_millis(1)
         } else {
             WALSENDER_IDLE_POLL
@@ -1869,7 +1965,7 @@ fn run_logical_streaming(
             }
             ClientFrame::Frame { tag: b'd', body } => {
                 let Some(ack_opt) =
-                    handle_standby_copy_data(&mut state.io, &body, cursor_lsn, state.shutdown)
+                    handle_standby_copy_data(&mut state.io, &body, cursor.position(), state.shutdown)
                 else {
                     return Ok(WalsenderStep::Abort);
                 };
@@ -1877,31 +1973,21 @@ fn run_logical_streaming(
                     if body.len() == 34 && body[33] != 0 {
                         last_keepalive = Instant::now();
                     }
-                    let ack_lsn = flush_lsn.min(cursor_lsn);
-                    if ack_lsn > confirmed_lsn {
-                        let ack_str = format_lsn(ack_lsn);
-                        let adv_pipeline = build_param_query_pipeline(
-                            "SELECT lsn FROM pg_logical_slot_get_changes($1, $2, NULL)",
-                            &[slot_name, &ack_str],
+                    if let Some(lsn) = cursor.acknowledge(flush_lsn) {
+                        let advance = build_param_query_pipeline(
+                            "SELECT count(*) FROM pg_logical_slot_get_changes($1, $2, NULL)",
+                            &[slot_name, &format_lsn(lsn)],
                             0,
                         );
-                        let deadline = deadline_after(Duration::from_secs(5));
-                        let Some(reply) = exchange_internal(
-                            &mut slot_sess,
-                            &adv_pipeline,
-                            deadline,
-                            state.shutdown,
-                        )?
-                        else {
-                            return Ok(WalsenderStep::Abort);
-                        };
-                        if let Some((code, msg)) = extract_pg_error(&reply) {
-                            let _ = state.send_error_and_ready(&code, &msg);
-                            return Ok(WalsenderStep::Continue);
+                        let deadline = deadline_after(LOGICAL_SLOT_TIMEOUT);
+                        match query_rows(&mut slot_sess, &advance, deadline, state.shutdown)? {
+                            Some(Ok(_)) => cursor.confirmed_lsn = lsn,
+                            Some(Err((code, msg))) => {
+                                let _ = state.send_error_and_ready(&code, &msg);
+                                return Ok(WalsenderStep::Continue);
+                            }
+                            None => return Ok(WalsenderStep::Abort),
                         }
-                        let consumed = parse_data_rows(&reply).map(|r| r.len()).unwrap_or(0);
-                        confirmed_lsn = ack_lsn;
-                        sent_skip = sent_skip.saturating_sub(consumed);
                     }
                 }
             }
@@ -3308,6 +3394,63 @@ fn extract_cstr_body(body: &[u8]) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed a cursor peeks at a slot holding `slot`, and return all it sends.
+    fn drain(cursor: &mut LogicalCursor, slot: &[LogicalRow], whole_transactions: bool) -> Vec<LogicalRow> {
+        let mut sent = Vec::new();
+        for _ in 0..64 {
+            let mut n = cursor.limit.min(slot.len());
+            // PostgreSQL checks the limit only after a transaction.
+            while whole_transactions && n > 0 && n < slot.len() && slot[n].0 == slot[n - 1].0 {
+                n += 1;
+            }
+            let (rows, more) = cursor.take(slot[..n].to_vec());
+            sent.extend(rows);
+            if !more {
+                return sent;
+            }
+        }
+        panic!("no end");
+    }
+
+    #[test]
+    fn logical_cursor_sends_every_transaction_once_and_whole() {
+        let tx = |lsn: u64, rows: usize| (0..rows).map(move |i| (lsn, format!("{lsn}/{i}")));
+        let batch = LOGICAL_STREAM_BATCH_ROWS;
+        for whole in [false, true] {
+            for sizes in [
+                vec![3],
+                vec![batch],
+                vec![batch - 3, 3, 3],
+                vec![batch - 1, 2, 3],
+                vec![5000, 3, 20_000, 3],
+                vec![3; 3000],
+            ] {
+                let slot: Vec<LogicalRow> = sizes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, rows)| tx(i as u64 * 10 + 10, *rows))
+                    .collect();
+                let mut cursor = LogicalCursor::new(0);
+                assert_eq!(drain(&mut cursor, &slot, whole), slot);
+                let last = slot.last().unwrap().0;
+                assert_eq!(cursor.position(), last);
+                // Still in the slot, but sent.
+                assert_eq!(drain(&mut cursor, &slot, whole), []);
+                assert_eq!(cursor.acknowledge(u64::MAX), Some(last));
+                assert_eq!(cursor.acknowledge(5), Some(5));
+                cursor.confirmed_lsn = last;
+                assert_eq!(cursor.acknowledge(u64::MAX), None);
+            }
+        }
+
+        // Nothing is confirmed that was not seen, however far ahead the client starts or claims to be.
+        let mut cursor = LogicalCursor::new(25);
+        assert_eq!(cursor.acknowledge(25), None);
+        let slot: Vec<LogicalRow> = tx(10, 9000).chain(tx(20, 3)).chain(tx(25, 2)).chain(tx(30, 3)).collect();
+        assert_eq!(drain(&mut cursor, &slot, false), slot[9003..]);
+        assert_eq!(cursor.acknowledge(22), Some(22));
+    }
 
     #[test]
     fn lsn_format_and_strict_parse() {
