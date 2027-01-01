@@ -9,8 +9,11 @@
 //! runs the parameter test there.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
-use std::process::Command;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bloodgres::Server;
@@ -204,12 +207,52 @@ async fn moving_frames_do_not_go_over_every_row_of_the_frame() {
     }
 }
 
-fn find_pg_tool(name: &str) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    dirs.extend([16, 17, 18].map(|v| PathBuf::from(format!("/usr/lib/postgresql/{v}/bin"))));
-    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
+#[cfg(unix)]
+const PG18_DOCKER_IMAGE: &str = "pgvector/pgvector:pg18";
+
+#[cfg(unix)]
+enum Pg18Client {
+    Native(PathBuf),
+    Docker,
+}
+
+#[cfg(unix)]
+fn is_pg18_binary(path: &Path) -> bool {
+    path.is_file()
+        && Command::new(path)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("(PostgreSQL) 18."))
+            .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn find_pg18_tool(name: &str) -> Option<Pg18Client> {
+    let pg18_bin = PathBuf::from("/usr/lib/postgresql/18/bin").join(name);
+    if is_pg18_binary(&pg18_bin) {
+        return Some(Pg18Client::Native(pg18_bin));
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if is_pg18_binary(&candidate) {
+                return Some(Pg18Client::Native(candidate));
+            }
+        }
+    }
+    let has_docker_pg18 = Command::new("docker")
+        .args(["image", "inspect", PG18_DOCKER_IMAGE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if has_docker_pg18 {
+        return Some(Pg18Client::Docker);
+    }
+    None
 }
 
 #[cfg(unix)]
@@ -239,18 +282,28 @@ async fn views_with_frames_explain_and_survive_pg_dump() {
     for (sql, want) in VIEWS {
         assert_eq!(answer(&c, sql).await, want, "{sql}");
     }
-    let Some(pg_dump) = find_pg_tool("pg_dump") else {
-        eprintln!("skipping the pg_dump round trip: pg_dump not found");
+    let Some(pg_dump) = find_pg18_tool("pg_dump") else {
+        eprintln!("skipping the pg_dump round trip: PostgreSQL 18 pg_dump not found (install PG 18 or pull {PG18_DOCKER_IMAGE})");
         return;
     };
-    let url = srv.url("postgres");
-    let out = tokio::task::spawn_blocking(move || Command::new(pg_dump).arg("--schema-only").arg(url).output())
-        .await
-        .unwrap()
-        .expect("run pg_dump");
+    let url = srv.tcp_url("postgres");
+    let out = tokio::task::spawn_blocking(move || match pg_dump {
+        Pg18Client::Native(bin) => Command::new(bin).arg("--schema-only").arg(&url).output(),
+        Pg18Client::Docker => Command::new("docker")
+            .args(["run", "--rm", "--network", "host", PG18_DOCKER_IMAGE, "pg_dump", "--schema-only"])
+            .arg(&url)
+            .output(),
+    })
+    .await
+    .unwrap()
+    .expect("run PostgreSQL 18 pg_dump");
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let dump: String = String::from_utf8(out.stdout)
-        .unwrap()
+    let raw = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        raw.contains("Dumped by pg_dump version 18."),
+        "expected PostgreSQL 18 pg_dump output:\n{raw}"
+    );
+    let dump: String = raw
         .lines()
         .filter(|l| !l.starts_with('\\'))
         .map(|l| format!("{l}\n"))
