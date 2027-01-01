@@ -104,6 +104,7 @@ pub struct QueryPlan {
     pub for_update: bool             // has a FOR clause; its mode is on the FROM items
     pub skip_locked: bool
     pub nowait: bool
+    pub ties: bool = false           // FETCH ... WITH TIES: the rows equal to the last one come too
     pub cache_id: u64 = 0u64         // non-zero: pure uncorrelated InitPlan cacheable per ExecCx
 }
 
@@ -112,7 +113,7 @@ pub struct QueryPlan {
 fn prog_is_cacheable(prog: ExprProg, outer_depth: u64) -> bool {
     for ins in prog.code {
         if ins.op == OP_LOAD_OUTER && ins.aux.to_u64() >= outer_depth { return false }
-        if ins.op == OP_CALL_FN && (ins.arg == FN_GEN_RANDOM_UUID || ins.arg == FN_CLOCK_TIMESTAMP || ins.arg == FN_CURRENT_SCHEMA || ins.arg == FN_CURRENT_SCHEMAS || ins.arg == FN_TO_REGCLASS || ins.arg == FN_REGCLASS || is_session_fn(ins.arg) || is_fn6b(ins.arg) || fn5c_volatile(ins.arg)) { return false }
+        if ins.op == OP_CALL_FN && (ins.arg == FN_GEN_RANDOM_UUID || ins.arg == FN_CLOCK_TIMESTAMP || ins.arg == FN_CURRENT_SCHEMA || ins.arg == FN_CURRENT_SCHEMAS || ins.arg == FN_TO_REGCLASS || ins.arg == FN_REGCLASS || is_unsteady_fn(ins.arg) || is_fn6b(ins.arg) || fn5c_volatile(ins.arg)) { return false }
     }
     for sub in prog.subs {
         if !plan_is_cacheable(sub, outer_depth) { return false }
@@ -203,7 +204,7 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
     let order: Vec<SortKey> = Vec.new()
     let body = parse_set_expr(mut p, mut pl, st, mut order)?
     let cols = set_cols(body)
-    if cols.len() > 1664u64 { fail pg_err(SqlState.ProgramLimitExceeded, "target lists can have at most 1664 entries") }
+    if cols.len() > 1664u64 { fail pg_err(custom_state("54011"), "target lists can have at most 1664 entries") }
 
     // ORDER BY after a set operation or parenthesized query: output names/positions only.
     if order.len() == 0u64 && p_eat_kw(mut p, "order") {
@@ -211,26 +212,88 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
         while true {
             let col = parse_output_ref(mut p, cols)?
             if col < 0i64 {
-                fail pg_err(SqlState.FeatureNotSupported, "ORDER BY on a set operation must name an output column")
+                // Below a parenthesis or VALUES an expression may sort too, over what they give.
+                if body.op != SET_LEAF { fail pg_err(SqlState.FeatureNotSupported, "ORDER BY on a set operation must name an output column") }
+                return order_over(mut p, mut pl, st, wrap_set_node(move body, move cols), move ctes, move order, saved_ctes, deps_mark)?
             }
             let c_spec = eat_order_coll_spec(st, pl.env.snap, mut p)?
-            let sk = parse_sort_direction(mut p, col.to_u64())
+            let sk = parse_order_dir(mut p, col.to_u64())?
             sk.coll_spec = c_spec
             order.push(sk)
             if !p_eat_sym(mut p, ",") { break }
         }
     }
 
+    finish_query(mut p, mut pl, st, move ctes, move body, move order, move cols, saved_ctes, deps_mark)?
+}
+
+/// `query ORDER BY expressions ...`, with the cursor at the first expression: a SELECT of everything from `inner`.
+fn order_over(mut p: Parser, mut pl: Planner, st: EngineState, move inner: QueryPlan, move ctes: Vec<CtePlan>, move order: Vec<SortKey>, saved_ctes: u64, deps_mark: u64) -> QueryPlan fails { PgError } {
+    let cols = inner.cols.clone()
+    let scope = scope_new()
+    let targets: Vec<ExprProg> = []
+    for i in 0u64..cols.len() {
+        scope_push_col(mut scope, "", cols[i].name, cols[i].type_oid, false)
+        let t = empty_prog()
+        emit_op(mut t, OP_LOAD_COL, 0u8, i.to_u32())
+        t.result_oid = cols[i].type_oid
+        targets.push(move t)
+    }
+    pl.scopes.push(move scope)
+    while true {
+        let col = parse_output_ref(mut p, cols)?
+        let spec = COLL_SPEC_DEFAULT
+        if col < 0i64 {
+            let prog = compile_expr(mut p, mut pl, st)?
+            spec = collation_spec_of(st, prog.coll_oid)
+            col = targets.len().to_i64()
+            targets.push(move prog)
+        } else { spec = eat_order_coll_spec(st, pl.env.snap, mut p)? }
+        let key = parse_order_dir(mut p, col.to_u64())?
+        key.coll_spec = spec
+        order.push(key)
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+    let item = FromItem { join: JOIN_CROSS, on: empty_prog(), src: SRC_SUB, index: 0u64, sub: [move inner], width: cols.len(), offset: 0u64, call: [], paren_join: true }
+    let core = CorePlan {
+        from: [move item], where_prog: empty_prog(), has_agg: false, input_width: cols.len(), group: [], aggs: [], having: empty_prog(),
+        targets: move targets, cols: cols.clone(), distinct: DISTINCT_NONE, distinct_on: [], const_rows: [],
+    }
+    finish_query(mut p, mut pl, st, move ctes, SetNode { op: SET_LEAF, all: false, core: [move core], query: [], kids: [] }, move order, move cols, saved_ctes, deps_mark)?
+}
+
+/// What follows ORDER BY: LIMIT, OFFSET, FETCH and the locking clauses.
+fn finish_query(mut p: Parser, mut pl: Planner, st: EngineState, move ctes: Vec<CtePlan>, move body: SetNode, move order: Vec<SortKey>, move cols: Vec<ColDesc>, saved_ctes: u64, deps_mark: u64) -> QueryPlan fails { PgError } {
     let limit = empty_prog()
     let offset = empty_prog()
     let for_update = false
     let skip_locked = false
     let nowait = false
+    let ties = false
+    let limited = false
     while true {
-        if p_eat_kw(mut p, "limit") {
-            if !p_eat_kw(mut p, "all") { limit = parse_row_count(mut p, mut pl, st)? }
+        if p_is_kw(p, "limit") || p_is_kw(p, "fetch") {
+            if limited { fail pg_err(SqlState.SyntaxError, "multiple LIMIT clauses not allowed") }
+            limited = true
+            if p_eat_kw(mut p, "limit") {
+                if !p_eat_kw(mut p, "all") { limit = parse_row_count(mut p, mut pl, st, "LIMIT")? }
+                continue
+            }
+            p.pos = p.pos + 1u64
+            if !p_eat_kw(mut p, "first") { p_require_kw(mut p, "next")? }
+            if p_is_kw(p, "row") || p_is_kw(p, "rows") { emit_const(mut limit, Val.Int(1i64)) }
+            else { limit = parse_row_count(mut p, mut pl, st, "LIMIT")? }
+            if !p_eat_kw(mut p, "row") { p_require_kw(mut p, "rows")? }
+            if !p_eat_kw(mut p, "only") {
+                p_require_kw(mut p, "with")?
+                p_require_kw(mut p, "ties")?
+                ties = true
+                if order.len() == 0u64 { fail pg_err(SqlState.SyntaxError, "WITH TIES cannot be specified without ORDER BY clause") }
+            }
         } else if p_eat_kw(mut p, "offset") {
-            offset = parse_row_count(mut p, mut pl, st)?
+            if offset.code.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "multiple OFFSET clauses not allowed") }
+            offset = parse_row_count(mut p, mut pl, st, "OFFSET")?
             let _ = p_eat_kw(mut p, "row") || p_eat_kw(mut p, "rows")
         } else if p_eat_kw(mut p, "for") {
             // The modes and OF lists were read before FROM was planned (scan_lock_clauses).
@@ -256,6 +319,8 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
     }
     pl.ctes.truncate(saved_ctes)
     refuse_reread(pl, deps_mark, pl.written.len())?
+    if ties && skip_locked { fail pg_err(SqlState.SyntaxError, "SKIP LOCKED and WITH TIES options cannot be used together") }
+    if ties && for_update { fail pg_err(SqlState.FeatureNotSupported, "FOR UPDATE with FETCH ... WITH TIES is not supported") }
 
     QueryPlan {
         ctes: move ctes,
@@ -267,6 +332,7 @@ pub fn parse_query(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
         for_update,
         skip_locked,
         nowait,
+        ties,
     }
 }
 
@@ -391,7 +457,7 @@ fn parse_set_expr(mut p: Parser, mut pl: Planner, st: EngineState, mut order: Ve
         if !all { let _ = p_eat_kw(mut p, "distinct") }
         let none: Vec<SortKey> = Vec.new()
         let right = parse_intersect_expr(mut p, mut pl, st, false, mut none)?
-        node = combine_nodes(op, all, move node, move right)?
+        node = combine_nodes(st, op, all, move node, move right)?
     }
     move node
 }
@@ -406,16 +472,64 @@ fn parse_intersect_expr(mut p: Parser, mut pl: Planner, st: EngineState, first: 
         if !all { let _ = p_eat_kw(mut p, "distinct") }
         let none: Vec<SortKey> = Vec.new()
         let right = parse_set_term(mut p, mut pl, st, false, mut none)?
-        node = combine_nodes(SET_INTERSECT, all, move node, move right)?
+        node = combine_nodes(st, SET_INTERSECT, all, move node, move right)?
     }
     move node
 }
 
-fn combine_nodes(op: u8, all: bool, move left: SetNode, move right: SetNode) -> SetNode fails { PgError } {
+/// Column `i` of `node` as common_type sees it: unspecified if it is a literal or NULL.
+fn set_col_type(node: SetNode, i: u64) -> (u32, bool) {
+    if node.op != SET_LEAF { return set_col_type(node.kids[0u64], i) }
+    if node.query.len() > 0u64 { return set_col_type(node.query[0u64].body, i) }
+    let core: view CorePlan = node.core[0u64]
+    if core.const_rows.len() > 0u64 {
+        for r in core.const_rows { if r[i].result_oid != OID_UNSPECIFIED && !operand_untyped(r[i], 0u64, r[i].code.len(), r[i].result_oid) { return (core.cols[i].type_oid, false) } }
+        return (OID_UNSPECIFIED, false)
+    }
+    prog_type(core.targets[i])
+}
+
+/// The type PostgreSQL gives `prog`, and whether that is the integer of a literal.
+fn prog_type(prog: ExprProg) -> (u32, bool) {
+    let end = prog.code.len()
+    if prog.result_oid == OID_UNSPECIFIED || operand_untyped(prog, 0u64, end, prog.result_oid) { return (OID_UNSPECIFIED, false) }
+    let oid = pg_operand_oid(prog, Operand { start: 0u64, end, oid: prog.result_oid })
+    (oid, oid != prog.result_oid)
+}
+
+/// Make `prog`, a value of its own, one of type `oid`.
+fn retype_prog(mut prog: ExprProg, oid: u32) fails { PgError } {
+    let end = prog.code.len()
+    let from = prog.result_oid
+    if from == oid && !operand_untyped(prog, 0u64, end, from) { return }
+    prog.result_oid = oid
+    if operand_untyped(prog, 0u64, end, from) { coerce_literal(mut prog, 0u64, end, oid)?; return }
+    if from == OID_UNSPECIFIED || (is_int_oid(from) && is_int_oid(oid)) || widening_rank(oid) == 0u8 { return }
+    if end == 1u64 && prog.code[0u64].op == OP_PUSH_CONST { prog.consts[0u64] = eval_cast(prog.consts[0u64], oid)? }
+    else { emit_op(mut prog, OP_CAST, 0u8, oid) }
+}
+
+fn retype_set_col(mut node: SetNode, i: u64, oid: u32) fails { PgError } {
+    for k in mut node.kids { retype_set_col(mut k, i, oid)? }
+    for q in mut node.query { q.cols[i].type_oid = oid; retype_set_col(mut q.body, i, oid)? }
+    for c in mut node.core {
+        c.cols[i].type_oid = oid
+        for r in mut c.const_rows { retype_prog(mut r[i], oid)? }
+        if c.const_rows.len() == 0u64 { retype_prog(mut c.targets[i], oid)? }
+    }
+}
+
+fn combine_nodes(st: EngineState, op: u8, all: bool, move left: SetNode, move right: SetNode) -> SetNode fails { PgError } {
     let lc = set_cols(left)
     let rc = set_cols(right)
     if lc.len() != rc.len() {
         fail pg_err(SqlState.SyntaxError, "each UNION query must have the same number of columns")
+    }
+    for i in 0u64..lc.len() {
+        let oid = pick_type(st, [set_col_type(left, i), set_col_type(right, i)], if op == SET_UNION { "UNION" } else if op == SET_INTERSECT { "INTERSECT" } else { "EXCEPT" })?
+        if oid == OID_UNSPECIFIED || (lc[i].type_oid == oid && rc[i].type_oid == oid) { continue }
+        retype_set_col(mut left, i, oid)?
+        retype_set_col(mut right, i, oid)?
     }
     let kids: Vec<SetNode> = Vec.new()
     kids.push(move left)
@@ -469,8 +583,8 @@ fn scan_select_list_end(p: Parser) -> u64 {
                 if !distinct_from { return i }
             } else if text_is(w, "group") && i > 0u64 && p_kw_at(p, i - 1u64, "within") && p_sym_at(p, i + 1u64, "(") {
                 // Part of an ordered-set aggregate.
-            } else if text_is(w, "where") || text_is(w, "group") || text_is(w, "having") || text_is(w, "order") || text_is(w, "limit") || text_is(w, "offset") || text_is(w, "union") || text_is(w, "intersect") || text_is(w, "except") || text_is(w, "for") || text_is(w, "returning") {
-                return i
+            } else if text_is(w, "where") || text_is(w, "group") || text_is(w, "having") || text_is(w, "order") || text_is(w, "limit") || text_is(w, "offset") || text_is(w, "union") || text_is(w, "intersect") || text_is(w, "except") || text_is(w, "for") || text_is(w, "returning") || text_is(w, "fetch") {
+                if i == p.pos || !p_kw_at(p, i - 1u64, "as") { return i }
             } else if text_is(w, "window") && i > 0u64 && !p_kw_at(p, i - 1u64, "as") && !p_sym_at(p, i - 1u64, ".") {
                 return i
             }
@@ -510,12 +624,7 @@ fn parse_values_core(mut p: Parser, mut pl: Planner, st: EngineState) -> CorePla
         }
         if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' in VALUES") }
         if rows.len() == 0u64 {
-            let i: u64 = 0u64
-            while i < row.len() {
-                let oid = if row[i].result_oid == OID_UNSPECIFIED { OID_TEXT } else { row[i].result_oid }
-                cols.push(col_desc_new("column${i + 1u64}", oid))
-                i = i + 1u64
-            }
+            for i in 0u64..row.len() { cols.push(col_desc_new("column${i + 1u64}", OID_TEXT)) }
         } else if row.len() != cols.len() {
             fail pg_err(SqlState.SyntaxError, "VALUES lists must all be the same length")
         }
@@ -524,6 +633,18 @@ fn parse_values_core(mut p: Parser, mut pl: Planner, st: EngineState) -> CorePla
     }
     pl.agg_allowed = outer_allowed
     let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
+    for i in 0u64..cols.len() {
+        let types: Vec<(u32, bool)> = Vec.with_capacity(rows.len())
+        for r in rows { types.push(prog_type(r[i])) }
+        let oid = pick_type(st, types, "VALUES")?
+        if oid == OID_UNSPECIFIED { continue }
+        cols[i].type_oid = oid
+        for r in mut rows {
+            let end = r[i].code.len()
+            infer_param(mut pl, mut r[i], 0u64, end, oid)
+            retype_prog(mut r[i], oid)?
+        }
+    }
     CorePlan {
         from: Vec.new(),
         where_prog: empty_prog(),
@@ -544,6 +665,20 @@ fn parse_values_core(mut p: Parser, mut pl: Planner, st: EngineState) -> CorePla
 fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut order: Vec<SortKey>) -> CorePlan fails { PgError } {
     if p_eat_kw(mut p, "values") {
         return parse_values_core(mut p, mut pl, st)?
+    }
+    if p_is_kw(p, "table") {
+        // `TABLE [ONLY] name` is `SELECT * FROM [ONLY] name`, which may take no other clauses of a SELECT.
+        let at = p.pos + (if p_kw_at(p, p.pos + 1u64, "only") { 2u64 } else { 1u64 })
+        while p_sym_at(p, at + 1u64, ".") { at = at + 2u64 }
+        at = at + (if p_sym_at(p, at + 1u64, "*") { 2u64 } else { 1u64 })
+        let ends = at >= p.toks.len() || p.toks[at].kind == TOK_EOF || p_sym_at(p, at, ")") || p_sym_at(p, at, ";")
+        for w in ["union", "intersect", "except", "order", "limit", "offset", "fetch", "for"] { ends = ends || p_kw_at(p, at, w) }
+        if !ends { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p.toks[at].text) }
+        let q = Parser { toks: [Token { kind: TOK_IDENT, text: "select", num: 0i64 }, Token { kind: TOK_SYM, text: "*", num: 0i64 }, Token { kind: TOK_IDENT, text: "from", num: 0i64 }], pos: 0u64 }
+        for i in p.pos + 1u64..p.toks.len() { if !p_sym_at(p, i, "*") || i + 1u64 != at { q.toks.push(p.toks[i].clone()) } }
+        let core = parse_core(mut q, mut pl, st, first, mut order)?
+        p.pos = p.toks.len() - (q.toks.len() - q.pos)
+        return move core
     }
     if !p_eat_kw(mut p, "select") { fail pg_err(SqlState.SyntaxError, "expected SELECT") }
     let distinct = DISTINCT_NONE
@@ -577,7 +712,9 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
         p.pos = list_end + 1u64
         let clauses = scan_lock_clauses(p, p.pos)
         let outer_clauses = std.mem.replace(mut pl.lock_clauses, clauses.clone())
+        pl.in_from = true
         parse_from_clause(mut p, mut pl, st, mut from)?
+        pl.in_from = false
         pl.lock_clauses = move outer_clauses
         check_lock_targets(clauses, from, pl.scopes[pl.scopes.len() - 1u64])?
         after_from = p.pos
@@ -660,7 +797,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
                 let expl = eat_order_coll_spec_opt(st, pl.env.snap, mut p)?
                 c_spec = if expl is .Some(sp) { sp } else if col.to_u64() < targets.len() { collation_spec_of(st, targets[col.to_u64()].coll_oid) } else { COLL_SPEC_DEFAULT }
             }
-            let sk = parse_sort_direction(mut p, col.to_u64())
+            let sk = parse_order_dir(mut p, col.to_u64())?
             sk.coll_spec = c_spec
             order.push(sk)
             if !p_eat_sym(mut p, ",") { break }
@@ -779,11 +916,11 @@ fn parse_output_ref(mut p: Parser, cols: Vec<ColDesc>) -> i64 fails { PgError } 
     let ends = next >= p.toks.len() || p.toks[next].kind == TOK_EOF || p_sym_at(p, next, ",") || p_sym_at(p, next, ")") || p_sym_at(p, next, ";")
         || p_kw_at(p, next, "asc") || p_kw_at(p, next, "desc") || p_kw_at(p, next, "nulls") || p_kw_at(p, next, "collate") || p_kw_at(p, next, "limit") || p_kw_at(p, next, "offset")
         || p_kw_at(p, next, "for") || p_kw_at(p, next, "having") || p_kw_at(p, next, "order") || p_kw_at(p, next, "union") || p_kw_at(p, next, "intersect")
-        || p_kw_at(p, next, "except") || p_kw_at(p, next, "on") || p_kw_at(p, next, "returning") || p_kw_at(p, next, "window") || p_kw_at(p, next, "fetch")
+        || p_kw_at(p, next, "except") || p_kw_at(p, next, "on") || p_kw_at(p, next, "returning") || p_kw_at(p, next, "window") || p_kw_at(p, next, "fetch") || p_kw_at(p, next, "using")
     if !ends { return -1i64 }
     if t.kind == TOK_INT {
         if t.num < 1i64 || t.num.to_u64() > cols.len() {
-            fail pg_err(SqlState.SyntaxError, "ORDER/GROUP BY position is not in select list")
+            fail pg_err(SqlState.InvalidColumnReference, "ORDER BY position ${t.num} is not in select list")
         }
         p.pos = next
         return t.num - 1i64
@@ -844,6 +981,25 @@ fn parse_sort_direction(mut p: Parser, col: u64) -> SortKey {
         else if p_eat_kw(mut p, "last") { nulls_first = false }
     }
     SortKey { col, desc, nulls_first }
+}
+
+/// parse_sort_direction, or `USING operator`.
+fn parse_order_dir(mut p: Parser, col: u64) -> SortKey fails { PgError } {
+    if !p_eat_kw(mut p, "using") { return parse_sort_direction(mut p, col) }
+    let op = p_eat_pg_operator(mut p)
+    if op.len() == 0u64 {
+        if p_peek(p).kind != TOK_SYM { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text) }
+        op = p_peek(p).text.clone()
+        p.pos = p.pos + 1u64
+    }
+    if !text_is(op, "<") && !text_is(op, ">") { fail PgError { state: SqlState.WrongObjectType, message: with_field("operator ${op} is not a valid ordering operator", F_HINT, "Ordering operators must be \"<\" or \">\" members of btree operator families.") } }
+    let key = parse_sort_direction(mut p, col)
+    if text_is(op, ">") {
+        // `> NULLS LAST` was read as an ascending key with its own word on NULLs.
+        key.desc = true
+        key.nulls_first = !p_kw_at(p, p.pos - 1u64, "last")
+    }
+    move key
 }
 
 fn parse_group_key(mut p: Parser, mut pl: Planner, st: EngineState, targets: Vec<ExprProg>, cols: Vec<ColDesc>) -> GroupKey fails { PgError } {
@@ -980,6 +1136,14 @@ fn check_grouped_prog(prog: ExprProg, width: u64, grouped: Vec<bool>, targets: V
             continue
         }
         let ins = prog.code[i]
+        if (ins.op >= OP_SCALAR_SUB && ins.op <= OP_ANY_SUB) || ins.op == OP_ARRAY_SUB || ins.op == OP_ROW_SUB {
+            // What a subquery reads of the row around it. An expression it may have in common with GROUP BY is not looked for.
+            let plain = true
+            for g in group { if g.target < 0i64 && g.prog.code.len() > 1u64 || g.target >= 0i64 && targets[g.target.to_u64()].code.len() > 1u64 { plain = false } }
+            let read: Vec<u64> = []
+            collect_plan_loads(prog.subs[ins.arg.to_u64()], 0u64, 0u64, width, mut read)
+            for c in read { if plain && !grouped[c] { fail pg_err(SqlState.GroupingError, "subquery uses ungrouped column from outer query") } }
+        }
         if ins.op == OP_LOAD_COL {
             let idx = ins.arg.to_u64()
             if idx < width && !grouped[idx] {
@@ -1014,9 +1178,10 @@ fn parse_target(mut p: Parser, mut pl: Planner, st: EngineState, mut targets: Ve
         let order: Vec<u64> = Vec.new()
         if star_rel.len() == 0u64 { for i in pl.scopes[level].first { order.push(i) } }
         let leading = order.len()
-        for i in 0u64..pl.scopes[level].cols.len() {
+        if pl.scopes[level].order.len() > 0u64 { order = pl.scopes[level].order.clone() }
+        else { for i in 0u64..pl.scopes[level].cols.len() {
             if leading == 0u64 || !pl.scopes[level].first.contains(i) { order.push(i) }
-        }
+        } }
         for i in order {
             let c = pl.scopes[level].cols[i]
             let wanted = !c.hidden && (if star_rel.len() == 0u64 { !c.qualified_only } else { c.rel == star_rel })
@@ -1060,6 +1225,7 @@ fn derive_column_name(p: Parser, pl: Planner, prog: ExprProg, start: u64, end: u
         if only_casts && idx < pl.scopes[level].cols.len() { return pl.scopes[level].cols[idx].label.clone() }
     }
     let t = p.toks[start]
+    if prog.code.len() == 1u64 && prog.code[0u64].op == OP_SCALAR_SUB && prog.subs[0u64].cols.len() == 1u64 { return prog.subs[0u64].cols[0u64].name.clone() }
     // Parentheses, subscripts and casts keep the name of what they hold.
     if p_sym_at(p, start, "(") && !p_kw_at(p, start + 1u64, "select") {
         let depth: u64 = 0u64
@@ -1079,7 +1245,18 @@ fn derive_column_name(p: Parser, pl: Planner, prog: ExprProg, start: u64, end: u
     }
     if t.kind == TOK_IDENT {
         let w = ascii_lower(t.text)
-        if start + 1u64 < end && p_sym_at(p, start + 1u64, "(") { return move w }
+        if start + 1u64 < end && p_sym_at(p, start + 1u64, "(") {
+            // The name of a call, unless it is but the first operand of something.
+            let depth: u64 = 0u64
+            let at = start + 1u64
+            while at < end {
+                if p_sym_at(p, at, "(") { depth = depth + 1u64 }
+                else if p_sym_at(p, at, ")") { depth = depth - 1u64; if depth == 0u64 { break } }
+                at = at + 1u64
+            }
+            let next = at + 1u64
+            return if next >= end || p.toks[next].kind != TOK_SYM || p_sym_at(p, next, "::") || p_sym_at(p, next, "[") || p_sym_at(p, next, ".") { move w } else { "?column?" }
+        }
         if text_is(w, "case") { return "case" }
         if text_is(w, "current_schema") || text_is(w, "current_user") || text_is(w, "current_timestamp") || text_is(w, "session_user") || text_is(w, "current_role") || text_is(w, "user") || text_is(w, "current_catalog") { return move w }
         // name / rel.name (correlated reference)
@@ -1098,12 +1275,18 @@ pub fn is_clause_kw(w: str) -> bool {
         || text_is(w, "values") || text_is(w, "select") || text_is(w, "then") || text_is(w, "when") || text_is(w, "else") || text_is(w, "end") || text_is(w, "do") || text_is(w, "and") || text_is(w, "or")
 }
 
-fn parse_row_count(mut p: Parser, mut pl: Planner, st: EngineState) -> ExprProg fails { PgError } {
+fn parse_row_count(mut p: Parser, mut pl: Planner, st: EngineState, what: str) -> ExprProg fails { PgError } {
     pl.scopes.push(scope_new())
     let outer_allowed = pl.agg_allowed
     pl.agg_allowed = false
     let prog = compile_expr(mut p, mut pl, st)?
-    infer_param(mut pl, mut prog, 0u64, prog.code.len(), OID_INT8)
+    let end = prog.code.len()
+    infer_param(mut pl, mut prog, 0u64, end, OID_INT8)
+    if operand_untyped(prog, 0u64, end, prog.result_oid) { coerce_literal(mut prog, 0u64, end, OID_INT8)? }
+    else if prog.result_oid != OID_UNSPECIFIED && !is_int_oid(prog.result_oid) {
+        if type_group(st, prog.result_oid) != 1u8 { fail pg_err(SqlState.DatatypeMismatch, "argument of ${what} must be type bigint, not type ${pg_type_display_name(prog.result_oid)}") }
+        emit_op(mut prog, OP_CAST, 0u8, OID_INT8)
+    }
     pl.agg_allowed = outer_allowed
     let _ = try { pl.scopes.pop()? } catch { NotFound => scope_new() }
     move prog
@@ -1113,7 +1296,7 @@ fn parse_row_count(mut p: Parser, mut pl: Planner, st: EngineState) -> ExprProg 
 pub fn p_is_subquery_paren(p: Parser) -> bool {
     let at = p.pos
     while p_sym_at(p, at, "(") { at = at + 1u64 }
-    p_kw_at(p, at, "select") || p_kw_at(p, at, "with") || p_kw_at(p, at, "values")
+    p_kw_at(p, at, "select") || p_kw_at(p, at, "with") || p_kw_at(p, at, "values") || p_kw_at(p, at, "table")
 }
 
 fn parse_from_clause(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Vec<FromItem>) fails { PgError } {
@@ -1323,6 +1506,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
                     if right_nullable { nc.nullable_join = true }
                     pl.scopes[level].cols.push(move nc)
                 }
+                if pl.from_floor == 0u64 { for t in inner_scope.tables { pl.scopes[level].tables.push(t.clone()) } }
                 for fi_c in inner_scope.first { pl.scopes[level].first.push(fi_c + offset) }
                 from.push(FromItem { join, on: empty_prog(), src: SRC_SUB, index: 0u64, sub: move sub, width: inner_scope.cols.len(), offset, call: Vec.new(), ordinality: false, lateral: false, lock: 0u8, locked_sub: false, sys_cols: 0u8, guarded: false, priv_ti: -1i64, only: false, paren_join: true })
                 return
@@ -1367,7 +1551,9 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         }
         name = ascii_lower(name)
         let is_call = p_is_sym(p, "(")
-        let fn_kind = if is_call && (schema.len() == 0u64 || text_is(schema, "pg_catalog") || text_is(schema, "public")) { from_srf_kind_in(st, pl.env.snap, name) } else { 0u8 }
+        let builtin_ns = schema.len() == 0u64 || text_is(schema, "pg_catalog") || text_is(schema, "public")
+        let fn_kind = if is_call && builtin_ns { from_srf_kind_in(st, pl.env.snap, name) } else { 0u8 }
+        if is_call && builtin_ns && fn_kind == 0u8 { fn_kind = plain_from_kind(st, pl.env.snap, name) }
         let user_srf = is_call && fn_kind == 0u8 && !text_is(schema, "pg_catalog")
         if is_call && fn_kind == 0u8 && !user_srf {
             fail pg_err_of(SqlState.FeatureNotSupported, "function % in FROM is not supported", name)
@@ -1394,9 +1580,10 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
             if join == JOIN_RIGHT || join == JOIN_FULL { fail pg_err(SqlState.FeatureNotSupported, "RIGHT/FULL JOIN to a function is not supported") }
             src = SRC_FUNC
             p.pos = p.pos + 1u64
-            if fn_kind != 0u8 {
-                let c = compile_srf(mut p, mut pl, st, fn_kind)?
-                for ci in 0u64..c.cols.len() { defs.push(output_column(srf_col_name_at(fn_kind, ci), c.cols[ci])) }
+            if fn_kind == SRF_JSON_TABLE { call.push(compile_json_table(mut p, mut pl, st, mut defs)?) }
+            else if fn_kind != 0u8 {
+                let c = if fn_kind >= SRF_SCALAR { compile_plain_srf(mut p, mut pl, st, fn_kind, name)? } else { compile_srf(mut p, mut pl, st, fn_kind)? }
+                for ci in 0u64..c.cols.len() { defs.push(output_column(if fn_kind >= SRF_SCALAR { name.clone() } else { srf_col_name_at(fn_kind, ci) }, c.cols[ci])) }
                 call.push(move c)
             } else {
                 let qfn = if schema.len() > 0u64 { "${schema}.${name}" } else { name.clone() }
@@ -1494,7 +1681,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
         let aliases = parse_alias_list(mut p)?
         if aliases.len() > defs.len() { fail pg_err(SqlState.SyntaxError, "too many column aliases") }
         // A function's table alias also names its value column.
-        if src == SRC_FUNC && aliases.len() == 0u64 && srf_alias_names_column(call[0u64]) { defs[0u64].name = rel.clone() }
+        if src == SRC_FUNC && aliases.len() == 0u64 && ((call[0u64].kind >= SRF_SCALAR && call[0u64].kind != SRF_JSON_TABLE) || srf_alias_names_column(call[0u64])) { defs[0u64].name = rel.clone() }
         let i: u64 = 0u64
         while i < aliases.len() {
             defs[i].name = aliases[i].clone()
@@ -1516,6 +1703,8 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
             pl.scopes[level].cols[last].nullable_join = true
         }
     }
+    // Not of UPDATE ... FROM and the like, whose target has an xmax to tell of.
+    if src == SRC_TABLE && pl.from_floor == 0u64 { pl.scopes[level].tables.push(ascii_lower(rel)) }
     let sys_cols: u8 = if src == SRC_TABLE { push_sys_cols(mut pl.scopes[level], p.toks, rel) } else { 0u8 }
     if src == SRC_VIRTUAL && pl.env.vrels[index].cols.len() > defs.len() {
         pl.scopes[level].cols.push(ScopeCol { rel: ascii_lower(rel), name: "tableoid", label: "tableoid", oid: OID_OID, qualified_only: false, hidden: true })
@@ -1631,6 +1820,9 @@ pub fn run_query_body(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: E
     let rows: Vec<Vec<Val>> = Vec.new()
     let already_sorted = false
     let already_skipped = false
+    // Nobody knows before the sort how many rows tie with the last.
+    let asked = bounds
+    if plan.ties { bounds = LimitBounds {} }
     if ordered_rows(plan, st, env, mut cx, bounds)? is .Some(found) {
         trace_node(mut cx, TRACE_ITEM, found.len(), began, 0u8)
         for r in found { rows.push(project_row(plan.body.core[0u64].targets, r, st, env, mut cx)?) }
@@ -1663,6 +1855,14 @@ pub fn run_query_body(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: E
         apply_distinct(st, mut cx, mut rows, plan.body.core[0u64])?
         trace_node(mut cx, TRACE_DISTINCT, rows.len(), began, 0u8)
     }
+    if plan.ties && asked.has_limit {
+        let end = sat_add_u64(asked.skip, asked.limit)
+        if end < rows.len() {
+            while end < rows.len() && compare_rows(rows[end - 1u64], rows[end], plan.order) == 0i32 { end = end + 1u64 }
+            rows.truncate(end)
+        }
+        bounds = LimitBounds { skip: asked.skip }
+    }
     if !already_skipped { apply_limit_bounds(mut rows, bounds) }
     trace_node(mut cx, TRACE_LIMIT, rows.len(), began, 0u8)
 
@@ -1680,7 +1880,7 @@ fn row_count_value(prog: ExprProg, what: str, st: EngineState, env: QueryEnv, mu
     let v = eval_prog(prog, empty, st, env, mut cx)?
     if val_is_null(v) { return -1i64 }
     let n = val_as_i64(v)
-    if n < 0i64 { fail pg_err_of(SqlState.InvalidArgument, "% must not be negative", what) }
+    if n < 0i64 { fail pg_err_of(custom_state(if what == "LIMIT" { "2201W" } else { "2201X" }), "% must not be negative", what) }
     n
 }
 
@@ -1946,8 +2146,11 @@ fn operand_start(prog: ExprProg, end: u64) -> Option<u64> {
     .Some(i)
 }
 
+/// is_session_fn, which has to leave out the steady ones among the newer functions.
+pub fn is_unsteady_fn(id: u32) -> bool { is_session_fn(id) && !(is_fn70(id) && !fn70_volatile(id)) }
+
 /// Does a function answer the same throughout a statement, and have no effect?
-fn is_steady_fn(id: u32) -> bool { id < FN_SESSION_BASE && id != FN_NOT_CONSTANT && !fn5c_volatile(id) && !is_fn6b(id) }
+fn is_steady_fn(id: u32) -> bool { !is_unsteady_fn(id) && (id < FN_SESSION_BASE || is_fn70(id)) && id != FN_NOT_CONSTANT && !fn5c_volatile(id) && !is_fn6b(id) }
 
 /// Instructions `[start, end)` as their own program when they do not depend on the scanned row
 /// (constants, parameters, outer columns, and what casts, arithmetic, `||` and functions that always
@@ -2391,7 +2594,7 @@ fn dependent_rows(item: FromItem, left: Vec<Val>, st: EngineState, env: QueryEnv
                 .Err(PgError { state, message }) => Result.Err(PgError { state, message: move message }),
             }
         } else {
-            let out = srf_rows(item.call[0u64], left, st, env, mut cx)?
+            let out = plain_srf_rows(item.call[0u64], left, st, env, mut cx)?
             if item.ordinality {
                 for i in 0u64..out.len() { out[i].push(Val.Int((i + 1u64).to_i64())) }
             }
@@ -2403,6 +2606,43 @@ fn dependent_rows(item: FromItem, left: Vec<Val>, st: EngineState, env: QueryEnv
         .Ok(rows) => move rows,
         .Err(PgError { state, message }) => fail PgError { state, message: move message },
     }
+}
+
+// More kinds of SrfCall, next to those of fromfn.blood and repl13.blood.
+pub const SRF_SCALAR: u8 = 40u8         // a function that returns one value: `args[0]` is its call
+pub const SRF_JP_QUERY: u8 = 41u8       // jsonb_path_query(): `args[0]` makes an array of its rows
+pub const SRF_JSON_TABLE: u8 = 42u8     // JSON_TABLE(...) (sqljson17.blood)
+
+/// The kind of a function in FROM that fromfn.blood knows nothing of, or 0. A user function goes before.
+fn plain_from_kind(st: EngineState, snap: Snapshot, name: str) -> u8 {
+    if search_path_user_schema_before_builtin(st, snap, name) is .Some(_) { return 0u8 }
+    if text_is(name, "jsonb_path_query") || text_is(name, "jsonb_path_query_tz") { return SRF_JP_QUERY }
+    if text_is(name, "json_table") { return SRF_JSON_TABLE }
+    if functions_in_schema(st, snap, "public", name).len() > 0u64 || resolve_builtin_fn(name) == 0u32 { return 0u8 }
+    SRF_SCALAR
+}
+
+/// The call of such a function, after its '('.
+pub fn compile_plain_srf(mut p: Parser, mut pl: Planner, st: EngineState, kind: u8, name: str) -> SrfCall fails { PgError } {
+    let prog = empty_prog()
+    let outer = std.mem.replace(mut pl.agg_allowed, false)
+    if kind == SRF_JP_QUERY { compile_fn70(mut p, mut pl, st, mut prog, if name.ends_with("_tz") { "jsonb_path_query_array_tz" } else { "jsonb_path_query_array" })? }
+    else { compile_function(mut p, mut pl, st, mut prog, name)? }
+    pl.agg_allowed = outer
+    let oid = if prog.result_oid == OID_UNSPECIFIED { OID_TEXT } else { prog.result_oid }
+    SrfCall { kind, args: [move prog], cols: [oid] }
+}
+
+/// srf_rows for every kind there is.
+pub fn plain_srf_rows(call: SrfCall, row: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if call.kind < SRF_SCALAR { return srf_rows(call, row, st, env, mut cx)? }
+    if call.kind == SRF_JSON_TABLE { return json_table_rows(call, row, st, env, mut cx)? }
+    let v = eval_prog(call.args[0u64], row, st, env, mut cx)?
+    if call.kind == SRF_SCALAR { return [[move v]] }
+    let out: Vec<Vec<Val>> = []
+    if val_is_null(v) { return move out }
+    for e in jsonb_elements(val_to_str(v), false)? { charge_steps(mut cx, 1u64)?; out.push([e.clone()]) }
+    move out
 }
 
 fn scan_source(item: FromItem, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
