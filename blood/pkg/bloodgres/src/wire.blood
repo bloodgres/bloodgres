@@ -74,6 +74,20 @@ pub struct Session {
     // What ALTER DATABASE / ALTER ROLE ... SET default_transaction_* said when the session began.
     pub start_ro: bool = false
     pub start_iso: IsolationLevel = IsolationLevel.ReadCommitted
+    // What the StartupMessage set otherwise. RESET and DISCARD ALL go back to it.
+    pub start_gucs: Vec<(str, str)> = []
+    // ParameterStatus: what was sent, what holds after the last statement if that changed a setting, and of which
+    // settings that was made.
+    pub reported: Vec<(str, str)> = []
+    pub shown: Vec<(str, str)> = []
+    pub guc_sig: u64 = 0u64
+    // transaction_timeout and idle_in_transaction_session_timeout
+    pub tx_noted: u64 = 0u64            // the open transaction whose start is known
+    pub tx_started_us: u64 = 0u64       // when that was, in monotonic microseconds
+    pub at_rest: bool = false           // ReadyForQuery has been the last word
+    pub idle_noted: bool = false        // and since
+    pub tx_last_idle_us: u64 = 0u64     // this moment the client has been silent in a transaction
+    pub overdue: bool = false           // the transaction has run out of time, and the session ends
 }
 
 @overflow(wrap)
@@ -181,12 +195,14 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             let startup_db = ""
             let startup_user = ""
             let program = ""
+            let wanted: Vec<(str, str)> = []
             if code == 196608u32 {
                 if !read_startup_params(view[8u64..frame_len], mut startup_db, mut startup_user, mut program) {
                     write_error_response(mut sess.tx_buf, custom_state("08P01"), "invalid startup packet: a user or database that is no text or is given twice")
                     sess.terminated = true
                     return FEED_TERMINATED
                 }
+                wanted = startup_settings(view[8u64..frame_len])
             }
             sess.rx_buf.consume(frame_len)
             if code == 80877103u32 {
@@ -222,10 +238,17 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                 let db = std.mem.replace(mut st.running_db, sess.database.clone())
                 sess.start_ro = session_read_only(st, sess.id)
                 sess.start_iso = session_isolation(st, sess.id)
+                let refused = try start_settings(mut sess, st, wanted)
                 st.login_role = role
                 st.running_db = move db
+                if move refused is .Err(PgError { state, message }) {
+                    write_error_response(mut sess.tx_buf, state, message)
+                    sess.terminated = true
+                    return FEED_TERMINATED
+                }
                 st.activity.push(SessionInfo { pid: sess.id, db: sess.database.clone(), login: sess.login_role, role: sess.login_role, application_name: move program })
-                write_startup_handshake(mut sess.tx_buf, sess.id, sess.secret_key)
+                note_report(mut sess, mut st)
+                write_startup_handshake(mut sess)
                 QueryWatch.clear_cancel()
                 continue
             }
@@ -238,6 +261,10 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         if avail < 5u64 {
             if !sess.waiting { sess.has_stmt_start = false }
             if copy_expired(mut sess, mut st) { continue }
+            if sess.at_rest && sess.active_txn is .Some(_) && QueryWatch.has_clock() {
+                if !sess.idle_noted { sess.idle_noted = true; sess.tx_last_idle_us = QueryWatch.now_ns() / 1000u64 }
+                else if out_of_time(sess, st) is .Some(e) { return end_by_force(mut sess, mut st, e.state, e.message) }
+            }
             if !sess.waiting && sess.copy_state == COPY_IDLE { deliver_mail(mut sess, mut st) }
             return if sess.tx_buf.len() > 0u64 { FEED_OK } else { FEED_NEED_MORE }
         }
@@ -277,6 +304,10 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
             return FEED_TERMINATED
         }
 
+        if QueryWatch.has_clock() && (sess.waiting || sess.active_txn is .Some(_)) && out_of_time(sess, st) is .Some(e) { return end_by_force(mut sess, mut st, e.state, e.message) }
+        sess.at_rest = false
+        sess.idle_noted = false
+
         if sess.skip_until_sync && tag != 83u8 {
             sess.rx_buf.consume(total)
             continue
@@ -311,7 +342,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                 let stmt_hit = stmt_dl != 0u64 && now_ns >= stmt_dl
                 if sess.sleep_until_ns != 0u64 {
                     if stmt_hit {
-                        return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, "canceling statement due to statement timeout")
+                        return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, STMT_TIMEOUT)
                     }
                     if now_ns < sess.sleep_until_ns {
                         return FEED_WOULD_BLOCK
@@ -333,7 +364,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                                 return abort_waiting_msg(mut sess, mut st, SqlState.LockNotAvailable, "canceling statement due to lock timeout")
                             }
                         } else {
-                            return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, "canceling statement due to statement timeout")
+                            return abort_waiting_msg(mut sess, mut st, SqlState.QueryCanceled, STMT_TIMEOUT)
                         }
                     }
                 }
@@ -351,6 +382,7 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         let rx_held = std.mem.replace(mut sess.rx_buf, std.bytes.Bytes.new())
         let wb = handle_frontend_msg(mut sess, mut st, tag, rx_held.view_of()[5u64..total])
         sess.rx_buf = move rx_held
+        if sess.overdue { return end_by_force(mut sess, mut st, SqlState.QueryCanceled, "") }
         if wb {
             // Leave the blocking message in rx_buf so caller can retry cleanly once lock releases!
             if std.mem.replace(mut st.wants_exclusive, false) { return FEED_EXCLUSIVE }
@@ -377,6 +409,56 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
         if st.staged is .Some(_) { return FEED_COMMIT_SYNC }
     }
     FEED_OK
+}
+
+/// Is the open transaction, or the statement that waits without one, past transaction_timeout, or has the client
+/// been silent in it for longer than idle_in_transaction_session_timeout? The one that came first says so.
+fn out_of_time(sess: Session, st: EngineState) -> Option<PgError> needs { QueryWatch } {
+    let due = txn_deadline(sess, st)
+    if sess.idle_noted {
+        let limit = session_timeout_ns(sess, st, "idle_in_transaction_session_timeout")
+        let idle = sat_add_u64(sess.tx_last_idle_us * 1000u64, limit)
+        // The message came before the engine was free to hear it.
+        let came = if sess.has_stmt_start { sess.stmt_start_ns } else { QueryWatch.now_ns() }
+        if limit != 0u64 && came >= idle && (due == 0u64 || idle < due) { return .Some(pg_err(custom_state("25P03"), "terminating connection due to idle-in-transaction timeout")) }
+    }
+    if due == 0u64 || QueryWatch.now_ns() < due || (sess.waiting && !before_stmt_deadline(sess, st, due)) { return .None }
+    .Some(pg_err(custom_state("25P04"), TXN_TIMEOUT.clone()))
+}
+
+const TXN_TIMEOUT: str = "terminating connection due to transaction timeout"
+
+/// When transaction_timeout ends the session, in monotonic nanoseconds, or 0. A statement outside a transaction
+/// block is a transaction too.
+fn txn_deadline(sess: Session, st: EngineState) -> u64 needs { QueryWatch } {
+    if !QueryWatch.has_clock() { return 0u64 }
+    let limit = session_timeout_ns(sess, st, "transaction_timeout")
+    if limit == 0u64 { return 0u64 }
+    sat_add_u64(if sess.active_txn is .Some(_) && sess.tx_noted != 0u64 { sess.tx_started_us * 1000u64 } else if sess.has_stmt_start { sess.stmt_start_ns } else { QueryWatch.now_ns() }, limit)
+}
+
+fn before_stmt_deadline(sess: Session, st: EngineState, due: u64) -> bool {
+    let limit = session_timeout_ns(sess, st, "statement_timeout")
+    limit == 0u64 || due <= sat_add_u64(sess.stmt_start_ns, limit)
+}
+
+/// Note when the transaction that is open now began, if it is another one than before.
+fn note_txn(mut sess: Session) needs { QueryWatch } {
+    let xid = open_xid(sess)
+    if xid == sess.tx_noted { return }
+    sess.tx_noted = xid
+    if xid != 0u64 && QueryWatch.has_clock() { sess.tx_started_us = (if sess.has_stmt_start { sess.stmt_start_ns } else { QueryWatch.now_ns() }) / 1000u64 }
+}
+
+/// End the session and tell the client why, unless it knows.
+pub fn end_by_force(mut sess: Session, mut st: EngineState, state: SqlState, message: str) -> i32 needs { std.sys.Fs, QueryWatch } {
+    end_wait(mut st, open_xid(sess), sess.id)
+    if move std.mem.take(mut sess.active_txn) is .Some(tx) { engine_rollback_txn_watched(mut st, move tx) }
+    end_session(mut st, sess.id)
+    sess.rx_buf.clear()
+    if message.len() > 0u64 { write_error_response(mut sess.tx_buf, state, message) }
+    sess.terminated = true
+    FEED_TERMINATED
 }
 
 /// Give up the statement that waits for a lock, as if lock_timeout had passed: it fails with 55P03,
@@ -436,7 +518,7 @@ fn copy_expired(mut sess: Session, mut st: EngineState) -> bool needs { std.sys.
     let canceled = QueryWatch.is_canceled()
     let limit = if QueryWatch.has_clock() { session_timeout_ns(sess, st, "statement_timeout") } else { 0u64 }
     if !canceled && (limit == 0u64 || QueryWatch.now_ns() < sat_add_u64(sess.copy_start_ns, limit)) { return false }
-    copy_failed(mut sess, mut st, SqlState.QueryCanceled, if canceled { "canceling statement due to user request" } else { "canceling statement due to statement timeout" })
+    copy_failed(mut sess, mut st, SqlState.QueryCanceled, if canceled { "canceling statement due to user request" } else { STMT_TIMEOUT })
     true
 }
 
@@ -509,7 +591,55 @@ fn sync_message(mut sess: Session) {
     clear_wait_timing(mut sess)
     sess.skip_until_sync = false
     if sess.active_txn is .None { drop_portals(mut sess) }
+    ready(mut sess)
+}
+
+/// ReadyForQuery, and before it ParameterStatus for what has changed since the last.
+fn ready(mut sess: Session) {
+    if sess.overdue { return }
+    let shown = std.mem.take(mut sess.shown)
+    if shown.len() > 0u64 {
+        for i in 0u64..shown.len() { if i >= sess.reported.len() || shown[i].1 != sess.reported[i].1 { write_param_status(mut sess.tx_buf, shown[i].0, shown[i].1) } }
+        sess.reported = move shown
+    }
+    sess.at_rest = true
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
+}
+
+/// After a statement: if it has changed a setting, or a transaction has taken changes along, work out what
+/// ParameterStatus has to say now.
+fn note_report(mut sess: Session, mut st: EngineState) {
+    // An error takes back what the transaction, or its innermost savepoint, has set.
+    match std.mem.take(mut sess.active_txn) {
+        .Some(tx) => {
+            if tx.aborted { tx.local_gucs.truncate(if tx.savepoints.len() > 0u64 { tx.savepoints[tx.savepoints.len() - 1u64].guc_len } else { 0u64 }) }
+            sess.active_txn = .Some(move tx)
+        },
+        .None => {},
+    }
+    let sig = settings_mark(sess, st)
+    if sig == sess.guc_sig { return }
+    sess.guc_sig = sig
+    seed_txn_modes(sess, mut st)
+    lend_to_planner(mut sess, mut st)
+    sess.shown = guc_report(st)
+    take_from_planner(mut sess, mut st)
+}
+
+/// A hash of every setting the session and its transaction have.
+@overflow(wrap)
+fn settings_mark(sess: Session, st: EngineState) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for g in sess.gucs { mark_text(mut h, g.0); mark_text(mut h, g.1) }
+    if sess.active_txn is .Some(tx) { for g in tx.local_gucs { if g.kind == TXN_SETTING { mark_text(mut h, g.name); mark_text(mut h, g.value ?? "\n") } } }
+    for e in st.session_ro { if e.0 == sess.id { mark_text(mut h, if e.1 { "+" } else { "-" }) } }
+    h
+}
+
+@overflow(wrap)
+fn mark_text(mut h: u64, s: str) {
+    for i in 0u64..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
+    h = (h ^ 256u64) * 1099511628211u64
 }
 
 fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } {
@@ -1136,6 +1266,7 @@ fn i10_execute_fast_ctrl(mut sess: Session, mut st: EngineState, meta: PreparedM
         next_statement(mut st)
         end_wait(mut st, 0u64, sess.id)
         begin_txn(mut sess, mut st)
+        note_txn(mut sess)
         write_command_complete(mut sess.tx_buf, "BEGIN")
         show_activity(sess, mut st, ACTIVITY_IN_TXN, meta.sql)
         return true
@@ -1147,6 +1278,7 @@ fn i10_execute_fast_ctrl(mut sess: Session, mut st: EngineState, meta: PreparedM
         if move std.mem.take(mut sess.active_txn) is .Some(tx) {
             engine_rollback_txn_watched(mut st, move tx)
         }
+        note_report(mut sess, mut st)
         write_command_complete(mut sess.tx_buf, "ROLLBACK")
         show_activity(sess, mut st, ACTIVITY_IDLE, meta.sql)
         return true
@@ -1253,12 +1385,18 @@ fn i10_execute_cached_ro(mut sess: Session, mut st: EngineState, at: u64, meta: 
 
     next_statement(mut st)
     end_wait(mut st, xid, sess.id)
+    let due = txn_deadline(sess, st)
+    st.stmt_deadline_ns = due
     st.session_gucs = std.mem.take(mut sess.gucs)
+    st.stmt_start_hint_set = sess.has_stmt_start
+    st.stmt_start_hint_ns = sess.stmt_start_ns
+    let _ = arm_stmt_deadline(mut st)
     let env = QueryEnv { snap: snap.clone(), now_pg_us: now_us, clock_pg_us: stmt_clock, params: params.clone(), param_oids: [], vrels: [] }
     let cx = exec_cx_for(st)
     cx.allow_sub_cache = true
     let res = try run_query(cq.plan, st, env, mut cx, 0u64)
     sess.gucs = std.mem.take(mut st.session_gucs)
+    st.stmt_deadline_ns = 0u64
     if cx.clock_bump > 0i64 { st.stmt_seq = st.stmt_seq + cx.clock_bump.to_u64() }
     match move res {
         .Ok(rows) => {
@@ -1284,7 +1422,8 @@ fn i10_execute_cached_ro(mut sess: Session, mut st: EngineState, at: u64, meta: 
         },
         .Err(PgError { state, message }) => {
             if state is SqlState.WouldBlock(_) { return false }
-            extended_error(mut sess, mut st, state, message)
+            if ran_out(mut sess, st, due, message) { extended_error(mut sess, mut st, custom_state("25P04"), TXN_TIMEOUT) }
+            else { extended_error(mut sess, mut st, state, message) }
             true
         },
     }
@@ -1317,7 +1456,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
     let stmts = split_sql_statements(sql.trim())
     if stmts.len() == 0u64 {
         write_empty_query(mut sess.tx_buf)
-        write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
+        ready(mut sess)
         return false
     }
     let i = std.mem.replace(mut sess.batch_pos, 0u64)
@@ -1329,6 +1468,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
         }
         if as_one && sess.active_txn is .None {
             begin_txn(mut sess, mut st)
+            note_txn(mut sess)
             sess.implicit_block = true
         }
         if sess.implicit_block && (batch_word(stmts[i], 0u64) == "begin" || batch_word(stmts[i], 0u64) == "start") { sess.implicit_block = false }
@@ -1406,7 +1546,7 @@ fn finish_simple_query(mut sess: Session) {
     clear_wait_timing(mut sess)
     sess.implicit_block = false
     if sess.active_txn is .None { drop_portals(mut sess) }
-    write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
+    ready(mut sess)
 }
 
 /// Does a simple query run as one implicit transaction? Not when it opens a transaction itself or
@@ -1481,8 +1621,9 @@ fn current_session_snapshot(sess: Session, st: EngineState) -> Snapshot {
 fn open_xid(sess: Session) -> u64 { if sess.active_txn is .Some(tx) { tx.xid } else { 0u64 } }
 
 /// Before a statement runs: what `st` needs to know of its session. Returns the XID of the open transaction.
-fn lend_to_statement(mut sess: Session, mut st: EngineState, sql: str) -> u64 {
+fn lend_to_statement(mut sess: Session, mut st: EngineState, sql: str) -> u64 needs { QueryWatch } {
     show_activity(sess, mut st, ACTIVITY_ACTIVE, sql)
+    st.stmt_deadline_ns = txn_deadline(sess, st)
     seed_txn_modes(sess, mut st)
     st.login_role = sess.login_role
     if !sess.waiting {
@@ -1506,7 +1647,10 @@ fn lend_to_statement(mut sess: Session, mut st: EngineState, sql: str) -> u64 {
 fn take_from_statement(mut sess: Session, mut st: EngineState, xid: u64, failed: bool) needs { QueryWatch } {
     st.stmt_start_hint_set = false
     st.lock_timeout_fired = false
+    st.stmt_deadline_ns = 0u64
     sess.gucs = std.mem.take(mut st.session_gucs)
+    seed_start_gucs(mut sess)
+    note_txn(mut sess)
     let none: Vec<TxnGuc> = []
     st.login_role = ROLE_POSTGRES
     assume_roles(mut st, none)
@@ -1525,6 +1669,15 @@ fn take_from_statement(mut sess: Session, mut st: EngineState, xid: u64, failed:
     if clean_fail && sess.wait_has_lock_mark && now != 0u64 { release_locks_since(mut st, now, sess.wait_lock_mark) }
     mark_aborted_if_in_tx(mut sess, mut st)
     show_activity(sess, mut st, sess_activity(sess), "")
+}
+
+/// What the StartupMessage set holds unless the session has set something else.
+fn seed_start_gucs(mut sess: Session) {
+    for s in sess.start_gucs {
+        let has = false
+        for g in sess.gucs { if g.0 == s.0 { has = true } }
+        if !has { sess.gucs.push((s.0.clone(), s.1.clone())) }
+    }
 }
 
 /// set_config('transaction_read_only', 'on', ...) left this among the settings of the transaction.
@@ -1560,11 +1713,27 @@ fn discard_wire_plans(mut sess: Session, mut st: EngineState, tag: str) {
 
 fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
     let xid = lend_to_statement(mut sess, mut st, sql)
+    let due = st.stmt_deadline_ns
     let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
+    statement_over(mut sess, mut st, xid, due, mut res)
+    move res
+}
+
+/// What follows a statement in both protocols. `due` is when its transaction was to end.
+fn statement_over(mut sess: Session, mut st: EngineState, xid: u64, due: u64, mut res: Result<ExecOutput, PgError>) needs { QueryWatch } {
     take_from_statement(mut sess, mut st, xid, res is .Err(_))
     send_notices(mut sess, mut st, res)
     if res is .Ok(out) { discard_wire_plans(mut sess, mut st, out.tag) }
-    move res
+    note_report(mut sess, mut st)
+    // The deadline that stopped it was not that of statement_timeout.
+    if res is .Err(e) && ran_out(mut sess, st, due, e.message) { res = .Err(pg_err(custom_state("25P04"), TXN_TIMEOUT.clone())) }
+}
+
+/// Did a statement that failed with `message` run into `due`, the end of its transaction, and not into its own?
+fn ran_out(mut sess: Session, st: EngineState, due: u64, message: str) -> bool needs { QueryWatch } {
+    if due == 0u64 || !text_is(message, STMT_TIMEOUT) || QueryWatch.now_ns() < due || !before_stmt_deadline(sess, st, due) { return false }
+    sess.overdue = true
+    true
 }
 
 /// Send what the statement had to say, unless it is to run again.
@@ -1579,10 +1748,9 @@ fn send_notices(mut sess: Session, mut st: EngineState, res: Result<ExecOutput, 
 fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
     let xid = lend_to_statement(mut sess, mut st, meta.sql)
+    let due = st.stmt_deadline_ns
     let res = try i10_execute_tokens_cached(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id, mut meta.i10_cache)
-    take_from_statement(mut sess, mut st, xid, res is .Err(_))
-    send_notices(mut sess, mut st, res)
-    if res is .Ok(out) { discard_wire_plans(mut sess, mut st, out.tag) }
+    statement_over(mut sess, mut st, xid, due, mut res)
     move res
 }
 
@@ -1640,6 +1808,58 @@ fn read_startup_params(body: [u8], mut database: str, mut user: str, mut program
         off = after
     }
     true
+}
+
+/// What else a StartupMessage sets, in the order given: its other keys, and -c name=value or --name=value in `options`.
+fn startup_settings(body: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let off: u64 = 0u64
+    while off < body.len() && body[off] != 0u8 {
+        let (key, next) = read_cstr(body, off)
+        let (value, after) = read_cstr(body, next)
+        off = after
+        let name = ascii_lower(key)
+        if text_is(name, "options") {
+            let word = std.bytes.Bytes.new()
+            let i: u64 = 0u64
+            while i <= value.len() {
+                let b = if i < value.len() { value.byte(i) } else { 32u8 }
+                i = i + 1u64
+                if b == 92u8 && i < value.len() { word.push_byte(value.byte(i)); i = i + 1u64; continue }
+                if b != 32u8 && b != 9u8 && b != 10u8 { word.push_byte(b); continue }
+                let w = word.to_str() catch { std.Malformed { .. } => "" }
+                if text_is(w, "-c") || text_is(w, "") { continue }
+                word.clear()
+                let eq = byte_idx(w, 0u64, 61u8)
+                let from: u64 = if w.starts_with("-c") || w.starts_with("--") { 2u64 } else { continue }
+                if eq == w.len() { continue }
+                let k = w[from..eq].clone()
+                let v = w[eq + 1u64..].clone()
+                out.push((ascii_lower(k.replace("-", "_")).clone(), move v))
+            }
+        } else if !text_is(name, "database") && !text_is(name, "user") && !text_is(name, "replication") && !name.starts_with("_pq_.") { out.push((move name, move value)) }
+    }
+    move out
+}
+
+/// Give the session the settings of its StartupMessage, checked as SET checks them.
+fn start_settings(mut sess: Session, st: EngineState, wanted: Vec<(str, str)>) fails { PgError } {
+    let none: Vec<TxnGuc> = []
+    let snap = engine_take_snapshot_in(st, 0u64, sess.database)
+    snap.role = sess.login_role
+    snap.session_role = sess.login_role
+    for w in wanted {
+        let name = w.0.clone()
+        check_known_guc(name)?
+        if is_cluster_guc(name) { fail pg_err_of(custom_state("55P02"), "parameter \"%\" cannot be changed now", name) }
+        check_cluster_guc(st, snap, name, false)?
+        let .Some(value) = normalize_live_guc(st, none, name, .Some(w.1.clone()))? else { continue }
+        if text_is(name, "default_transaction_read_only") { sess.start_ro = text_is(value, "on"); continue }
+        if text_is(name, "default_transaction_isolation") { sess.start_iso = isolation_named(value) ?? IsolationLevel.ReadCommitted; continue }
+        sess.start_gucs.retain { g => g.0 != name }
+        if (read_setting(st, none, name, IsolationLevel.ReadCommitted) ?? "") != value { sess.start_gucs.push((move name, move value)) }
+    }
+    seed_start_gucs(mut sess)
 }
 
 // --- Statement / Portal Tables ---
@@ -1772,25 +1992,20 @@ fn split_sql_statements(sql: str) -> Vec<str> {
     move out
 }
 
-fn write_startup_handshake(mut out: std.bytes.Bytes, pid: u32, secret_key: i32) {
+fn write_startup_handshake(mut sess: Session) {
     // AuthenticationOk ('R', len=8, 0)
-    out.push_byte(82u8)
-    out.push_u32_be(8u32)
-    out.push_u32_be(0u32)
-    // ParameterStatus ('S')
-    write_param_status(mut out, "server_version", "16.0 (Bloodgres)")
-    write_param_status(mut out, "server_encoding", "UTF8")
-    write_param_status(mut out, "client_encoding", "UTF8")
-    write_param_status(mut out, "DateStyle", "ISO, MDY")
-    write_param_status(mut out, "TimeZone", "UTC")
-    write_param_status(mut out, "integer_datetimes", "on")
-    write_param_status(mut out, "standard_conforming_strings", "on")
+    sess.tx_buf.push_byte(82u8)
+    sess.tx_buf.push_u32_be(8u32)
+    sess.tx_buf.push_u32_be(0u32)
+    // ParameterStatus ('S') for each setting that guc_registry.blood marks
+    sess.reported = std.mem.take(mut sess.shown)
+    for p in sess.reported { write_param_status(mut sess.tx_buf, p.0, p.1) }
     // BackendKeyData ('K', len=12, pid, secret)
-    out.push_byte(75u8)
-    out.push_u32_be(12u32)
-    out.push_u32_be(pid)
-    out.push_u32_be(secret_key.to_u32())
-    write_ready_for_query(mut out, 73u8)
+    sess.tx_buf.push_byte(75u8)
+    sess.tx_buf.push_u32_be(12u32)
+    sess.tx_buf.push_u32_be(sess.id)
+    sess.tx_buf.push_u32_be(sess.secret_key.to_u32())
+    write_ready_for_query(mut sess.tx_buf, 73u8)
 }
 
 fn write_param_status(mut out: std.bytes.Bytes, k: str, v: str) {
@@ -2111,7 +2326,7 @@ fn col_format(fmts: Vec<u16>, idx: u64) -> u16 {
 }
 
 fn write_error_response(mut out: std.bytes.Bytes, state: SqlState, message: str) {
-    write_report(mut out, 69u8, "ERROR", state, message)
+    write_report(mut out, 69u8, if word_in_lines("25p03\n25p04\n57p01", sqlstate_code(state)) { "FATAL" } else { "ERROR" }, state, message)
 }
 
 /// NoticeResponse for each of `notices` (report_fields).
