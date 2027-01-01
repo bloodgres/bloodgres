@@ -3,6 +3,7 @@ package bloodgres
 import (
 	"context"
 	"errors"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -132,10 +133,20 @@ func TestCollectDatabasesValidation(t *testing.T) {
 	}
 }
 
-func TestLiveServerIntegration(t *testing.T) {
+// requireBinary skips the test if there is no bloodgres binary. If BLOODGRES_BIN names one, as in
+// CI, an unusable binary is a failure instead.
+func requireBinary(t *testing.T) {
+	t.Helper()
 	if _, err := resolveBinary(""); err != nil {
+		if os.Getenv("BLOODGRES_BIN") != "" {
+			t.Fatal(err)
+		}
 		t.Skipf("bloodgres binary unavailable in this environment: %v", err)
 	}
+}
+
+func TestLiveServerIntegration(t *testing.T) {
+	requireBinary(t)
 
 	srv := NewTestServer(t, Options{Database: "go_app"})
 	if srv.Port() < 1 || srv.Port() > 65535 {
@@ -249,9 +260,7 @@ func TestLiveServerIntegration(t *testing.T) {
 }
 
 func TestDurableDirectoryReopen(t *testing.T) {
-	if _, err := resolveBinary(""); err != nil {
-		t.Skipf("bloodgres binary unavailable in this environment: %v", err)
-	}
+	requireBinary(t)
 
 	dir := t.TempDir()
 	ctx := context.Background()

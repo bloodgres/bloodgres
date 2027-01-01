@@ -1,6 +1,7 @@
 package dev.bloodgres;
 
 import dev.bloodgres.spring.BloodgresSpringSupport;
+import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -20,31 +21,14 @@ import java.util.function.Supplier;
 /**
  * End-to-end live verification suite for the Java 11+ &amp; Spring Boot Bloodgres connector.
  *
- * <p>Compiles and runs with zero external JARs using {@code javac --release 11} and {@code java},
- * exercising DDL, transactions, JSONB, {@code pgvector} HNSW, {@code statement_timeout} ({@code 57014}),
+ * <p>Runs with {@code mvn test} against the {@code bloodgres} binary of {@code BLOODGRES_BIN} or
+ * {@code PATH}, exercising DDL, transactions, JSONB, {@code pgvector} HNSW, {@code statement_timeout} ({@code 57014}),
  * authentication rejection ({@code 28P01}), durable directory reopen, and {@link BloodgresSpringSupport}.
  */
-public final class BloodgresServerTest {
+final class BloodgresServerTest {
 
-    private static int passed = 0;
-
-    public static void main(String[] args) throws Exception {
-        testInMemoryMetadataAndAuth();
-        testDdlTransactionsAndSavepoints();
-        testJsonbOperators();
-        testPgvectorHnsw();
-        testStatementTimeout57014();
-        testCopyFromStdinFails();
-        testOutOfBandCancelRequest();
-        testWireHardeningAndRegressionGuards();
-        testSocketTimeoutInvalidatesConnection();
-        testDurableDirectoryReopen();
-        testSpringBootSupport();
-
-        System.out.println("ALL " + passed + " JAVA BLOODGRES TESTS PASSED");
-    }
-
-    private static void testInMemoryMetadataAndAuth() throws Exception {
+    @Test
+    void testInMemoryMetadataAndAuth() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("java_app")) {
             assertTrue(server.isAlive(), "server must be alive");
             assertTrue(server.port() > 0, "port must be positive");
@@ -85,10 +69,10 @@ public final class BloodgresServerTest {
             }
             assertTrue(rejected, "wrong password must be rejected");
         }
-        pass("testInMemoryMetadataAndAuth");
     }
 
-    private static void testDdlTransactionsAndSavepoints() throws Exception {
+    @Test
+    void testDdlTransactionsAndSavepoints() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("tx_app");
              BloodgresConnection conn = server.connect()) {
             conn.execute("CREATE TABLE accounts (id INT PRIMARY KEY, owner TEXT NOT NULL, balance NUMERIC(10, 2) NOT NULL)");
@@ -121,10 +105,10 @@ public final class BloodgresServerTest {
             conn.execute("ROLLBACK");
             assertEquals("2", conn.query("SELECT count(*) FROM accounts").scalar(), "count after rollback");
         }
-        pass("testDdlTransactionsAndSavepoints");
     }
 
-    private static void testJsonbOperators() throws Exception {
+    @Test
+    void testJsonbOperators() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("jsonb_app");
              BloodgresConnection conn = server.connect()) {
             conn.execute("CREATE TABLE events (id BIGSERIAL PRIMARY KEY, payload JSONB NOT NULL)");
@@ -147,10 +131,10 @@ public final class BloodgresServerTest {
                     .scalar();
             assertEquals("99", updated, "jsonb_set result");
         }
-        pass("testJsonbOperators");
     }
 
-    private static void testPgvectorHnsw() throws Exception {
+    @Test
+    void testPgvectorHnsw() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("vec_app");
              BloodgresConnection conn = server.connect()) {
             conn.execute("CREATE EXTENSION IF NOT EXISTS vector");
@@ -169,10 +153,10 @@ public final class BloodgresServerTest {
             assertEquals("PostgreSQL Internals", hits.rows().get(0).get(0), "top-1 nearest doc");
             assertEquals("Embedded Databases", hits.rows().get(1).get(0), "top-2 nearest doc");
         }
-        pass("testPgvectorHnsw");
     }
 
-    private static void testStatementTimeout57014() throws Exception {
+    @Test
+    void testStatementTimeout57014() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("timeout_app");
              BloodgresConnection conn = server.connect()) {
             conn.execute("SET statement_timeout = '25ms'");
@@ -191,10 +175,10 @@ public final class BloodgresServerTest {
             conn.execute("SET statement_timeout = '0'");
             assertEquals("42", conn.query("SELECT 42").scalar(), "healthy query after 57014");
         }
-        pass("testStatementTimeout57014");
     }
 
-    private static void testCopyFromStdinFails() throws Exception {
+    @Test
+    void testCopyFromStdinFails() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("copy_app");
              BloodgresConnection conn = server.connect()) {
             conn.execute("CREATE TABLE tcopy (a INT)");
@@ -211,10 +195,10 @@ public final class BloodgresServerTest {
                 assertEquals("123", conn.query("SELECT 123 + count(*) FROM tcopy").scalar(), "query after COPY");
             }
         }
-        pass("testCopyFromStdinFails");
     }
 
-    private static void testOutOfBandCancelRequest() throws Exception {
+    @Test
+    void testOutOfBandCancelRequest() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("cancel_app");
              BloodgresConnection conn = server.connect()) {
             Thread canceller = new Thread(() -> {
@@ -240,10 +224,10 @@ public final class BloodgresServerTest {
             assertTrue(canceled, "CancelRequest must cancel in-flight query");
             assertEquals("ok", conn.query("SELECT 'ok'").scalar(), "healthy query after cancel");
         }
-        pass("testOutOfBandCancelRequest");
     }
 
-    private static void testWireHardeningAndRegressionGuards() throws Exception {
+    @Test
+    void testWireHardeningAndRegressionGuards() throws Exception {
         // 1. Regression for #2: DataRow int32 overflow (Integer.MAX_VALUE), -2, and truncation must raise 08P01.
         byte[] overflowRow = new byte[] {
             0, 1, // 1 column
@@ -330,10 +314,10 @@ public final class BloodgresServerTest {
                     },
                     "embedded NUL in username");
         }
-        pass("testWireHardeningAndRegressionGuards");
     }
 
-    private static void testSocketTimeoutInvalidatesConnection() throws Exception {
+    @Test
+    void testSocketTimeoutInvalidatesConnection() throws Exception {
         // Regression for #9: socket timeout mid-query must close/invalidate connection so no stale reply is read.
         try (BloodgresServer server = BloodgresServer.inMemory("sock_to_app");
              BloodgresConnection conn = BloodgresConnection.connect(
@@ -361,10 +345,10 @@ public final class BloodgresServerTest {
             }
             assertTrue(rejectedReuse, "reusing timed-out connection must throw IllegalStateException");
         }
-        pass("testSocketTimeoutInvalidatesConnection");
     }
 
-    private static void testDurableDirectoryReopen() throws Exception {
+    @Test
+    void testDurableDirectoryReopen() throws Exception {
         Path tempDir = Files.createTempDirectory("bloodgres-java-durable-");
         try {
             try (BloodgresServer server = BloodgresServer.open(tempDir, "durable_app");
@@ -381,10 +365,10 @@ public final class BloodgresServerTest {
         } finally {
             deleteRecursive(tempDir);
         }
-        pass("testDurableDirectoryReopen");
     }
 
-    private static void testSpringBootSupport() throws Exception {
+    @Test
+    void testSpringBootSupport() throws Exception {
         try (BloodgresServer server = BloodgresServer.inMemory("spring_app")) {
             Map<String, String> props = BloodgresSpringSupport.springProperties(server);
             assertEquals(server.jdbcUrl(), props.get("spring.datasource.url"), "spring.datasource.url");
@@ -411,12 +395,6 @@ public final class BloodgresServerTest {
             assertEquals("true", flyway.get("spring.flyway.enabled"), "flyway enabled");
             assertEquals(server.jdbcUrl(), flyway.get("spring.flyway.url"), "flyway url");
         }
-        pass("testSpringBootSupport");
-    }
-
-    private static void pass(String name) {
-        passed++;
-        System.out.println("  [PASS] " + name);
     }
 
     private static void assertTrue(boolean condition, String message) {
