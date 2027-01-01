@@ -27,7 +27,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
-use crate::ffi::{Result, prepare_db_dir};
+use crate::ffi::{OwnerLock, Result, prepare_db_dir};
 use crate::rng::random_hex;
 use crate::server::{Server, ServerConfig, format_tcp_url, format_tls_url};
 
@@ -179,8 +179,9 @@ pub fn shared_with_config(dir: impl AsRef<Path>, config: ServerConfig) -> Result
 /// A handle on a database directory opened with [`shared`] or [`shared_with_config`].
 ///
 /// Dropping the owner's handle stops the server, closes its client connections and releases the
-/// directory. Keep the handle alive for as long as its URL is in use. Do not keep clones of the
-/// owner's [`Engine`](crate::Engine) beyond the handle: the lock is released with the handle.
+/// directory. Keep the handle alive for as long as its URL is in use. Clones of the owner's
+/// [`Engine`](crate::Engine) still have the database files open, so the directory stays locked
+/// until they are dropped too; until then [`shared`] fails with [`io::ErrorKind::TimedOut`].
 pub struct SharedHandle {
     endpoint: Endpoint,
     owner: Option<Owner>,
@@ -191,9 +192,12 @@ impl SharedHandle {
         // Whatever is published now was left by an owner that is gone. Withdraw it before
         // starting, so that clients do not probe it in the meantime.
         #[cfg(unix)]
+        let lock_uid = lock.metadata()?.uid();
+        let lock = OwnerLock::from_locked(lock);
+        #[cfg(unix)]
         {
             if let Some(stale) = Endpoint::read(&meta_path) {
-                stale.remove_stale_socket(lock.metadata()?.uid());
+                stale.remove_stale_socket(lock_uid);
             }
         }
         match fs::remove_file(&meta_path) {
@@ -201,15 +205,18 @@ impl SharedHandle {
             _ => {}
         }
 
-        // From here on an early return drops `owner`, which stops the server, then unlocks.
+        // The engine owns the lock from here on: it is released when the last user of the engine
+        // has gone, also when something below fails.
         let mut owner = Owner {
             server: None,
             meta_path,
-            lock,
         };
-        let server = owner
-            .server
-            .insert(Server::open_builder(dir).config(config).build()?);
+        let server = owner.server.insert(
+            Server::open_builder(dir)
+                .config(config)
+                .owner_lock(lock)
+                .build()?,
+        );
         let endpoint = Endpoint {
             pid: std::process::id(),
             port: server.port(),
@@ -283,30 +290,25 @@ impl SharedHandle {
     /// Gracefully shut down the owned server (closing all client sessions), flush a durable
     /// checkpoint while still holding `owner.lock`, and release the directory lock.
     ///
+    /// The lock is kept while clones of the server's [`Engine`](crate::Engine) or its sessions
+    /// remain, and released when the last of them is dropped.
+    ///
     /// For client handles (not the owner), this is a no-op and returns `Ok(())`.
     pub fn close(mut self) -> Result<()> {
         let Some(mut owner) = self.owner.take() else {
             return Ok(());
         };
         let _ = fs::remove_file(&owner.meta_path);
-        let result = if let Some(server) = owner.server.take() {
-            let engine = server.engine().clone();
-            // Stop listeners and join every active session thread before checkpointing.
-            drop(server);
-            let res = if engine.is_poisoned() {
-                Err(crate::ffi::Error::Poisoned)
-            } else {
-                engine.checkpoint()
-            };
-            drop(engine);
-            res
-        } else {
-            Ok(())
+        let Some(server) = owner.server.take() else {
+            return Ok(());
         };
-        // Dropping `owner` finishes cleanup and releases `owner.lock` strictly after
-        // `endpoint.meta` removal and checkpointing.
-        drop(owner);
-        result
+        let engine = server.engine().clone();
+        // Stop listeners and join every active session thread before checkpointing.
+        drop(server);
+        if engine.is_poisoned() {
+            return Err(crate::ffi::Error::Poisoned);
+        }
+        engine.checkpoint()
     }
 }
 
@@ -325,16 +327,16 @@ impl fmt::Debug for SharedHandle {
 struct Owner {
     server: Option<Server>,
     meta_path: PathBuf,
-    lock: File,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.meta_path);
-        // The engine must be closed before another process may open the directory.
-        drop(self.server.take());
-        // Explicit, because a child that is between `fork` and `exec` still has the descriptor.
-        let _ = self.lock.unlock();
+        // Only while this still has the server, whose engine holds the lock: afterwards the endpoint
+        // file may be that of the next owner.
+        if let Some(server) = self.server.take() {
+            let _ = fs::remove_file(&self.meta_path);
+            drop(server);
+        }
     }
 }
 

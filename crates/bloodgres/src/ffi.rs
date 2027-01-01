@@ -5,9 +5,10 @@ use std::cell::Cell;
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write as _};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -124,31 +125,84 @@ struct ThreadGuard {
     registered: Cell<bool>,
 }
 
-impl ThreadGuard {
-    fn ensure_entered(&self) {
-        if !self.registered.get() {
-            let rc = unsafe { sys::bloodgres_thread_enter() };
-            assert_eq!(rc, 0, "bloodgres_thread_enter failed with code {rc}");
-            self.registered.set(true);
-        }
-    }
-}
-
 impl Drop for ThreadGuard {
     fn drop(&mut self) {
         if self.registered.get() {
-            unsafe { sys::bloodgres_thread_leave() };
             self.registered.set(false);
+            unsafe { sys::bloodgres_thread_leave() };
         }
     }
 }
 
 thread_local! {
     static BLOOD_THREAD: ThreadGuard = const { ThreadGuard { registered: Cell::new(false) } };
+    /// Nesting depth of short-lived registrations made after [`BLOOD_THREAD`] was destroyed. Has no
+    /// destructor, so unlike `BLOOD_THREAD` it stays usable for the whole of thread teardown.
+    static TEARDOWN_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-pub(crate) fn ensure_blood_thread() {
-    BLOOD_THREAD.with(ThreadGuard::ensure_entered);
+/// Proof that the current OS thread is registered with the Blood runtime. Hold it across the FFI
+/// calls and any read of the thread's trap state.
+///
+/// Normally registration is cached for the life of the thread and dropping this does nothing. While
+/// the thread's `thread_local!` destructors run, that cache may already be gone; the thread is then
+/// registered only until the outermost `BloodThread` is dropped.
+#[must_use = "the thread may be registered only while this is held"]
+pub(crate) struct BloodThread {
+    transient: bool,
+    // Registration belongs to the current thread.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for BloodThread {
+    fn drop(&mut self) {
+        if self.transient {
+            let depth = TEARDOWN_DEPTH.get() - 1;
+            TEARDOWN_DEPTH.set(depth);
+            if depth == 0 {
+                unsafe { sys::bloodgres_thread_leave() };
+            }
+        }
+    }
+}
+
+/// Register the current thread with the Blood runtime, or `Err(code)` if the runtime refuses.
+/// Never panics, so that it can be used from `Drop` during thread teardown, where a panic aborts.
+fn try_enter_blood_thread() -> std::result::Result<BloodThread, i32> {
+    let enter = || match unsafe { sys::bloodgres_thread_enter() } {
+        0 => Ok(()),
+        rc => Err(rc),
+    };
+    let cached = BLOOD_THREAD.try_with(|guard| {
+        if !guard.registered.get() {
+            enter()?;
+            guard.registered.set(true);
+        }
+        Ok::<(), i32>(())
+    });
+    let transient = match cached {
+        Ok(entered) => {
+            entered?;
+            false
+        }
+        Err(_) => {
+            let depth = TEARDOWN_DEPTH.get();
+            if depth == 0 {
+                enter()?;
+            }
+            TEARDOWN_DEPTH.set(depth + 1);
+            true
+        }
+    };
+    Ok(BloodThread {
+        transient,
+        _not_send: PhantomData,
+    })
+}
+
+fn ensure_blood_thread() -> BloodThread {
+    try_enter_blood_thread()
+        .unwrap_or_else(|rc| panic!("bloodgres_thread_enter failed with code {rc}"))
 }
 
 fn read_thread_trap() -> Error {
@@ -166,13 +220,13 @@ fn read_thread_trap() -> Error {
 
 /// Verify ABI version exported by the linked Blood staticlib.
 pub fn abi_version() -> u32 {
-    ensure_blood_thread();
+    let _thread = ensure_blood_thread();
     unsafe { sys::bloodgres_abi_version() }
 }
 
 /// Trigger a deliberate Blood checked-arithmetic trap to verify containment in Rust/Tokio tests.
 pub fn trigger_test_trap(trigger: i32) -> Result<()> {
-    ensure_blood_thread();
+    let _thread = ensure_blood_thread();
     let status = unsafe { sys::bloodgres_test_trap(trigger) };
     if status == sys::BLOODGRES_TRAP {
         return Err(read_thread_trap());
@@ -183,10 +237,54 @@ pub fn trigger_test_trap(trigger: i32) -> Result<()> {
     Ok(())
 }
 
+/// Exclusive lock on a database directory's `owner.lock`, released on drop.
+pub(crate) struct OwnerLock(File);
+
+impl OwnerLock {
+    /// Wrap a file this process already holds the exclusive lock on.
+    pub(crate) fn from_locked(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // Explicit, because a child that is between `fork` and `exec` still has the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 struct EngineInner {
     handle: u64,
+    /// Process-wide identity. Blood numbers snapshots per engine, so a bare snapshot id from one
+    /// engine is also a plausible id in another.
+    uid: u64,
     in_memory: bool,
     poisoned: AtomicBool,
+    /// Mirrors Blood's standby flag, which only [`Engine::set_standby`] changes. Reading it here
+    /// needs no session, so it cannot be fooled by role changes such as `NOLOGIN`.
+    standby: AtomicBool,
+    /// Serializes standby transitions so that `standby` matches the last one that succeeded.
+    standby_change: Mutex<()>,
+    /// The directory lock, if this engine was opened under one. Every clone and session keeps
+    /// `EngineInner` alive, so the directory stays locked until the last of them has gone and the
+    /// database files are closed.
+    owner_lock: OnceLock<OwnerLock>,
+}
+
+impl EngineInner {
+    fn new(handle: u64, in_memory: bool) -> Self {
+        static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            handle,
+            uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+            in_memory,
+            poisoned: AtomicBool::new(false),
+            standby: AtomicBool::new(false),
+            standby_change: Mutex::new(()),
+            owner_lock: OnceLock::new(),
+        }
+    }
 }
 
 impl Drop for EngineInner {
@@ -196,10 +294,13 @@ impl Drop for EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return;
         }
-        ensure_blood_thread();
-        unsafe {
-            let _ = sys::bloodgres_engine_close(self.handle);
+        // If the thread cannot be registered, leak the engine for the same reason.
+        if let Ok(_thread) = try_enter_blood_thread() {
+            unsafe {
+                let _ = sys::bloodgres_engine_close(self.handle);
+            }
         }
+        // `owner_lock` is dropped after this, once the files are closed.
     }
 }
 
@@ -210,9 +311,12 @@ pub struct Engine {
 }
 
 /// Immutable O(1) Copy-on-Write database snapshot handle for fast test slot branching.
+///
+/// It belongs to the engine that captured it and can only be branched from that engine.
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
-    pub(crate) id: u64,
+    engine_uid: u64,
+    id: u64,
 }
 
 /// Retry briefly if an active engine handle sees transient `BLOODGRES_ERR_NOT_FOUND` contention.
@@ -254,7 +358,7 @@ impl Engine {
 
     /// Open a Bloodgres engine at `path` (or `":memory:"`).
     pub fn open(path: &str) -> Result<Self> {
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut handle: u64 = 0;
         let bytes = path.as_bytes();
         let status = unsafe { sys::bloodgres_engine_open(bytes.as_ptr(), bytes.len(), &mut handle) };
@@ -265,17 +369,27 @@ impl Engine {
             return Err(Error::Abi(status));
         }
         Ok(Self {
-            inner: Arc::new(EngineInner {
+            inner: Arc::new(EngineInner::new(
                 handle,
-                in_memory: path.is_empty() || path == ":memory:",
-                poisoned: AtomicBool::new(false),
-            }),
+                path.is_empty() || path == ":memory:",
+            )),
         })
     }
 
     /// Whether a Blood runtime trap has made this engine unusable.
     pub fn is_poisoned(&self) -> bool {
         self.inner.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Keep the directory lock `lock` until this engine and everything that shares it are gone.
+    pub(crate) fn hold_owner_lock(&self, lock: OwnerLock) {
+        let fresh = self.inner.owner_lock.set(lock).is_ok();
+        debug_assert!(fresh, "an engine is opened under one lock");
+    }
+
+    /// Whether this engine is a read-only standby.
+    pub(crate) fn is_standby(&self) -> bool {
+        self.inner.standby.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -293,7 +407,7 @@ impl Engine {
     /// Capture an immutable template snapshot (e.g. after running Laravel migrations once).
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut snap_id: u64 = 0;
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_snapshot(self.inner.handle, &mut snap_id)
@@ -305,13 +419,26 @@ impl Engine {
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
         }
-        Ok(Snapshot { id: snap_id })
+        Ok(Snapshot {
+            engine_uid: self.inner.uid,
+            id: snap_id,
+        })
     }
 
     /// Spawn a fresh isolated engine branched from `snap` in sub-millisecond time.
+    ///
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `snap` was captured by a different engine.
+    /// Clones of an [`Engine`] are the same engine; its branches are not.
     pub fn branch(&self, snap: Snapshot) -> Result<Self> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        if snap.engine_uid != self.inner.uid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot belongs to a different engine",
+            )
+            .into());
+        }
+        let _thread = ensure_blood_thread();
         let mut child_handle: u64 = 0;
         let status = retry_transient_not_found(4, || unsafe {
             sys::bloodgres_engine_branch(self.inner.handle, snap.id, &mut child_handle)
@@ -324,18 +451,14 @@ impl Engine {
             return Err(Error::Abi(status));
         }
         Ok(Self {
-            inner: Arc::new(EngineInner {
-                handle: child_handle,
-                in_memory: true,
-                poisoned: AtomicBool::new(false),
-            }),
+            inner: Arc::new(EngineInner::new(child_handle, true)),
         })
     }
 
     /// Flush a durable checkpoint (`db.bg.tmp` -> `db.bg` + truncate `wal.bg`).
     pub fn checkpoint(&self) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_checkpoint(self.inner.handle)
         });
@@ -349,9 +472,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Total compact redo-only committed WAL bytes written by this engine.
+    /// Total compact redo-only committed WAL bytes written by this engine, or `0` if the engine is
+    /// [poisoned](Self::is_poisoned): a trap may have left its locks held, so asking could hang.
     pub fn wal_bytes_written(&self) -> u64 {
-        ensure_blood_thread();
+        if self.is_poisoned() {
+            return 0;
+        }
+        let _thread = ensure_blood_thread();
         unsafe { sys::bloodgres_engine_wal_bytes(self.inner.handle) }
     }
 
@@ -359,7 +486,7 @@ impl Engine {
     /// on-disk `db.bg` format with CRC32C checksum). Open uncommitted transactions are excluded.
     pub fn dump_image(&self) -> Result<Vec<u8>> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
 
         let mut buf = vec![0u8; INITIAL_IMAGE_BUFFER_BYTES];
         for attempt in 0..16u32 {
@@ -421,7 +548,7 @@ impl Engine {
     /// [`Engine::dump_image`] (or a `db.bg` file). Returns an error if the image is damaged or
     /// fails CRC32C validation.
     pub fn from_image(image: &[u8]) -> Result<Self> {
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut handle: u64 = 0;
         let status = unsafe {
             sys::bloodgres_engine_load_image(image.as_ptr(), image.len(), &mut handle)
@@ -436,11 +563,7 @@ impl Engine {
             return Err(Error::Abi(sys::BLOODGRES_ERR_INVALID));
         }
         Ok(Self {
-            inner: Arc::new(EngineInner {
-                handle,
-                in_memory: true,
-                poisoned: AtomicBool::new(false),
-            }),
+            inner: Arc::new(EngineInner::new(handle, true)),
         })
     }
 
@@ -451,7 +574,7 @@ impl Engine {
     /// signaled, or `Ok(false)` if no matching session exists.
     pub fn cancel_query(&self, pid: i32, secret_key: i32) -> Result<bool> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let status = retry_transient_not_found(4, || unsafe {
             sys::bloodgres_engine_cancel_query(self.inner.handle, pid, secret_key)
         });
@@ -470,7 +593,7 @@ impl Engine {
     /// state lock.
     pub fn cancel_all(&self) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_cancel_all(self.inner.handle)
         });
@@ -518,7 +641,7 @@ impl Engine {
             }
             None => String::new(),
         };
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let bytes = owned.as_bytes();
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_set_archive_dir(self.inner.handle, bytes.as_ptr(), bytes.len())
@@ -538,7 +661,12 @@ impl Engine {
     /// timeline).
     pub fn set_standby(&self, standby: bool) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
+        let _change = self
+            .inner
+            .standby_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let on = i32::from(standby);
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_set_standby(self.inner.handle, on)
@@ -548,7 +676,10 @@ impl Engine {
                 self.inner.poisoned.store(true, Ordering::Release);
                 Err(read_thread_trap())
             }
-            sys::BLOODGRES_OK => Ok(()),
+            sys::BLOODGRES_OK => {
+                self.inner.standby.store(standby, Ordering::Release);
+                Ok(())
+            }
             other => Err(Error::Abi(other)),
         }
     }
@@ -563,7 +694,7 @@ impl Engine {
     /// streaming replication. Returns an empty `Vec` when no newer committed WAL exists yet.
     pub fn wal_read_since(&self, from_lsn: u64) -> Result<Vec<u8>> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
 
         let mut buf = vec![0u8; INITIAL_WAL_READ_BYTES];
         for attempt in 0..16u32 {
@@ -629,7 +760,7 @@ impl Engine {
     /// onto a standby engine, returning the final applied LSN.
     pub fn apply_wal_frames(&self, data: &[u8]) -> Result<u64> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut out_lsn: u64 = 0;
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_apply_wal(
@@ -676,7 +807,7 @@ impl Engine {
             PitrTarget::TimestampUs(us) => (PITR_TARGET_TIME_US, us),
         };
 
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut out_lsn: u64 = 0;
         let status = unsafe {
             sys::bloodgres_engine_restore_pitr(
@@ -722,7 +853,7 @@ impl Engine {
     /// Open a new PostgreSQL v3.0 session against this engine.
     pub fn open_session(&self) -> Result<Session> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut sess_handle: u64 = 0;
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_session_open(self.inner.handle, &mut sess_handle)
@@ -766,7 +897,7 @@ impl Session {
         out: &mut Vec<u8>,
     ) -> Result<(FeedStatus, usize)> {
         self.engine.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
 
         if out.len() < 4096 {
             out.resize(4096, 0);
@@ -1188,7 +1319,9 @@ impl Drop for Session {
         if self.engine.is_poisoned() {
             return;
         }
-        ensure_blood_thread();
+        let Ok(_thread) = try_enter_blood_thread() else {
+            return;
+        };
         let status = unsafe { sys::bloodgres_session_close(self.handle) };
         if status == sys::BLOODGRES_TRAP {
             self.engine.inner.poisoned.store(true, Ordering::Release);
@@ -1199,6 +1332,17 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_poisoned_engine_reports_zero_wal_bytes_and_still_drops() {
+        let engine = Engine::in_memory().expect("engine");
+        let session = engine.open_session().expect("session");
+        engine.poison();
+        assert_eq!(engine.wal_bytes_written(), 0);
+        assert!(matches!(engine.snapshot(), Err(Error::Poisoned)));
+        drop(session);
+        drop(engine);
+    }
 
     #[test]
     fn restore_swap_failure_restores_wal_and_cleans_staged_temp() {

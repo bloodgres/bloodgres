@@ -38,7 +38,9 @@ use crate::auth::{
     MIN_GENERATED_SCRAM_ITERATIONS, ScramServer, csprng_bytes, ct_eq, extract_startup_user,
     resolve_role, reverify_pg_authid_after_proof, zeroize_bytes,
 };
-use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot, prepare_db_dir};
+use crate::ffi::{
+    Engine, Error, FeedStatus, OwnerLock, Result, Session, Snapshot, prepare_db_dir,
+};
 use crate::repl::{
     self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupParseError, WalsenderContext,
 };
@@ -452,6 +454,7 @@ enum EngineSource {
 pub struct ServerBuilder {
     source: EngineSource,
     config: ServerConfig,
+    owner_lock: Option<OwnerLock>,
 }
 
 impl ServerBuilder {
@@ -540,6 +543,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Hand the directory lock to the engine this opens.
+    pub(crate) fn owner_lock(mut self, lock: OwnerLock) -> Self {
+        self.owner_lock = Some(lock);
+        self
+    }
+
     /// Validate configuration, open the underlying [`Engine`] if needed, and start listening.
     pub fn build(self) -> Result<Server> {
         self.config.validate()?;
@@ -549,6 +558,9 @@ impl ServerBuilder {
             EngineSource::OpenDir(path) => {
                 let canon = prepare_db_dir(&path)?;
                 let engine = Engine::open_dir(&canon)?;
+                if let Some(lock) = self.owner_lock {
+                    engine.hold_owner_lock(lock);
+                }
                 (engine, Some(canon))
             }
         };
@@ -817,6 +829,7 @@ impl Server {
         ServerBuilder {
             source: EngineSource::InMemory,
             config: ServerConfig::default(),
+            owner_lock: None,
         }
     }
 
@@ -834,6 +847,7 @@ impl Server {
         ServerBuilder {
             source: EngineSource::OpenDir(path.as_ref().to_path_buf()),
             config: ServerConfig::default(),
+            owner_lock: None,
         }
     }
 
@@ -847,6 +861,7 @@ impl Server {
         ServerBuilder {
             source: EngineSource::Existing(engine),
             config: ServerConfig::default(),
+            owner_lock: None,
         }
     }
 
@@ -874,7 +889,7 @@ impl Server {
             }
             None => None,
         };
-        let is_standby = primary_endpoint.is_some() || repl::query_is_in_recovery(&engine);
+        let is_standby = engine.is_standby();
         let was_standby = Arc::new(AtomicBool::new(is_standby));
         let timeline = Arc::new(AtomicU32::new(repl::query_engine_timeline(&engine)));
         let system_id = load_or_create_cluster_id(data_dir)?;
@@ -1038,7 +1053,7 @@ impl Server {
 
     /// Whether this server is currently operating in read-only standby recovery mode.
     pub fn is_standby(&self) -> bool {
-        repl::query_is_in_recovery(&self.engine)
+        self.engine.is_standby()
     }
 
     /// Stop any live WAL receiver cleanly and promote a read-only standby server to a writable
@@ -1068,7 +1083,7 @@ impl Server {
                 // not left orphaned without a receiver.
                 if !self.shutdown.load(Ordering::Acquire)
                     && !self.engine.is_poisoned()
-                    && repl::query_is_in_recovery(&self.engine)
+                    && self.engine.is_standby()
                     && let Some(ref endpoint) = self.walrecv_endpoint
                 {
                     self.walrecv_stop.store(false, Ordering::Release);

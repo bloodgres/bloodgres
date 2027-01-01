@@ -309,34 +309,6 @@ pub(crate) fn check_replication_privilege(
     }
 }
 
-/// Query `SELECT pg_is_in_recovery()` directly from Blood via an internal session.
-pub(crate) fn query_is_in_recovery(engine: &Engine) -> bool {
-    if engine.is_poisoned() {
-        return false;
-    }
-    let shutdown = AtomicBool::new(false);
-    let deadline = deadline_after(Duration::from_secs(2));
-    let Ok(mut session) = engine.open_session() else {
-        return false;
-    };
-    let startup = build_startup_frame("", "postgres", None, None);
-    let Ok(Some(startup_reply)) = exchange_internal(&mut session, &startup, deadline, &shutdown)
-    else {
-        return false;
-    };
-    if extract_pg_error(&startup_reply).is_some() {
-        return false;
-    }
-    let query = build_simple_query_frame("SELECT pg_is_in_recovery()");
-    let Ok(Some(reply)) = exchange_internal(&mut session, &query, deadline, &shutdown) else {
-        return false;
-    };
-    parse_data_rows(&reply)
-        .and_then(|rows| rows.into_iter().next())
-        .and_then(|mut row| row.drain(..).next().flatten())
-        .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"))
-}
-
 /// Query the real persisted WAL timeline of `engine` by inspecting the trailing `"BGRP"` section
 /// of [`Engine::dump_image`], defaulting to `1` if no `"BGRP"` section is present.
 pub(crate) fn query_engine_timeline(engine: &Engine) -> u32 {
@@ -671,7 +643,7 @@ struct WalsenderState<'a> {
 impl<'a> WalsenderState<'a> {
     fn current_timeline(&self) -> u32 {
         // Refresh cached timeline if engine transitioned out of standby (e.g., direct `engine().promote()`).
-        if self.ctx.was_standby.load(Ordering::Acquire) && !query_is_in_recovery(&self.engine) {
+        if self.ctx.was_standby.load(Ordering::Acquire) && !self.engine.is_standby() {
             let tl = query_engine_timeline(&self.engine);
             self.ctx.timeline.store(tl, Ordering::Release);
             self.ctx.was_standby.store(false, Ordering::Release);
