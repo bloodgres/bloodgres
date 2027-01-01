@@ -17,6 +17,7 @@ pub const FEED_EXCLUSIVE: i32 = 7i32    // the message at the front must run whi
 pub struct PreparedStmt {
     pub name: str
     pub plan: u64           // position in Session.plans
+    pub path: str = ""      // planning_path when it was analyzed
 }
 
 pub struct BoundPortal {
@@ -24,6 +25,10 @@ pub struct BoundPortal {
     pub plan: u64           // that of its statement when it was bound
     pub params: Vec<Val>
     pub result_formats: Vec<u16>
+    pub ran: bool = false                       // it never runs twice: later Executes go on with
+    pub rest: Option<std.bytes.Bytes> = .None   // the DataRows not sent yet
+    pub rest_at: u64 = 0u64                     // from here on
+    pub tag: str = ""                           // and its command tag, without the count of rows
 }
 
 pub struct Session {
@@ -65,6 +70,9 @@ pub struct Session {
     pub copy_portal: u64 = 0u64         // its portal
     pub copy_target: Option<CopyTarget> = .None
     pub copy_start_ns: u64 = 0u64
+    // What ALTER DATABASE / ALTER ROLE ... SET default_transaction_* said when the session began.
+    pub start_ro: bool = false
+    pub start_iso: IsolationLevel = IsolationLevel.ReadCommitted
 }
 
 @overflow(wrap)
@@ -209,6 +217,12 @@ pub fn session_step_watched(mut sess: Session, mut st: EngineState, input: [u8])
                     return FEED_TERMINATED
                 }
                 register_database(mut st, sess.database)
+                let role = std.mem.replace(mut st.login_role, sess.login_role)
+                let db = std.mem.replace(mut st.running_db, sess.database.clone())
+                sess.start_ro = session_read_only(st, sess.id)
+                sess.start_iso = session_isolation(st, sess.id)
+                st.login_role = role
+                st.running_db = move db
                 st.activity.push(SessionInfo { pid: sess.id, db: sess.database.clone(), login: sess.login_role, role: sess.login_role, application_name: move program })
                 write_startup_handshake(mut sess.tx_buf, sess.id, sess.secret_key)
                 QueryWatch.clear_cancel()
@@ -493,119 +507,43 @@ pub fn session_commit_done_with(mut sess: Session, move failed: Option<PgError>,
 fn sync_message(mut sess: Session) {
     clear_wait_timing(mut sess)
     sess.skip_until_sync = false
+    if sess.active_txn is .None { drop_portals(mut sess) }
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
 }
 
 fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } {
     // 'Q' Simple Query
     if tag == 81u8 {
-        return run_simple_query(mut sess, mut st, read_cstr(body, 0u64).0)
-    }
-
-    // Describe / Close need their kind byte.
-    if (tag == 68u8 || tag == 67u8) && body.len() == 0u64 {
-        extended_error(mut sess, mut st, SqlState.SyntaxError, "invalid message format")
-        return false
+        let at: u64 = 0u64
+        let sql = try read_last_text(body, mut at)
+        return match move sql {
+            .Ok(text) => run_simple_query(mut sess, mut st, text),
+            .Err(PgError { state, message }) => { fail_message(mut sess, mut st, true, state, message); false },
+        }
     }
 
     // 'P' Parse
-    if tag == 80u8 {
-        let (stmt_name, pos1) = read_cstr(body, 0u64)
-        let (sql, pos2) = read_cstr(body, pos1)
-        let nparams = if pos2 + 2u64 <= body.len() { read_u16_be(body, pos2).to_u64() } else { 0u64 }
-        let hints: Vec<u32> = Vec.with_capacity(nparams)
-        let pi: u64 = 0u64
-        let off = pos2 + 2u64
-        while pi < nparams && off + 4u64 <= body.len() {
-            hints.push(read_u32_be(body, off))
-            off = off + 4u64
-            pi = pi + 1u64
-        }
-        if sess_tx_indicator(sess) == 69u8 && !is_txn_control(sql) {
-            extended_error(mut sess, mut st, SqlState.InFailedSqlTransaction, "current transaction is aborted, commands ignored until end of transaction block")
-            return false
-        }
-        if find_stmt(sess.stmts, stmt_name) is .None && sess.stmts.len() >= 4096u64 {
-            extended_error(mut sess, mut st, SqlState.ProgramLimitExceeded, "too many prepared statements")
-            return false
-        }
-        let snap = current_session_snapshot(sess, st)
-        match planning_wait(mut sess, mut st, snap, sql, hints) {
-            PlanWait.Ready => {},
-            PlanWait.Wait => return true,
-            PlanWait.Failed => return false,
-        }
-        let prev_sid = std.mem.replace(mut st.running_session, sess.id)
-        let meta_res: Result<PreparedMeta, PgError> = try {
-            Result.Ok(analyze_statement(st, snap, sql, hints)?)
-        } catch {
-            PgError { state, message } => Result.Err(PgError { state, message: move message }),
-        }
-        st.running_session = prev_sid
-        match move meta_res {
-            .Ok(meta) => {
-                upsert_stmt(mut sess, move stmt_name, move meta)
-                write_simple_msg(mut sess.tx_buf, 49u8) // '1' ParseComplete
-            },
-            .Err(PgError { state, message }) => {
-                extended_error(mut sess, mut st, state, message)
-            },
-        }
-        return false
-    }
+    if tag == 80u8 { return parse_message(mut sess, mut st, body) }
 
     // 'B' Bind
     if tag == 66u8 { return bind_message(mut sess, mut st, body) }
 
-    // 'D' Describe
-    if tag == 68u8 {
-        let (name, _) = read_cstr(body, 1u64)
-        let fmts: Vec<u16> = Vec.new()
-        let plan: u64 = 0u64
-        if body[0u64] == 83u8 {
-            // 'S' Statement: the formats are not known yet and reported as text.
-            let .Some(i) = find_stmt(sess.stmts, name) else { return no_such(mut sess, mut st, "prepared statement", name) }
-            plan = sess.stmts[i].plan
-            if sess.plans[plan] is .Some(meta) { write_param_description(mut sess.tx_buf, meta.param_oids) }
-        } else {
-            let .Some(i) = find_portal(sess.portals, name) else { return no_such(mut sess, mut st, "portal", name) }
-            plan = sess.portals[i].plan
-            fmts = sess.portals[i].result_formats.clone()
+    // 'D' Describe, 'E' Execute and 'C' Close
+    if tag == 68u8 || tag == 69u8 || tag == 67u8 {
+        let wait = try name_message(mut sess, mut st, tag, body)
+        return match move wait {
+            .Ok(w) => w,
+            .Err(PgError { state, message }) => { extended_error(mut sess, mut st, state, message); false },
         }
-        if sess.plans[plan] is .Some(meta) {
-            if meta.has_rows { write_row_description(mut sess.tx_buf, meta.result_cols, fmts) }
-            else { write_simple_msg(mut sess.tx_buf, 110u8) } // 'n' NoData
-        }
-        return false
     }
 
     // 'c' CopyDone and 'f' CopyFail, unless they belong to a COPY that has failed
     if tag == 99u8 || tag == 102u8 {
         if tag == 102u8 || sess.copy_state == COPY_IDLE { return false }
         if sess.copy_sql is .Some(sql) { return run_simple_query(mut sess, mut st, sql.clone()) }
-        let wait = execute_message(mut sess, mut st, sess.copy_portal)
+        let wait = execute_message(mut sess, mut st, sess.copy_portal, 0i32)
         if !wait { end_copy(mut sess) }
         return wait
-    }
-
-    // 'E' Execute
-    if tag == 69u8 {
-        let (portal_name, _) = read_cstr(body, 0u64)
-        let .Some(at) = find_portal(sess.portals, portal_name) else { return no_such(mut sess, mut st, "portal", portal_name) }
-        return execute_message(mut sess, mut st, at)
-    }
-
-    // 'C' Close
-    if tag == 67u8 {
-        let kind = body[0u64]
-        let (name, _) = read_cstr(body, 1u64)
-        if kind == 83u8 {
-            if find_stmt(sess.stmts, name) is .Some(i) && (try sess.stmts.remove(i)) is .Ok(gone) { release_plan(mut sess, gone.plan) }
-        } else if find_portal(sess.portals, name) is .Some(i) && (try sess.portals.remove(i)) is .Ok(gone) {
-            release_plan(mut sess, gone.plan)
-        }
-        write_simple_msg(mut sess.tx_buf, 51u8) // '3' CloseComplete
-        return false
     }
 
     // 'H' Flush
@@ -624,23 +562,260 @@ fn handle_frontend_msg(mut sess: Session, mut st: EngineState, tag: u8, body: [u
     false
 }
 
-/// Execute portal `at`. Returns true to wait.
-fn execute_message(mut sess: Session, mut st: EngineState, at: u64) -> bool needs { std.sys.Fs, QueryWatch } {
+/// Handle a Parse message. Returns true to wait.
+fn parse_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } {
+    let name = ""
+    let sql = ""
+    let hints: Vec<u32> = []
+    let bad: Option<PgError> = try {
+        let at: u64 = 0u64
+        name = read_text(body, mut at)?
+        sql = read_text(body, mut at)?
+        let n = read_count(body, mut at)?
+        need_bytes(body, at, n * 4u64)?
+        for i in 0u64..n { hints.push(read_u32_be(body, at + i * 4u64)) }
+        need_end(body, at + n * 4u64)?
+        Option.None
+    } catch { PgError { state, message } => Option.Some(PgError { state, message: move message }) }
+    if move bad is .Some(PgError { state, message }) {
+        extended_error(mut sess, mut st, state, message)
+        return false
+    }
+    if sess_tx_indicator(sess) == 69u8 && !is_txn_control(sql) {
+        extended_error(mut sess, mut st, SqlState.InFailedSqlTransaction, TXN_ABORTED)
+        return false
+    }
+    if find_stmt(sess.stmts, name) is .None && sess.stmts.len() >= 4096u64 {
+        extended_error(mut sess, mut st, SqlState.ProgramLimitExceeded, "too many prepared statements")
+        return false
+    }
+    let meta: Option<PreparedMeta> = .None
+    let path = ""
+    let wait = plan_statement(mut sess, mut st, sql, hints, mut meta, mut path)
+    if move meta is .Some(fresh) {
+        upsert_stmt(mut sess, move name, move fresh, move path)
+        write_simple_msg(mut sess.tx_buf, 49u8) // '1' ParseComplete
+    }
+    wait == PlanWait.Wait
+}
+
+/// Analyze `sql` with the settings, the role and the database of the session, as it will run. Without a
+/// `meta` and if it need not wait, the error has been reported.
+fn plan_statement(mut sess: Session, mut st: EngineState, sql: str, hints: Vec<u32>, mut meta: Option<PreparedMeta>, mut path: str) -> PlanWait needs { QueryWatch } {
+    lend_to_planner(mut sess, mut st)
+    path = planning_path(st)
+    let snap = current_session_snapshot(sess, st)
+    let wait = planning_wait(mut sess, mut st, snap, sql, hints)
+    let failed: Option<PgError> = .None
+    if wait == PlanWait.Ready {
+        match try analyze_statement(st, snap, sql, hints) {
+            .Ok(fresh) => meta = .Some(move fresh),
+            .Err(PgError { state, message }) => failed = .Some(PgError { state, message: move message }),
+        }
+    }
+    take_from_planner(mut sess, mut st)
+    if move failed is .Some(PgError { state, message }) { extended_error(mut sess, mut st, state, message) }
+    wait
+}
+
+fn lend_to_planner(mut sess: Session, mut st: EngineState) {
+    st.login_role = sess.login_role
+    st.running_session = sess.id
+    st.running_db = sess.database.clone()
+    std.mem.swap(mut st.session_gucs, mut sess.gucs)
+    swap_txn_gucs(mut sess, mut st)
+    let pending = std.mem.take(mut st.running_gucs)
+    assume_roles(mut st, pending)
+    st.running_gucs = move pending
+}
+
+fn take_from_planner(mut sess: Session, mut st: EngineState) {
+    swap_txn_gucs(mut sess, mut st)
+    std.mem.swap(mut st.session_gucs, mut sess.gucs)
+    st.running_db = ""
+    st.running_session = 0u32
+    st.login_role = ROLE_POSTGRES
+    let none: Vec<TxnGuc> = []
+    assume_roles(mut st, none)
+}
+
+fn swap_txn_gucs(mut sess: Session, mut st: EngineState) {
+    match std.mem.take(mut sess.active_txn) {
+        .Some(tx) => {
+            std.mem.swap(mut tx.local_gucs, mut st.running_gucs)
+            sess.active_txn = .Some(move tx)
+        },
+        .None => {},
+    }
+}
+
+/// What the names of a statement being planned depend on, besides the catalog: "" as long as nobody has
+/// changed the role or the search_path.
+fn planning_path(st: EngineState) -> str {
+    let path = i10_current_search_path(st)
+    if path.len() == 0u64 && st.running_role == st.login_role { return "" }
+    "${st.running_role} ${path}"
+}
+
+/// planning_path between statements. Nearly always there is no setting it could come from.
+fn session_path(mut sess: Session, mut st: EngineState) -> str {
+    let plain = sess.gucs.len() == 0u64 && st.db_gucs.len() == 0u64 && !role_has_configs(st, sess.login_role)
+    if plain && sess.active_txn is .Some(tx) && tx.local_gucs.len() > 0u64 { plain = false }
+    if plain { return "" }
+    lend_to_planner(mut sess, mut st)
+    let path = planning_path(st)
+    take_from_planner(mut sess, mut st)
+    move path
+}
+
+/// Handle Describe, Execute or Close, which name a statement or a portal. Returns true to wait.
+fn name_message(mut sess: Session, mut st: EngineState, tag: u8, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let at: u64 = 0u64
+    let kind = 80u8
+    if tag != 69u8 {
+        need_bytes(body, 0u64, 1u64)?
+        kind = body[0u64]
+        at = 1u64
+        if kind != 83u8 && kind != 80u8 { fail bad_message("invalid ${if tag == 68u8 { "DESCRIBE" } else { "CLOSE" }} message subtype ${kind}") }
+    }
+    let name = read_text(body, mut at)?
+    let max_rows: i32 = 0i32
+    if tag == 69u8 {
+        need_bytes(body, at, 4u64)?
+        max_rows = read_i32_be(body, at)
+        at = at + 4u64
+    }
+    need_end(body, at)?
+    let found = if kind == 83u8 { find_stmt(sess.stmts, name) } else { find_portal(sess.portals, name) }
+    if tag == 67u8 {
+        if found is .Some(i) {
+            if kind == 83u8 { if (try sess.stmts.remove(i)) is .Ok(gone) { release_plan(mut sess, gone.plan) } }
+            else if (try sess.portals.remove(i)) is .Ok(gone) { release_plan(mut sess, gone.plan) }
+        }
+        write_simple_msg(mut sess.tx_buf, 51u8) // '3' CloseComplete
+        return false
+    }
+    let .Some(i) = found else { fail if kind == 83u8 { no_statement(name) } else { pg_err_of(custom_state("34000"), "portal \"%\" does not exist", name) } }
+    if tag == 69u8 { return execute_message(mut sess, mut st, i, max_rows) }
+    // The formats of a statement are not known yet and reported as text.
+    let text: Vec<u16> = Vec.new()
+    let plan = if kind == 83u8 { sess.stmts[i].plan } else { sess.portals[i].plan }
+    if sess.plans[plan] is .Some(meta) {
+        if kind == 83u8 { write_param_description(mut sess.tx_buf, meta.param_oids) }
+        if meta.has_rows { write_row_description(mut sess.tx_buf, meta.result_cols, if kind == 83u8 { text } else { sess.portals[i].result_formats }) }
+        else { write_simple_msg(mut sess.tx_buf, 110u8) } // 'n' NoData
+    }
+    false
+}
+
+/// Execute portal `at` and send at most `max_rows` rows, or all if that is not positive. Returns true to wait.
+fn execute_message(mut sess: Session, mut st: EngineState, at: u64, max_rows: i32) -> bool needs { std.sys.Fs, QueryWatch } {
+    if sess.portals[at].ran { return resume_portal(mut sess, mut st, at, max_rows) }
     let plan = sess.portals[at].plan
     // Lent to the statement and put back whatever becomes of it.
     let .Some(meta) = std.mem.take(mut sess.plans[plan]) else { return false }
     let params = std.mem.take(mut sess.portals[at].params)
+    let before = open_xid(sess)
+    let mark = sess.tx_buf.len()
+    seed_txn_modes(sess, mut st)
     let wait = execute_portal(mut sess, mut st, at, mut meta, params)
+    // DISCARD ALL has taken the portal and its plan away.
+    if at >= sess.portals.len() || plan >= sess.plans.len() { return wait }
     sess.portals[at].params = move params
     sess.plans[plan] = .Some(move meta)
-    wait
+    if wait || sess.skip_until_sync || sess.copy_state == COPY_RECEIVING { return wait }
+    // Portals do not outlive their transaction.
+    if before != 0u64 && open_xid(sess) != before { drop_portals(mut sess) } else { portal_ran(mut sess, at, mark, max_rows) }
+    false
+}
+
+/// Portal `at` has run, with its response in tx_buf from `mark` on. What is more than `max_rows` rows
+/// stays behind for the Executes to come.
+fn portal_ran(mut sess: Session, at: u64, mark: u64, max_rows: i32) {
+    let out = sess.tx_buf.view_of()
+    // The response ends with CommandComplete or EmptyQueryResponse, neither of which is long.
+    let done = out.len() - 1u64
+    while done > mark && !(out[done] == 67u8 && out.len() - done > 5u64 && read_u32_be(out, done + 1u64).to_u64() == out.len() - done - 1u64) { done = done - 1u64 }
+    sess.portals[at].ran = true
+    if out[done] != 67u8 { return }
+    let end = out.len() - 1u64
+    while end > done + 5u64 && is_digit(out[end - 1u64]) { end = end - 1u64 }
+    sess.portals[at].tag = std.text.from_utf8_slice(out[done + 5u64..end]) catch { std.Malformed { .. } => "" }
+    let has_rows = if sess.plans[sess.portals[at].plan] is .Some(meta) { meta.has_rows } else { false }
+    if !has_rows { return }
+    let rest = std.bytes.Bytes.new()
+    if max_rows > 0i32 {
+        let cut = mark
+        while cut < done && out[cut] != 68u8 { cut = after_frame(out, cut) } // notices come first
+        let sent = after_rows(out, mut cut, done, max_rows)
+        if sent == max_rows.to_u64() {
+            rest.push_bytes(out[cut..done])
+            sess.tx_buf.truncate(cut)
+            write_simple_msg(mut sess.tx_buf, 115u8) // 's' PortalSuspended
+        }
+    }
+    sess.portals[at].rest = .Some(move rest)
+}
+
+/// Execute a portal that has run before.
+fn resume_portal(mut sess: Session, mut st: EngineState, at: u64, max_rows: i32) -> bool needs { QueryWatch } {
+    if sess_tx_indicator(sess) == 69u8 {
+        extended_error(mut sess, mut st, SqlState.InFailedSqlTransaction, TXN_ABORTED)
+        return false
+    }
+    if sess.portals[at].tag.len() == 0u64 { write_empty_query(mut sess.tx_buf); return false }
+    let .Some(rest) = std.mem.take(mut sess.portals[at].rest) else {
+        extended_error(mut sess, mut st, custom_state("55000"), "portal \"${sess.portals[at].name}\" cannot be run")
+        return false
+    }
+    let from = sess.portals[at].rest_at
+    let to = from
+    let sent = after_rows(rest.view_of(), mut to, rest.len(), max_rows)
+    sess.tx_buf.push_bytes(rest.view_of()[from..to])
+    sess.portals[at].rest_at = to
+    if max_rows > 0i32 && sent == max_rows.to_u64() { write_simple_msg(mut sess.tx_buf, 115u8) }
+    else { write_command_complete(mut sess.tx_buf, if sess.portals[at].tag.ends_with(" ") { "${sess.portals[at].tag}${sent}" } else { sess.portals[at].tag.clone() }) }
+    sess.portals[at].rest = .Some(move rest)
+    false
+}
+
+fn after_frame(frames: [u8], at: u64) -> u64 { at + 1u64 + read_u32_be(frames, at + 1u64).to_u64() }
+
+/// Move `at` past `max` frames if that is positive, and up to `end` else. Gives how many it were.
+fn after_rows(frames: [u8], mut at: u64, end: u64, max: i32) -> u64 {
+    let n: u64 = 0u64
+    while at < end && (max <= 0i32 || n < max.to_u64()) {
+        at = after_frame(frames, at)
+        n = n + 1u64
+    }
+    n
+}
+
+fn drop_portals(mut sess: Session) {
+    for p in std.mem.take(mut sess.portals) { release_plan(mut sess, p.plan) }
 }
 
 /// Handle a Bind message. Returns true to wait.
 fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool needs { std.sys.Fs, QueryWatch } {
-    let (portal_name, pos1) = read_cstr(body, 0u64)
-    let (stmt_name, pos2) = read_cstr(body, pos1)
-    let .Some(at) = find_stmt(sess.stmts, stmt_name) else { return no_such(mut sess, mut st, "prepared statement", stmt_name) }
+    let pos2: u64 = 0u64
+    let portal_name = ""
+    let stmt_name = ""
+    let bad: Option<PgError> = try {
+        portal_name = read_text(body, mut pos2)?
+        stmt_name = read_text(body, mut pos2)?
+        Option.None
+    } catch { PgError { state, message } => Option.Some(PgError { state, message: move message }) }
+    let found = find_stmt(sess.stmts, stmt_name)
+    if bad is .None && found is .None { bad = .Some(no_statement(stmt_name)) }
+    if move bad is .Some(PgError { state, message }) {
+        extended_error(mut sess, mut st, state, message)
+        return false
+    }
+    let at = found ?? 0u64
+    if sess_tx_indicator(sess) == 69u8 && sess.plans[sess.stmts[at].plan] is .Some(meta) && !is_txn_control(meta.sql) {
+        extended_error(mut sess, mut st, SqlState.InFailedSqlTransaction, TXN_ABORTED)
+        return false
+    }
     if find_portal(sess.portals, portal_name) is .None && sess.portals.len() >= 4096u64 {
         extended_error(mut sess, mut st, SqlState.ProgramLimitExceeded, "too many open portals")
         return false
@@ -653,8 +828,8 @@ fn bind_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool need
     let plan = sess.stmts[at].plan
     let snap = current_session_snapshot(sess, st)
     let bound: Result<BoundPortal, PgError> = try {
-        let .Some(meta) = sess.plans[plan] else { fail bad_bind() }
-        Result.Ok(read_bind(st, snap, body, pos2, move portal_name, plan, meta.param_oids)?)
+        let .Some(meta) = sess.plans[plan] else { fail no_statement(stmt_name) }
+        Result.Ok(read_bind(st, snap, body, pos2, move portal_name, plan, stmt_name, meta)?)
     } catch {
         PgError { state, message } => Result.Err(PgError { state, message: move message }),
     }
@@ -680,61 +855,125 @@ fn revalidate(mut sess: Session, mut st: EngineState, at: u64) -> PlanWait needs
     let plan = sess.stmts[at].plan
     let sql = ""
     let hints: Vec<u32> = []
+    let now = session_path(mut sess, mut st)
+    let same_catalog = false
     if sess.plans[plan] is .Some(meta) {
-        if meta.catalog_epoch == st.catalog_epoch { return PlanWait.Ready }
+        same_catalog = meta.catalog_epoch == st.catalog_epoch
+        if same_catalog && now == sess.stmts[at].path { return PlanWait.Ready }
         sql = meta.sql.clone()
         hints = meta.param_oids.clone()
     }
-    let snap = current_session_snapshot(sess, st)
-    let wait = planning_wait(mut sess, mut st, snap, sql, hints)
+    let mark = sess.tx_buf.len()
+    let found: Option<PreparedMeta> = .None
+    let wait = plan_statement(mut sess, mut st, sql, hints, mut found, mut now)
     if wait != PlanWait.Ready { return wait }
-    let prev_sid = std.mem.replace(mut st.running_session, sess.id)
-    let fresh_res = try analyze_statement(st, snap, sql, hints)
-    st.running_session = prev_sid
-    if move fresh_res is .Ok(fresh) {
+    if move found is .Some(fresh) {
         let same = if sess.plans[plan] is .Some(meta) { same_result_shape(fresh.result_cols, meta.result_cols) } else { false }
         if same {
             sess.stmts[at].plan = add_plan(mut sess, move fresh)
+            sess.stmts[at].path = move now
             release_plan(mut sess, plan)
             return PlanWait.Ready
         }
-    }
+    } else if same_catalog { return PlanWait.Failed }
+    sess.tx_buf.truncate(mark)
     extended_error(mut sess, mut st, SqlState.RevalidateCachedQuery, "cached plan must not change result type")
     PlanWait.Failed
 }
 
 /// The rest of a Bind message from `off` on: parameter formats, parameters and result formats.
-fn read_bind(st: EngineState, snap: Snapshot, body: [u8], off: u64, move name: str, plan: u64, param_oids: Vec<u32>) -> BoundPortal needs { std.sys.Fs, QueryWatch } fails { PgError } {
+fn read_bind(st: EngineState, snap: Snapshot, body: [u8], off: u64, move name: str, plan: u64, stmt: str, meta: PreparedMeta) -> BoundPortal needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let at = off
     let pfmts = read_formats(body, mut at)?
-    if !has_bytes(body, at, 2u64) { fail bad_bind() }
-    let count = read_u16_be(body, at).to_u64()
-    at = at + 2u64
+    let count = read_count(body, mut at)?
+    if pfmts.len() > 1u64 && pfmts.len() != count { fail bad_message("bind message has ${pfmts.len()} parameter formats but ${count} parameters") }
+    // PostgreSQL refuses surplus parameters too; here they have always been ignored.
+    if count < meta.param_oids.len() { fail bad_message("bind message supplies ${count} parameters, but prepared statement \"${stmt}\" requires ${meta.param_oids.len()}") }
     let params: Vec<Val> = Vec.with_capacity(count)
     for i in 0u64..count {
-        if !has_bytes(body, at, 4u64) { fail bad_bind() }
+        need_bytes(body, at, 4u64)?
         let len = read_i32_be(body, at)
         at = at + 4u64
-        if len < 0i32 { params.push(Val.Null); continue }
-        if !has_bytes(body, at, len.to_u64()) { fail bad_bind() }
-        let oid = if i < param_oids.len() { param_oids[i] } else { OID_TEXT }
-        params.push(decode_pg_param_st(st, snap, oid, col_format(pfmts, i), body[at..at + len.to_u64()])?)
+        if len == -1i32 { params.push(Val.Null); continue }
+        if len < 0i32 { fail bad_message(MESSAGE_SHORT) }
+        need_bytes(body, at, len.to_u64())?
+        params.push(decode_pg_param_st(st, snap, if i < meta.param_oids.len() { meta.param_oids[i] } else { OID_TEXT }, col_format(pfmts, i), body[at..at + len.to_u64()])?)
         at = at + len.to_u64()
     }
     // Clients have been known to leave the result formats out.
-    let fmts = read_formats(body, mut at) catch { PgError { .. } => [] }
+    let fmts: Vec<u16> = if at == body.len() { [] } else { read_formats(body, mut at)? }
+    need_end(body, at)?
+    if fmts.len() > 1u64 && fmts.len() != meta.result_cols.len() { fail bad_message("bind message has ${fmts.len()} result formats but query has ${meta.result_cols.len()} columns") }
     BoundPortal { name: move name, plan, params: move params, result_formats: move fmts }
 }
 
 fn read_formats(body: [u8], mut at: u64) -> Vec<u16> fails { PgError } {
-    if !has_bytes(body, at, 2u64) { fail bad_bind() }
-    let count = read_u16_be(body, at).to_u64()
-    at = at + 2u64
-    if !has_bytes(body, at, count * 2u64) { fail bad_bind() }
+    let count = read_count(body, mut at)?
+    need_bytes(body, at, count * 2u64)?
     let out: Vec<u16> = Vec.with_capacity(count)
-    for i in 0u64..count { out.push(read_u16_be(body, at + i * 2u64)) }
+    for i in 0u64..count {
+        let code = read_u16_be(body, at + i * 2u64)
+        if code > 1u16 { fail pg_err(SqlState.InvalidArgument, "unsupported format code: ${code}") }
+        out.push(code)
+    }
     at = at + count * 2u64
     move out
+}
+
+const MESSAGE_SHORT: str = "insufficient data left in message"
+const TXN_ABORTED: str = "current transaction is aborted, commands ignored until end of transaction block"
+
+fn bad_message(what: str) -> PgError { pg_err(custom_state("08P01"), what.clone()) }
+
+fn no_statement(name: str) -> PgError { pg_err_of(SqlState.InvalidSqlStatementName, "prepared statement \"%\" does not exist", name) }
+
+fn need_bytes(body: [u8], off: u64, n: u64) fails { PgError } {
+    if off > body.len() || n > body.len() - off { fail bad_message(MESSAGE_SHORT) }
+}
+
+fn need_end(body: [u8], at: u64) fails { PgError } { if at != body.len() { fail bad_message("invalid message format") } }
+
+fn read_count(body: [u8], mut at: u64) -> u64 fails { PgError } {
+    need_bytes(body, at, 2u64)?
+    at = at + 2u64
+    read_u16_be(body, at - 2u64).to_u64()
+}
+
+/// A string and its zero byte.
+fn read_text(body: [u8], mut at: u64) -> str fails { PgError } {
+    let from = at
+    while at < body.len() && body[at] != 0u8 { at = at + 1u64 }
+    if at == body.len() { fail bad_message("invalid string in message") }
+    at = at + 1u64
+    std.text.from_utf8_slice(body[from..at - 1u64]) catch { std.Malformed { .. } => fail bad_utf8(body[from..at - 1u64]) }
+}
+
+/// The string a message ends with.
+fn read_last_text(body: [u8], mut at: u64) -> str fails { PgError } {
+    let end = at
+    while end < body.len() && body[end] != 0u8 { end = end + 1u64 }
+    if end < body.len() { need_end(body, end + 1u64)? }
+    read_text(body, mut at)?
+}
+
+/// 22021 with the first bytes of `s` that are not UTF-8.
+fn bad_utf8(s: [u8]) -> PgError {
+    let from: u64 = 0u64
+    let n: u64 = 0u64
+    while from < s.len() {
+        let b = s[from]
+        n = if b < 192u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else if b < 248u8 { 4u64 } else { 1u64 }
+        if n > s.len() - from { n = s.len() - from; break }
+        if (try std.text.from_utf8_slice(s[from..from + n])) is .Err(_) { break }
+        from = from + n
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("invalid byte sequence for encoding \"UTF8\":")
+    for i in from..from + n {
+        out.push_str(" 0x")
+        for d in [s[i] >> 4u8, s[i] & 15u8] { out.push_byte(if d < 10u8 { 48u8 + d } else { 87u8 + d }) }
+    }
+    pg_err(custom_state("22021"), bs(out))
 }
 
 fn stmt_deadline_expired(sess: Session, st: EngineState) -> bool needs { QueryWatch } {
@@ -764,6 +1003,28 @@ fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: Pre
         .Err(PgError { state, message }) => extended_error(mut sess, mut st, state, message),
     }
     false
+}
+
+/// Open a transaction with the modes the session has for new ones.
+fn begin_txn(mut sess: Session, mut st: EngineState) {
+    seed_txn_modes(sess, mut st)
+    let next = new_txn(mut st, session_isolation(st, sess.id), sess.database)
+    next.read_only = session_read_only(st, sess.id)
+    sess.active_txn = .Some(move next)
+}
+
+/// Let the modes the session began with hold again, unless it has others. RESET and DISCARD ALL go back to them.
+fn seed_txn_modes(sess: Session, mut st: EngineState) {
+    if sess.start_ro {
+        let has = false
+        for e in st.session_ro { if e.0 == sess.id { has = true } }
+        if !has { st.session_ro.push((sess.id, true)) }
+    }
+    if sess.start_iso != IsolationLevel.ReadCommitted {
+        let has = false
+        for e in st.session_iso { if e.0 == sess.id { has = true } }
+        if !has { st.session_iso.push((sess.id, sess.start_iso)) }
+    }
 }
 
 /// Answer portal `at` by one search of the primary key, or return false and change nothing that the
@@ -850,9 +1111,7 @@ fn i10_execute_fast_ctrl(mut sess: Session, mut st: EngineState, meta: PreparedM
         if sess.active_txn is .Some(_) || !has_database(st, sess.database) { return false }
         next_statement(mut st)
         end_wait(mut st, 0u64, sess.id)
-        let next = new_txn(mut st, session_isolation(st, sess.id), sess.database)
-        next.read_only = session_read_only(st, sess.id)
-        sess.active_txn = .Some(move next)
+        begin_txn(mut sess, mut st)
         write_command_complete(mut sess.tx_buf, "BEGIN")
         show_activity(sess, mut st, ACTIVITY_IN_TXN, meta.sql)
         return true
@@ -1041,7 +1300,7 @@ fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool ne
             sess.has_stmt_start = true
         }
         if as_one && sess.active_txn is .None {
-            sess.active_txn = .Some(new_txn(mut st, session_isolation(st, sess.id), sess.database))
+            begin_txn(mut sess, mut st)
             sess.implicit_block = true
         }
         if sess.implicit_block && (batch_word(stmts[i], 0u64) == "begin" || batch_word(stmts[i], 0u64) == "start") { sess.implicit_block = false }
@@ -1118,6 +1377,7 @@ fn finish_simple_query(mut sess: Session) {
     end_copy(mut sess)
     clear_wait_timing(mut sess)
     sess.implicit_block = false
+    if sess.active_txn is .None { drop_portals(mut sess) }
     write_ready_for_query(mut sess.tx_buf, sess_tx_indicator(sess))
 }
 
@@ -1195,6 +1455,7 @@ fn open_xid(sess: Session) -> u64 { if sess.active_txn is .Some(tx) { tx.xid } e
 /// Before a statement runs: what `st` needs to know of its session. Returns the XID of the open transaction.
 fn lend_to_statement(mut sess: Session, mut st: EngineState, sql: str) -> u64 {
     show_activity(sess, mut st, ACTIVITY_ACTIVE, sql)
+    seed_txn_modes(sess, mut st)
     st.login_role = sess.login_role
     if !sess.waiting {
         sess.wait_lock_mark = st.lock_seq
@@ -1225,6 +1486,7 @@ fn take_from_statement(mut sess: Session, mut st: EngineState, xid: u64, failed:
         sess.copy_data = move data
         sess.copy_target = .Some(move target)
     }
+    keep_read_only(mut sess)
     let now = open_xid(sess)
     if xid != 0u64 && now != 0u64 && now != xid { sess.chained = true }
     let clean_fail = std.mem.replace(mut st.stmt_clean_fail, false)
@@ -1237,6 +1499,18 @@ fn take_from_statement(mut sess: Session, mut st: EngineState, xid: u64, failed:
     show_activity(sess, mut st, sess_activity(sess), "")
 }
 
+/// set_config('transaction_read_only', 'on', ...) left this among the settings of the transaction.
+fn keep_read_only(mut sess: Session) {
+    if sess.active_txn is .Some(tx) { if tx.read_only || layer_setting(tx.local_gucs, "transaction_read_only") is .None { return } } else { return }
+    match std.mem.take(mut sess.active_txn) {
+        .Some(tx) => {
+            tx.read_only = true
+            sess.active_txn = .Some(move tx)
+        },
+        .None => {},
+    }
+}
+
 fn show_activity(sess: Session, mut st: EngineState, state: u8, sql: str) {
     let none: Vec<TxnGuc> = []
     if sess.active_txn is .Some(tx) { note_activity(mut st, sess.id, state, sql, sess.gucs, tx.local_gucs) } else { note_activity(mut st, sess.id, state, sql, sess.gucs, none) }
@@ -1246,14 +1520,14 @@ fn sess_activity(sess: Session) -> u8 {
     if sess.active_txn is .Some(tx) { if tx.aborted { ACTIVITY_ABORTED } else { ACTIVITY_IN_TXN } } else { ACTIVITY_IDLE }
 }
 
-fn discard_wire_plans(mut sess: Session, tag: str) {
-    if !text_is(tag, "DISCARD ALL") && !text_is(tag, "DISCARD PLANS") { return }
-    for s in std.mem.take(mut sess.stmts) { release_plan(mut sess, s.plan) }
-    if text_is(tag, "DISCARD ALL") {
-        sess.stmts = Vec.new()
-        sess.portals = Vec.new()
-        sess.plans = Vec.new()
-    }
+/// DISCARD ALL forgets what was prepared. DISCARD PLANS does not: a plan is made again when it is needed.
+fn discard_wire_plans(mut sess: Session, mut st: EngineState, tag: str) {
+    if !text_is(tag, "DISCARD ALL") { return }
+    sess.stmts = Vec.new()
+    sess.portals = Vec.new()
+    sess.plans = Vec.new()
+    set_session_read_only(mut st, sess.id, .None)
+    st.session_iso.retain { e => e.0 != sess.id }
 }
 
 fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
@@ -1261,7 +1535,7 @@ fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<V
     let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
     take_from_statement(mut sess, mut st, xid, res is .Err(_))
     send_notices(mut sess, mut st, res)
-    if res is .Ok(out) { discard_wire_plans(mut sess, out.tag) }
+    if res is .Ok(out) { discard_wire_plans(mut sess, mut st, out.tag) }
     move res
 }
 
@@ -1280,7 +1554,7 @@ fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, 
     let res = try i10_execute_tokens_cached(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id, mut meta.i10_cache)
     take_from_statement(mut sess, mut st, xid, res is .Err(_))
     send_notices(mut sess, mut st, res)
-    if res is .Ok(out) { discard_wire_plans(mut sess, out.tag) }
+    if res is .Ok(out) { discard_wire_plans(mut sess, mut st, out.tag) }
     move res
 }
 
@@ -1303,19 +1577,8 @@ fn report_extended(mut sess: Session, state: SqlState, message: str) {
 }
 
 fn is_txn_control(sql: str) -> bool {
-    let lo = ascii_lower(sql.trim())
-    lo.starts_with("rollback") || lo.starts_with("commit") || lo.starts_with("abort") || lo.starts_with("end")
-}
-
-fn has_bytes(body: [u8], off: u64, n: u64) -> bool {
-    off <= body.len() && n <= body.len() - off
-}
-
-fn bad_bind() -> PgError { pg_err(SqlState.SyntaxError, "invalid Bind message format") }
-
-fn no_such(mut sess: Session, mut st: EngineState, what: str, name: str) -> bool needs { QueryWatch } {
-    extended_error(mut sess, mut st, SqlState.InvalidSqlStatementName, "${what} '${name}' does not exist")
-    false
+    let head = batch_word(sql, 0u64)
+    text_is(head, "rollback") || text_is(head, "commit") || text_is(head, "abort") || text_is(head, "end")
 }
 
 fn same_result_shape(a: Vec<ColDesc>, b: Vec<ColDesc>) -> bool {
@@ -1352,13 +1615,14 @@ fn read_startup_params(body: [u8], mut database: str, mut user: str, mut program
 }
 
 // --- Statement / Portal Tables ---
-fn upsert_stmt(mut sess: Session, move name: str, move meta: PreparedMeta) {
+fn upsert_stmt(mut sess: Session, move name: str, move meta: PreparedMeta, move path: str) {
     let plan = add_plan(mut sess, move meta)
     if find_stmt(sess.stmts, name) is .Some(i) {
         let old = std.mem.replace(mut sess.stmts[i].plan, plan)
+        sess.stmts[i].path = move path
         release_plan(mut sess, old)
     } else {
-        sess.stmts.push(PreparedStmt { name: move name, plan })
+        sess.stmts.push(PreparedStmt { name: move name, plan, path: move path })
     }
 }
 

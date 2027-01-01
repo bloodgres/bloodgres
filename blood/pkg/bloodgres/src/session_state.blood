@@ -378,6 +378,12 @@ pub fn normalize_guc_value(name: str, move value: Option<str>) -> Option<str> fa
             },
         }
     }
+    if text_is(name, "transaction_isolation") || text_is(name, "default_transaction_isolation") {
+        let .Some(raw) = value else { return .None }
+        let level = ascii_lower(raw.trim())
+        if isolation_named(level) is .None { fail invalid_timeout_err(name, raw) }
+        return .Some(move level)
+    }
     if text_is(name, "ivfflat.probes") {
         match move value {
             .None => return .None,
@@ -498,6 +504,13 @@ pub fn check_known_guc(name: str) fails { PgError } {
     }
 }
 
+fn isolation_named(level: str) -> Option<IsolationLevel> {
+    if text_is(level, "serializable") { return .Some(IsolationLevel.Serializable) }
+    if text_is(level, "repeatable read") { return .Some(IsolationLevel.RepeatableRead) }
+    if text_is(level, "read committed") || text_is(level, "read uncommitted") { return .Some(IsolationLevel.ReadCommitted) }
+    .None
+}
+
 /// The value of a setting nobody has set.
 fn default_setting(name: str, iso: IsolationLevel) -> Option<str> {
     if text_is(name, "transaction_isolation") || text_is(name, "default_transaction_isolation") {
@@ -601,9 +614,11 @@ fn db_default_setting(st: EngineState, db: str, name: str, iso: IsolationLevel) 
 pub fn read_setting_in(st: EngineState, db_name: str, pending: Vec<TxnGuc>, name: str, iso: IsolationLevel) -> Option<str> {
     if text_is(name, "archive_mode") { return .Some(if st.archive_dir.len() > 0u64 { "on" } else { "off" }) }
     if text_is(name, "archive_dir") { return .Some(st.archive_dir.clone()) }
-    if text_is(name, "transaction_read_only") { return .Some(if st.standby || st.running_ro { "on" } else { "off" }) }
+    if text_is(name, "transaction_read_only") { return .Some(if st.standby || st.running_ro || layer_setting(pending, name) is .Some(_) { "on" } else { "off" }) }
     if is_role_setting(name) { return .Some(shown_role(st, pending, name)) }
     let db = if st.running_db.len() > 0u64 { st.running_db.clone() } else { db_name.clone() }
+    // SET keeps the modes of new transactions of a session elsewhere.
+    let by_session = text_is(name, "default_transaction_read_only") || text_is(name, "default_transaction_isolation")
     let changed = layer_setting(pending, name)
     if changed is .None { changed = layer_setting(st.running_gucs, name) }
     if changed is .Some(value) {
@@ -615,6 +630,10 @@ pub fn read_setting_in(st: EngineState, db_name: str, pending: Vec<TxnGuc>, name
             return .Some(format_pg_memory_bytes(if st.bufpool.shared_buffers_bytes > 0u64 { st.bufpool.shared_buffers_bytes } else { SHARED_BUFFERS_DEFAULT }))
         }
         return .Some(if st.bufpool.autovacuum_state == 1u8 { "off" } else { "on" })
+    }
+    if by_session {
+        if text_is(name, "default_transaction_read_only") { return .Some(if session_read_only(st, st.running_session) { "on" } else { "off" }) }
+        return default_setting(name, session_isolation(st, st.running_session))
     }
     for g in st.session_gucs { if g.0 == name { return .Some(g.1.clone()) } }
     db_default_setting(st, db, name, iso)
@@ -689,7 +708,13 @@ pub fn set_session_guc(mut st: EngineState, name: str, value: Option<str>) {
 /// Keep what a committed transaction set for its session.
 pub fn apply_committed_gucs(mut st: EngineState, changes: Vec<TxnGuc>) {
     for g in changes {
-        if !g.local && g.kind == TXN_SETTING { set_session_guc(mut st, g.name, copy_guc(g).value) }
+        if g.local || g.kind != TXN_SETTING { continue }
+        if g.session_id != 0u32 && text_is(g.name, "default_transaction_read_only") {
+            set_session_read_only(mut st, g.session_id, if g.value is .Some(v) { .Some(text_is(v, "on")) } else { .None })
+        } else if g.session_id != 0u32 && text_is(g.name, "default_transaction_isolation") {
+            st.session_iso.retain { e => e.0 != g.session_id }
+            if g.value is .Some(v) { st.session_iso.push((g.session_id, isolation_named(v) ?? IsolationLevel.ReadCommitted)) }
+        } else { set_session_guc(mut st, g.name, copy_guc(g).value) }
     }
 }
 
@@ -873,8 +898,20 @@ pub fn eval_session_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEn
             check_known_guc(name)?
             check_cluster_guc(st, env.snap, name, local)?
             value = normalize_guc_value(name, move raw_value)?
+            if text_is(name, "transaction_read_only") || text_is(name, "transaction_isolation") {
+                // A query is running, so these can change no more but for the first to go on. That ends with the transaction.
+                local = true
+                let now = read_setting(st, cx.gucs, name, st.running_iso) ?? ""
+                let want = value ?? "off"
+                if want != now && !text_is(want, "on") {
+                    if text_is(name, "transaction_isolation") { fail pg_err(SqlState.ActiveSqlTransaction, "SET TRANSACTION ISOLATION LEVEL must be called before any query") }
+                    if st.standby { fail pg_err(SqlState.FeatureNotSupported, "cannot set transaction read-write mode during recovery") }
+                    fail pg_err(SqlState.ActiveSqlTransaction, "transaction read-write mode must be set before any query")
+                }
+                if want == now { return Val.Text(move now) }
+            }
         }
-        cx.gucs.push(TxnGuc { name: name.clone(), value: move value, local })
+        cx.gucs.push(TxnGuc { name: name.clone(), value: move value, local, session_id: st.running_session })
         return Val.Text(read_setting(st, cx.gucs, name, st.running_iso) ?? "")
     }
     if text_is(name, "archive_dir") {
@@ -894,7 +931,10 @@ pub fn keep_notices(mut st: EngineState, mut cx: ExecCx) {
 }
 
 pub fn flush_gucs(mut st: EngineState, mut cx: ExecCx) {
-    for g in cx.gucs { st.running_gucs.push(copy_guc(g)) }
+    for g in cx.gucs {
+        if g.kind == TXN_SETTING && text_is(g.name, "transaction_read_only") { st.running_ro = true }
+        st.running_gucs.push(copy_guc(g))
+    }
     cx.gucs.truncate(0u64)
     flush_reads(mut st, mut cx)
     flush_sequences(mut st, mut cx)
