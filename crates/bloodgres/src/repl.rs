@@ -20,6 +20,11 @@ use crate::auth::{
     pbkdf2_hmac_sha256_interruptible, sha256, zeroize_bytes,
 };
 use crate::ffi::{Engine, Error, FeedStatus, PG_EPOCH_UNIX_MICROS, Result, Session};
+use crate::internal::{
+    Admin, PgQueryOutcome, build_param_query_pipeline, build_simple_query_frame,
+    build_startup_frame, encode_frame, exchange_internal, extract_pg_error, open_admin, parse_bool,
+    parse_data_rows, query_rows, read_bgrp_str, read_leb128_u64,
+};
 use crate::server::{
     ClientTransport, LINGER_TIMEOUT, deadline_after, final_error_as_fatal, shut_down_poisoned,
 };
@@ -63,9 +68,6 @@ const BLOOD_XID_LIMIT: u64 = 4_611_686_018_427_387_904;
 const PG_OID_INT4: u32 = 23;
 const PG_OID_TEXT: u32 = 25;
 
-type PgRows = Vec<Vec<Option<String>>>;
-type PgQueryOutcome = std::result::Result<PgRows, (String, String)>;
-
 /// Replication startup mode parsed from the PostgreSQL `StartupMessage` `replication` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplicationMode {
@@ -79,127 +81,109 @@ pub(crate) enum ReplicationMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartupInfo {
     pub(crate) user: String,
+    /// The database of a walsender: as in PostgreSQL, the user name unless given.
     pub(crate) database: String,
+    /// The database of a SQL session: what the engine opens, which is `postgres` unless given.
+    pub(crate) sql_database: String,
     pub(crate) replication: Option<ReplicationMode>,
+    /// A value of `replication` that is none, to be refused once the client is authenticated.
+    pub(crate) invalid_replication: Option<String>,
 }
 
-/// Failure while parsing `StartupMessage` parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StartupParseError {
-    Malformed(&'static str),
-    InvalidReplication(String),
-}
-
-/// Parse `user`, `database`, and `replication` from a PostgreSQL v3.0 `StartupMessage` frame.
+/// Parse `user`, `database`, and `replication` from a PostgreSQL v3.0 `StartupMessage` frame, or
+/// tell what is malformed.
 pub(crate) fn parse_startup_info(
     startup_frame: &[u8],
-) -> std::result::Result<StartupInfo, StartupParseError> {
+) -> std::result::Result<StartupInfo, &'static str> {
     if startup_frame.len() < 9 {
-        return Err(StartupParseError::Malformed("malformed StartupMessage"));
+        return Err("malformed StartupMessage");
     }
     let body = &startup_frame[8..];
     let mut off = 0usize;
     let mut user: Option<String> = None;
     let mut database: Option<String> = None;
-    let mut replication: Option<Option<ReplicationMode>> = None;
+    let mut replication: Option<std::result::Result<Option<ReplicationMode>, String>> = None;
 
     while off < body.len() {
         if body[off] == 0 {
             if off + 1 != body.len() {
-                return Err(StartupParseError::Malformed(
-                    "trailing bytes after StartupMessage terminator",
-                ));
+                return Err("trailing bytes after StartupMessage terminator");
             }
             let user_s = user.unwrap_or_default();
-            let db_s = match database {
-                Some(d) if !d.is_empty() => d,
-                _ if !user_s.is_empty() => user_s.clone(),
-                _ => "postgres".to_owned(),
+            let database = database.filter(|d| !d.is_empty());
+            let (replication, invalid_replication) = match replication {
+                Some(Ok(mode)) => (mode, None),
+                Some(Err(value)) => (None, Some(value)),
+                None => (None, None),
             };
             return Ok(StartupInfo {
+                sql_database: database.clone().unwrap_or_else(|| "postgres".to_owned()),
+                database: database.unwrap_or_else(|| user_s.clone()),
                 user: user_s,
-                database: db_s,
-                replication: replication.flatten(),
+                replication,
+                invalid_replication,
             });
         }
         let Some(key_rel) = body[off..].iter().position(|&b| b == 0) else {
-            return Err(StartupParseError::Malformed(
-                "unterminated StartupMessage key",
-            ));
+            return Err("unterminated StartupMessage key");
         };
         let key = std::str::from_utf8(&body[off..off + key_rel])
-            .map_err(|_| StartupParseError::Malformed("non-UTF-8 StartupMessage key"))?;
+            .map_err(|_| "non-UTF-8 StartupMessage key")?;
         off += key_rel + 1;
         if off >= body.len() {
-            return Err(StartupParseError::Malformed(
-                "missing StartupMessage parameter value",
-            ));
+            return Err("missing StartupMessage parameter value");
         }
         let Some(val_rel) = body[off..].iter().position(|&b| b == 0) else {
-            return Err(StartupParseError::Malformed(
-                "unterminated StartupMessage value",
-            ));
+            return Err("unterminated StartupMessage value");
         };
         let val = std::str::from_utf8(&body[off..off + val_rel])
-            .map_err(|_| StartupParseError::Malformed("non-UTF-8 StartupMessage value"))?;
+            .map_err(|_| "non-UTF-8 StartupMessage value")?;
         off += val_rel + 1;
 
         match key {
             "user" => {
                 if user.is_some() {
-                    return Err(StartupParseError::Malformed(
-                        "duplicate user parameter in StartupMessage",
-                    ));
+                    return Err("duplicate user parameter in StartupMessage");
                 }
                 user = Some(val.to_owned());
             }
             "database" => {
                 if database.is_some() {
-                    return Err(StartupParseError::Malformed(
-                        "duplicate database parameter in StartupMessage",
-                    ));
+                    return Err("duplicate database parameter in StartupMessage");
                 }
                 database = Some(val.to_owned());
             }
             "replication" => {
                 if replication.is_some() {
-                    return Err(StartupParseError::Malformed(
-                        "duplicate replication parameter in StartupMessage",
-                    ));
+                    return Err("duplicate replication parameter in StartupMessage");
                 }
-                let parsed = parse_replication_param(val)?;
-                replication = Some(parsed);
+                replication = Some(parse_replication_param(val).ok_or_else(|| val.to_owned()));
             }
             _ => {}
         }
     }
 
-    Err(StartupParseError::Malformed(
-        "missing StartupMessage terminator",
-    ))
+    Err("missing StartupMessage terminator")
 }
 
-fn parse_replication_param(
-    val: &str,
-) -> std::result::Result<Option<ReplicationMode>, StartupParseError> {
+/// `None` if `val` is not a value of `replication`.
+fn parse_replication_param(val: &str) -> Option<Option<ReplicationMode>> {
     if val.eq_ignore_ascii_case("true")
         || val.eq_ignore_ascii_case("on")
         || val.eq_ignore_ascii_case("yes")
         || val == "1"
     {
-        Ok(Some(ReplicationMode::Physical))
+        Some(Some(ReplicationMode::Physical))
     } else if val.eq_ignore_ascii_case("database") {
-        Ok(Some(ReplicationMode::Database))
+        Some(Some(ReplicationMode::Database))
     } else if val.eq_ignore_ascii_case("false")
         || val.eq_ignore_ascii_case("off")
         || val.eq_ignore_ascii_case("no")
         || val == "0"
     {
-        Ok(None)
+        Some(None)
     } else {
-        Err(StartupParseError::InvalidReplication(format!(
-            "invalid value for parameter \"replication\": \"{val}\""
-        )))
+        None
     }
 }
 
@@ -213,102 +197,62 @@ pub(crate) enum ReplPrivResult {
 }
 
 /// Verify that `username` holds `rolcanlogin && (rolsuper || rolreplication)` in
-/// `pg_catalog.pg_roles` (checking `oid = 10` for empty bootstrap username rather than
-/// short-circuiting).
+/// `pg_catalog.pg_roles`.
 pub(crate) fn check_replication_privilege(
     engine: &Engine,
     username: &str,
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> Result<ReplPrivResult> {
-    if username.contains('\0') {
+    if username.is_empty() || username.contains('\0') {
         return Ok(ReplPrivResult::Denied);
     }
     if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
         return Ok(ReplPrivResult::Failed);
     }
 
-    let mut session = engine.open_session()?;
-    let startup = build_startup_frame("", "postgres", None, None);
-    let Some(startup_reply) = exchange_internal(&mut session, &startup, deadline, shutdown)? else {
-        return Ok(ReplPrivResult::Failed);
-    };
-    if let Some((code, _)) = extract_pg_error(&startup_reply) {
-        if code == "28000" {
-            if username.is_empty() {
-                // Bootstrap superuser (oid 10) is NOLOGIN.
+    let mut session = match open_admin(engine, "postgres", deadline, shutdown)? {
+        Admin::Session(session) => session,
+        Admin::NoLogin(roles) => {
+            // No superuser may log in, so `username` is none. `pg_roles` is readable by every role
+            // that may.
+            if !roles.iter().any(|r| r.name == username && r.can_login) {
                 return Ok(ReplPrivResult::CannotLogin);
             }
-            // Bootstrap role (oid 10) may have been altered NOLOGIN while another SUPERUSER LOGIN
-            // role is connecting; fall back to opening the session as `username` itself (pg_roles
-            // is readable by any login role, and Blood's login_role checks rolcanlogin).
-            session = engine.open_session()?;
-            let user_startup = build_startup_frame(username, "postgres", None, None);
-            let Some(user_reply) =
-                exchange_internal(&mut session, &user_startup, deadline, shutdown)?
-            else {
-                return Ok(ReplPrivResult::Failed);
-            };
-            if let Some((ucode, _)) = extract_pg_error(&user_reply) {
-                if ucode == "28000" {
-                    return Ok(ReplPrivResult::CannotLogin);
-                }
+            let mut session = engine.open_session()?;
+            let startup = build_startup_frame(username, "postgres", None, None);
+            let reply = exchange_internal(&mut session, &startup, deadline, shutdown)?;
+            if reply.is_none_or(|r| extract_pg_error(&r).is_some()) {
                 return Ok(ReplPrivResult::Failed);
             }
-        } else {
-            return Ok(ReplPrivResult::Failed);
+            session
         }
-    }
-
-    let query_msg = if username.is_empty() {
-        build_simple_query_frame(
-            "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE oid = 10",
-        )
-    } else {
-        build_param_query_pipeline(
-            "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1",
-            &[username],
-            1,
-        )
+        Admin::Failed => return Ok(ReplPrivResult::Failed),
     };
-    let Some(query_reply) = exchange_internal(&mut session, &query_msg, deadline, shutdown)? else {
-        return Ok(ReplPrivResult::Failed);
-    };
-    if let Some((code, _)) = extract_pg_error(&query_reply) {
-        if code == "42P01" {
-            return Ok(if username.is_empty() || username == "postgres" {
-                ReplPrivResult::Allowed
-            } else {
-                ReplPrivResult::Denied
-            });
-        }
-        return Ok(ReplPrivResult::Failed);
-    }
 
-    let Some(rows) = parse_data_rows(&query_reply) else {
-        return Ok(ReplPrivResult::Failed);
+    let query = build_param_query_pipeline(
+        "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1",
+        &[username],
+        1,
+    );
+    let rows = match query_rows(&mut session, &query, deadline, shutdown)? {
+        Some(Ok(rows)) => rows,
+        Some(Err(_)) | None => return Ok(ReplPrivResult::Failed),
     };
     let Some(row) = rows.first() else {
         return Ok(ReplPrivResult::Denied);
     };
-    if row.len() != 3 {
+    let [can_login, is_super, is_repl] = row.as_slice() else {
         return Ok(ReplPrivResult::Failed);
-    }
-    let parse_bool = |cell: &Option<String>| {
-        cell.as_deref()
-            .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"))
     };
-    let can_login = parse_bool(&row[0]);
-    let is_super = parse_bool(&row[1]);
-    let is_repl = parse_bool(&row[2]);
-    if !can_login {
-        return Ok(ReplPrivResult::CannotLogin);
-    }
-    if is_super || is_repl {
-        Ok(ReplPrivResult::Allowed)
+    let holds = |cell: &Option<String>| cell.as_deref().is_some_and(parse_bool);
+    Ok(if !holds(can_login) {
+        ReplPrivResult::CannotLogin
+    } else if holds(is_super) || holds(is_repl) {
+        ReplPrivResult::Allowed
     } else {
-        Ok(ReplPrivResult::Denied)
-    }
+        ReplPrivResult::Denied
+    })
 }
 
 /// Query the real persisted WAL timeline of `engine` by inspecting the trailing `"BGRP"` section
@@ -349,28 +293,6 @@ pub(crate) fn parse_bgrp_timeline(image: &[u8]) -> u32 {
         pos -= 1;
     }
     1
-}
-
-fn read_leb128_u64(data: &[u8], off: &mut usize) -> Option<u64> {
-    let mut v = 0u64;
-    let mut shift = 0u32;
-    while shift < 64 {
-        let b = *data.get(*off)?;
-        *off += 1;
-        v |= u64::from(b & 0x7F) << shift;
-        if b < 0x80 {
-            return Some(v);
-        }
-        shift += 7;
-    }
-    None
-}
-
-fn read_bgrp_str<'a>(data: &'a [u8], off: &mut usize) -> Option<&'a str> {
-    let n = usize::try_from(read_leb128_u64(data, off)?).ok()?;
-    let slice = data.get(*off..off.checked_add(n)?)?;
-    *off += n;
-    std::str::from_utf8(slice).ok()
 }
 
 fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
@@ -629,6 +551,30 @@ impl<'a> BufferedTransport<'a> {
     }
 }
 
+/// A session for catalog and slot queries on behalf of the admitted walsender `user`: with superuser
+/// rights if any superuser may log in, and otherwise as `user` itself, which holds `REPLICATION`.
+fn open_repl_session(
+    engine: &Engine,
+    user: &str,
+    db: &str,
+    shutdown: &AtomicBool,
+) -> Result<Session> {
+    let deadline = deadline_after(Duration::from_secs(5));
+    match open_admin(engine, db, deadline, shutdown)? {
+        Admin::Session(session) => return Ok(session),
+        Admin::NoLogin(_) => {
+            let mut session = engine.open_session()?;
+            let startup = build_startup_frame(user, db, None, None);
+            let reply = exchange_internal(&mut session, &startup, deadline, shutdown)?;
+            if reply.is_some_and(|r| extract_pg_error(&r).is_none()) {
+                return Ok(session);
+            }
+        }
+        Admin::Failed => {}
+    }
+    Err(io::Error::other("failed to initialize internal replication session").into())
+}
+
 struct WalsenderState<'a> {
     io: BufferedTransport<'a>,
     engine: Engine,
@@ -660,44 +606,13 @@ impl<'a> WalsenderState<'a> {
 
     fn ensure_admin_session(&mut self) -> Result<&mut Session> {
         if self.admin_session.is_none() {
-            let mut s = self.engine.open_session()?;
-            // M1: Physical replication NEVER binds to or auto-creates `self.database`.
+            // M1: Physical replication NEVER binds to or auto-creates `self.database`. In Database
+            // mode, admission has checked that it exists.
             let db = match self.mode {
-                ReplicationMode::Physical => "postgres",
-                ReplicationMode::Database => {
-                    if self.database.is_empty() {
-                        "postgres"
-                    } else {
-                        &self.database
-                    }
-                }
+                ReplicationMode::Database if !self.database.is_empty() => &self.database,
+                _ => "postgres",
             };
-            let startup = build_startup_frame("", db, None, None);
-            let deadline = deadline_after(Duration::from_secs(5));
-            let reply = exchange_internal(&mut s, &startup, deadline, self.shutdown)?;
-            if reply
-                .as_deref()
-                .and_then(extract_pg_error)
-                .is_some_and(|(c, _)| c == "28000")
-                && !self.user.is_empty()
-            {
-                s = self.engine.open_session()?;
-                let user_startup = build_startup_frame(&self.user, db, None, None);
-                let user_reply =
-                    exchange_internal(&mut s, &user_startup, deadline, self.shutdown)?;
-                if user_reply.is_none()
-                    || user_reply.as_deref().and_then(extract_pg_error).is_some()
-                {
-                    return Err(io::Error::other(
-                        "failed to initialize internal replication session",
-                    )
-                    .into());
-                }
-            } else if reply.is_none() || reply.as_deref().and_then(extract_pg_error).is_some() {
-                return Err(
-                    io::Error::other("failed to initialize internal replication session").into(),
-                );
-            }
+            let s = open_repl_session(&self.engine, &self.user, db, self.shutdown)?;
             self.admin_session = Some(s);
         }
         Ok(self.admin_session.as_mut().expect("admin session initialized"))
@@ -1848,42 +1763,21 @@ fn run_logical_streaming(
     }
 
     // Open a dedicated internal session connected to `slot_db` so logical changes match the slot's DB.
-    let mut slot_sess = state.engine.open_session()?;
-    let startup = build_startup_frame("", &slot_db, None, None);
-    let init_reply = exchange_internal(
-        &mut slot_sess,
-        &startup,
-        deadline_after(Duration::from_secs(5)),
-        state.shutdown,
-    )?;
-    let init_failed = if init_reply
-        .as_deref()
-        .and_then(extract_pg_error)
-        .is_some_and(|(c, _)| c == "28000")
-        && !state.user.is_empty()
-    {
-        slot_sess = state.engine.open_session()?;
-        let user_startup = build_startup_frame(&state.user, &slot_db, None, None);
-        let user_reply = exchange_internal(
-            &mut slot_sess,
-            &user_startup,
-            deadline_after(Duration::from_secs(5)),
-            state.shutdown,
-        )?;
-        user_reply.is_none() || user_reply.as_deref().and_then(extract_pg_error).is_some()
-    } else {
-        init_reply.is_none() || init_reply.as_deref().and_then(extract_pg_error).is_some()
-    };
-    if init_failed {
-        return Ok(if state.send_error_and_ready(
-            "XX000",
-            "failed to open logical replication database session",
-        ) {
-            WalsenderStep::Continue
-        } else {
-            WalsenderStep::Abort
-        });
-    }
+    let mut slot_sess =
+        match open_repl_session(&state.engine, &state.user, &slot_db, state.shutdown) {
+            Ok(session) => session,
+            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => return Err(e),
+            Err(_) => {
+                return Ok(if state.send_error_and_ready(
+                    "XX000",
+                    "failed to open logical replication database session",
+                ) {
+                    WalsenderStep::Continue
+                } else {
+                    WalsenderStep::Abort
+                });
+            }
+        };
 
     if !state
         .io
@@ -2784,22 +2678,17 @@ fn sleep_interruptible(dur: Duration, stop: &AtomicBool, shutdown: &AtomicBool) 
 fn query_standby_start_lsn(engine: &Engine) -> Result<u64> {
     let shutdown = AtomicBool::new(false);
     let deadline = deadline_after(Duration::from_secs(2));
-    if let Ok(mut sess) = engine.open_session() {
-        let startup = build_startup_frame("", "postgres", None, None);
-        if let Ok(Some(s_reply)) = exchange_internal(&mut sess, &startup, deadline, &shutdown)
-            && extract_pg_error(&s_reply).is_none()
+    if let Admin::Session(mut session) = open_admin(engine, "postgres", deadline, &shutdown)? {
+        let query = build_simple_query_frame(
+            "SELECT COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_lsn())",
+        );
+        if let Some(Ok(rows)) = query_rows(&mut session, &query, deadline, &shutdown)?
+            && let Some(lsn) = rows
+                .first()
+                .and_then(|row| row.first()?.as_deref())
+                .and_then(parse_lsn_strict)
         {
-            let q = build_simple_query_frame(
-                "SELECT COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_lsn())",
-            );
-            if let Ok(Some(q_reply)) = exchange_internal(&mut sess, &q, deadline, &shutdown)
-                && let Some(lsn) = parse_data_rows(&q_reply)
-                    .and_then(|rows| rows.into_iter().next())
-                    .and_then(|mut row| row.drain(..).next().flatten())
-                    .and_then(|s| parse_lsn_strict(&s))
-            {
-                return Ok(lsn);
-            }
+            return Ok(lsn);
         }
     }
     engine.apply_wal_frames(&[])
@@ -3241,96 +3130,6 @@ fn read_and_validate_identify_system(
 // PG v3.0 Wire Frame Builders & Parsers
 // ---------------------------------------------------------------------------
 
-fn encode_frame(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + body.len());
-    out.push(tag);
-    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-    out.extend_from_slice(body);
-    out
-}
-
-fn build_startup_frame(
-    user: &str,
-    database: &str,
-    replication: Option<&str>,
-    application_name: Option<&str>,
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(64 + user.len() + database.len());
-    body.extend_from_slice(&196_608u32.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0");
-    body.extend_from_slice(database.as_bytes());
-    body.push(0);
-    if let Some(rep) = replication {
-        body.extend_from_slice(b"replication\0");
-        body.extend_from_slice(rep.as_bytes());
-        body.push(0);
-    }
-    if let Some(app) = application_name {
-        body.extend_from_slice(b"application_name\0");
-        body.extend_from_slice(app.as_bytes());
-        body.push(0);
-    }
-    body.push(0);
-
-    let len = (body.len() + 4) as u32;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
-    frame
-}
-
-fn build_simple_query_frame(sql: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(sql.len() + 1);
-    body.extend_from_slice(sql.as_bytes());
-    body.push(0);
-    encode_frame(b'Q', &body)
-}
-
-fn build_param_query_pipeline(sql: &str, params: &[&str], max_rows: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128 + sql.len());
-
-    // Parse ('P')
-    let mut parse_body = Vec::with_capacity(1 + sql.len() + 1 + 2 + 4 * params.len());
-    parse_body.push(0);
-    parse_body.extend_from_slice(sql.as_bytes());
-    parse_body.push(0);
-    parse_body.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for _ in params {
-        parse_body.extend_from_slice(&PG_OID_TEXT.to_be_bytes());
-    }
-    out.extend_from_slice(&encode_frame(b'P', &parse_body));
-
-    // Bind ('B')
-    let mut bind_body = Vec::with_capacity(32);
-    bind_body.push(0);
-    bind_body.push(0);
-    bind_body.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for _ in params {
-        bind_body.extend_from_slice(&0u16.to_be_bytes());
-    }
-    bind_body.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for p in params {
-        bind_body.extend_from_slice(&(p.len() as i32).to_be_bytes());
-        bind_body.extend_from_slice(p.as_bytes());
-    }
-    bind_body.extend_from_slice(&1u16.to_be_bytes());
-    bind_body.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&encode_frame(b'B', &bind_body));
-
-    // Execute ('E')
-    let mut exec_body = Vec::with_capacity(5);
-    exec_body.push(0);
-    exec_body.extend_from_slice(&max_rows.to_be_bytes());
-    out.extend_from_slice(&encode_frame(b'E', &exec_body));
-
-    // Sync ('S')
-    out.extend_from_slice(&encode_frame(b'S', &[]));
-    out
-}
-
 fn random_backend_key_data() -> (i32, i32) {
     let mut rand_bytes = [0u8; 8];
     let _ = csprng_bytes(&mut rand_bytes);
@@ -3511,171 +3310,6 @@ fn extract_cstr_body(body: &[u8]) -> Option<&str> {
     std::str::from_utf8(s).ok()
 }
 
-fn exchange_internal(
-    session: &mut Session,
-    message: &[u8],
-    deadline: Instant,
-    shutdown: &AtomicBool,
-) -> Result<Option<Vec<u8>>> {
-    let mut input = message;
-    let mut scratch = vec![0u8; 4096];
-    let mut reply = Vec::new();
-    loop {
-        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Ok(None);
-        }
-        match session.feed_inner(input, &mut scratch)? {
-            (FeedStatus::Ok(written), _) => {
-                input = &[];
-                if written == 0 {
-                    return Ok((!reply.is_empty()).then_some(reply));
-                }
-                reply.extend_from_slice(&scratch[..written]);
-                if frames_have_ready_for_query(&reply) || extract_pg_error(&reply).is_some() {
-                    return Ok(Some(reply));
-                }
-            }
-            (FeedStatus::NeedMore, _) => return Ok(None),
-            (FeedStatus::Terminated, written) => {
-                if written > 0 {
-                    reply.extend_from_slice(&scratch[..written]);
-                }
-                return Ok((!reply.is_empty()).then_some(reply));
-            }
-            (FeedStatus::WouldBlock, _) => {
-                input = &[];
-                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                let rem = deadline
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO);
-                if rem.is_zero() {
-                    return Ok(None);
-                }
-                thread::sleep(rem.min(Duration::from_millis(1)));
-            }
-        }
-    }
-}
-
-fn frames_have_ready_for_query(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return false;
-        }
-        if tag == b'Z' {
-            return true;
-        }
-        pos += 1 + len;
-    }
-    false
-}
-
-fn extract_pg_error(bytes: &[u8]) -> Option<(String, String)> {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return Some(("XX000".to_owned(), "malformed backend frame".to_owned()));
-        }
-        if tag == b'E' {
-            let body = &bytes[pos + 5..pos + 1 + len];
-            let mut code = String::from("XX000");
-            let mut msg = String::new();
-            let mut off = 0usize;
-            while off < body.len() && body[off] != 0 {
-                let ft = body[off];
-                off += 1;
-                let end = body[off..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| off + p)
-                    .unwrap_or(body.len());
-                let val = String::from_utf8_lossy(&body[off..end]);
-                match ft {
-                    b'C' => code = val.into_owned(),
-                    b'M' => msg = val.into_owned(),
-                    _ => {}
-                }
-                off = (end + 1).min(body.len());
-            }
-            if msg.is_empty() {
-                let _ = write!(msg, "database error ({code})");
-            }
-            return Some((code, msg));
-        }
-        pos += 1 + len;
-    }
-    None
-}
-
-fn parse_data_rows(bytes: &[u8]) -> Option<PgRows> {
-    let mut rows = Vec::new();
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return None;
-        }
-        if tag == b'D' {
-            let body = &bytes[pos + 5..pos + 1 + len];
-            if body.len() < 2 {
-                return None;
-            }
-            let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
-            let mut at = 2usize;
-            let mut row = Vec::with_capacity(ncols);
-            for _ in 0..ncols {
-                if at + 4 > body.len() {
-                    return None;
-                }
-                let clen = i32::from_be_bytes([
-                    body[at],
-                    body[at + 1],
-                    body[at + 2],
-                    body[at + 3],
-                ]);
-                at += 4;
-                if clen < 0 {
-                    row.push(None);
-                } else {
-                    let ulen = clen as usize;
-                    if at + ulen > body.len() {
-                        return None;
-                    }
-                    let txt = std::str::from_utf8(&body[at..at + ulen]).ok()?.to_owned();
-                    row.push(Some(txt));
-                    at += ulen;
-                }
-            }
-            rows.push(row);
-        }
-        pos += 1 + len;
-    }
-    Some(rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3713,10 +3347,28 @@ mod tests {
         for v in ["false", "off", "no", "0"] {
             assert_eq!(parse_startup_info(&make(Some(v))).unwrap().replication, None);
         }
-        assert!(matches!(
-            parse_startup_info(&make(Some("bogus"))),
-            Err(StartupParseError::InvalidReplication(_))
-        ));
+        let info = parse_startup_info(&make(Some("bogus"))).unwrap();
+        assert_eq!(info.invalid_replication.as_deref(), Some("bogus"));
+        assert_eq!(info.replication, None);
+
+        // The engine and admission must never disagree on who or what was asked for.
+        let raw = |params: &[u8]| {
+            let mut frame = (params.len() as u32 + 8).to_be_bytes().to_vec();
+            frame.extend_from_slice(&196_608u32.to_be_bytes());
+            frame.extend_from_slice(params);
+            parse_startup_info(&frame)
+        };
+        for twice in [
+            &b"user\0alice\0user\0postgres\0\0"[..],
+            b"user\0alice\0database\0a\0database\0b\0\0",
+        ] {
+            assert!(raw(twice).is_err());
+        }
+        let info = raw(b"user\0alice\0\0").unwrap();
+        assert_eq!((&*info.database, &*info.sql_database), ("alice", "postgres"));
+        let info = raw(b"user\0alice\0database\0app\0\0").unwrap();
+        assert_eq!((&*info.database, &*info.sql_database), ("app", "app"));
+        assert_eq!(raw(b"database\0app\0\0").unwrap().user, "");
     }
 
     #[test]

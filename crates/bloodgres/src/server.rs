@@ -12,9 +12,8 @@
 //!   `tls-server-end-point` channel binding.
 //! - Local `0700` Unix domain socket (on Unix) with peer-trust authentication.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 #[cfg(not(unix))]
@@ -28,25 +27,27 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
 pub use crate::auth::{AuthMode, RoleLookup, ScramVerifier};
 use crate::auth::{
     DEFAULT_SCRAM_ITERATIONS, MAX_GENERATED_SCRAM_ITERATIONS, MAX_SASL_MESSAGE_BYTES,
-    MIN_GENERATED_SCRAM_ITERATIONS, ScramServer, csprng_bytes, ct_eq, extract_startup_user,
-    resolve_role, reverify_pg_authid_after_proof, zeroize_bytes,
+    Lookup, LookupOutcome, MIN_GENERATED_SCRAM_ITERATIONS, ScramServer, check_cleartext_password,
+    lookup_role, recheck_after_proof, resolve_role, seed_boot_password, set_role_password,
+    zeroize_bytes,
 };
+use crate::datadir::{load_or_create_cluster_id, load_or_create_mock_secret};
 use crate::ffi::{
     Engine, Error, FeedStatus, OwnerLock, Result, Session, Snapshot, prepare_db_dir,
 };
 use crate::repl::{
-    self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupParseError, WalsenderContext,
+    self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupInfo, WalsenderContext,
 };
 use crate::rng::random_hex;
 #[cfg(unix)]
-use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
+use crate::shared::O_NONBLOCK;
 #[cfg(feature = "tls")]
 pub use crate::tls::TlsConfig;
 
@@ -59,6 +60,11 @@ const CANCEL_HEADROOM: usize = 16;
 /// Initial-frame deadline when a connection enters through [`CANCEL_HEADROOM`] while all session
 /// slots are full.
 const CANCEL_HEADROOM_TIMEOUT: Duration = Duration::from_secs(1);
+/// When all connections are in use, one that has not sent its first message after this long is cut off
+/// for a new one, which waits for that. Clients send it as soon as they are connected.
+const PRE_STARTUP_GRACE: Duration = Duration::from_millis(20);
+/// Cut-off connections whose thread has not returned yet; a bound on threads beyond the limit.
+const MAX_EVICTED: usize = 64;
 /// How long a client has to complete its startup / TLS / authentication handshake by default.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound on configurable `auth_timeout` (prevents `Instant` overflow on `Duration::MAX`).
@@ -101,13 +107,6 @@ const WORKER_REUSE_GRACE: Duration = Duration::from_millis(2);
 /// uncommitted batch after an abrupt client disconnect).
 const WORKER_CLOSING_GRACE: Duration = Duration::from_millis(30);
 
-/// Persisted per-directory 256-bit mock salt secret filename (created mode `0600` only when a
-/// disk-backed server runs with SCRAM authentication enabled).
-const SCRAM_MOCK_KEY_FILE: &str = "scram_mock.key";
-
-/// Persisted per-directory PostgreSQL cluster `systemid` filename (created mode `0600` on
-/// disk-backed servers so `IDENTIFY_SYSTEM` stays stable across restarts).
-const CLUSTER_ID_FILE: &str = "cluster.id";
 
 /// Configuration for a Bloodgres [`Server`] (authentication mode, TLS 1.3, role lookup, and
 /// connection limits).
@@ -314,6 +313,12 @@ impl ServerConfig {
     /// Configured streaming replication primary URL, if any.
     pub fn replica_of(&self) -> Option<&str> {
         self.replica_of.as_deref()
+    }
+
+    /// Whether SCRAM credentials come from `pg_authid`.
+    fn uses_pg_authid(&self) -> bool {
+        self.auth_mode != AuthMode::Cleartext
+            && matches!(self.role_lookup, Some(RoleLookup::EnginePgAuthid))
     }
 
     fn validate(&self) -> Result<()> {
@@ -554,19 +559,19 @@ impl ServerBuilder {
     /// Validate configuration, open the underlying [`Engine`] if needed, and start listening.
     pub fn build(self) -> Result<Server> {
         self.config.validate()?;
-        let (engine, data_dir) = match self.source {
-            EngineSource::Existing(engine) => (engine, None),
-            EngineSource::InMemory => (Engine::in_memory()?, None),
+        let engine = match self.source {
+            EngineSource::Existing(engine) => engine,
+            EngineSource::InMemory => Engine::in_memory()?,
             EngineSource::OpenDir(path) => {
                 let canon = prepare_db_dir(&path)?;
                 let engine = Engine::open_dir(&canon)?;
                 if let Some(lock) = self.owner_lock {
                     engine.hold_owner_lock(lock);
                 }
-                (engine, Some(canon))
+                engine
             }
         };
-        Server::start(engine, self.config, data_dir.as_deref())
+        Server::start(engine, self.config)
     }
 }
 
@@ -810,6 +815,8 @@ pub struct Server {
     /// Password carried in `tcp_url` / `tls_url` (`None` only when `postgres_verifier` was set
     /// without an explicit `tcp_token`, so URLs never advertise a mismatched random password).
     tcp_token: Option<Arc<str>>,
+    /// Passwords set by [`Server::issue_role_password`].
+    role_passwords: Mutex<HashMap<String, Arc<str>>>,
     config: ServerConfig,
     #[cfg(unix)]
     socket_dir: PathBuf,
@@ -877,7 +884,7 @@ impl Server {
         Self::builder(engine).max_sessions(max_sessions).build()
     }
 
-    fn start(engine: Engine, config: ServerConfig, data_dir: Option<&Path>) -> Result<Self> {
+    fn start(engine: Engine, config: ServerConfig) -> Result<Self> {
         config.validate()?;
 
         if let Some(ref archive_dir) = config.archive_dir {
@@ -891,10 +898,13 @@ impl Server {
             }
             None => None,
         };
+        if config.uses_pg_authid() {
+            seed_boot_password(&engine)?;
+        }
         let is_standby = engine.is_standby();
         let was_standby = Arc::new(AtomicBool::new(is_standby));
         let timeline = Arc::new(AtomicU32::new(repl::query_engine_timeline(&engine)));
-        let system_id = load_or_create_cluster_id(data_dir)?;
+        let system_id = load_or_create_cluster_id(engine.data_dir())?;
         let repl_ctx = Arc::new(WalsenderContext {
             system_id,
             timeline: Arc::clone(&timeline),
@@ -935,7 +945,7 @@ impl Server {
         // M8: persist a per-directory mock salt secret on disk-backed SCRAM servers so unknown
         // role fake salts remain stable across restarts without touching cleartext directories.
         let mock_secret = if config.auth_mode != AuthMode::Cleartext {
-            load_or_create_mock_secret(data_dir)?
+            load_or_create_mock_secret(engine.data_dir())?
         } else {
             [0u8; 32]
         };
@@ -972,6 +982,7 @@ impl Server {
             walrecv_handle: Mutex::new(None),
             tcp_port,
             tcp_token,
+            role_passwords: Mutex::new(HashMap::new()),
             config,
             #[cfg(unix)]
             socket_dir: PathBuf::new(),
@@ -1078,6 +1089,12 @@ impl Server {
                 let tl = repl::query_engine_timeline(&self.engine);
                 self.timeline.store(tl, Ordering::Release);
                 self.was_standby.store(false, Ordering::Release);
+                // Roles are this server's own from now on.
+                if self.config.uses_pg_authid()
+                    && let Err(e) = seed_boot_password(&self.engine)
+                {
+                    eprintln!("bloodgres: promoted, but: {e}");
+                }
                 Ok(())
             }
             Err(err) => {
@@ -1120,7 +1137,9 @@ impl Server {
         let mut branch_cfg = self.config.clone();
         branch_cfg.archive_dir = None;
         branch_cfg.replica_of = None;
-        Self::start(child, branch_cfg, None)
+        let branch = Self::start(child, branch_cfg)?;
+        *lock(&branch.role_passwords) = lock(&self.role_passwords).clone();
+        Ok(branch)
     }
 
     /// Ephemeral loopback TCP port.
@@ -1169,10 +1188,37 @@ impl Server {
         self.tcp_url_for_user("postgres", database)
     }
 
-    /// [`Server::tcp_url`] for the role `user`. It carries the same password, so the role's
-    /// password must match it under SCRAM authentication.
+    /// [`Server::tcp_url`] for the role `user`. It carries the password that
+    /// [`Server::issue_role_password`] gave the role, and otherwise none: this server's own password
+    /// is that of the superuser `postgres` and is never handed out for another role.
     pub fn tcp_url_for_user(&self, user: &str, database: &str) -> String {
-        format_tcp_url_for_user(self.tcp_port, user, self.tcp_token.as_deref(), database)
+        let password = self.password_for(user);
+        format_tcp_url_for_user(self.tcp_port, user, password.as_deref(), database)
+    }
+
+    fn password_for(&self, user: &str) -> Option<Arc<str>> {
+        if user == "postgres" {
+            self.tcp_token.clone()
+        } else {
+            lock(&self.role_passwords).get(user).cloned()
+        }
+    }
+
+    /// Set the password of the existing role `role` to a new random one (`ALTER ROLE ... PASSWORD`),
+    /// which [`Server::tcp_url_for_user`] and [`Server::tls_url_for_user`] then carry. It opens
+    /// nothing but that role.
+    pub fn issue_role_password(&self, role: &str) -> Result<()> {
+        if role == "postgres" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the role postgres has the password of the server",
+            )
+            .into());
+        }
+        let password = random_hex(16)?;
+        set_role_password(&self.engine, role, &password)?;
+        lock(&self.role_passwords).insert(role.to_owned(), password.into());
+        Ok(())
     }
 
     /// PostgreSQL connection URL over loopback TCP with `?sslmode=require` when TLS is configured
@@ -1183,10 +1229,11 @@ impl Server {
         self.tls_url_for_user("postgres", database)
     }
 
-    /// [`Server::tls_url`] for the role `user`.
+    /// [`Server::tls_url`] for the role `user`; see [`Server::tcp_url_for_user`].
     pub fn tls_url_for_user(&self, user: &str, database: &str) -> String {
         if self.has_tls() {
-            format_tls_url_for_user(self.tcp_port, user, self.tcp_token.as_deref(), database)
+            let password = self.password_for(user);
+            format_tls_url_for_user(self.tcp_port, user, password.as_deref(), database)
         } else {
             self.tcp_url_for_user(user, database)
         }
@@ -1219,111 +1266,6 @@ impl Server {
             }
         }
     }
-}
-
-/// Load or atomically create `<dir>/scram_mock.key` (mode `0600`, 32 CSPRNG bytes) so unknown-role
-/// mock salts remain stable across restarts on disk-backed SCRAM directories.
-fn load_or_create_mock_secret(data_dir: Option<&Path>) -> io::Result<[u8; 32]> {
-    let Some(dir) = data_dir else {
-        let mut secret = [0u8; 32];
-        csprng_bytes(&mut secret)?;
-        return Ok(secret);
-    };
-
-    let key_path = dir.join(SCRAM_MOCK_KEY_FILE);
-    match fs::symlink_metadata(&key_path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file", key_path.display()),
-            ));
-        }
-        Ok(_) => {
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-            let mut f = opts.open(&key_path)?;
-            let mut buf = [0u8; 32];
-            if f.read_exact(&mut buf).is_ok() {
-                return Ok(buf);
-            }
-            // Fall through to replace a truncated/empty file atomically.
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    let mut secret = [0u8; 32];
-    csprng_bytes(&mut secret)?;
-    let tmp = dir.join(format!("{SCRAM_MOCK_KEY_FILE}.tmp.{}", random_hex(8)?));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp)?;
-    let written = file
-        .write_all(&secret)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&tmp, &key_path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written?;
-    Ok(secret)
-}
-
-/// Load or atomically create `<dir>/cluster.id` (mode `0600`, 64-bit decimal PG cluster ID) so
-/// `IDENTIFY_SYSTEM` returns a stable `systemid` across restarts on disk-backed directories.
-fn load_or_create_cluster_id(data_dir: Option<&Path>) -> io::Result<Arc<str>> {
-    let Some(dir) = data_dir else {
-        return repl::generate_system_id();
-    };
-
-    let id_path = dir.join(CLUSTER_ID_FILE);
-    match fs::symlink_metadata(&id_path) {
-        Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("{} is not a regular file", id_path.display()),
-            ));
-        }
-        Ok(_) => {
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-            let f = opts.open(&id_path)?;
-            let mut text = String::new();
-            if f.take(64).read_to_string(&mut text).is_ok() {
-                let trimmed = text.trim();
-                if !trimmed.is_empty() && trimmed.parse::<u64>().is_ok_and(|v| v > 0) {
-                    return Ok(Arc::from(trimmed));
-                }
-            }
-            // Fall through to replace a truncated/empty file atomically.
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    let id = repl::generate_system_id()?;
-    let tmp = dir.join(format!("{CLUSTER_ID_FILE}.tmp.{}", random_hex(8)?));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut file = opts.open(&tmp)?;
-    let payload = format!("{id}\n");
-    let written = file
-        .write_all(payload.as_bytes())
-        .and_then(|()| file.sync_all())
-        .and_then(|()| fs::rename(&tmp, &id_path));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written?;
-    Ok(id)
 }
 
 fn percent_encode_uri_component(input: &str) -> String {
@@ -1444,6 +1386,10 @@ pub(crate) fn deadline_after(duration: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(duration)
         .unwrap_or_else(|| now + MAX_AUTH_TIMEOUT)
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A raw underlying socket that `Sessions::close` can cut off from another thread.
@@ -1887,14 +1833,52 @@ struct WaitingWorker {
     job: Option<SessionJob>,
 }
 
+/// A connection that has not sent its `StartupMessage` yet.
+struct PreStartup<S> {
+    id: u64,
+    since: Instant,
+    stream: Weak<S>,
+}
+
 struct SessionPool<S> {
     jobs: VecDeque<SessionJob>,
+    /// Oldest first.
+    pre_startup: VecDeque<PreStartup<S>>,
+    /// Ids of connections cut off by [`SessionPool::evict_silent`] whose worker is still returning.
+    evicted: Vec<u64>,
+    next_id: u64,
     waiters: Vec<WaitingWorker>,
     used_ids: Vec<bool>,
     // Weak: a finished session must close its socket so the client sees EOF.
     streams: Vec<Weak<S>>,
     busy: usize,
     closed: bool,
+}
+
+impl<S: HangUp> SessionPool<S> {
+    /// Cut off the connection that has kept the server waiting for its first message the longest, to
+    /// make room for a new one. If that is not long enough yet, returns how long to wait, and `None`
+    /// if there is no such connection.
+    ///
+    /// At most `max_sessions` connections have a session slot, so whenever the pool is full at least
+    /// [`CANCEL_HEADROOM`] others do not. Whoever opens connections and stays silent only ever gets
+    /// those, and cannot keep clients and cancel requests out with them.
+    fn evict_silent(&mut self) -> Option<Duration> {
+        if self.evicted.len() >= MAX_EVICTED {
+            return None;
+        }
+        let oldest = self.pre_startup.front()?;
+        let wait = PRE_STARTUP_GRACE.saturating_sub(oldest.since.elapsed());
+        if wait.is_zero() {
+            if let Some(stream) = oldest.stream.upgrade() {
+                stream.hang_up();
+            }
+            self.evicted.push(oldest.id);
+            self.pre_startup.pop_front();
+            self.busy = self.busy.saturating_sub(1);
+        }
+        Some(wait)
+    }
 }
 
 impl<S> SessionPool<S> {
@@ -1923,12 +1907,45 @@ impl<S> SessionPool<S> {
 
 struct BusyGuard<S> {
     pool: Arc<(Mutex<SessionPool<S>>, Condvar)>,
+    id: u64,
 }
 
 impl<S> Drop for BusyGuard<S> {
     fn drop(&mut self) {
-        let mut state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.busy = state.busy.saturating_sub(1);
+        let mut state = lock(&self.pool.0);
+        state.pre_startup.retain(|c| c.id != self.id);
+        if let Some(at) = state.evicted.iter().position(|&id| id == self.id) {
+            state.evicted.swap_remove(at);
+        } else {
+            state.busy = state.busy.saturating_sub(1);
+        }
+    }
+}
+
+/// What a connection needs from its listener to become a session.
+struct Admission<S> {
+    pool: Arc<(Mutex<SessionPool<S>>, Condvar)>,
+    id: u64,
+    active: Arc<AtomicUsize>,
+    max_sessions: usize,
+}
+
+impl<S> Admission<S> {
+    /// How long the client may take for its first message. Only cancel requests can succeed while
+    /// every session slot is taken, and those arrive at once.
+    fn initial_frame_deadline(&self, auth_timeout: Duration) -> Instant {
+        if self.active.load(Ordering::Acquire) >= self.max_sessions {
+            deadline_after(CANCEL_HEADROOM_TIMEOUT.min(auth_timeout))
+        } else {
+            deadline_after(auth_timeout)
+        }
+    }
+
+    /// Reserve a session slot for a client whose `StartupMessage` has arrived.
+    fn acquire_slot(&self) -> Option<SessionSlotGuard> {
+        let slot = SessionSlotGuard::try_acquire(&self.active, self.max_sessions)?;
+        lock(&self.pool.0).pre_startup.retain(|c| c.id != self.id);
+        Some(slot)
     }
 }
 
@@ -2060,6 +2077,9 @@ impl<S: HangUp> Sessions<S> {
             pool: Arc::new((
                 Mutex::new(SessionPool {
                     jobs: VecDeque::new(),
+                    pre_startup: VecDeque::new(),
+                    evicted: Vec::new(),
+                    next_id: 0,
                     waiters: Vec::new(),
                     used_ids: Vec::new(),
                     streams: Vec::new(),
@@ -2092,36 +2112,54 @@ impl<S: HangUp> Sessions<S> {
         accept_wake: Arc<AcceptWake>,
         admit: A,
     ) where
-        A: FnOnce(
-                Arc<S>,
-                &Engine,
-                &AtomicBool,
-                &Arc<AtomicUsize>,
-                usize,
-            ) -> Option<AdmittedClient>
+        A: FnOnce(Arc<S>, &Engine, &AtomicBool, &Admission<S>) -> Option<AdmittedClient>
             + Send
             + 'static,
     {
         self.workers.retain(|handle| !handle.is_finished());
         let limit = self.max_sessions.saturating_add(CANCEL_HEADROOM);
-        let at_limit = {
-            let state = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
-            state.busy >= limit
-        };
-        if at_limit {
-            let refusal = fatal_error("53300", "sorry, too many clients already");
-            stream.write_refusal(&refusal);
-            return;
+        loop {
+            let mut state = lock(&self.pool.0);
+            if state.busy < limit {
+                break;
+            }
+            let wait = state.evict_silent();
+            drop(state);
+            match wait {
+                _ if shutdown.load(Ordering::Acquire) => return,
+                Some(wait) => thread::sleep(wait.min(Duration::from_millis(1))),
+                None => {
+                    let refusal = fatal_error("53300", "sorry, too many clients already");
+                    stream.write_refusal(&refusal);
+                    return;
+                }
+            }
         }
         let stream = Arc::new(stream);
         let weak = Arc::downgrade(&stream);
-        let active = Arc::clone(&self.active);
-        let max_sessions = self.max_sessions;
+        let id = {
+            let mut state = lock(&self.pool.0);
+            state.next_id += 1;
+            let id = state.next_id;
+            state.pre_startup.push_back(PreStartup {
+                id,
+                since: Instant::now(),
+                stream: Weak::clone(&weak),
+            });
+            id
+        };
+        let admission = Admission {
+            pool: Arc::clone(&self.pool),
+            id,
+            active: Arc::clone(&self.active),
+            max_sessions: self.max_sessions,
+        };
         let pool_for_guard = Arc::clone(&self.pool);
         let closing_for_job = Arc::clone(&self.closing);
         let job: SessionJob = Box::new(move || {
             let _busy = BusyGuard {
                 pool: pool_for_guard,
+                id,
             };
             let mut closing = ClosingSlot {
                 count: closing_for_job,
@@ -2132,7 +2170,7 @@ impl<S: HangUp> Sessions<S> {
                 startup,
                 slot,
                 mode,
-            }) = admit(stream, &engine, &shutdown, &active, max_sessions)
+            }) = admit(stream, &engine, &shutdown, &admission)
             {
                 match mode {
                     ClientMode::Sql => {
@@ -2250,6 +2288,7 @@ impl<S: HangUp> Sessions<S> {
                     state.release_worker_id(worker_id);
                     if state.jobs.pop_back().is_some() {
                         state.busy = state.busy.saturating_sub(1);
+                        state.pre_startup.retain(|c| c.id != id);
                     }
                 }
             }
@@ -2341,14 +2380,13 @@ fn accept_tcp_loop(
                         Arc::clone(&repl_ctx),
                         Arc::clone(&lock_waiter),
                         Arc::clone(&accept_wake),
-                        move |stream, engine, shutdown, active, max_sessions| {
+                        move |stream, engine, shutdown, admission| {
                             admit_tcp(
                                 stream,
                                 engine,
                                 shutdown,
                                 &auth,
-                                active,
-                                max_sessions,
+                                admission,
                                 &lw_admit,
                                 &aw_admit,
                             )
@@ -2429,13 +2467,12 @@ fn accept_unix_loop(
                         Arc::clone(&repl_ctx),
                         Arc::clone(&lock_waiter),
                         Arc::clone(&accept_wake),
-                        move |stream, engine, shutdown, active, max_sessions| {
+                        move |stream, engine, shutdown, admission| {
                             admit_unix(
                                 stream,
                                 engine,
                                 shutdown,
-                                active,
-                                max_sessions,
+                                admission,
                                 auth_timeout,
                                 &lw_admit,
                                 &aw_admit,
@@ -2521,41 +2558,109 @@ fn handle_cancel(
     }
 }
 
-fn initial_frame_deadline(
-    active: &AtomicUsize,
-    max_sessions: usize,
-    auth_timeout: Duration,
-) -> Instant {
-    if active.load(Ordering::Acquire) >= max_sessions {
-        deadline_after(CANCEL_HEADROOM_TIMEOUT.min(auth_timeout))
-    } else {
-        deadline_after(auth_timeout)
-    }
-}
-
-/// Parse `replication` startup parameters and enforce the replication privilege gate
-/// (`rolsuper || rolreplication`) after authentication succeeds.
-fn resolve_client_mode(
+/// Parse the `StartupMessage`, before anything is asked of the client.
+fn read_startup_info(
     transport: &mut ClientTransport,
     startup: &[u8],
+    deadline: Instant,
+) -> Option<StartupInfo> {
+    let (code, message) = match repl::parse_startup_info(startup) {
+        // The engine takes no name for the bootstrap superuser.
+        Ok(info) if info.user.is_empty() => (
+            "28000",
+            "no PostgreSQL user name specified in startup packet",
+        ),
+        Ok(info) => return Some(info),
+        Err(message) => ("08P01", message),
+    };
+    reject(transport, code, message, deadline);
+    None
+}
+
+/// Look up the role and database a client asks for.
+#[allow(clippy::too_many_arguments)]
+fn lookup_client(
+    transport: &mut ClientTransport,
+    info: &StartupInfo,
+    engine: &Engine,
+    shutdown: &AtomicBool,
+    lock_waiter: &LockWaiter,
+    accept_wake: &AcceptWake,
+    deadline: Instant,
+) -> Option<Lookup> {
+    let database = match info.replication {
+        None => &info.sql_database,
+        Some(ReplicationMode::Database) => &info.database,
+        // Physical replication is not bound to a database.
+        Some(ReplicationMode::Physical) => "postgres",
+    };
+    match lookup_role(engine, &info.user, database, deadline, shutdown) {
+        Ok(lookup) if lookup.role != LookupOutcome::Failed => return Some(lookup),
+        Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
+            poison_and_wake(shutdown, lock_waiter, accept_wake, Some(&e));
+            return None;
+        }
+        Ok(_) | Err(_) => {}
+    }
+    if !shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
+        reject(transport, "XX000", "failed to look up the role", deadline);
+    }
+    None
+}
+
+/// Refuse an authenticated client whose role does not exist or may not log in, or whose database does
+/// not exist. The engine is no help: until the first `CREATE ROLE` it takes any name for the
+/// superuser, and it creates any database a client names.
+fn admit_role(
+    transport: &mut ClientTransport,
+    info: &StartupInfo,
+    lookup: &Lookup,
+    engine: &Engine,
+    deadline: Instant,
+) -> Option<()> {
+    let user = &info.user;
+    let can_create_db = match &lookup.role {
+        LookupOutcome::Found(role) if !role.can_login => {
+            let message = format!("role \"{user}\" is not permitted to log in");
+            reject(transport, "28000", &message, deadline);
+            return None;
+        }
+        LookupOutcome::Found(role) => role.can_create_db,
+        LookupOutcome::CatalogMissing if user == "postgres" => true,
+        LookupOutcome::CatalogMissing | LookupOutcome::RoleAbsent | LookupOutcome::Failed => {
+            let message = format!("role \"{user}\" does not exist");
+            reject(transport, "28000", &message, deadline);
+            return None;
+        }
+    };
+    // Naming a new database creates it, for roles that could create it with SQL.
+    if !lookup.database_exists && (!can_create_db || engine.is_standby()) {
+        let database = match info.replication {
+            None => &info.sql_database,
+            Some(_) => &info.database,
+        };
+        let message = format!("database \"{database}\" does not exist");
+        reject(transport, "3D000", &message, deadline);
+        return None;
+    }
+    Some(())
+}
+
+/// Enforce the replication privilege gate (`rolsuper || rolreplication`) after authentication.
+fn resolve_client_mode(
+    transport: &mut ClientTransport,
+    info: StartupInfo,
     engine: &Engine,
     shutdown: &AtomicBool,
     lock_waiter: &LockWaiter,
     accept_wake: &AcceptWake,
     deadline: Instant,
 ) -> Option<ClientMode> {
-    let info = match repl::parse_startup_info(startup) {
-        Ok(info) => info,
-        Err(StartupParseError::InvalidReplication(msg)) => {
-            reject(transport, "22023", &msg, deadline);
-            return None;
-        }
-        Err(StartupParseError::Malformed(msg)) => {
-            reject(transport, "08P01", msg, deadline);
-            return None;
-        }
-    };
-
+    if let Some(value) = &info.invalid_replication {
+        let message = format!("invalid value for parameter \"replication\": \"{value}\"");
+        reject(transport, "22023", &message, deadline);
+        return None;
+    }
     let Some(repl_mode) = info.replication else {
         return Some(ClientMode::Sql);
     };
@@ -2616,13 +2721,12 @@ fn admit_unix(
     stream: Arc<UnixStream>,
     engine: &Engine,
     shutdown: &AtomicBool,
-    active: &Arc<AtomicUsize>,
-    max_sessions: usize,
+    admission: &Admission<UnixStream>,
     auth_timeout: Duration,
     lock_waiter: &LockWaiter,
     accept_wake: &AcceptWake,
 ) -> Option<AdmittedClient> {
-    let deadline = initial_frame_deadline(active, max_sessions, auth_timeout);
+    let deadline = admission.initial_frame_deadline(auth_timeout);
     let mut transport = ClientTransport::Unix(SharedUnix::new(stream));
     match read_initial_frame_plain(&mut transport, deadline)? {
         InitialFrame::Cancel { pid, secret } => {
@@ -2630,7 +2734,8 @@ fn admit_unix(
             None
         }
         InitialFrame::Startup(startup) => {
-            let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
+            let info = read_startup_info(&mut transport, &startup, deadline)?;
+            let Some(slot) = admission.acquire_slot() else {
                 reject(
                     &mut transport,
                     "53300",
@@ -2639,9 +2744,19 @@ fn admit_unix(
                 );
                 return None;
             };
+            let lookup = lookup_client(
+                &mut transport,
+                &info,
+                engine,
+                shutdown,
+                lock_waiter,
+                accept_wake,
+                deadline,
+            )?;
+            admit_role(&mut transport, &info, &lookup, engine, deadline)?;
             let mode = resolve_client_mode(
                 &mut transport,
-                &startup,
+                info,
                 engine,
                 shutdown,
                 lock_waiter,
@@ -2672,13 +2787,12 @@ fn admit_tcp(
     engine: &Engine,
     shutdown: &AtomicBool,
     auth: &TcpAuthConfig,
-    active: &Arc<AtomicUsize>,
-    max_sessions: usize,
+    admission: &Admission<TcpStream>,
     lock_waiter: &LockWaiter,
     accept_wake: &AcceptWake,
 ) -> Option<AdmittedClient> {
     let auth_deadline = deadline_after(auth.auth_timeout);
-    let initial_deadline = initial_frame_deadline(active, max_sessions, auth.auth_timeout);
+    let initial_deadline = admission.initial_frame_deadline(auth.auth_timeout);
     let mut transport = ClientTransport::Tcp(SharedTcp::new(stream));
 
     let startup = match read_initial_frame_tcp(&mut transport, auth, shutdown, initial_deadline)? {
@@ -2688,6 +2802,7 @@ fn admit_tcp(
         }
         InitialFrame::Startup(startup) => startup,
     };
+    let info = read_startup_info(&mut transport, &startup, initial_deadline)?;
 
     if !transport.is_tls() && (auth.require_tls || auth.auth_mode == AuthMode::ScramSha256Plus) {
         reject(
@@ -2699,7 +2814,7 @@ fn admit_tcp(
         return None;
     }
 
-    let Some(slot) = SessionSlotGuard::try_acquire(active, max_sessions) else {
+    let Some(slot) = admission.acquire_slot() else {
         reject(
             &mut transport,
             "53300",
@@ -2709,45 +2824,33 @@ fn admit_tcp(
         return None;
     };
 
-    match auth.auth_mode {
-        AuthMode::Cleartext => {
-            write_all_by(&mut transport, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3], auth_deadline)?;
-            let expected = auth.tcp_token.as_deref().unwrap_or_default();
-            let authed = match read_password(&mut transport, auth_deadline) {
-                Some(mut p) => {
-                    let ok = ct_eq(&p, expected.as_bytes());
-                    zeroize_bytes(&mut p);
-                    ok
-                }
-                None => false,
-            };
-            if !authed {
-                reject(
-                    &mut transport,
-                    "28P01",
-                    "password authentication failed",
-                    auth_deadline,
-                );
-                return None;
-            }
-        }
-        AuthMode::ScramSha256 | AuthMode::ScramSha256Plus => {
-            authenticate_scram(
-                &mut transport,
-                &startup,
-                engine,
-                shutdown,
-                lock_waiter,
-                accept_wake,
-                auth,
-                auth_deadline,
-            )?;
-        }
-    }
+    let lookup = match auth.auth_mode {
+        AuthMode::Cleartext => authenticate_cleartext(
+            &mut transport,
+            &info,
+            engine,
+            shutdown,
+            lock_waiter,
+            accept_wake,
+            auth,
+            auth_deadline,
+        )?,
+        AuthMode::ScramSha256 | AuthMode::ScramSha256Plus => authenticate_scram(
+            &mut transport,
+            &info,
+            engine,
+            shutdown,
+            lock_waiter,
+            accept_wake,
+            auth,
+            auth_deadline,
+        )?,
+    };
+    admit_role(&mut transport, &info, &lookup, engine, auth_deadline)?;
 
     let mode = resolve_client_mode(
         &mut transport,
-        &startup,
+        info,
         engine,
         shutdown,
         lock_waiter,
@@ -2769,25 +2872,62 @@ fn admit_tcp(
     })
 }
 
-/// Complete RFC 5802 / RFC 7677 `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS` authentication over
-/// `transport`. On success, `AuthenticationSASLFinal` has been flushed and `run_session` will
-/// immediately feed `startup` to Blood to emit `AuthenticationOk` + `ReadyForQuery`.
+/// Ask for a password and check it against the role's, without telling a wrong password from a role
+/// that does not exist or has none.
 #[allow(clippy::too_many_arguments)]
-fn authenticate_scram(
+fn authenticate_cleartext(
     transport: &mut ClientTransport,
-    startup: &[u8],
+    info: &StartupInfo,
     engine: &Engine,
     shutdown: &AtomicBool,
     lock_waiter: &LockWaiter,
     accept_wake: &AcceptWake,
     auth: &TcpAuthConfig,
     deadline: Instant,
-) -> Option<()> {
-    let Some(username) = extract_startup_user(startup) else {
-        reject(transport, "08P01", "malformed StartupMessage", deadline);
-        return None;
-    };
+) -> Option<Lookup> {
+    write_all_by(transport, &[b'R', 0, 0, 0, 8, 0, 0, 0, 3], deadline)?;
+    if let Some(mut given) = read_password(transport, deadline) {
+        let lookup = lookup_client(
+            transport,
+            info,
+            engine,
+            shutdown,
+            lock_waiter,
+            accept_wake,
+            deadline,
+        );
+        let ok = lookup.as_ref().and_then(|lookup| {
+            check_cleartext_password(
+                &lookup.role,
+                &given,
+                auth.tcp_token.as_deref(),
+                deadline,
+                shutdown,
+            )
+        });
+        zeroize_bytes(&mut given);
+        if ok? {
+            return lookup;
+        }
+    }
+    reject(transport, "28P01", "password authentication failed", deadline);
+    None
+}
 
+/// Complete RFC 5802 / RFC 7677 `SCRAM-SHA-256` or `SCRAM-SHA-256-PLUS` authentication over
+/// `transport`. On success, `AuthenticationSASLFinal` has been flushed and `run_session` will
+/// immediately feed `startup` to Blood to emit `AuthenticationOk` + `ReadyForQuery`.
+#[allow(clippy::too_many_arguments)]
+fn authenticate_scram(
+    transport: &mut ClientTransport,
+    info: &StartupInfo,
+    engine: &Engine,
+    shutdown: &AtomicBool,
+    lock_waiter: &LockWaiter,
+    accept_wake: &AcceptWake,
+    auth: &TcpAuthConfig,
+    deadline: Instant,
+) -> Option<Lookup> {
     #[cfg(feature = "tls")]
     let channel_binding = if transport.is_tls() {
         auth.tls.as_ref().and_then(|t| t.channel_binding_hash())
@@ -2838,7 +2978,7 @@ fn authenticate_scram(
         postgres_verifier,
         &auth.mock_secret,
         auth.mock_iterations,
-        &username,
+        &info.user,
         deadline,
         shutdown,
     ) {
@@ -2890,36 +3030,25 @@ fn authenticate_scram(
         }
     };
 
-    // 7. Re-verify pg_catalog.pg_authid immediately after proof verification (H3 drop-role /
-    //    NOLOGIN / password-rotation race guard).
-    match reverify_pg_authid_after_proof(engine, &username, &verified.resolved, deadline, shutdown)
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            reject(transport, err.sqlstate, err.message, deadline);
-            return None;
-        }
-        Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
-            poison_and_wake(shutdown, lock_waiter, accept_wake, Some(&e));
-            return None;
-        }
-        Err(_) => {
-            if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                return None;
-            }
-            reject(
-                transport,
-                "XX000",
-                "failed to verify role status",
-                deadline,
-            );
-            return None;
-        }
+    // 7. Look the role up again right after the proof (H3 drop-role / NOLOGIN / password-rotation
+    //    race guard). What is found also decides on admission.
+    let lookup = lookup_client(
+        transport,
+        info,
+        engine,
+        shutdown,
+        lock_waiter,
+        accept_wake,
+        deadline,
+    )?;
+    if let Err(err) = recheck_after_proof(engine, &verified.resolved, &lookup.role) {
+        reject(transport, err.sqlstate, err.message, deadline);
+        return None;
     }
 
     // 8. Send AuthenticationSASLFinal (code 12).
     write_all_by(transport, &verified.final_frame, deadline)?;
-    Some(())
+    Some(lookup)
 }
 
 /// Read the initial untagged PostgreSQL frame (`StartupMessage` or `CancelRequest`) on a Unix
@@ -4056,7 +4185,7 @@ mod tests {
                 Arc::clone(&repl_ctx),
                 Arc::clone(&lock_waiter),
                 Arc::clone(&accept_wake),
-                move |_s, _e, _stop, _active, _max| {
+                move |_s, _e, _stop, _admission| {
                     ran_c.fetch_add(1, Ordering::AcqRel);
                     let mut n = sig_c.0.lock().unwrap();
                     *n += 1;
@@ -4094,7 +4223,7 @@ mod tests {
     #[test]
     fn issue8_sequential_indexed_rollbacks_do_not_leak_1m_vmas() {
         fn count_1m_anon_vmas() -> usize {
-            let text = fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+            let text = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
             let mut count = 0usize;
             for line in text.lines() {
                 if !line.contains('-') || (!line.contains("rw") && !line.contains("r-")) {
@@ -4191,7 +4320,7 @@ mod tests {
                 Arc::clone(&repl_ctx),
                 Arc::clone(&lock_waiter),
                 Arc::clone(&accept_wake),
-                move |_s, _e, _stop, _active, _max| {
+                move |_s, _e, _stop, _admission| {
                     let mut st = g.0.lock().unwrap();
                     st.0 += 1;
                     g.1.notify_all();
@@ -4233,7 +4362,7 @@ mod tests {
                 Arc::clone(&repl_ctx),
                 Arc::clone(&lock_waiter),
                 Arc::clone(&accept_wake),
-                move |_s, _e, _stop, _active, _max| {
+                move |_s, _e, _stop, _admission| {
                     let mut list = s.0.lock().unwrap();
                     list.push(thread::current().id());
                     s.1.notify_one();

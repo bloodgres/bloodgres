@@ -17,6 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use bloodgres_sys as sys;
 
+use crate::internal::AdminCache;
 use crate::rng::random_hex;
 use crate::shared::open_lock_file;
 
@@ -259,7 +260,6 @@ struct EngineInner {
     /// Process-wide identity. Blood numbers snapshots per engine, so a bare snapshot id from one
     /// engine is also a plausible id in another.
     uid: u64,
-    in_memory: bool,
     poisoned: AtomicBool,
     /// Mirrors Blood's standby flag, which only [`Engine::set_standby`] changes. Reading it here
     /// needs no session, so it cannot be fooled by role changes such as `NOLOGIN`.
@@ -270,19 +270,27 @@ struct EngineInner {
     /// `EngineInner` alive, so the directory stays locked until the last of them has gone and the
     /// database files are closed.
     owner_lock: OnceLock<OwnerLock>,
+    admin: AdminCache,
+    /// The database directory; `None` in memory.
+    dir: Option<PathBuf>,
+    /// Whether the bootstrap superuser had a password at some time, so that `NULL` means that it was
+    /// taken away.
+    boot_password_seeded: AtomicBool,
 }
 
 impl EngineInner {
-    fn new(handle: u64, in_memory: bool) -> Self {
+    fn new(handle: u64, dir: Option<PathBuf>) -> Self {
         static NEXT_UID: AtomicU64 = AtomicU64::new(1);
         Self {
             handle,
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
-            in_memory,
             poisoned: AtomicBool::new(false),
             standby: AtomicBool::new(false),
             standby_change: Mutex::new(()),
             owner_lock: OnceLock::new(),
+            admin: AdminCache::default(),
+            dir,
+            boot_password_seeded: AtomicBool::new(false),
         }
     }
 }
@@ -317,6 +325,7 @@ pub struct Engine {
 pub struct Snapshot {
     engine_uid: u64,
     id: u64,
+    boot_password_seeded: bool,
 }
 
 /// Retry briefly if an active engine handle sees transient `BLOODGRES_ERR_NOT_FOUND` contention.
@@ -358,6 +367,10 @@ impl Engine {
 
     /// Open a Bloodgres engine at `path` (or `":memory:"`).
     pub fn open(path: &str) -> Result<Self> {
+        let dir = match path {
+            "" | ":memory:" => None,
+            _ => Some(std::path::absolute(path)?),
+        };
         let _thread = ensure_blood_thread();
         let mut handle: u64 = 0;
         let bytes = path.as_bytes();
@@ -369,10 +382,7 @@ impl Engine {
             return Err(Error::Abi(status));
         }
         Ok(Self {
-            inner: Arc::new(EngineInner::new(
-                handle,
-                path.is_empty() || path == ":memory:",
-            )),
+            inner: Arc::new(EngineInner::new(handle, dir)),
         })
     }
 
@@ -385,6 +395,23 @@ impl Engine {
     pub(crate) fn hold_owner_lock(&self, lock: OwnerLock) {
         let fresh = self.inner.owner_lock.set(lock).is_ok();
         debug_assert!(fresh, "an engine is opened under one lock");
+    }
+
+    /// The database directory, or `None` in memory.
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.inner.dir.as_deref()
+    }
+
+    pub(crate) fn boot_password_seeded(&self) -> bool {
+        self.inner.boot_password_seeded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_boot_password_seeded(&self) {
+        self.inner.boot_password_seeded.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn admin_cache(&self) -> &AdminCache {
+        &self.inner.admin
     }
 
     /// Whether this engine is a read-only standby.
@@ -421,6 +448,8 @@ impl Engine {
         }
         Ok(Snapshot {
             engine_uid: self.inner.uid,
+            // Before the capture: claiming less than it holds only leaves `NULL` ambiguous.
+            boot_password_seeded: self.boot_password_seeded(),
             id: snap_id,
         })
     }
@@ -450,8 +479,12 @@ impl Engine {
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
         }
+        let child = EngineInner::new(child_handle, None);
+        if snap.boot_password_seeded {
+            child.boot_password_seeded.store(true, Ordering::Release);
+        }
         Ok(Self {
-            inner: Arc::new(EngineInner::new(child_handle, true)),
+            inner: Arc::new(child),
         })
     }
 
@@ -563,7 +596,7 @@ impl Engine {
             return Err(Error::Abi(sys::BLOODGRES_ERR_INVALID));
         }
         Ok(Self {
-            inner: Arc::new(EngineInner::new(handle, true)),
+            inner: Arc::new(EngineInner::new(handle, None)),
         })
     }
 
@@ -613,7 +646,7 @@ impl Engine {
         self.check_not_poisoned()?;
         let owned = match path {
             Some(p) => {
-                if self.inner.in_memory {
+                if self.inner.dir.is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "cannot enable WAL archiving on an in-memory engine",
@@ -1320,7 +1353,7 @@ fn prepare_pitr_target_dir(path: &Path) -> io::Result<String> {
     Ok(utf8.to_owned())
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()?;

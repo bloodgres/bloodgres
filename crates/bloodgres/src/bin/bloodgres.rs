@@ -393,12 +393,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let server = handle.server();
     let serve_user = user.as_deref().unwrap_or("postgres");
     if !is_replica {
-        // SCRAM modes read role passwords from `pg_authid`; cleartext accepts the token as is.
-        let password = match auth_mode {
-            AuthMode::Cleartext => None,
-            _ => server.tcp_token(),
-        };
-        provision(server.engine(), serve_user, password, &dbs, &extensions)?;
+        provision(server, serve_user, &dbs, &extensions)?;
     }
     let primary_db = dbs.first().map(String::as_str).unwrap_or("postgres");
     let uds_url = server.url_for_user(serve_user, primary_db);
@@ -467,7 +462,7 @@ fn check_extensions(extensions: &[String]) -> Result<(), Box<dyn std::error::Err
         return Ok(());
     }
     let engine = Engine::in_memory()?;
-    let mut session = LocalSession::connect(&engine, "postgres", "postgres")?;
+    let mut session = LocalSession::admin(&engine, "postgres")?;
     for ext in extensions {
         let create = format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext));
         run_setup(&mut session, &create, &format!("--extension {ext}"), None)?;
@@ -475,33 +470,28 @@ fn check_extensions(extensions: &[String]) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Create the `--user` role, then grant it `public` and install the `--extension`s in each
+/// Create the `--user` role and give it a password of its own, then grant it `public` and install the `--extension`s in each
 /// target database. Runs as `postgres` in process, before readiness is published.
 fn provision(
-    engine: &Engine,
+    server: &Server,
     user: &str,
-    password: Option<&str>,
     dbs: &[String],
     extensions: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let engine = server.engine();
     let role = (user != "postgres").then(|| quote_ident(user));
     if role.is_none() && extensions.is_empty() {
         return Ok(());
     }
 
     if let Some(role) = &role {
-        let mut session = LocalSession::connect(engine, "postgres", "postgres")?;
+        let mut session = LocalSession::admin(engine, "postgres")?;
         let create =
             format!("CREATE ROLE {role} LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOBYPASSRLS");
         run_setup(&mut session, &create, "CREATE ROLE", Some("42710"))?;
-        // Set on every start: the token changes between restarts.
-        if let Some(password) = password {
-            let alter = format!(
-                "ALTER ROLE {role} WITH PASSWORD {}",
-                quote_sql_literal(password)
-            );
-            run_setup(&mut session, &alter, "ALTER ROLE ... PASSWORD", None)?;
-        }
+        // On every start: the printed URLs carry it, and only its verifier is stored. Never the
+        // password of `postgres`, which would make the role a superuser.
+        server.issue_role_password(user)?;
     }
 
     let mut targets: Vec<&str> = dbs.iter().map(String::as_str).collect();
@@ -509,7 +499,7 @@ fn provision(
         targets.push("postgres");
     }
     if !extensions.is_empty() {
-        let mut session = LocalSession::connect(engine, "postgres", "postgres")?;
+        let mut session = LocalSession::admin(engine, "postgres")?;
         run_setup(
             &mut session,
             "CREATE DATABASE \"template1\"",
@@ -522,7 +512,7 @@ fn provision(
     targets.retain(|db| seen.insert(*db));
 
     for db in targets {
-        let mut session = LocalSession::connect(engine, "postgres", db)?;
+        let mut session = LocalSession::admin(engine, db)?;
         if let Some(role) = &role {
             let grant = format!("GRANT USAGE, CREATE ON SCHEMA public TO {role}");
             run_setup(&mut session, &grant, "GRANT ON SCHEMA public", None)?;
@@ -568,42 +558,12 @@ fn precreate_databases(engine: &Engine, dbs: &[String]) -> Result<(), Box<dyn st
         return Ok(());
     }
 
-    let mut session = engine.open_session()?;
-    let startup = pg_startup_message("postgres", "postgres");
-    let startup_reply = exchange_pg_message(&mut session, &startup)?;
-    if let Some((code, msg)) = find_pg_error(&startup_reply)? {
-        return Err(format!("startup failed ({code}): {msg}").into());
-    }
-
+    let mut session = LocalSession::admin(engine, "postgres")?;
     for db in targets {
-        let sql = format!("CREATE DATABASE {}", quote_ident(db));
-        let query = pg_simple_query(&sql);
-        let reply = exchange_pg_message(&mut session, &query)?;
-        if let Some((code, msg)) = find_pg_error(&reply)?
-            && code != "42P04"
-        {
-            return Err(format!("CREATE DATABASE {db} failed ({code}): {msg}").into());
-        }
+        let create = format!("CREATE DATABASE {}", quote_ident(db));
+        run_setup(&mut session, &create, &format!("CREATE DATABASE {db}"), Some("42P04"))?;
     }
     Ok(())
-}
-
-fn pg_startup_message(user: &str, database: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(32 + user.len() + database.len());
-    body.extend_from_slice(&196_608u32.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0");
-    body.extend_from_slice(database.as_bytes());
-    body.push(0);
-    body.push(0);
-
-    let len = (body.len() + 4) as u32;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
-    frame
 }
 
 fn pg_simple_query(sql: &str) -> Vec<u8> {
@@ -1499,7 +1459,7 @@ fn restore_sql_to_dir(
         precreate_databases(&engine, &[db_name.to_owned()])?;
     }
 
-    let mut session = LocalSession::connect(&engine, "postgres", db_name)?;
+    let mut session = LocalSession::admin(&engine, db_name)?;
     let stmt_count = exec_sql_script(&mut session, &sql_text)?;
     drop(session);
 
@@ -1949,17 +1909,9 @@ struct LocalSession {
 }
 
 impl LocalSession {
-    fn connect(
-        engine: &Engine,
-        user: &str,
-        database: &str,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut session = engine.open_session()?;
-        let startup = pg_startup_message(user, database);
-        let reply = exchange_pg_message(&mut session, &startup)?;
-        if let Some((code, msg)) = find_pg_error(&reply)? {
-            return Err(format!("startup failed ({code}): {msg}").into());
-        }
+    /// A session with superuser rights, whether or not `postgres` may log in.
+    fn admin(engine: &Engine, database: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let session = bloodgres::__cli::admin_session(engine, database)?;
         Ok(Self { session })
     }
 
@@ -4671,7 +4623,7 @@ fn dump_database_sql(
          AND schemaname NOT LIKE 'pg_toast_temp%'";
 
     // 1. Verify target database exists via `pg_database` before connecting to it.
-    let mut admin = LocalSession::connect(engine, "postgres", "postgres")?;
+    let mut admin = LocalSession::admin(engine, "postgres")?;
     let dbs = admin.query("SELECT datname FROM pg_database ORDER BY datname")?;
     let exists = dbs
         .iter()
@@ -4686,7 +4638,7 @@ fn dump_database_sql(
     let meta = parse_image_meta(&image, db_name)?;
     drop(image);
 
-    let mut sess = LocalSession::connect(engine, "postgres", db_name)?;
+    let mut sess = LocalSession::admin(engine, db_name)?;
 
     // Query catalog metadata over the in-process Session across ALL user schemas.
     let schema_rows = sess.query(&format!(
