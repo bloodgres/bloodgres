@@ -894,10 +894,14 @@ fn read_bind(st: EngineState, snap: Snapshot, body: [u8], off: u64, move name: s
         need_bytes(body, at, 4u64)?
         let len = read_i32_be(body, at)
         at = at + 4u64
-        if len == -1i32 { params.push(Val.Null); continue }
+        let oid = if i < meta.param_oids.len() { meta.param_oids[i] } else { OID_TEXT }
+        if len == -1i32 {
+            params.push(if user_type_kind(st, oid) == 100u8 { coerce_user_type(st, snap, Val.Null, oid, 0u64)? } else { Val.Null })
+            continue
+        }
         if len < 0i32 { fail bad_message(MESSAGE_SHORT) }
         need_bytes(body, at, len.to_u64())?
-        params.push(decode_pg_param_st(st, snap, if i < meta.param_oids.len() { meta.param_oids[i] } else { OID_TEXT }, col_format(pfmts, i), body[at..at + len.to_u64()])?)
+        params.push(wire_decode_param(st, snap, oid, col_format(pfmts, i), body[at..at + len.to_u64()])?)
         at = at + len.to_u64()
     }
     // Clients have been known to leave the result formats out.
@@ -997,6 +1001,10 @@ fn execute_portal(mut sess: Session, mut st: EngineState, at: u64, mut meta: Pre
             sess.commit_mark = sess.tx_buf.len()
             if send_copy(mut sess, mut out, sess.stmt_start_ns) { sess.copy_portal = at; return false }
             // Encode with the described types so rows can never disagree with them.
+            if out.has_rows && (try check_mac_cells(if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats)) is .Err(PgError { state, message }) {
+                extended_error(mut sess, mut st, state, message)
+                return false
+            }
             if out.has_rows { write_data_rows(st, mut sess.tx_buf, if meta.result_cols.len() == out.cols.len() { meta.result_cols } else { out.cols }, out.rows, sess.portals[at].result_formats) }
             if out.tag.len() > 0u64 { write_command_complete(mut sess.tx_buf, out.tag) } else { write_empty_query(mut sess.tx_buf) }
         },
@@ -1241,6 +1249,10 @@ fn i10_execute_cached_ro(mut sess: Session, mut st: EngineState, at: u64, meta: 
             bp_flush_cx(mut st, mut cx)
             let cnt = rows.len()
             let rcols: view Vec<ColDesc> = if meta.result_cols.len() == cq.plan.cols.len() { meta.result_cols } else { cq.plan.cols }
+            if (try check_mac_cells(rcols, rows, sess.portals[at].result_formats)) is .Err(PgError { state, message }) {
+                extended_error(mut sess, mut st, state, message)
+                return true
+            }
             write_data_rows(st, mut sess.tx_buf, rcols, rows, sess.portals[at].result_formats)
             write_command_complete(mut sess.tx_buf, "SELECT ${cnt}")
             sess.commit_mark = sess.tx_buf.len()
@@ -1276,7 +1288,7 @@ fn write_point_row(st: EngineState, mut out: std.bytes.Bytes, picked: Vec<u64>, 
     let at = out.len()
     out.push_u32_be(0u32)
     out.push_u16_be(picked.len().to_u16())
-    for c in 0u64..picked.len() { encode_pg_cell_st(st, row[picked[c]], cols[c].type_oid, col_format(fmts, c), mut out) }
+    for c in 0u64..picked.len() { wire_encode_cell(st, row[picked[c]], cols[c].type_oid, col_format(fmts, c), mut out) }
     out.put_u32_be(at, (out.len() - at).to_u32())
 }
 
@@ -1847,12 +1859,232 @@ fn write_data_rows(st: EngineState, mut out: std.bytes.Bytes, cols: Vec<ColDesc>
         while c < row.len() {
             let oid = if c < cols.len() { cols[c].type_oid } else { val_default_oid(row[c]) }
             let fmt = col_format(fmts, c)
-            encode_pg_cell_st(st, row[c], oid, fmt, mut out)
+            wire_encode_cell(st, row[c], oid, fmt, mut out)
             c = c + 1u64
         }
         out.put_u32_be(at, (out.len() - at).to_u32())
         r = r + 1u64
     }
+}
+
+// --- Values ---
+//
+// On top of decode_pg_param_st and encode_pg_cell_st: whatever holds user types, multiranges or the types of
+// an extension is taken apart here, so that every element and field goes through the checks of its own type.
+
+/// The element type if the arrays of type `oid` are for the functions below, else 0.
+fn wire_array_elem(st: EngineState, oid: u32) -> u32 {
+    let elem = array_elem_oid_st(st, oid)
+    if is_user_type(elem) || is_multirange_oid(elem) || is_contrib17_oid(elem) || elem == OID_CIDR || elem == OID_MACADDR || elem == OID_MACADDR8 { elem } else { 0u32 }
+}
+
+/// A value as it came in a Bind message or a binary COPY.
+pub fn wire_decode_param(st: EngineState, snap: Snapshot, oid: u32, format: u16, data: [u8]) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let kind = user_type_kind(st, oid)
+    if kind == 100u8 {
+        let raw = wire_decode_param(st, snap, domain_root_oid(st, oid), format, data)?
+        return coerce_user_type(st, snap, raw, oid, 0u64)?
+    }
+    if kind == 101u8 {
+        let label = wire_decode_param(st, snap, OID_TEXT, format, data)?
+        return coerce_user_type(st, snap, label, oid, 0u64)?
+    }
+    if format == 1u16 && (kind == 97u8 || kind == 0u8) && oid != OID_TEXT && oid != OID_INT4 && oid != OID_INT8 {
+        let elem = wire_array_elem(st, oid)
+        if elem != 0u32 { return Val.Array(elem, decode_wire_array(st, snap, elem, data)?) }
+    }
+    if format == 1u16 && kind == 99u8 { return decode_wire_record(st, snap, oid, data)? }
+    let contrib = format == 1u16 && is_contrib17_oid(oid)
+    if contrib && oid != OID_HSTORE { for b in data { if b == 0u8 { fail nul_error() } } }
+    let out = decode_pg_param_st(st, snap, oid, format, data) catch {
+        PgError { state, message } => {
+            if (format == 0u16 || is_text_oid(oid) || oid == OID_CITEXT) && (try std.text.from_utf8_slice(data)) is .Err(_) { fail bad_utf8(data) }
+            fail PgError { state, message: move message }
+        },
+    }
+    if contrib && out is Val.Range(_, s) && s.contains("\0") { fail nul_error() }
+    // Without a time zone there is none to show.
+    if format == 1u16 && oid == OID_TSMULTIRANGE && out is Val.Range(_, s) { return Val.Range(oid, s.replace("+00", "")) }
+    move out
+}
+
+@overflow(wrap)
+fn decode_wire_array(st: EngineState, snap: Snapshot, elem: u32, data: [u8]) -> Vec<Val> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if data.len() < 12u64 { fail bad_message(MESSAGE_SHORT) }
+    let ndim = read_u32_be(data, 0u64).to_u64()
+    if ndim > ARR_MAX_DIM { fail pg_err(SqlState.ProgramLimitExceeded, "number of array dimensions (${ndim}) exceeds the maximum allowed (6)") }
+    if read_u32_be(data, 4u64) > 1u32 { fail pg_err(custom_state("22P03"), "invalid array flags") }
+    let sent = read_u32_be(data, 8u64)
+    if sent != elem { fail pg_err(SqlState.DatatypeMismatch, "binary data has array element type ${sent} instead of expected ${elem}") }
+    let at = 12u64 + ndim * 8u64
+    if data.len() < at { fail bad_message(MESSAGE_SHORT) }
+    let dims: Vec<i64> = []
+    let count: u64 = if ndim == 0u64 { 0u64 } else { 1u64 }
+    for d in 0u64..ndim {
+        let n = read_i32_be(data, 12u64 + d * 8u64)
+        if n < 0i32 { fail pg_err(custom_state("22P03"), "invalid array dimension") }
+        if read_i32_be(data, 16u64 + d * 8u64) != 1i32 { fail pg_err(SqlState.FeatureNotSupported, "array lower bounds other than 1 are not supported") }
+        dims.push(n.to_i64())
+        // Every element has a length of 4 bytes, so what does not fit is forged. It cannot overflow either.
+        count = count * n.to_u64()
+        if count > (data.len() - at) / 4u64 { fail bad_message(MESSAGE_SHORT) }
+    }
+    let flat: Vec<Val> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        need_bytes(data, at, 4u64)?
+        let len = read_i32_be(data, at)
+        at = at + 4u64
+        if len == -1i32 {
+            flat.push(if user_type_kind(st, elem) == 100u8 { coerce_user_type(st, snap, Val.Null, elem, 0u64)? } else { Val.Null })
+            continue
+        }
+        if len < 0i32 { fail bad_message(MESSAGE_SHORT) }
+        need_bytes(data, at, len.to_u64())?
+        flat.push(wire_decode_param(st, snap, elem, 1u16, data[at..at + len.to_u64()])?)
+        at = at + len.to_u64()
+    }
+    if at != data.len() { fail pg_err(custom_state("22P03"), "incorrect binary data format") }
+    if count == 0u64 { return [] }
+    let pos: u64 = 0u64
+    arr_nest_flat(elem, flat, dims, 0u64, mut pos)
+}
+
+@overflow(wrap)
+fn decode_wire_record(st: EngineState, snap: Snapshot, oid: u32, data: [u8]) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let oids: Vec<u32> = []
+    let ti = find_comp_rel(st, oid)
+    if ti >= 0i64 { for c in st.tables[ti.to_u64()].cols { if c.oid != 0u32 { oids.push(c.oid) } } }
+    need_bytes(data, 0u64, 4u64)?
+    let n = read_i32_be(data, 0u64)
+    if n.to_i64() != oids.len().to_i64() { fail pg_err(SqlState.DatatypeMismatch, "wrong number of columns: ${n}, expected ${oids.len()}") }
+    let fields: Vec<Val> = []
+    let at: u64 = 4u64
+    for want in oids {
+        need_bytes(data, at, 8u64)?
+        let sent = read_u32_be(data, at)
+        let len = read_i32_be(data, at + 4u64)
+        at = at + 8u64
+        if sent != want { fail pg_err(SqlState.DatatypeMismatch, "binary data has type ${sent} instead of expected ${want} in record column ${fields.len() + 1u64}") }
+        if len == -1i32 { fields.push(Val.Null); continue }
+        if len < 0i32 { fail bad_message(MESSAGE_SHORT) }
+        need_bytes(data, at, len.to_u64())?
+        fields.push(wire_decode_param(st, snap, want, 1u16, data[at..at + len.to_u64()])?)
+        at = at + len.to_u64()
+    }
+    if at != data.len() { fail pg_err(custom_state("22P03"), "improper binary format in record") }
+    // This applies the modifiers of the fields, and the constraints of domains to those without a value.
+    coerce_user_type(st, snap, Val.Array(0u32, fields), oid, 0u64)?
+}
+
+/// A value as it goes into a DataRow or a COPY: its length and that.
+@overflow(wrap)
+pub fn wire_encode_cell(st: EngineState, v: Val, oid: u32, format: u16, mut out: std.bytes.Bytes) {
+    if oid == OID_TEXT || oid == OID_INT4 || oid == OID_INT8 || val_is_null(v) { return encode_pg_cell(v, oid, format, mut out) }
+    if is_toast(v) { return wire_encode_cell(st, toast_unpack_or_null(v), oid, format, mut out) }
+    let root = domain_root_oid(st, oid)
+    if root != oid { return wire_encode_cell(st, v, root, format, mut out) }
+    let at = out.len()
+    if v is Val.Array(tag, items) {
+        let elem = wire_array_elem(st, oid)
+        if elem != 0u32 && (tag & ARR_COMP_BIT) == 0u32 && (format == 1u16 || user_type_kind(st, domain_root_oid(st, elem)) == 99u8) {
+            out.push_u32_be(0u32)
+            if format == 1u16 { encode_wire_array(st, elem, items, mut out) } else { push_wire_array_text(st, elem, items, mut out) }
+            out.put_u32_be(at, (out.len() - at - 4u64).to_u32())
+            return
+        }
+        if user_type_kind(st, oid) == 99u8 {
+            out.push_u32_be(0u32)
+            encode_wire_record(st, oid, items, format, mut out)
+            out.put_u32_be(at, (out.len() - at - 4u64).to_u32())
+            return
+        }
+    }
+    if format == 1u16 {
+        if oid == OID_CIDR && v is Val.Inet(is_cidr, addr) && !is_cidr { return encode_pg_cell(Val.Inet(false, addr.clone()), OID_INET, format, mut out) }
+        if is_mac_oid(oid) && v is Val.Range(_, mac) { return encode_pg_cell(Val.Range(oid, mac_text(oid, mac)), oid, format, mut out) }
+    }
+    encode_pg_cell_st(st, v, oid, format, mut out)
+}
+
+/// A MAC address of the other length as one of type `oid`, if it has a counterpart there.
+fn mac_text(oid: u32, mac: str) -> str {
+    if oid == OID_MACADDR8 && mac.len() == 17u64 { return "${mac[0u64..8u64]}:ff:fe${mac[8u64..]}" }
+    if oid == OID_MACADDR && mac.len() == 23u64 && mac[9u64..14u64] == "ff:fe" { return "${mac[0u64..8u64]}${mac[14u64..]}" }
+    mac.clone()
+}
+
+/// 22003 if a binary cell of a macaddr column is to hold a macaddr8 that is none: there is no room for it.
+fn check_mac_cells(cols: Vec<ColDesc>, rows: Vec<Vec<Val>>, fmts: Vec<u16>) fails { PgError } {
+    for c in 0u64..cols.len() {
+        if cols[c].type_oid != OID_MACADDR || col_format(fmts, c) == 0u16 { continue }
+        for r in rows {
+            if c < r.len() && r[c] is Val.Range(_, mac) && mac_text(OID_MACADDR, mac).len() > 17u64 { fail pg_err(SqlState.NumericOverflow, "macaddr8 data out of range to convert to macaddr") }
+        }
+    }
+}
+
+/// The dimensions of an array and its elements. A record is one of these, not one more dimension.
+fn array_leaves(items: Vec<Val>, depth: u64, mut dims: Vec<u64>, mut flat: Vec<Val>) {
+    if dims.len() == depth && items.len() > 0u64 { dims.push(items.len()) }
+    for it in items {
+        if it is Val.Array(tag, sub) && (tag & ARR_COMP_BIT) == 0u32 { array_leaves(sub, depth + 1u64, mut dims, mut flat) } else { flat.push(it.clone()) }
+    }
+}
+
+fn encode_wire_array(st: EngineState, elem: u32, items: Vec<Val>, mut out: std.bytes.Bytes) {
+    let dims: Vec<u64> = []
+    let flat: Vec<Val> = []
+    array_leaves(items, 0u64, mut dims, mut flat)
+    let has_null = 0u32
+    for v in flat { if val_is_null(v) { has_null = 1u32 } }
+    out.push_u32_be(dims.len().to_u32())
+    out.push_u32_be(has_null)
+    out.push_u32_be(elem)
+    for d in dims {
+        out.push_u32_be(d.to_u32())
+        out.push_u32_be(1u32)
+    }
+    for v in flat { wire_encode_cell(st, v, elem, 1u16, mut out) }
+}
+
+/// The text form of a value with the one of its type.
+fn wire_text(st: EngineState, v: Val, oid: u32) -> Val {
+    if val_is_null(v) { return Val.Null }
+    let cell = std.bytes.Bytes.new()
+    wire_encode_cell(st, v, oid, 0u16, mut cell)
+    cell.consume(4u64)
+    Val.Text(bs(cell))
+}
+
+fn push_wire_array_text(st: EngineState, elem: u32, items: Vec<Val>, mut out: std.bytes.Bytes) {
+    let texts: Vec<Val> = []
+    for it in items { texts.push(if it is Val.Array(tag, _) && (tag & ARR_COMP_BIT) == 0u32 { it.clone() } else { wire_text(st, it, elem) }) }
+    if texts.len() == 0u64 || !(texts[0u64] is Val.Array(_, _)) { return format_pg_array_text(texts, mut out) }
+    out.push_byte(123u8)
+    for i in 0u64..texts.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        if texts[i] is Val.Array(_, sub) { push_wire_array_text(st, elem, sub, mut out) }
+    }
+    out.push_byte(125u8)
+}
+
+fn encode_wire_record(st: EngineState, oid: u32, items: Vec<Val>, format: u16, mut out: std.bytes.Bytes) {
+    let ti = find_comp_rel(st, oid)
+    if ti < 0i64 { return }
+    let cols: view Vec<ColumnDef> = st.tables[ti.to_u64()].cols
+    let texts: Vec<Val> = []
+    let at = out.len()
+    let n: u32 = 0u32
+    if format == 1u16 { out.push_u32_be(0u32) }
+    for c in 0u64..cols.len() {
+        if cols[c].oid == 0u32 { continue }
+        n = n + 1u32
+        let v = if c < items.len() { items[c].clone() } else { Val.Null }
+        if format == 0u16 { texts.push(wire_text(st, v, cols[c].oid)); continue }
+        out.push_u32_be(cols[c].oid)
+        wire_encode_cell(st, v, cols[c].oid, 1u16, mut out)
+    }
+    if format == 1u16 { out.put_u32_be(at, n) } else { format_record_text(texts, mut out) }
 }
 
 fn col_format(fmts: Vec<u16>, idx: u64) -> u16 {
