@@ -422,13 +422,16 @@ fn match_rows(
     where_prog: ExprProg,
     from: Vec<FromItem>,
     with_xmin: bool,
+    with_tableoid: bool,
     mode: u8,
     env: QueryEnv,
     mut cx: ExecCx,
     mut matched: Vec<u64>,
     mut extras: Vec<Vec<Val>>,
 ) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let width = st.tables[ti].cols.len() + (if with_xmin { 1u64 } else { 0u64 })
+    let width = st.tables[ti].cols.len() + (if with_xmin { 1u64 } else { 0u64 }) + (if with_tableoid { 1u64 } else { 0u64 })
+    // Rows read from pages do not know their table.
+    if with_tableoid && table_is_paged(st, ti) { bp_materialize_table(mut st, ti)? }
     let sources: Vec<Vec<Val>> = Vec.new()
     if from.len() > 0u64 {
         let seed: Vec<Vec<Val>> = Vec.new()
@@ -445,7 +448,7 @@ fn match_rows(
     } else {
         // Behind policies rows are found by those alone: how often an index was used would tell of hidden ones.
         let allowed: Option<Vec<u64>> = if guards.len() > 0u64 && rounds > 0u64 { candidate_rows(st, env, mut cx, ti, guards[GUARD_SEEN])? } else { .None }
-        let plain = guards.len() == 0u64 && from.len() == 0u64 && !with_xmin
+        let plain = guards.len() == 0u64 && from.len() == 0u64 && !with_xmin && !with_tableoid
         if plain {
             let path = choose_access(st, env, mut cx, ti, where_prog)?
             if path.kind == ACCESS_PK && path.range.eq.len() == 1u64 && path.vals.len() == 0u64 && path.range.eq[0u64] is Val.Int(pk_id) {
@@ -476,6 +479,7 @@ fn match_rows(
                 if row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) is .Some(cur) {
                     if guards.len() > 0u64 && !eval_pred(guards[GUARD_SEEN], cur, st, env, mut cx)? { continue }
                     if with_xmin { cur.push(Val.Int(seen_xmin(st, tx.snapshot, st.tables[ti].rows[ri]))) }
+                    if with_tableoid { cur.push(Val.Int(st.tables[ti].oid.to_i64())) }
                     if from.len() > 0u64 { for i in width..sources[k].len() { cur.push(sources[k][i].clone()) } }
                     if eval_pred(where_prog, cur, st, env, mut cx)? {
                         hits.push(ri)
@@ -501,7 +505,7 @@ fn match_rows(
         if ri == last { continue }
         last = ri
         let rid = st.tables[ti].rows[ri].row_id
-        let holder = acquire_row_lock_as(mut st, table_oid, rid, tx.xid, mode)
+        let holder = lock_row(mut st, table_oid, rid, tx.xid, mode)
         if holder != 0u64 { return holder }
         if concurrently_changed(st, tx.snapshot, st.tables[ti].rows[ri], tx.xid) {
             if tx.iso != IsolationLevel.ReadCommitted {
@@ -524,11 +528,48 @@ fn match_rows(
 
 const MAX_RULE_DEPTH: u64 = 16u64
 
+/// Does reading `table_oid` by ON SELECT rules (which older versions let tables have) lead back to it?
+fn select_rules_circle(st: EngineState, snap: Snapshot, table_oid: u32) -> bool {
+    let todo: Vec<u32> = [table_oid]
+    let i: u64 = 0u64
+    while i < todo.len() {
+        let oid = todo[i]
+        i = i + 1u64
+        let next: Vec<u32> = []
+        for t in st.tables { if t.oid == oid && t.relkind == REL_VIEW && relation_visible(st, snap, t) { next = t.view_deps.clone() } }
+        for r in st.rules {
+            if r.typelem != oid || r.db_name != snap.db_name || r.labels.len() != 1u64 || r.typtype.len() < 2u64 || r.typtype.byte(0u64) != 49u8 || !object_live(st, r.created_xid, r.dropped_xid, snap.self_xid) { continue }
+            let toks = lex_sql(r.labels[0u64]) catch { PgError { .. } => continue }
+            for t in toks { if t.kind == TOK_IDENT { let at = find_rel(st, snap, t.text); if at >= 0i64 { next.push(st.tables[at.to_u64()].oid) } } }
+        }
+        for n in next { if n == table_oid { return true }; if !todo.contains(n) { todo.push(n) } }
+    }
+    false
+}
+
+/// A query that reads a table whose ON SELECT rules go in a circle cannot be answered.
+pub fn check_select_rules(st: EngineState, snap: Snapshot, toks: Vec<Token>) fails { PgError } {
+    let any = false
+    for r in st.rules { if r.typtype.len() > 0u64 && r.typtype.byte(0u64) == 49u8 { any = true } }
+    if !any { return }
+    for t in toks {
+        if t.kind != TOK_IDENT { continue }
+        let at = find_rel(st, snap, t.text)
+        if at < 0i64 { continue }
+        for oid in [st.tables[at.to_u64()].oid] {
+            if select_rules_circle(st, snap, oid) { fail pg_err_of(custom_state("54001"), "infinite recursion detected in rules for relation \"%\"", t.text) }
+        }
+        for oid in st.tables[at.to_u64()].view_deps {
+            if select_rules_circle(st, snap, oid) { fail pg_err_of(custom_state("54001"), "infinite recursion detected in rules for relation \"%\"", t.text) }
+        }
+    }
+}
+
 pub fn find_select_rule_sql(st: EngineState, snap: Snapshot, table_oid: u32) -> str {
     if st.rules.len() == 0u64 { return "" }
     for r in st.rules {
         if r.typelem == table_oid && r.db_name == snap.db_name && r.typtype.len() >= 2u64 && r.typtype.byte(0u64) == 49u8 && r.typtype.byte(1u64) == 73u8 && r.labels.len() == 1u64 && xid_visible(st, snap, r.created_xid) && (r.dropped_xid == 0u64 || !xid_visible(st, snap, r.dropped_xid)) {
-            return r.labels[0u64].clone()
+            return if select_rules_circle(st, snap, table_oid) { "" } else { r.labels[0u64].clone() }
         }
     }
     ""
@@ -622,6 +663,21 @@ pub fn eval_rule_where(st: EngineState, snap: Snapshot, qual: str, cols: Vec<Col
     eval_pred(prog, [], st, pl.env, mut cx)?
 }
 
+/// `toks` with who is asking in place of `current_user`, for a statement that runs with another role's rights.
+@overflow(wrap)
+fn as_caller(move toks: Vec<Token>, name: str) -> Vec<Token> {
+    let out: Vec<Token> = Vec.with_capacity(toks.len())
+    for i in 0u64..toks.len() {
+        let asked = toks[i].kind == TOK_IDENT && toks[i].num == 0i64 && (text_is(toks[i].text, "current_user") || text_is(toks[i].text, "current_role") || text_is(toks[i].text, "user"))
+        let named = i > 0u64 && (is_sym_token(toks[i - 1u64], ".") || (toks[i - 1u64].kind == TOK_IDENT && toks[i - 1u64].num == 0i64 && text_is(toks[i - 1u64].text, "as")))
+        if !asked || named { out.push(toks[i].clone()); continue }
+        push_tok(mut out, TOK_STRING, name.clone(), 0i64)
+        push_tok(mut out, TOK_SYM, "::", 0i64)
+        push_tok(mut out, TOK_IDENT, "name", 0i64)
+    }
+    move out
+}
+
 /// Run a rule's action statements for one row (when `row_only`) or once per statement (`!row_only`).
 @overflow(wrap)
 pub fn fire_rule_actions(mut st: EngineState, mut tx: TxnState, r: PgTypeEntry, cols: Vec<ColumnDef>, old_row: Option<Vec<Val>>, new_row: Option<Vec<Val>>, row_only: bool, stmt_clock: i64) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -631,6 +687,12 @@ pub fn fire_rule_actions(mut st: EngineState, mut tx: TxnState, r: PgTypeEntry, 
     }
     guard_statement(mut st, mut tx)?
     st.nest = st.nest + 1u64
+    // Its actions have the rights of the relation's owner, and mean what they did when it was made.
+    let caller = tx.snapshot.role
+    let running = st.running_role
+    let owner = owner_of(st, tx.snapshot, SEC_RELATION, r.typelem)
+    let path = tx.snapshot.search_path.clone()
+    if rule_path(st, r.oid, tx.xid) is .Some(path) { tx.snapshot.search_path = path.clone() }
     let res: Result<u64, PgError> = try {
         let holder: u64 = 0u64
         for act in r.labels {
@@ -638,12 +700,20 @@ pub fn fire_rule_actions(mut st: EngineState, mut tx: TxnState, r: PgTypeEntry, 
             let (sql, used) = subst_rule_row(act, cols, old_row, new_row, mut params)?
             if used != row_only { continue }
             let atoks = lex_sql(sql)?
+            if owner != caller {
+                atoks = as_caller(move atoks, role_name(st, tx.xid, caller))
+                tx.snapshot.role = owner
+                st.running_role = owner
+            }
             let out = dispatch_statement_at(mut st, mut tx, mut atoks, params, false, st.running_session, stmt_clock)?
             if out.would_block { holder = out.wait_xid; break }
         }
         Result.Ok(holder)
     } catch { PgError { state, message } => Result.Err(PgError { state, message: move message }) }
     st.nest = st.nest - 1u64
+    tx.snapshot.role = caller
+    st.running_role = running
+    tx.snapshot.search_path = move path
     match move res {
         .Ok(h) => h,
         .Err(PgError { state, message }) => fail PgError { state, message: move message },
