@@ -83,6 +83,8 @@ const WRITE_STEP_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum time a session may make zero write progress to a stalled peer before disconnecting it
 /// to reclaim its session slot and prevent unbounded notification mailbox buildup.
 const WRITE_STALL_LIMIT: Duration = Duration::from_secs(10);
+/// How long to wait for a refused client to read its `ErrorResponse` and close.
+pub(crate) const LINGER_TIMEOUT: Duration = Duration::from_millis(250);
 /// Maximum idle session worker threads kept warm per listener for connection reuse.
 /// Reusing Blood-registered worker threads across short-lived connections avoids allocating a new
 /// Blood generational slab and glibc malloc arena on every connect.
@@ -1714,6 +1716,18 @@ impl ClientTransport {
         }
     }
 
+    /// Close the sending side, then discard input until the client closes or `deadline` passes.
+    ///
+    /// Closing a socket with unread input resets the connection, which can destroy a final
+    /// `ErrorResponse` before the client has read it.
+    pub(crate) fn linger_close(&mut self, deadline: Instant) {
+        self.shutdown_write();
+        let mut discard = [0u8; 1024];
+        // Ends strictly at `deadline`, even on slow-drip.
+        while read_exact_by(self, &mut discard, deadline).is_some() {}
+        self.hang_up();
+    }
+
     fn hang_up(&self) {
         match self {
             Self::Tcp(s) => {
@@ -3198,13 +3212,41 @@ fn reject(transport: &mut ClientTransport, code: &str, message: &str, deadline: 
     let err_deadline = (now + Duration::from_millis(250))
         .max(deadline.min(now + Duration::from_millis(500)));
     let _ = write_all_by(transport, &fatal_error(code, message), err_deadline);
-    transport.shutdown_write();
-    // Closing with unread input would reset the connection and could lose the error.
-    let drain_deadline = deadline.min(deadline_after(Duration::from_millis(250)));
-    let mut discard = [0u8; 1024];
-    // Ends when the client closes, or strictly at `drain_deadline` (H1: even on slow-drip!).
-    while read_exact_by(transport, &mut discard, drain_deadline).is_some() {}
-    transport.hang_up();
+    transport.linger_close(deadline.min(deadline_after(LINGER_TIMEOUT)));
+}
+
+/// If `frames`, the last output of a session, end in an `ErrorResponse`, that error with severity
+/// `FATAL`: it ends the connection, which is what the severity tells a client. `None` if the session
+/// ended without an error.
+pub(crate) fn final_error_as_fatal(frames: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0usize;
+    let mut last = None;
+    while let Some(head) = frames.get(at..at + 5) {
+        let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+        let end = at + 1 + len.max(4);
+        last = Some((at, head[0], frames.get(at + 5..end)?));
+        at = end;
+    }
+    let (start, b'E', body) = last? else {
+        return None;
+    };
+    let mut fields = Vec::with_capacity(body.len() + 2);
+    for field in body.split(|&b| b == 0).take_while(|f| !f.is_empty()) {
+        match field[0] {
+            tag @ (b'S' | b'V') => {
+                fields.push(tag);
+                fields.extend_from_slice(b"FATAL");
+            }
+            _ => fields.extend_from_slice(field),
+        }
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut out = frames[..start].to_vec();
+    out.push(b'E');
+    out.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+    out.extend_from_slice(&fields);
+    Some(out)
 }
 
 /// A PostgreSQL `ErrorResponse` of severity `FATAL`.
@@ -3450,6 +3492,20 @@ fn pump(
             }
             Ok(FeedStatus::Terminated) => {
                 lock_waiter.notify();
+                // What the session still had to say: the reason it was refused, or the results of
+                // statements sent together with the client's Terminate.
+                let output = &tx[..session.last_written()];
+                if let Some(error) = final_error_as_fatal(output) {
+                    if transport.write_all_checked(&error, shutdown, WRITE_STALL_LIMIT) {
+                        transport.linger_close(deadline_after(LINGER_TIMEOUT));
+                    }
+                    return PumpOutcome::Abort;
+                }
+                if !output.is_empty()
+                    && !transport.write_all_checked(output, shutdown, WRITE_STALL_LIMIT)
+                {
+                    return PumpOutcome::Abort;
+                }
                 return PumpOutcome::CleanTerminate;
             }
             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
@@ -3470,6 +3526,26 @@ fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_last_error_of_a_session_becomes_fatal() {
+        let error = |severity: &str| {
+            let body = format!("S{severity}\0V{severity}\0C28000\0Mno\0\0");
+            let mut f = vec![b'E'];
+            f.extend_from_slice(&(body.len() as u32 + 4).to_be_bytes());
+            f.extend_from_slice(body.as_bytes());
+            f
+        };
+        let ready = [b'Z', 0, 0, 0, 5, b'I'];
+        assert_eq!(final_error_as_fatal(&error("ERROR")), Some(error("FATAL")));
+        assert_eq!(final_error_as_fatal(&error("FATAL")), Some(error("FATAL")));
+        let earlier = [&error("ERROR")[..], &ready, &error("ERROR")].concat();
+        let expected = [&error("ERROR")[..], &ready, &error("FATAL")].concat();
+        assert_eq!(final_error_as_fatal(&earlier), Some(expected));
+        assert_eq!(final_error_as_fatal(&[&error("ERROR")[..], &ready].concat()), None);
+        assert_eq!(final_error_as_fatal(&[]), None);
+        assert_eq!(final_error_as_fatal(&[b'E', 0, 0, 0, 99, 1]), None);
+    }
 
     #[test]
     fn a_trap_is_logged_even_after_shutdown_began() {

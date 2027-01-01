@@ -20,7 +20,9 @@ use crate::auth::{
     pbkdf2_hmac_sha256_interruptible, sha256, zeroize_bytes,
 };
 use crate::ffi::{Engine, Error, FeedStatus, PG_EPOCH_UNIX_MICROS, Result, Session};
-use crate::server::{ClientTransport, deadline_after, shut_down_poisoned};
+use crate::server::{
+    ClientTransport, LINGER_TIMEOUT, deadline_after, final_error_as_fatal, shut_down_poisoned,
+};
 
 /// Maximum size of a Simple Query (`'Q'`) or control message accepted by the walsender.
 const MAX_WALSENDER_MSG_BYTES: usize = 1024 * 1024;
@@ -549,6 +551,11 @@ impl<'a> BufferedTransport<'a> {
         self.transport.shutdown_write();
     }
 
+    /// Let the client read a final error before the connection goes away.
+    fn linger_close(&mut self) {
+        self.transport.linger_close(deadline_after(LINGER_TIMEOUT));
+    }
+
     fn try_pop_frame(&mut self, max_len: usize) -> Option<ClientFrame> {
         if self.rx_buf.len() < 5 {
             return None;
@@ -848,6 +855,7 @@ pub(crate) fn run_walsender(
             Ok(Err((code, msg))) => {
                 let err = build_error_response("FATAL", &code, &msg);
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 return;
             }
             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
@@ -857,6 +865,7 @@ pub(crate) fn run_walsender(
             Err(e) => {
                 let err = build_error_response("FATAL", "XX000", &e.to_string());
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 return;
             }
         },
@@ -892,6 +901,7 @@ pub(crate) fn run_walsender(
             ClientFrame::Error(msg) => {
                 let err = build_error_response("FATAL", "08P01", msg);
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 break;
             }
             ClientFrame::Frame { tag: b'X', .. } => {
@@ -951,6 +961,7 @@ pub(crate) fn run_walsender(
                     "unsupported frontend message in replication connection",
                 );
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 break;
             }
         }
@@ -1068,7 +1079,18 @@ fn forward_sql_bytes(state: &mut WalsenderState<'_>, raw_frame: &[u8]) -> Result
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            FeedStatus::Terminated => return Ok(false),
+            FeedStatus::Terminated => {
+                // The session's last words: why it ended.
+                let output = &tx[..session.last_written()];
+                let error = final_error_as_fatal(output);
+                let sent = state
+                    .io
+                    .write_all_checked(error.as_deref().unwrap_or(output), shutdown);
+                if sent && error.is_some() {
+                    state.io.linger_close();
+                }
+                return Ok(false);
+            }
         }
     }
 }

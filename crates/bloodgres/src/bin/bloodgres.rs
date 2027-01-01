@@ -673,7 +673,11 @@ fn exchange_pg_message(
                 thread::sleep(Duration::from_millis(1));
             }
             FeedStatus::Terminated => {
-                return Err("local PostgreSQL session terminated unexpectedly".into());
+                let last = &scratch[..session.last_written()];
+                return Err(match find_pg_error(last)? {
+                    Some((code, msg)) => format!("local session refused ({code}): {msg}").into(),
+                    None => "local PostgreSQL session terminated unexpectedly".into(),
+                });
             }
         }
     }

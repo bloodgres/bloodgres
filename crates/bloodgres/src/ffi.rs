@@ -868,6 +868,7 @@ impl Engine {
         Ok(Session {
             engine: self.clone(),
             handle: sess_handle,
+            last_written: 0,
         })
     }
 }
@@ -876,6 +877,7 @@ impl Engine {
 pub struct Session {
     engine: Engine,
     handle: u64,
+    last_written: usize,
 }
 
 // SAFETY: Session handles live in Blood's atomic `std.hot` shared table and are mutated
@@ -884,9 +886,19 @@ unsafe impl Send for Session {}
 
 impl Session {
     /// Feed PG v3.0 frontend bytes and collect all ready backend response bytes into `out`.
+    ///
+    /// A session that ends may still have something to say, usually the `ErrorResponse` explaining
+    /// why it was refused. After [`FeedStatus::Terminated`], send the client the first
+    /// [`last_written`](Self::last_written) bytes of `out` before closing the connection.
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<FeedStatus> {
         let (status, _) = self.feed_inner(input, out)?;
         Ok(status)
+    }
+
+    /// How many bytes at the start of `out` the last [`feed`](Self::feed) filled, whatever status it
+    /// returned.
+    pub fn last_written(&self) -> usize {
+        self.last_written
     }
 
     /// Internal variant that also returns the byte count written into `out` when Blood emits a
@@ -896,6 +908,13 @@ impl Session {
         input: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(FeedStatus, usize)> {
+        self.last_written = 0;
+        let (status, written) = self.feed_raw(input, out)?;
+        self.last_written = written;
+        Ok((status, written))
+    }
+
+    fn feed_raw(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(FeedStatus, usize)> {
         self.engine.check_not_poisoned()?;
         let _thread = ensure_blood_thread();
 
