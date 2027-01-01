@@ -42,6 +42,7 @@ use crate::ffi::{Engine, Error, FeedStatus, Result, Session, Snapshot, prepare_d
 use crate::repl::{
     self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupParseError, WalsenderContext,
 };
+use crate::rng::random_hex;
 #[cfg(unix)]
 use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
 #[cfg(feature = "tls")]
@@ -1350,13 +1351,6 @@ fn format_loopback_url(
         .map(|tok| format!(":{}", percent_encode_uri_component(tok)))
         .unwrap_or_default();
     format!("postgres://{user}{password}@127.0.0.1:{port}/{db}?sslmode={sslmode}")
-}
-
-/// `bytes` random bytes, as lowercase hex.
-pub(crate) fn random_hex(bytes: usize) -> io::Result<String> {
-    let mut random = vec![0u8; bytes];
-    csprng_bytes(&mut random)?;
-    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// Create a new `/tmp/bg-<pid>-<8 hex>` directory with mode `0700`. An existing path is never

@@ -22,6 +22,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(feature = "tls")]
 use bloodgres::TlsConfig;
+use bloodgres::__cli::random_hex;
 use bloodgres::{
     AuthMode, Engine, FeedStatus, PitrTarget, Server, ServerConfig, Session, SharedHandle,
 };
@@ -1198,10 +1199,10 @@ fn copy_pitr_files(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
 
 fn unique_pitr_backup_path(dest_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
     let pid = std::process::id();
-    for attempt in 0..32u32 {
+    for _ in 0..32u32 {
         let candidate = dest_dir.join(format!(
             ".pitr-bak-{pid}-{}-{file_name}",
-            random_hex(16, attempt)?
+            random_hex(16)?
         ));
         match fs::symlink_metadata(&candidate) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
@@ -1692,8 +1693,8 @@ impl TempDirGuard {
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        for attempt in 0..32u32 {
-            let dir = base.join(format!("{prefix}-{pid}-{}", random_hex(16, attempt)?));
+        for _ in 0..32u32 {
+            let dir = base.join(format!("{prefix}-{pid}-{}", random_hex(16)?));
             match builder.create(&dir) {
                 Ok(()) => {
                     #[cfg(unix)]
@@ -1818,40 +1819,6 @@ fn open_and_lock_owner_lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-fn random_hex(bytes: usize, attempt: u32) -> io::Result<String> {
-    let mut buf = vec![0u8; bytes];
-    #[cfg(unix)]
-    {
-        let _ = attempt;
-        File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, chunk) in buf.chunks_mut(8).enumerate() {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u32(std::process::id());
-            hasher.write_u128(nanos);
-            hasher.write_u32(attempt);
-            hasher.write_usize(i);
-            let word = hasher.finish().to_le_bytes();
-            chunk.copy_from_slice(&word[..chunk.len()]);
-        }
-    }
-    let mut hex = String::with_capacity(bytes * 2);
-    for byte in buf {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
-}
-
 /// Atomically write `payload` to `path` via an unpredictable `0600` temp file in `path`'s parent
 /// directory, fsyncing both file and parent directory. Refuses symlink or directory destinations.
 fn write_file_atomic_0600(path: &Path, payload: &[u8], prefix: &str) -> io::Result<()> {
@@ -1882,8 +1849,8 @@ fn write_file_atomic_0600(path: &Path, payload: &[u8], prefix: &str) -> io::Resu
     #[cfg(unix)]
     opts.mode(0o600);
 
-    for attempt in 0..32u32 {
-        let suffix = random_hex(16, attempt)?;
+    for _ in 0..32u32 {
+        let suffix = random_hex(16)?;
         let tmp = parent.join(format!("{prefix}-{pid}-{suffix}.tmp"));
         match opts.open(&tmp) {
             Ok(mut file) => {

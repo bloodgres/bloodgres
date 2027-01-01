@@ -16,7 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use bloodgres_sys as sys;
 
-use crate::server::random_hex;
+use crate::rng::random_hex;
 use crate::shared::open_lock_file;
 
 #[derive(Debug, thiserror::Error)]

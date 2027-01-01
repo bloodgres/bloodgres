@@ -28,7 +28,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 
 use crate::ffi::{Result, prepare_db_dir};
-use crate::server::{Server, ServerConfig, format_tcp_url, format_tls_url, random_hex};
+use crate::rng::random_hex;
+use crate::server::{Server, ServerConfig, format_tcp_url, format_tls_url};
 
 const LOCK_FILE: &str = "owner.lock";
 const META_FILE: &str = "endpoint.meta";

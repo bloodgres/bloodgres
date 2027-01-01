@@ -8,8 +8,6 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-#[cfg(unix)]
-use std::io::Read as _;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -1462,50 +1460,10 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         && std::hint::black_box(a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
 }
 
-/// Fill `out` with cryptographically secure random bytes (`/dev/urandom` on Unix, `ring`'s
-/// `SystemRandom` via `rustls` on non-Unix when the `tls` feature is enabled, or an OS-seeded
-/// SHA-256 fallback otherwise).
+/// Fill `out` with cryptographically secure random bytes from the operating system, failing closed
+/// where none are available.
 pub(crate) fn csprng_bytes(out: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open("/dev/urandom")?.read_exact(out)?;
-        Ok(())
-    }
-    #[cfg(all(not(unix), feature = "tls"))]
-    {
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        provider
-            .secure_random
-            .fill(out)
-            .map_err(|_| io::Error::other("CSPRNG failed"))
-    }
-    #[cfg(all(not(unix), not(feature = "tls")))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for chunk in out.chunks_mut(32) {
-            let mut h = Sha256::new();
-            for _ in 0..4 {
-                let mut rs = RandomState::new().build_hasher();
-                rs.write_u32(std::process::id());
-                rs.write_u128(nanos);
-                rs.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-                h.update(&rs.finish().to_le_bytes());
-            }
-            let block = h.finalize();
-            chunk.copy_from_slice(&block[..chunk.len()]);
-        }
-        Ok(())
-    }
+    crate::rng::fill_random(out)
 }
 
 /// Streaming FIPS 180-4 SHA-256 hasher.
@@ -1815,6 +1773,17 @@ struct HmacSha256State {
     opad_ctx: Sha256,
 }
 
+impl Drop for HmacSha256State {
+    fn drop(&mut self) {
+        // The pad contexts are key-equivalent.
+        for ctx in [&mut self.ipad_ctx, &mut self.opad_ctx] {
+            zeroize_bytes(&mut ctx.buffer);
+            ctx.state.fill(0);
+            std::hint::black_box(&mut ctx.state);
+        }
+    }
+}
+
 impl HmacSha256State {
     fn new(key: &[u8]) -> Self {
         let mut key_block = [0u8; 64];
@@ -1985,7 +1954,16 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         return None;
     }
 
+    // Sized up front so the buffer never reallocates and leaves a stray copy of decoded key bytes.
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    if base64_decode_into(bytes, &mut out).is_none() {
+        zeroize_bytes(&mut out);
+        return None;
+    }
+    Some(out)
+}
+
+fn base64_decode_into(bytes: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let (quartets, _) = bytes.as_chunks::<4>();
     let num_quartets = quartets.len();
     for (idx, q) in quartets.iter().enumerate() {
@@ -2015,7 +1993,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
             out.push((v2 << 6) | v3);
         }
     }
-    Some(out)
+    Some(())
 }
 
 #[cfg(test)]
