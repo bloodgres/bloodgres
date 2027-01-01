@@ -2,7 +2,7 @@
 # Build the freestanding WebAssembly engine, optimize it, and copy it to the JS package.
 #
 #   blood/target/bloodgres.wasm      as linked
-#   blood/target/bloodgres.oz.wasm   after wasm-opt -Oz
+#   blood/target/bloodgres.oz.wasm   after wasm-opt and js/scripts/pack-wasm.mjs
 #   js/dist/bloodgres.oz.wasm        the same, for @bloodgres/bloodgres
 #
 # Needs blood, clang, node, wasm-opt (binaryen) and wasm-ld: $BLOOD_WASM_LD, or on the PATH, or the one
@@ -38,13 +38,37 @@ raw="$root/blood/target/bloodgres.wasm"
 oz="$root/blood/target/bloodgres.oz.wasm"
 mkdir -p "$root/blood/target" "$root/js/dist"
 
-(cd "$root/blood" && blood build bloodgres_wasm --release --opt z \
+# PL/pgSQL calls may nest 32 deep, and need more than 1 MiB of stack for that, which is what Blood
+# asks for. Running out of it loses the whole instance. Blood has no option for the size, but the
+# last one that wasm-ld is given counts. Pages of the stack that are never used are never committed.
+stack_bytes=$((4 * 1024 * 1024))
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-wasm.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+cat >"$tmp/wasm-ld" <<'EOF'
+#!/bin/sh
+exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES"
+EOF
+chmod +x "$tmp/wasm-ld"
+export BLOODGRES_REAL_WASM_LD="$BLOOD_WASM_LD" BLOODGRES_WASM_STACK_BYTES="$stack_bytes"
+
+(cd "$root/blood" && BLOOD_WASM_LD="$tmp/wasm-ld" blood build bloodgres_wasm --release --opt z --lto full \
     --target wasm32-unknown --emit cdylib -o target/bloodgres.wasm)
 
-wasm-opt -Oz \
+node -e '
+const [file, stack] = process.argv.slice(1)
+const { exports } = new WebAssembly.Instance(new WebAssembly.Module(require("fs").readFileSync(file)))
+if (exports.memory.buffer.byteLength <= Number(stack)) { console.error("error: the stack size was not applied"); process.exit(1) }
+' "$raw" "$stack_bytes"
+
+# Unlimited inlining of functions with one caller makes huge functions, which compress badly. The
+# stack is at the bottom of memory, so nothing else lives in the first 1 KiB. Every wasm-opt from
+# version 108 (Ubuntu 24.04) to 123 (CI) knows these options.
+wasm-opt -Oz --converge --one-caller-inline-max-function-size=50 \
+    --low-memory-unused --zero-filled-memory \
     --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
     --enable-mutable-globals --enable-multivalue \
-    "$raw" -o "$oz"
+    "$raw" -o "$tmp/opt.wasm"
+node "$root/js/scripts/pack-wasm.mjs" "$tmp/opt.wasm" "$oz"
 
 # The module must run anywhere, so it may not ask its host for anything.
 node -e '
@@ -57,4 +81,4 @@ cp "$oz" "$root/js/dist/bloodgres.oz.wasm"
 size() { printf '%-24s %9d bytes\n' "$1" "$2"; }
 size bloodgres.wasm "$(wc -c <"$raw")"
 size bloodgres.oz.wasm "$(wc -c <"$oz")"
-size bloodgres.oz.wasm.gz "$(gzip -9 -c "$oz" | wc -c)"
+size bloodgres.oz.wasm.gz "$(gzip -9nc "$oz" | wc -c)"

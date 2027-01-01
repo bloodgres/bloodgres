@@ -60,10 +60,11 @@ text_bytes() {
 # Compact Linux/ELF static archives by merging `.text.*`, `.rodata.__blood_*`, `.rodata..*` /
 # `.rodata.qconst_*`, and `.data.rel.ro.*` micro-sections with `ld -r --force-group-allocation`
 # (dissolving ~2,100 STB_LOCAL COMDAT groups that cannot deduplicate outside this archive),
-# stripping unneeded local symbols and `.llvm_addrsig`, and clearing anonymous compiler-generated
-# STB_LOCAL label names (`.L.*`, `.LCPI*`, `.lsite_*`, `.fn_*`) from `.strtab` while keeping all
-# global/weak/undef exports and named function symbols intact. Skips Mach-O and degrades gracefully
-# on cross-targets whose arch the host linker cannot process.
+# and stripping unneeded local symbols and `.llvm_addrsig`. On x86-64, compact_elf.py then merges
+# strings and applies the relocations within a section, which are most of them; elsewhere, or if it
+# meets something it does not know, only the names of local symbols go. Exports and undefined
+# symbols stay as they are, and so do the strings in trap messages. Skips Mach-O and degrades
+# gracefully on cross-targets whose arch the host linker cannot process.
 compact_archive() {
     local archive=$1 abs_archive before after saved tmp_dir members member
     [ -f "$archive" ] || return 0
@@ -158,7 +159,6 @@ def get_name(off):
     end = orig_str.find(b"\x00", off)
     return orig_str[off:] if end < 0 else orig_str[off:end]
 
-DROP_PREFIXES = (b".L.", b".LCPI", b".lsite_", b".fn_", b"qconst_", b"qfnthunk_")
 new_str = bytearray(b"\x00")
 str_map = {b"": 0}
 new_sym = bytearray(sym_sz)
@@ -168,7 +168,8 @@ for k in range(nsyms):
     st_name, st_info, st_other, st_shndx, st_value, st_size = struct.unpack_from("<IBBHQQ", data, sym_off + k * 24)
     bind = st_info >> 4
     nm = get_name(st_name)
-    if bind == 0 and st_shndx != 0 and st_shndx < 0xff00 and nm.startswith(DROP_PREFIXES):
+    # Mapping symbols of AArch64 ($x, $d) have a meaning to linkers; no other local name does.
+    if bind == 0 and st_shndx != 0 and st_shndx < 0xff00 and not nm.startswith(b"$"):
         new_name = 0
     else:
         off = str_map.get(nm)
@@ -217,6 +218,215 @@ with open(out_path, "wb") as f:
     f.write(out)
 PYEOF
 
+        cat >"$tmp_dir/compact_elf.py" <<'PYEOF'
+# Make a relocatable x86-64 object smaller without changing what it links to. By now `ld -r` has put
+# all code in one .text and all constants in one .rodata, so much of what is left for the next linker
+# is already known:
+#
+#   - Strings go into .rodata, each one once, and only if something refers to them. `ld -r` neither
+#     merges equal strings nor drops unused ones; most of .blood_blame is unused.
+#   - Distances within a section are final. Those relocations are applied and dropped.
+#   - Other relocations against a local symbol refer to its section instead, and the symbol goes.
+#
+# Exports, undefined symbols, and relocations that need their symbol (TLS, GOT) stay as they are.
+# Exits with 3 and a reason if the object holds anything not expected here.
+import struct
+import sys
+
+SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS = 1, 2, 3, 4, 8
+SHT_OTHER_KNOWN = {0, 7, 14, 15, 16}  # null, note, init/fini/preinit arrays
+SHF_WRITE, SHF_EXEC, SHF_MERGE, SHF_STRINGS = 1, 4, 16, 32
+STT_SECTION, STT_TLS, STT_GNU_IFUNC = 3, 6, 10
+R_64, R_PC32, R_PLT32 = 1, 2, 4
+KEEPS_SYMBOL = {9, 19, 20, 21, 22, 23, 41, 42}  # GOTPCREL(X), TLSGD, TLSLD, DTPOFF32, GOTTPOFF, TPOFF32
+NAME, TYPE, FLAGS, ADDR, OFFSET, SIZE, LINK, INFO, ALIGN, ENTSIZE = range(10)
+
+
+def unsupported(why):
+    print(why)
+    sys.exit(3)
+
+
+def read_object(path):
+    data = open(path, "rb").read()
+    if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
+        unsupported("not a little-endian ELF64 object")
+    if struct.unpack_from("<HH", data, 16) != (1, 62):
+        unsupported("not a relocatable x86-64 object")
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 58)
+    if shentsize != 64 or shnum == 0:
+        unsupported("unusual section header table")
+    secs = [list(struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * 64)) for i in range(shnum)]
+    body = [bytearray() if s[TYPE] == SHT_NOBITS else bytearray(data[s[OFFSET]:s[OFFSET] + s[SIZE]]) for s in secs]
+    return data[:64], secs, body, shstrndx
+
+
+def main(path, out_path):
+    header, secs, body, shstrndx = read_object(path)
+    for s in secs:
+        if s[TYPE] not in SHT_OTHER_KNOWN | {SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS}:
+            unsupported("section of type %#x" % s[TYPE])
+    symtabs = [i for i, s in enumerate(secs) if s[TYPE] == SHT_SYMTAB]
+    if len(symtabs) != 1:
+        unsupported("%d symbol tables" % len(symtabs))
+    symtab = symtabs[0]
+    strtab = secs[symtab][LINK]
+    syms = [struct.unpack_from("<IBBHQQ", body[symtab], at) for at in range(0, len(body[symtab]), 24)]
+
+    def cstr(table, at):
+        return bytes(table[at:table.index(0, at)])
+
+    names = [cstr(body[shstrndx], s[NAME]) for s in secs]
+    if names.count(b".rodata") != 1:
+        unsupported("no single .rodata")
+    rodata = names.index(b".rodata")
+
+    def is_strings(s):
+        return s[TYPE] == SHT_PROGBITS and s[FLAGS] & (SHF_MERGE | SHF_STRINGS | SHF_WRITE) == SHF_MERGE | SHF_STRINGS and s[ENTSIZE] == 1
+
+    string_secs = [i for i, s in enumerate(secs) if is_strings(s)]
+    relas = [[i, s[INFO], [struct.unpack_from("<QQq", body[i], at) for at in range(0, s[SIZE], 24)]]
+             for i, s in enumerate(secs) if s[TYPE] == SHT_RELA]
+
+    # Cut the string sections into strings. `piece_of[sec]` maps each byte to the start of its string.
+    piece_of = {}
+    for i in string_secs:
+        if body[i] and body[i][-1] != 0:
+            unsupported("unterminated string in %s" % names[i].decode())
+        starts, at = [], 0
+        for text in bytes(body[i]).split(b"\0")[:-1]:
+            starts.extend([at] * (len(text) + 1))
+            at += len(text) + 1
+        piece_of[i] = starts
+    for _, info, _, shndx, value, size in syms:
+        if shndx in piece_of and info & 15 != STT_SECTION:
+            if info >> 4 != 0 or size == 0:
+                unsupported("unexpected symbol for a string")
+            if piece_of[shndx][value] != value or piece_of[shndx][value + size - 1] != value:
+                unsupported("symbol for something other than one string")
+
+    def string_target(sec, sym, addend, from_sec):
+        """The start of the string referred to. A section symbol has the offset in the addend; with
+        others it is a distance to the place relocated, and says nothing about the string."""
+        value = syms[sym][4]
+        if syms[sym][1] & 15 == STT_SECTION:
+            if secs[from_sec][FLAGS] & SHF_EXEC:
+                unsupported("code refers to a string through its section")
+            value = addend
+        if not 0 <= value < len(piece_of[sec]):
+            unsupported("reference to outside of %s" % names[sec].decode())
+        return piece_of[sec][value]
+
+    used = set()
+    for _, target, entries in relas:
+        if target in piece_of:
+            unsupported("relocations in a string section")
+        for _, info, addend in entries:
+            sec = syms[info >> 32][3]
+            if sec in piece_of:
+                used.add((sec, string_target(sec, info >> 32, addend, target)))
+
+    # Append the strings in use to .rodata.
+    moved, places = {}, {}
+    for sec, start in sorted(used):
+        text = cstr(body[sec], start) + b"\0"
+        if text not in places:
+            places[text] = len(body[rodata])
+            body[rodata].extend(text)
+        moved[sec, start] = places[text]
+
+    # Rewrite the relocations. Symbols are old indices here, and sections as (section,).
+    kept_syms = {k for k, y in enumerate(syms) if k > 0 and (y[1] >> 4 != 0 or y[3] >= 0xff00)}
+    used_secs = set()
+    for rela in relas:
+        _, target, entries = rela
+        left = []
+        for offset, info, addend in entries:
+            kind, sym = info & 0xffffffff, info >> 32
+            _, sym_info, _, sec, value, _ = syms[sym]
+            if sym in kept_syms or sec == 0 or kind in KEEPS_SYMBOL:
+                if sec in piece_of:
+                    unsupported("relocation of type %d for a string" % kind)
+                kept_syms.add(sym)
+                left.append((offset, kind, sym, addend))
+                continue
+            if sym_info & 15 in (STT_TLS, STT_GNU_IFUNC) or kind not in (R_64, R_PC32, R_PLT32):
+                unsupported("relocation of type %d" % kind)
+            if sec in piece_of:
+                start = string_target(sec, sym, addend, target)
+                addend += value - start + moved[sec, start]
+                sec = rodata
+            else:
+                addend += value
+            if sec == target and kind != R_64:
+                struct.pack_into("<i", body[target], offset, addend - offset)
+            else:
+                used_secs.add(sec)
+                left.append((offset, kind, (sec,), addend))
+        rela[2] = left
+
+    dropped = set(string_secs) | {r for r, _, left in relas if not left}
+    new_sec, count = {}, 0
+    for i in range(len(secs)):
+        if i not in dropped:
+            new_sec[i] = count
+            count += 1
+
+    # The new symbol table: sections, other local symbols without their names, then the rest.
+    new_strings, string_at = bytearray(b"\0"), {b"": 0}
+    new_sym, new_syms = {0: 0}, [bytes(24)]
+    for sec in sorted(used_secs):
+        new_sym[(sec,)] = len(new_syms)
+        new_syms.append(struct.pack("<IBBHQQ", 0, STT_SECTION, 0, new_sec[sec], 0, 0))
+        secs[sec][FLAGS] &= ~SHF_MERGE  # or the next linker takes these addends for other constants
+        if not secs[sec][FLAGS] & SHF_STRINGS:
+            secs[sec][ENTSIZE] = 0
+    first_global = None
+    for k in sorted(kept_syms, key=lambda k: (syms[k][1] >> 4 != 0, k)):
+        name, info, other, sec, value, size = syms[k]
+        text = b""
+        if info >> 4 != 0:
+            first_global = first_global or len(new_syms)
+            text = cstr(body[strtab], name)
+        if text not in string_at:
+            string_at[text] = len(new_strings)
+            new_strings += text + b"\0"
+        new_sym[k] = len(new_syms)
+        new_syms.append(struct.pack("<IBBHQQ", string_at[text], info, other, new_sec[sec] if sec < 0xff00 else sec, value, size))
+    body[symtab] = b"".join(new_syms)
+    body[strtab] = new_strings
+    for r, _, left in relas:
+        body[r] = b"".join(struct.pack("<QQq", offset, new_sym[sym] << 32 | kind, addend) for offset, kind, sym, addend in left)
+
+    out = bytearray(header)
+    table = bytearray()
+    for i, s in enumerate(secs):
+        if i in dropped:
+            continue
+        if i > 0:
+            out.extend(bytes(-len(out) % max(s[ALIGN], 1)))
+            s[OFFSET] = len(out)
+        if s[TYPE] != SHT_NOBITS:
+            s[SIZE] = len(body[i])
+            out.extend(body[i])
+        if s[TYPE] in (SHT_RELA, SHT_SYMTAB):
+            s[LINK] = new_sec[s[LINK]]
+            s[INFO] = new_sec[s[INFO]] if s[TYPE] == SHT_RELA else first_global or len(new_syms)
+        elif s[LINK] or s[INFO]:
+            unsupported("section %s with a link" % names[i].decode())
+        table.extend(struct.pack("<IIQQQQIIQQ", *s))
+    out.extend(bytes(-len(out) % 8))
+    struct.pack_into("<Q", out, 40, len(out))
+    struct.pack_into("<HH", out, 60, count, new_sec[shstrndx])
+    out.extend(table)
+    with open(out_path, "wb") as f:
+        f.write(out)
+
+
+main(sys.argv[1], sys.argv[2])
+PYEOF
+
         linkers="ld ld.lld"
         strippers="strip llvm-strip"
 
@@ -263,8 +473,23 @@ PYEOF
                 fi
             done
 
-            if command -v python3 >/dev/null 2>&1 &&
-                python3 "$tmp_dir/trim_local_strtab.py" "$dst" "$tmp_dir/trimmed.o" 2>/dev/null &&
+            command -v python3 >/dev/null 2>&1 || continue
+            machine=$(od -An -tx1 -j18 -N2 "$dst" | tr -d ' \t\r\n')
+            if [ "$machine" = 3e00 ]; then
+                status=0
+                reason=$(python3 -I "$tmp_dir/compact_elf.py" "$dst" "$tmp_dir/compact.o") || status=$?
+                case $status in
+                    0)
+                        nm -g "$tmp_dir/compact.o" >/dev/null || die "compact_elf.py broke $member"
+                        mv "$tmp_dir/compact.o" "$dst"
+                        compacted=1
+                        continue
+                        ;;
+                    3) echo "compact : $member: $reason; only trimming names" >&2 ;;
+                    *) die "compact_elf.py failed on $member" ;;
+                esac
+            fi
+            if python3 -I "$tmp_dir/trim_local_strtab.py" "$dst" "$tmp_dir/trimmed.o" 2>/dev/null &&
                 nm -g "$tmp_dir/trimmed.o" >/dev/null 2>&1; then
                 mv "$tmp_dir/trimmed.o" "$dst"
                 compacted=1
@@ -279,7 +504,9 @@ PYEOF
         fi
 
         rm -f "$tmp_dir/out.a"
-        (cd "$tmp_dir/out" && "$archiver" rcs "$tmp_dir/out.a" "$@")
+        # D leaves out times and owners. The ar of macOS does not know it.
+        (cd "$tmp_dir/out" && { "$archiver" rcsD "$tmp_dir/out.a" "$@" 2>/dev/null ||
+            "$archiver" rcs "$tmp_dir/out.a" "$@"; })
         mv "$tmp_dir/out.a" "$abs_archive"
     )
 
