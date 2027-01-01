@@ -540,6 +540,8 @@ func (c *Conn) handshake(username, password, database string) error {
 // On non-fatal errors, Query drains through ReadyForQuery so the connection stays synchronized.
 // On I/O errors, timeouts, framing errors (08P01), or FATAL/PANIC errors, the connection is
 // immediately closed and marked invalid so subsequent queries can never read stale responses.
+//
+// COPY ... FROM STDIN is not supported: it is aborted, and fails with SQLSTATE 57014.
 func (c *Conn) Query(sql string) (*QueryResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -601,6 +603,12 @@ func (c *Conn) Query(sql string) (*QueryResult, error) {
 			if isFatalSeverity(pgErr.Severity) {
 				c.abortLocked()
 				return nil, pendingErr
+			}
+		case 'G':
+			// CopyInResponse: there is no data to send, and the server would wait for it.
+			if _, err := c.conn.Write(encodeCopyFail("COPY FROM STDIN is not supported by this connector")); err != nil {
+				c.abortLocked()
+				return nil, fmt.Errorf("bloodgres: write CopyFail: %w", err)
 			}
 		case 'Z':
 			if len(payload) < 1 {
@@ -1087,6 +1095,15 @@ func encodeSimpleQuery(sql string) ([]byte, error) {
 	copy(frame[5:], sql)
 	frame[len(frame)-1] = 0
 	return frame, nil
+}
+
+// encodeCopyFail ends a COPY FROM STDIN. The reason must not contain a NUL byte.
+func encodeCopyFail(reason string) []byte {
+	frame := make([]byte, 1+4+len(reason)+1)
+	frame[0] = 'f'
+	binary.BigEndian.PutUint32(frame[1:5], uint32(4+len(reason)+1))
+	copy(frame[5:], reason)
+	return frame
 }
 
 func writeCString(buf *bytes.Buffer, s string) {

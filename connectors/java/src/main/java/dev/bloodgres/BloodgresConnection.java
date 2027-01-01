@@ -224,6 +224,9 @@ public final class BloodgresConnection implements AutoCloseable {
      * {@link BloodgresException} so the session stays synchronized for subsequent queries. On socket
      * I/O errors, timeouts, framing errors ({@code 08P01}), or {@code FATAL}/{@code PANIC} errors,
      * the connection is immediately invalidated and closed so no caller can read stale frames.
+     *
+     * <p>{@code COPY ... FROM STDIN} is not supported: it is aborted, and fails with SQLSTATE
+     * {@code 57014}.
      */
     public synchronized QueryResult query(String sql) throws IOException {
         ensureOpen();
@@ -304,6 +307,11 @@ public final class BloodgresConnection implements AutoCloseable {
                         }
                         break;
                     }
+                    case 'G': { // CopyInResponse
+                        // There is no data to send, and the server would wait for it.
+                        sendCopyFail("COPY FROM STDIN is not supported by this connector");
+                        break;
+                    }
                     case 'Z': { // ReadyForQuery
                         if (payload.length < 1) {
                             throw new BloodgresException("08P01", "Truncated ReadyForQuery message");
@@ -325,6 +333,15 @@ public final class BloodgresConnection implements AutoCloseable {
             }
             throw ex;
         }
+    }
+
+    private void sendCopyFail(String reason) throws IOException {
+        byte[] bytes = reason.getBytes(StandardCharsets.UTF_8);
+        out.write('f');
+        writeInt32(out, 4 + bytes.length + 1);
+        out.write(bytes);
+        out.write(0);
+        out.flush();
     }
 
     /** Executes a SQL statement and returns the PostgreSQL {@code CommandComplete} tag. */

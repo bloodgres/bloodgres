@@ -225,6 +225,27 @@ func TestLiveServerIntegration(t *testing.T) {
 	if val, _ := okRes.Scalar(); val != "42" {
 		t.Fatalf("expected 42, got %q", val)
 	}
+
+	// COPY FROM STDIN fails instead of waiting for data, and the connection goes on.
+	if _, err := conn.Exec("CREATE TABLE tcopy (a INT)"); err != nil {
+		t.Fatalf("CREATE TABLE tcopy: %v", err)
+	}
+	for _, sql := range []string{
+		"COPY tcopy FROM STDIN",
+		"SELECT repeat('x', 10000); COPY tcopy FROM STDIN; SELECT 1",
+	} {
+		pgErr = nil
+		if _, err := conn.Query(sql); !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+			t.Fatalf("%s: expected 57014, got %v", sql, err)
+		}
+		res, err := conn.Query("SELECT 123 + count(*) FROM tcopy")
+		if err != nil {
+			t.Fatalf("query after COPY: %v", err)
+		}
+		if val, _ := res.Scalar(); val != "123" {
+			t.Fatalf("expected 123, got %q", val)
+		}
+	}
 }
 
 func TestDurableDirectoryReopen(t *testing.T) {

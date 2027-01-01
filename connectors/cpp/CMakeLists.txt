@@ -12,7 +12,8 @@ endif()
 set(BLOODGRES_INCLUDE_DIR "${BLOODGRES_LIB_DIR}/include" CACHE PATH "Directory containing bloodgres.h")
 
 find_library(BLOODGRES_STATIC_LIB
-  NAMES libbloodgres.a bloodgres.lib bloodgres
+  # On Windows the library is a DLL, and bloodgres.dll.lib what to link for it.
+  NAMES libbloodgres.a bloodgres.dll.lib bloodgres.lib bloodgres
   PATHS "${BLOODGRES_LIB_DIR}"
   NO_DEFAULT_PATH
   REQUIRED
@@ -56,5 +57,10 @@ if(BLOODGRES_CPP_BUILD_EXAMPLES)
   include(CTest)
   if(BUILD_TESTING)
     add_test(NAME bloodgres_cpp_example COMMAND bloodgres_cpp_example)
+    if(WIN32)
+      # bloodgres.dll is next to bloodgres.dll.lib.
+      set_tests_properties(bloodgres_cpp_example PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${BLOODGRES_LIB_DIR}")
+    endif()
   endif()
 endif()

@@ -145,6 +145,20 @@ int main() {
         assert(!std::filesystem::exists(":memory:"));
     }
 
+    // Regression (#22): COPY FROM STDIN fails, also after other output, and the session goes on
+    db.exec("CREATE TABLE tcopy (a INT)");
+    for (const char* sql : {"COPY tcopy FROM STDIN", "SELECT repeat('x', 10000); COPY tcopy FROM STDIN; SELECT 1"}) {
+        bool caught_copy = false;
+        try {
+            (void)db.query(sql);
+        } catch (const bloodgres::Error& e) {
+            caught_copy = true;
+            assert(e.sqlstate() == "57014");
+        }
+        assert(caught_copy);
+        assert(db.query("SELECT 123 + count(*) FROM tcopy")[0].get<int64_t>(0) == 123);
+    }
+
     // 8. Durable Database::open(path) creates mode 0700 + checkpoint() + reopen
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const auto tmp_dir = std::filesystem::temp_directory_path() / ("bloodgres-cpp20-" + std::to_string(stamp));

@@ -451,6 +451,10 @@ export class PgWireClient {
             }
             break;
           }
+          case "G":
+            // CopyInResponse: there is no data to send, and the server would wait for it.
+            await writeBuffer(this.socket, encodeCopyFail("COPY FROM STDIN is not supported by this connector"));
+            break;
           case "Z": {
             if (payload.length < 1) {
               throw new BloodgresError("08P01", "Truncated ReadyForQuery message");
@@ -1047,6 +1051,15 @@ function encodeSimpleQuery(sql) {
   body.copy(frame, 5);
   frame[frame.length - 1] = 0;
   return frame;
+}
+
+/** @param {string} reason */
+function encodeCopyFail(reason) {
+  const body = cstr(reason);
+  const head = Buffer.allocUnsafe(5);
+  head[0] = 0x66; // 'f'
+  head.writeInt32BE(4 + body.length, 1);
+  return Buffer.concat([head, body]);
 }
 
 /** @param {string} s */

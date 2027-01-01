@@ -260,6 +260,23 @@ int main(void) {
         assert(pthread_join(th, NULL) == 0);
     }
 
+    /* Regression (#22): COPY FROM STDIN fails, also after other output, and the session goes on */
+    require_ok(db, "CREATE TABLE tcopy (a INT)", "copy_setup");
+    const char *const copies[] = {
+        "COPY tcopy FROM STDIN",
+        "SELECT repeat('x', 10000); COPY tcopy FROM STDIN; SELECT 1",
+    };
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); i++) {
+        bg_result_t *copy = bg_query(db, copies[i]);
+        assert(copy && bg_result_status(copy) == BG_ERR_SQL);
+        assert(strcmp(bg_result_sqlstate(copy), "57014") == 0);
+        bg_result_free(copy);
+        bg_result_t *after = bg_query(db, "SELECT 123 + count(*) FROM tcopy");
+        assert(after && bg_result_ok(after));
+        assert(strcmp(bg_result_value(after, 0, 0), "123") == 0);
+        bg_result_free(after);
+    }
+
     /* 9. bg_cancel_query() */
     assert(bg_cancel_query(db, bg_backend_pid(db), bg_backend_secret(db) ^ 0x5555) == BG_ERR_NOT_FOUND);
     assert(bg_cancel_query(db, bg_backend_pid(db), bg_backend_secret(db)) == BG_OK);
@@ -287,8 +304,23 @@ int main(void) {
     bg_result_free(kv);
     bg_close(reopened);
 
-    /* Clean up temporary directory */
+    /* Regression (#22): a symlinked database directory is refused, however it is written */
     char path_buf[256];
+    char link_path[64];
+    (void)snprintf(link_path, sizeof(link_path), "%s.link", data_dir);
+    assert(symlink(data_dir, link_path) == 0);
+    const char *const link_forms[] = {"", "/", "//", "/.", "/./"};
+    for (size_t i = 0; i < sizeof(link_forms) / sizeof(link_forms[0]); i++) {
+        (void)snprintf(path_buf, sizeof(path_buf), "%s%s", link_path, link_forms[i]);
+        assert(bg_open(path_buf) == NULL);
+        (void)snprintf(path_buf, sizeof(path_buf), "%s%s", data_dir, link_forms[i]);
+        bg_db_t *direct = bg_open(path_buf);
+        assert(direct != NULL);
+        bg_close(direct);
+    }
+    (void)unlink(link_path);
+
+    /* Clean up temporary directory */
     (void)snprintf(path_buf, sizeof(path_buf), "%s/db.bg", data_dir);
     (void)unlink(path_buf);
     (void)snprintf(path_buf, sizeof(path_buf), "%s/wal.bg", data_dir);

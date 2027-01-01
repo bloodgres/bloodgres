@@ -192,9 +192,11 @@ struct EngineHandle {
 
 enum class FrameState { Incomplete, Ready, Malformed };
 
-inline FrameState scan_frames(std::span<const uint8_t> bytes) noexcept {
+/// `copy_in` tells whether the server waits for the data of a COPY FROM STDIN.
+inline FrameState scan_frames(std::span<const uint8_t> bytes, bool& copy_in) noexcept {
     std::size_t pos = 0;
     bool saw_ready = false;
+    copy_in = false;
     while (pos < bytes.size()) {
         if (bytes.size() - pos < 5u) {
             return FrameState::Incomplete;
@@ -212,6 +214,12 @@ inline FrameState scan_frames(std::span<const uint8_t> bytes) noexcept {
                 return FrameState::Malformed;
             }
             saw_ready = true;
+        }
+        if (tag == static_cast<uint8_t>('G')) { // CopyInResponse
+            copy_in = true;
+        } else if (tag == static_cast<uint8_t>('E') || tag == static_cast<uint8_t>('C') ||
+                   tag == static_cast<uint8_t>('Z')) {
+            copy_in = false;
         }
         pos += 1u + static_cast<std::size_t>(msg_len);
     }
@@ -500,6 +508,8 @@ private:
         handle_ = 0;
     }
 
+    /// Send `input` and read the reply up to ReadyForQuery. COPY FROM STDIN is ended with CopyFail,
+    /// as there is no way to give it data: it fails with SQLSTATE 57014 and the session stays usable.
     Result exchange(std::span<const uint8_t> input) {
         if (!engine_ || handle_ == 0) {
             throw Error("Bloodgres session is closed", "08003");
@@ -515,6 +525,7 @@ private:
         const uint8_t* cur_in = input.empty() ? &kEmpty : input.data();
         std::size_t cur_len = input.size();
         std::vector<uint8_t> acc;
+        std::vector<uint8_t> copy_fail;
 
         for (;;) {
             uint64_t needed = 0;
@@ -545,13 +556,11 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            if (st == BLOODGRES_NEED_MORE) {
-                throw Error("incomplete PostgreSQL message", "08P01", "ERROR", {}, st, false);
-            }
             if (st == BLOODGRES_TERMINATED) {
                 throw Error("session terminated unexpectedly", "08006", "FATAL", {}, st, false);
             }
-            if (st != BLOODGRES_OK) {
+            // NEED_MORE comes with output as well, which tells whether it is for a COPY.
+            if (st != BLOODGRES_OK && st != BLOODGRES_NEED_MORE) {
                 throw Error("bloodgres_session_feed failed", "XX000", "ERROR", {}, st, false);
             }
             if (needed > rx_.size()) {
@@ -561,7 +570,7 @@ private:
             const std::size_t written = static_cast<std::size_t>(needed);
             cur_in = &kEmpty;
             cur_len = 0;
-            if (written == 0) {
+            if (written == 0 && st == BLOODGRES_OK) {
                 throw Error("empty response before ReadyForQuery", "08P01");
             }
             if (written > kMaxResponseBytes - acc.size()) {
@@ -569,12 +578,25 @@ private:
             }
             acc.insert(acc.end(), rx_.data(), rx_.data() + written);
 
-            const auto fstate = detail::scan_frames(acc);
+            bool copy_in = false;
+            const auto fstate = detail::scan_frames(acc, copy_in);
             if (fstate == detail::FrameState::Ready) {
                 break;
             }
             if (fstate == detail::FrameState::Malformed) {
                 throw Error("malformed PostgreSQL backend frame", "08P01");
+            }
+            if (copy_in && copy_fail.empty()) {
+                constexpr std::string_view reason = "COPY FROM STDIN is not supported by this connector";
+                copy_fail.assign({static_cast<uint8_t>('f'), 0, 0, 0, static_cast<uint8_t>(4u + reason.size() + 1u)});
+                copy_fail.insert(copy_fail.end(), reason.begin(), reason.end());
+                copy_fail.push_back(0);
+                cur_in = copy_fail.data();
+                cur_len = copy_fail.size();
+                continue;
+            }
+            if (st == BLOODGRES_NEED_MORE) {
+                throw Error("incomplete PostgreSQL message", "08P01", "ERROR", {}, st, false);
             }
         }
 

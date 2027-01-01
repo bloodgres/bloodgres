@@ -156,6 +156,14 @@ def _build_query_message(sql: str) -> bytes:
     return b"Q" + struct.pack("!I", msg_len) + payload
 
 
+def _build_copy_fail_message(reason: str) -> bytes:
+    payload = _encode_cstr(reason)
+    return b"f" + struct.pack("!I", len(payload) + 4) + payload
+
+
+_COPY_FAIL_MESSAGE = _build_copy_fail_message("COPY FROM STDIN is not supported by this connector")
+
+
 def _parse_error_response(body: bytes) -> BloodgresError:
     fields: dict[str, str] = {}
     pos = 0
@@ -403,6 +411,8 @@ class Connection:
         `FATAL` error, framing error (`08P01`), socket timeout, EOF, or interrupt
         invalidates and closes the connection immediately so subsequent calls cannot
         read stale bytes from a desynchronized stream.
+
+        `COPY ... FROM STDIN` is not supported: it is aborted, and raises SQLSTATE `57014`.
         """
         sock = self._require_sock()
         msg = _build_query_message(sql)
@@ -445,6 +455,9 @@ class Connection:
                     if error.severity == "FATAL":
                         self.close(send_terminate=False)
                         raise error
+                elif tag == "G":
+                    # CopyInResponse: there is no data to send, and the server would wait for it.
+                    sock.sendall(_COPY_FAIL_MESSAGE)
                 elif tag == "Z":
                     self.tx_status = chr(body[0]) if body else "I"
                     break

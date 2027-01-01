@@ -147,6 +147,24 @@ test("statement_timeout raises 57014 and preserves session usability", async () 
   }
 });
 
+test("COPY FROM STDIN fails instead of waiting, and the session goes on", async () => {
+  const server = await BloodgresServer.inMemory("copy_js");
+  const client = await server.connect();
+  try {
+    await client.execute("CREATE TABLE tcopy (a INT)");
+    for (const sql of ["COPY tcopy FROM STDIN", "SELECT repeat('x', 10000); COPY tcopy FROM STDIN; SELECT 1"]) {
+      await assert.rejects(
+        () => client.query(sql, { timeoutMs: 10_000 }),
+        (err) => err instanceof BloodgresError && err.code === "57014",
+      );
+      assert.equal((await client.query("SELECT 123 + count(*) FROM tcopy")).scalar(), "123");
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
 test("out-of-band CancelRequest aborts in-flight query with 57014", async () => {
   const server = await BloodgresServer.inMemory("cancel_js");
   const client = await server.connect();

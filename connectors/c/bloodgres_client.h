@@ -32,7 +32,17 @@
 #ifndef BLOODGRES_CLIENT_H
 #define BLOODGRES_CLIENT_H
 
+/* `bloodgres.h` is generated next to the library, and normally found with -I. In the source tree
+ * of Bloodgres this header also finds it on its own once the library is built. */
+#if defined(__has_include)
+#if !__has_include("bloodgres.h") && __has_include("../../blood/target/include/bloodgres.h")
+#include "../../blood/target/include/bloodgres.h"
+#else
 #include "bloodgres.h"
+#endif
+#else
+#include "bloodgres.h"
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,8 +60,13 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#elif defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 199309L)
+#else
+#include <sys/types.h>
 #include <unistd.h>
+#endif
+
+#if defined(_WIN32) || (defined(_POSIX_C_SOURCE) && (_POSIX_C_SOURCE >= 199309L))
+/* Sleep() or nanosleep() */
 #elif !defined(__cplusplus) && !defined(__STDC_NO_THREADS__) && \
       defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 #include <threads.h>
@@ -60,6 +75,11 @@
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if defined(__GLIBC__) && !defined(__cplusplus) && !defined(__USE_XOPEN_EXTENDED) && !defined(__USE_XOPEN2K)
+/* glibc hides it with -std=c11, and the check for symlinks in bg_open() must not depend on that. */
+extern ssize_t readlink(const char *path, char *buf, size_t len);
 #endif
 
 /* --- Limits & status codes --- */
@@ -517,9 +537,11 @@ typedef enum bg__frame_state {
     BG__FRAME_MALFORMED = 2
 } bg__frame_state_t;
 
-static inline bg__frame_state_t bg__scan_frames(const uint8_t *buf, size_t len) {
+/* `copy_in` tells whether the server waits for the data of a COPY FROM STDIN. */
+static inline bg__frame_state_t bg__scan_frames(const uint8_t *buf, size_t len, bool *copy_in) {
     size_t pos = 0;
     bool saw_ready = false;
+    *copy_in = false;
     while (pos < len) {
         if (len - pos < 5u) {
             return BG__FRAME_INCOMPLETE;
@@ -537,6 +559,11 @@ static inline bg__frame_state_t bg__scan_frames(const uint8_t *buf, size_t len) 
                 return BG__FRAME_MALFORMED;
             }
             saw_ready = true;
+        }
+        if (tag == (uint8_t)'G') { /* CopyInResponse */
+            *copy_in = true;
+        } else if (tag == (uint8_t)'E' || tag == (uint8_t)'C' || tag == (uint8_t)'Z') {
+            *copy_in = false;
         }
         pos += 1u + (size_t)msg_len;
     }
@@ -809,6 +836,8 @@ static inline bg_status_t bg__parse_messages(
     return BG_OK;
 }
 
+/* Send `input` and read the reply up to ReadyForQuery. COPY FROM STDIN is ended with CopyFail, as
+ * there is no way to give it data: it fails with SQLSTATE 57014 and the session stays usable. */
 static inline bg_result_t *bg__exchange(
     bg_db_t *db,
     const uint8_t *input,
@@ -860,6 +889,14 @@ static inline bg_result_t *bg__exchange(
     const uint8_t *cur_in = (input && input_len > 0) ? input : &empty_byte;
     size_t cur_in_len = (input && input_len > 0) ? input_len : 0u;
 
+    static const char copy_fail_reason[] = "COPY FROM STDIN is not supported by this connector";
+    uint8_t copy_fail[5u + sizeof(copy_fail_reason)];
+    copy_fail[0] = (uint8_t)'f';
+    bg__write_u32_be(copy_fail + 1u, (uint32_t)(4u + sizeof(copy_fail_reason)));
+    memcpy(copy_fail + 5u, copy_fail_reason, sizeof(copy_fail_reason));
+    bool copy_failed = false;
+    bg_status_t parse_st = BG_OK;
+
     for (;;) {
         uint64_t needed = 0;
         int32_t st = bloodgres_session_feed(
@@ -900,19 +937,14 @@ static inline bg_result_t *bg__exchange(
             bg__sleep_1ms();
             continue;
         }
-        if (st == BLOODGRES_NEED_MORE) {
-            res->status = BG_ERR_PROTOCOL;
-            res->abi_code = st;
-            res->error_message = bg__strndup("incomplete PostgreSQL message", 29u);
-            goto cleanup;
-        }
         if (st == BLOODGRES_TERMINATED) {
             res->status = BG_ERR_PROTOCOL;
             res->abi_code = st;
             res->error_message = bg__strndup("session terminated unexpectedly", 31u);
             goto cleanup;
         }
-        if (st != BLOODGRES_OK) {
+        /* NEED_MORE comes with output as well, which tells whether it is for a COPY. */
+        if (st != BLOODGRES_OK && st != BLOODGRES_NEED_MORE) {
             res->status = BG_ERR_ABI;
             res->abi_code = st;
             res->error_message = bg__strndup("bloodgres_session_feed returned ABI error", 41u);
@@ -928,7 +960,7 @@ static inline bg_result_t *bg__exchange(
         cur_in = &empty_byte;
         cur_in_len = 0u;
 
-        if (written == 0) {
+        if (written == 0 && st == BLOODGRES_OK) {
             res->status = BG_ERR_PROTOCOL;
             res->error_message = bg__strndup("empty response before ReadyForQuery", 35u);
             goto cleanup;
@@ -957,10 +989,13 @@ static inline bg_result_t *bg__exchange(
             acc = grown;
             acc_cap = next_cap;
         }
-        memcpy(acc + acc_len, db->rx_buf, written);
-        acc_len += written;
+        if (written > 0) {
+            memcpy(acc + acc_len, db->rx_buf, written);
+            acc_len += written;
+        }
 
-        bg__frame_state_t fstate = bg__scan_frames(acc, acc_len);
+        bool copy_in = false;
+        bg__frame_state_t fstate = bg__scan_frames(acc, acc_len, &copy_in);
         if (fstate == BG__FRAME_READY) {
             break;
         }
@@ -969,9 +1004,21 @@ static inline bg_result_t *bg__exchange(
             res->error_message = bg__strndup("malformed PostgreSQL backend frame", 34u);
             goto cleanup;
         }
+        if (copy_in && !copy_failed) {
+            copy_failed = true;
+            cur_in = copy_fail;
+            cur_in_len = sizeof(copy_fail);
+            continue;
+        }
+        if (st == BLOODGRES_NEED_MORE) {
+            res->status = BG_ERR_PROTOCOL;
+            res->abi_code = st;
+            res->error_message = bg__strndup("incomplete PostgreSQL message", 29u);
+            goto cleanup;
+        }
     }
 
-    bg_status_t parse_st = bg__parse_messages(db, res, acc, acc_len);
+    parse_st = bg__parse_messages(db, res, acc, acc_len);
     if (parse_st != BG_OK && res->status == BG_OK) {
         res->status = parse_st;
     }
@@ -1103,11 +1150,65 @@ static inline uint32_t bg_abi_version(void) {
     return v;
 }
 
+/* Whether `path` itself is a symbolic link, also when it is written as `link/` or `link/.`.
+ * True as well if that cannot be found out for lack of memory. */
+static inline bool bg__is_symlink(const char *path) {
+    size_t len = strlen(path);
+#if defined(_WIN32)
+#define BG__IS_SEP(c) ((c) == '/' || (c) == '\\')
+#else
+#define BG__IS_SEP(c) ((c) == '/')
+#endif
+    for (;;) {
+        if (len > 1u && BG__IS_SEP(path[len - 1u])) {
+            len -= 1u;
+        } else if (len > 2u && path[len - 1u] == '.' && BG__IS_SEP(path[len - 2u])) {
+            len -= 2u;
+        } else {
+            break;
+        }
+    }
+#undef BG__IS_SEP
+    char *entry = bg__strndup(path, len);
+    if (!entry) {
+        return true;
+    }
+    bool is_link = false;
+#if defined(_WIN32)
+    int wide_len = MultiByteToWideChar(CP_UTF8, 0, entry, -1, NULL, 0);
+    wchar_t *wide = wide_len > 0 ? (wchar_t *)malloc((size_t)wide_len * sizeof(wchar_t)) : NULL;
+    if (!wide) {
+        free(entry);
+        return true;
+    }
+    (void)MultiByteToWideChar(CP_UTF8, 0, entry, -1, wide, wide_len);
+    WIN32_FIND_DATAW found;
+    HANDLE search = FindFirstFileW(wide, &found);
+    if (search != INVALID_HANDLE_VALUE) {
+        /* dwReserved0 is the reparse tag: IO_REPARSE_TAG_SYMLINK or IO_REPARSE_TAG_MOUNT_POINT */
+        is_link = (found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+                  (found.dwReserved0 == 0xA000000CuL || found.dwReserved0 == 0xA0000003uL);
+        (void)FindClose(search);
+    }
+    free(wide);
+#else
+    char target;
+    is_link = readlink(entry, &target, 1u) >= 0; /* fails with EINVAL for anything but a link */
+#endif
+    free(entry);
+    return is_link;
+}
+
+/* Open a database directory, or one in memory for NULL, "" or ":memory:". Returns NULL on failure,
+ * and if the directory is a symbolic link: its files would be written somewhere else. */
 static inline bg_db_t *bg_open_ex(const char *path, const char *user, const char *database) {
+    const char *effective = (path && path[0] != '\0') ? path : ":memory:";
+    if (strcmp(effective, ":memory:") != 0 && bg__is_symlink(effective)) {
+        return NULL;
+    }
     if (bg_thread_retain() != 0) {
         return NULL;
     }
-    const char *effective = (path && path[0] != '\0') ? path : ":memory:";
     uint64_t handle = 0;
     int32_t st = bloodgres_engine_open(
         (const uint8_t *)effective, strlen(effective), &handle

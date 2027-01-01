@@ -34,6 +34,7 @@ public final class BloodgresServerTest {
         testJsonbOperators();
         testPgvectorHnsw();
         testStatementTimeout57014();
+        testCopyFromStdinFails();
         testOutOfBandCancelRequest();
         testWireHardeningAndRegressionGuards();
         testSocketTimeoutInvalidatesConnection();
@@ -191,6 +192,26 @@ public final class BloodgresServerTest {
             assertEquals("42", conn.query("SELECT 42").scalar(), "healthy query after 57014");
         }
         pass("testStatementTimeout57014");
+    }
+
+    private static void testCopyFromStdinFails() throws Exception {
+        try (BloodgresServer server = BloodgresServer.inMemory("copy_app");
+             BloodgresConnection conn = server.connect()) {
+            conn.execute("CREATE TABLE tcopy (a INT)");
+            for (String sql : List.of(
+                    "COPY tcopy FROM STDIN",
+                    "SELECT repeat('x', 10000); COPY tcopy FROM STDIN; SELECT 1")) {
+                String sqlState = "";
+                try {
+                    conn.query(sql);
+                } catch (BloodgresException ex) {
+                    sqlState = ex.sqlState();
+                }
+                assertEquals("57014", sqlState, "COPY FROM STDIN SQLSTATE");
+                assertEquals("123", conn.query("SELECT 123 + count(*) FROM tcopy").scalar(), "query after COPY");
+            }
+        }
+        pass("testCopyFromStdinFails");
     }
 
     private static void testOutOfBandCancelRequest() throws Exception {

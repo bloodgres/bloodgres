@@ -194,6 +194,19 @@ class BloodgresConnectorTests(unittest.TestCase):
                 conn.execute("SET statement_timeout = 0")
                 self.assertEqual(conn.query("SELECT 99").scalar(), "99")
 
+    def test_regression_copy_from_stdin_fails_and_connection_goes_on(self) -> None:
+        with Bloodgres.in_memory(db="app", bin_path=self.bin_path) as bg:
+            with bg.connect() as conn:
+                conn.execute("CREATE TABLE tcopy (a INT)")
+                for sql in (
+                    "COPY tcopy FROM STDIN",
+                    "SELECT repeat('x', 10000); COPY tcopy FROM STDIN; SELECT 1",
+                ):
+                    with self.assertRaises(BloodgresError) as ctx:
+                        conn.query(sql)
+                    self.assertEqual(ctx.exception.sqlstate, "57014")
+                    self.assertEqual(conn.query("SELECT 123 + count(*) FROM tcopy").scalar(), "123")
+
     def test_skip_locked_concurrent_connections(self) -> None:
         with Bloodgres.in_memory(db="app", bin_path=self.bin_path) as bg:
             with bg.connect() as worker1, bg.connect(transport="tcp") as worker2:
