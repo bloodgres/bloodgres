@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -163,12 +163,6 @@ fn read_pem_file(path: &Path, strict_key_perms: bool) -> io::Result<Vec<u8>> {
             format!("{} is not a regular file", path.display()),
         ));
     }
-    if meta.len() > MAX_PEM_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} exceeds the 1 MiB PEM limit", path.display()),
-        ));
-    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -195,16 +189,44 @@ fn read_pem_file(path: &Path, strict_key_perms: bool) -> io::Result<Vec<u8>> {
     #[cfg(not(unix))]
     let _ = strict_key_perms;
 
-    let mut buf = Vec::with_capacity(fd_meta.len() as usize);
-    file.take(MAX_PEM_BYTES + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_PEM_BYTES {
-        zeroize_bytes(&mut buf);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} exceeds the 1 MiB PEM limit", path.display()),
-        ));
+    read_pem_bounded(file, fd_meta.len())
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Read at most [`MAX_PEM_BYTES`] from `reader`. `reported_len` comes from `fstat` and is only a
+/// hint: the file may have been replaced or grown since it was checked, so it never sizes the
+/// allocation past the limit, and bytes past the limit are an error rather than a truncation.
+///
+/// The buffer is allocated once and wiped on every error, so no stray copy of a private key is left
+/// on the heap by a reallocation or a failed read.
+fn read_pem_bounded(mut reader: impl io::Read, reported_len: u64) -> io::Result<Vec<u8>> {
+    if reported_len > MAX_PEM_BYTES {
+        return Err(pem_too_large());
     }
+    // One spare byte distinguishes "exactly the limit" from "past the limit".
+    let mut buf = vec![0u8; MAX_PEM_BYTES as usize + 1];
+    let mut len = 0usize;
+    while len < buf.len() {
+        match reader.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                zeroize_bytes(&mut buf);
+                return Err(e);
+            }
+        }
+    }
+    if len as u64 > MAX_PEM_BYTES {
+        zeroize_bytes(&mut buf);
+        return Err(pem_too_large());
+    }
+    buf.truncate(len);
     Ok(buf)
+}
+
+fn pem_too_large() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "file exceeds the 1 MiB PEM limit")
 }
 
 // ---------------------------------------------------------------------------
@@ -216,13 +238,43 @@ struct PemBlock {
     der: Vec<u8>,
 }
 
+impl Drop for PemBlock {
+    fn drop(&mut self) {
+        // May hold a private key. Empty once the DER has been moved out with `take_der`.
+        zeroize_bytes(&mut self.der);
+    }
+}
+
+impl PemBlock {
+    fn take_der(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.der)
+    }
+}
+
+/// Base64 text of the PEM block being read, wiped when dropped on any path.
+struct Base64Text(Vec<u8>);
+
+impl Base64Text {
+    fn clear(&mut self) {
+        zeroize_bytes(&mut self.0);
+        self.0.clear();
+    }
+}
+
+impl Drop for Base64Text {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+    }
+}
+
 fn parse_pem_blocks(input: &[u8]) -> io::Result<Vec<PemBlock>> {
     let text = std::str::from_utf8(input)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "PEM input is not valid UTF-8"))?;
 
     let mut blocks = Vec::new();
     let mut current_label: Option<String> = None;
-    let mut b64 = String::new();
+    // No block is longer than the whole input, so this never reallocates.
+    let mut b64 = Base64Text(Vec::with_capacity(input.len()));
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -237,13 +289,14 @@ fn parse_pem_blocks(input: &[u8]) -> io::Result<Vec<PemBlock>> {
                         format!("mismatched PEM END label: expected {label}, got {end_label}"),
                     ));
                 }
-                if b64.is_empty() {
+                if b64.0.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("empty PEM block for {label}"),
                     ));
                 }
-                let der = base64_decode(&b64).ok_or_else(|| {
+                let text = std::str::from_utf8(&b64.0).unwrap_or("?");
+                let der = base64_decode(text).ok_or_else(|| {
                     io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("invalid Base64 inside PEM {label} block"),
@@ -257,11 +310,8 @@ fn parse_pem_blocks(input: &[u8]) -> io::Result<Vec<PemBlock>> {
                 b64.clear();
             } else {
                 // RFC 7468 allows ASCII whitespace inside PEM Base64 payloads.
-                for ch in line.chars() {
-                    if !ch.is_ascii_whitespace() {
-                        b64.push(ch);
-                    }
-                }
+                b64.0
+                    .extend(line.bytes().filter(|b| !b.is_ascii_whitespace()));
             }
         } else if let Some(label) = line
             .strip_prefix("-----BEGIN ")
@@ -293,7 +343,7 @@ fn parse_cert_chain_pem(cert_pem: &[u8]) -> io::Result<Vec<CertificateDer<'stati
     let certs: Vec<CertificateDer<'static>> = blocks
         .into_iter()
         .filter(|b| b.label == "CERTIFICATE")
-        .map(|b| CertificateDer::from(b.der))
+        .map(|mut b| CertificateDer::from(b.take_der()))
         .collect();
     if certs.is_empty() {
         return Err(io::Error::new(
@@ -306,26 +356,30 @@ fn parse_cert_chain_pem(cert_pem: &[u8]) -> io::Result<Vec<CertificateDer<'stati
 
 fn parse_private_key_pem(key_pem: &[u8]) -> io::Result<PrivateKeyDer<'static>> {
     let blocks = parse_pem_blocks(key_pem)?;
-    let mut found: Option<PrivateKeyDer<'static>> = None;
-    for mut block in blocks {
-        let key = match block.label.as_str() {
-            "PRIVATE KEY" => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(block.der)),
-            "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(block.der)),
-            "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(block.der)),
-            _ => {
-                zeroize_bytes(&mut block.der);
-                continue;
-            }
-        };
-        if found.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "multiple private keys found in key PEM",
-            ));
-        }
-        found = Some(key);
+    // Blocks stay in their wiping `PemBlock` until exactly one key is known to be wanted, so a
+    // rejected key file is wiped too.
+    let mut keys = blocks.into_iter().filter(|b| {
+        matches!(
+            b.label.as_str(),
+            "PRIVATE KEY" | "RSA PRIVATE KEY" | "EC PRIVATE KEY"
+        )
+    });
+    let found = keys.next();
+    if keys.next().is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "multiple private keys found in key PEM",
+        ));
     }
-    found.ok_or_else(|| {
+    let key = found.map(|mut block| {
+        let der = block.take_der();
+        match block.label.as_str() {
+            "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)),
+            "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)),
+            _ => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
+        }
+    });
+    key.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "no supported private key PEM block found (expected PRIVATE KEY, RSA PRIVATE KEY, or EC PRIVATE KEY)",
@@ -519,6 +573,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn pem_reads_are_bounded_whatever_length_was_reported() {
+        /// A file that lied to `fstat`: it reported few bytes and then never ends.
+        struct Endless {
+            served: u64,
+        }
+        impl io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                buf.fill(b'A');
+                self.served += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let mut endless = Endless { served: 0 };
+        let err = read_pem_bounded(&mut endless, 10).expect_err("must stop at the limit");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(endless.served, MAX_PEM_BYTES + 1);
+
+        // A huge reported length is refused without allocating for it or reading anything.
+        let mut endless = Endless { served: 0 };
+        let err = read_pem_bounded(&mut endless, u64::MAX).expect_err("must refuse");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(endless.served, 0);
+
+        // Exactly the limit is accepted, and a file shorter than reported keeps its real length.
+        let exact = vec![b'B'; MAX_PEM_BYTES as usize];
+        assert_eq!(read_pem_bounded(&exact[..], MAX_PEM_BYTES).expect("exact"), exact);
+        assert_eq!(read_pem_bounded(&b"abc"[..], 500).expect("short"), b"abc");
+
+        struct Broken;
+        impl io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("disk error"))
+            }
+        }
+        assert!(read_pem_bounded(Broken, 10).is_err());
+    }
+
+    #[test]
+    fn a_key_file_with_two_keys_is_refused() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("key")
+            .serialize_pem();
+        assert!(parse_private_key_pem(key.as_bytes()).is_ok());
+        let two = format!("{key}{key}");
+        let err = parse_private_key_pem(two.as_bytes()).expect_err("two keys");
+        assert!(err.to_string().contains("multiple private keys"), "{err}");
     }
 
     #[test]

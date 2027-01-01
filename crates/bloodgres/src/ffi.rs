@@ -4,19 +4,26 @@
 use std::cell::Cell;
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
 use bloodgres_sys as sys;
 
-use crate::server::random_hex;
+use crate::datadir::{
+    History, STANDBY_FILE, StageDir, Upstream, claim_timeline, is_occupied,
+    load_or_create_archive_id, load_or_create_cluster_id, newest_timeline, read_cluster_id,
+    read_history, read_standby_marker, remove_standby_marker, replace_database, write_cluster_id,
+    write_history, write_standby_marker,
+};
+use crate::internal::AdminCache;
 use crate::shared::open_lock_file;
 
 #[derive(Debug, thiserror::Error)]
@@ -124,31 +131,84 @@ struct ThreadGuard {
     registered: Cell<bool>,
 }
 
-impl ThreadGuard {
-    fn ensure_entered(&self) {
-        if !self.registered.get() {
-            let rc = unsafe { sys::bloodgres_thread_enter() };
-            assert_eq!(rc, 0, "bloodgres_thread_enter failed with code {rc}");
-            self.registered.set(true);
-        }
-    }
-}
-
 impl Drop for ThreadGuard {
     fn drop(&mut self) {
         if self.registered.get() {
-            unsafe { sys::bloodgres_thread_leave() };
             self.registered.set(false);
+            unsafe { sys::bloodgres_thread_leave() };
         }
     }
 }
 
 thread_local! {
     static BLOOD_THREAD: ThreadGuard = const { ThreadGuard { registered: Cell::new(false) } };
+    /// Nesting depth of short-lived registrations made after [`BLOOD_THREAD`] was destroyed. Has no
+    /// destructor, so unlike `BLOOD_THREAD` it stays usable for the whole of thread teardown.
+    static TEARDOWN_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-pub(crate) fn ensure_blood_thread() {
-    BLOOD_THREAD.with(ThreadGuard::ensure_entered);
+/// Proof that the current OS thread is registered with the Blood runtime. Hold it across the FFI
+/// calls and any read of the thread's trap state.
+///
+/// Normally registration is cached for the life of the thread and dropping this does nothing. While
+/// the thread's `thread_local!` destructors run, that cache may already be gone; the thread is then
+/// registered only until the outermost `BloodThread` is dropped.
+#[must_use = "the thread may be registered only while this is held"]
+pub(crate) struct BloodThread {
+    transient: bool,
+    // Registration belongs to the current thread.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for BloodThread {
+    fn drop(&mut self) {
+        if self.transient {
+            let depth = TEARDOWN_DEPTH.get() - 1;
+            TEARDOWN_DEPTH.set(depth);
+            if depth == 0 {
+                unsafe { sys::bloodgres_thread_leave() };
+            }
+        }
+    }
+}
+
+/// Register the current thread with the Blood runtime, or `Err(code)` if the runtime refuses.
+/// Never panics, so that it can be used from `Drop` during thread teardown, where a panic aborts.
+fn try_enter_blood_thread() -> std::result::Result<BloodThread, i32> {
+    let enter = || match unsafe { sys::bloodgres_thread_enter() } {
+        0 => Ok(()),
+        rc => Err(rc),
+    };
+    let cached = BLOOD_THREAD.try_with(|guard| {
+        if !guard.registered.get() {
+            enter()?;
+            guard.registered.set(true);
+        }
+        Ok::<(), i32>(())
+    });
+    let transient = match cached {
+        Ok(entered) => {
+            entered?;
+            false
+        }
+        Err(_) => {
+            let depth = TEARDOWN_DEPTH.get();
+            if depth == 0 {
+                enter()?;
+            }
+            TEARDOWN_DEPTH.set(depth + 1);
+            true
+        }
+    };
+    Ok(BloodThread {
+        transient,
+        _not_send: PhantomData,
+    })
+}
+
+fn ensure_blood_thread() -> BloodThread {
+    try_enter_blood_thread()
+        .unwrap_or_else(|rc| panic!("bloodgres_thread_enter failed with code {rc}"))
 }
 
 fn read_thread_trap() -> Error {
@@ -166,13 +226,13 @@ fn read_thread_trap() -> Error {
 
 /// Verify ABI version exported by the linked Blood staticlib.
 pub fn abi_version() -> u32 {
-    ensure_blood_thread();
+    let _thread = ensure_blood_thread();
     unsafe { sys::bloodgres_abi_version() }
 }
 
 /// Trigger a deliberate Blood checked-arithmetic trap to verify containment in Rust/Tokio tests.
 pub fn trigger_test_trap(trigger: i32) -> Result<()> {
-    ensure_blood_thread();
+    let _thread = ensure_blood_thread();
     let status = unsafe { sys::bloodgres_test_trap(trigger) };
     if status == sys::BLOODGRES_TRAP {
         return Err(read_thread_trap());
@@ -183,10 +243,81 @@ pub fn trigger_test_trap(trigger: i32) -> Result<()> {
     Ok(())
 }
 
+/// Exclusive lock on a database directory's `owner.lock`, released on drop.
+pub(crate) struct OwnerLock(File);
+
+impl OwnerLock {
+    /// Wrap a file this process already holds the exclusive lock on.
+    pub(crate) fn from_locked(file: File) -> Self {
+        Self(file)
+    }
+}
+
+impl Drop for OwnerLock {
+    fn drop(&mut self) {
+        // Explicit, because a child that is between `fork` and `exec` still has the descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
 struct EngineInner {
     handle: u64,
-    in_memory: bool,
+    /// Process-wide identity. Blood numbers snapshots per engine, so a bare snapshot id from one
+    /// engine is also a plausible id in another.
+    uid: u64,
     poisoned: AtomicBool,
+    /// Mirrors Blood's standby flag, which only [`Engine::set_standby`] changes. Reading it here
+    /// needs no session, so it cannot be fooled by role changes such as `NOLOGIN`.
+    standby: AtomicBool,
+    /// The WAL archive directory. Locked during standby transitions, so that `standby` matches the
+    /// last one that succeeded, and because a promoted standby archives under a new timeline.
+    archive_dir: Mutex<Option<PathBuf>>,
+    /// The directory lock, if this engine was opened under one. Every clone and session keeps
+    /// `EngineInner` alive, so the directory stays locked until the last of them has gone and the
+    /// database files are closed.
+    owner_lock: OnceLock<OwnerLock>,
+    admin: AdminCache,
+    /// The database directory; `None` in memory.
+    dir: Option<PathBuf>,
+    /// Whether the bootstrap superuser had a password at some time, so that `NULL` means that it was
+    /// taken away.
+    boot_password_seeded: AtomicBool,
+    lineage: Mutex<Lineage>,
+}
+
+/// Which cluster a database belongs to, and the timelines its WAL has been on.
+#[derive(Default)]
+struct Lineage {
+    /// `None` until somebody asks.
+    system_id: Option<Arc<str>>,
+    /// The engine's timeline; 0 if it was not looked up yet.
+    timeline: u32,
+    /// Whether this is the standby of a primary it may not have reached yet.
+    replica: bool,
+    /// The primary of a standby that has streamed from one. The engine keeps the timeline it had
+    /// before, so this is where the timeline of the primary is.
+    upstream: Option<Upstream>,
+    /// Whether the directory has a standby marker.
+    marked: bool,
+    history: History,
+}
+
+impl EngineInner {
+    fn new(handle: u64, dir: Option<PathBuf>) -> Self {
+        static NEXT_UID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            handle,
+            uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
+            poisoned: AtomicBool::new(false),
+            standby: AtomicBool::new(false),
+            archive_dir: Mutex::new(None),
+            owner_lock: OnceLock::new(),
+            admin: AdminCache::default(),
+            dir,
+            boot_password_seeded: AtomicBool::new(false),
+            lineage: Mutex::default(),
+        }
+    }
 }
 
 impl Drop for EngineInner {
@@ -196,10 +327,13 @@ impl Drop for EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return;
         }
-        ensure_blood_thread();
-        unsafe {
-            let _ = sys::bloodgres_engine_close(self.handle);
+        // If the thread cannot be registered, leak the engine for the same reason.
+        if let Ok(_thread) = try_enter_blood_thread() {
+            unsafe {
+                let _ = sys::bloodgres_engine_close(self.handle);
+            }
         }
+        // `owner_lock` is dropped after this, once the files are closed.
     }
 }
 
@@ -210,9 +344,13 @@ pub struct Engine {
 }
 
 /// Immutable O(1) Copy-on-Write database snapshot handle for fast test slot branching.
+///
+/// It belongs to the engine that captured it and can only be branched from that engine.
 #[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
-    pub(crate) id: u64,
+    engine_uid: u64,
+    id: u64,
+    boot_password_seeded: bool,
 }
 
 /// Retry briefly if an active engine handle sees transient `BLOODGRES_ERR_NOT_FOUND` contention.
@@ -241,6 +379,9 @@ impl Engine {
     /// Open a Bloodgres engine on the database directory `path`, creating it (mode `0700` on
     /// Unix) if it does not exist. The path must be valid UTF-8.
     ///
+    /// The directory of a standby that has followed a primary opens read-only, also without that
+    /// primary, until [`promote`](Self::promote) makes it a primary on a timeline of its own.
+    ///
     /// This takes no cross-process lock; use [`shared`](crate::shared()) when more than one
     /// process may open the same directory.
     pub fn open_dir(path: impl AsRef<Path>) -> Result<Self> {
@@ -254,7 +395,23 @@ impl Engine {
 
     /// Open a Bloodgres engine at `path` (or `":memory:"`).
     pub fn open(path: &str) -> Result<Self> {
-        ensure_blood_thread();
+        let dir = match path {
+            "" | ":memory:" => None,
+            _ => Some(std::path::absolute(path)?),
+        };
+        let mut lineage = Lineage::default();
+        match &dir {
+            Some(dir) => {
+                if let Some(upstream) = read_standby_marker(dir)? {
+                    lineage.marked = true;
+                    lineage.system_id = upstream.as_ref().map(|u| Arc::clone(&u.system_id));
+                    lineage.upstream = upstream;
+                }
+                lineage.history = read_history(dir)?;
+            }
+            None => lineage.timeline = 1,
+        }
+        let _thread = ensure_blood_thread();
         let mut handle: u64 = 0;
         let bytes = path.as_bytes();
         let status = unsafe { sys::bloodgres_engine_open(bytes.as_ptr(), bytes.len(), &mut handle) };
@@ -264,18 +421,57 @@ impl Engine {
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
         }
-        Ok(Self {
-            inner: Arc::new(EngineInner {
-                handle,
-                in_memory: path.is_empty() || path == ":memory:",
-                poisoned: AtomicBool::new(false),
-            }),
-        })
+        let mut inner = EngineInner::new(handle, dir);
+        let marked = lineage.marked;
+        inner.lineage = Mutex::new(lineage);
+        let engine = Self {
+            inner: Arc::new(inner),
+        };
+        if marked {
+            engine.set_standby(true).map_err(|e| match e {
+                Error::Abi(_) => io::Error::other(format!(
+                    "{path} belongs to a standby but cannot be opened as one, perhaps because of \
+                     a prepared transaction; removing {STANDBY_FILE} there makes it a primary, \
+                     which must not be done while another one exists"
+                ))
+                .into(),
+                e => e,
+            })?;
+        }
+        Ok(engine)
     }
 
     /// Whether a Blood runtime trap has made this engine unusable.
     pub fn is_poisoned(&self) -> bool {
         self.inner.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Keep the directory lock `lock` until this engine and everything that shares it are gone.
+    pub(crate) fn hold_owner_lock(&self, lock: OwnerLock) {
+        let fresh = self.inner.owner_lock.set(lock).is_ok();
+        debug_assert!(fresh, "an engine is opened under one lock");
+    }
+
+    /// The database directory, or `None` in memory.
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.inner.dir.as_deref()
+    }
+
+    pub(crate) fn boot_password_seeded(&self) -> bool {
+        self.inner.boot_password_seeded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_boot_password_seeded(&self) {
+        self.inner.boot_password_seeded.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn admin_cache(&self) -> &AdminCache {
+        &self.inner.admin
+    }
+
+    /// Whether this engine is a read-only standby.
+    pub(crate) fn is_standby(&self) -> bool {
+        self.inner.standby.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -293,7 +489,7 @@ impl Engine {
     /// Capture an immutable template snapshot (e.g. after running Laravel migrations once).
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut snap_id: u64 = 0;
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_snapshot(self.inner.handle, &mut snap_id)
@@ -305,13 +501,28 @@ impl Engine {
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
         }
-        Ok(Snapshot { id: snap_id })
+        Ok(Snapshot {
+            engine_uid: self.inner.uid,
+            // Before the capture: claiming less than it holds only leaves `NULL` ambiguous.
+            boot_password_seeded: self.boot_password_seeded(),
+            id: snap_id,
+        })
     }
 
     /// Spawn a fresh isolated engine branched from `snap` in sub-millisecond time.
+    ///
+    /// Fails with [`io::ErrorKind::InvalidInput`] if `snap` was captured by a different engine.
+    /// Clones of an [`Engine`] are the same engine; its branches are not.
     pub fn branch(&self, snap: Snapshot) -> Result<Self> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        if snap.engine_uid != self.inner.uid {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "snapshot belongs to a different engine",
+            )
+            .into());
+        }
+        let _thread = ensure_blood_thread();
         let mut child_handle: u64 = 0;
         let status = retry_transient_not_found(4, || unsafe {
             sys::bloodgres_engine_branch(self.inner.handle, snap.id, &mut child_handle)
@@ -323,19 +534,19 @@ impl Engine {
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
         }
+        let child = EngineInner::new(child_handle, None);
+        if snap.boot_password_seeded {
+            child.boot_password_seeded.store(true, Ordering::Release);
+        }
         Ok(Self {
-            inner: Arc::new(EngineInner {
-                handle: child_handle,
-                in_memory: true,
-                poisoned: AtomicBool::new(false),
-            }),
+            inner: Arc::new(child),
         })
     }
 
     /// Flush a durable checkpoint (`db.bg.tmp` -> `db.bg` + truncate `wal.bg`).
     pub fn checkpoint(&self) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_checkpoint(self.inner.handle)
         });
@@ -349,9 +560,13 @@ impl Engine {
         Ok(())
     }
 
-    /// Total compact redo-only committed WAL bytes written by this engine.
+    /// Total compact redo-only committed WAL bytes written by this engine, or `0` if the engine is
+    /// [poisoned](Self::is_poisoned): a trap may have left its locks held, so asking could hang.
     pub fn wal_bytes_written(&self) -> u64 {
-        ensure_blood_thread();
+        if self.is_poisoned() {
+            return 0;
+        }
+        let _thread = ensure_blood_thread();
         unsafe { sys::bloodgres_engine_wal_bytes(self.inner.handle) }
     }
 
@@ -359,7 +574,7 @@ impl Engine {
     /// on-disk `db.bg` format with CRC32C checksum). Open uncommitted transactions are excluded.
     pub fn dump_image(&self) -> Result<Vec<u8>> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
 
         let mut buf = vec![0u8; INITIAL_IMAGE_BUFFER_BYTES];
         for attempt in 0..16u32 {
@@ -421,7 +636,7 @@ impl Engine {
     /// [`Engine::dump_image`] (or a `db.bg` file). Returns an error if the image is damaged or
     /// fails CRC32C validation.
     pub fn from_image(image: &[u8]) -> Result<Self> {
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut handle: u64 = 0;
         let status = unsafe {
             sys::bloodgres_engine_load_image(image.as_ptr(), image.len(), &mut handle)
@@ -436,11 +651,7 @@ impl Engine {
             return Err(Error::Abi(sys::BLOODGRES_ERR_INVALID));
         }
         Ok(Self {
-            inner: Arc::new(EngineInner {
-                handle,
-                in_memory: true,
-                poisoned: AtomicBool::new(false),
-            }),
+            inner: Arc::new(EngineInner::new(handle, None)),
         })
     }
 
@@ -451,7 +662,7 @@ impl Engine {
     /// signaled, or `Ok(false)` if no matching session exists.
     pub fn cancel_query(&self, pid: i32, secret_key: i32) -> Result<bool> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let status = retry_transient_not_found(4, || unsafe {
             sys::bloodgres_engine_cancel_query(self.inner.handle, pid, secret_key)
         });
@@ -470,7 +681,7 @@ impl Engine {
     /// state lock.
     pub fn cancel_all(&self) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_cancel_all(self.inner.handle)
         });
@@ -486,11 +697,16 @@ impl Engine {
 
     /// Configure continuous WAL archiving to `path` (`Some(dir)` creates a real non-symlink
     /// `0700` directory if missing and enables archiving; `None` disables archiving).
+    ///
+    /// Fails with [`io::ErrorKind::AlreadyExists`] if another database archives the same timeline
+    /// there: one would overwrite the WAL of the other.
     pub fn set_archive_dir(&self, path: Option<&Path>) -> Result<()> {
         self.check_not_poisoned()?;
+        // Also keeps the timeline from changing under the claim.
+        let mut archive = self.archive_lock();
         let owned = match path {
             Some(p) => {
-                if self.inner.in_memory {
+                if self.inner.dir.is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "cannot enable WAL archiving on an in-memory engine",
@@ -507,6 +723,9 @@ impl Engine {
                         )
                     })?
                     .to_owned();
+                if !self.is_standby() {
+                    self.claim_archive(&dir, self.timeline())?;
+                }
                 if utf8.contains('\0') {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -518,19 +737,153 @@ impl Engine {
             }
             None => String::new(),
         };
-        ensure_blood_thread();
-        let bytes = owned.as_bytes();
-        let status = retry_transient_not_found(16, || unsafe {
-            sys::bloodgres_engine_set_archive_dir(self.inner.handle, bytes.as_ptr(), bytes.len())
-        });
-        match status {
-            sys::BLOODGRES_TRAP => {
-                self.inner.poisoned.store(true, Ordering::Release);
-                Err(read_thread_trap())
-            }
-            sys::BLOODGRES_OK => Ok(()),
-            other => Err(Error::Abi(other)),
+        self.switch_archive(&owned)?;
+        *archive = path.is_some().then(|| PathBuf::from(owned));
+        Ok(())
+    }
+
+    fn lineage(&self) -> MutexGuard<'_, Lineage> {
+        self.inner.lineage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The timeline of the engine itself. On a standby, that of the WAL may be a later one.
+    fn own_timeline(&self, lineage: &mut Lineage) -> u32 {
+        if lineage.timeline == 0 {
+            lineage.timeline = match self.data_dir() {
+                Some(dir) => match timeline_on_disk(dir) {
+                    Ok(timeline) => timeline,
+                    Err(e) => {
+                        eprintln!("bloodgres: cannot read the timeline in {}: {e}", dir.display());
+                        return 1;
+                    }
+                },
+                None => self
+                    .dump_image()
+                    .map_or(1, |image| crate::repl::parse_bgrp_timeline(&image)),
+            };
         }
+        lineage.timeline
+    }
+
+    /// The timeline of the WAL of this database, which for a standby is that of its primary.
+    pub(crate) fn timeline(&self) -> u32 {
+        let mut lineage = self.lineage();
+        let own = self.own_timeline(&mut lineage);
+        lineage.upstream.as_ref().map_or(own, |u| own.max(u.timeline))
+    }
+
+    /// Like [`Self::timeline`], but waits for a promotion in progress. WAL that was read before is
+    /// on this timeline or an earlier one.
+    pub(crate) fn settled_timeline(&self) -> u32 {
+        let _transition = self.archive_lock();
+        self.timeline()
+    }
+
+    /// Where the timelines before the current one ended, as far as that is known.
+    pub(crate) fn history(&self) -> History {
+        self.lineage().history.clone()
+    }
+
+    /// The identifier of the cluster this database belongs to, which a standby shares with its
+    /// primary. Fails with [`io::ErrorKind::NotConnected`] on a standby that does not know yet.
+    pub(crate) fn system_id(&self) -> io::Result<Arc<str>> {
+        let mut lineage = self.lineage();
+        if let Some(id) = &lineage.system_id {
+            return Ok(Arc::clone(id));
+        }
+        if lineage.replica && self.is_standby() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "this standby has not reached its primary yet",
+            ));
+        }
+        let id = match self.data_dir() {
+            Some(dir) => load_or_create_cluster_id(dir)?,
+            None => crate::repl::generate_system_id()?,
+        };
+        Ok(Arc::clone(lineage.system_id.insert(id)))
+    }
+
+    /// Become a standby that is going to follow a primary.
+    pub(crate) fn become_replica(&self) -> Result<()> {
+        self.set_standby(true)?;
+        self.lineage().replica = true;
+        Ok(())
+    }
+
+    /// The primary this standby has streamed from.
+    pub(crate) fn upstream(&self) -> Option<Upstream> {
+        self.lineage().upstream.clone()
+    }
+
+    /// Record, before any of its WAL is applied, that this standby follows `upstream`, whose
+    /// earlier timelines are `history`. From now on the directory does not open as a primary until
+    /// it is promoted.
+    pub(crate) fn follow(&self, upstream: Upstream, history: History) -> Result<()> {
+        // Keeps a promotion from happening meanwhile.
+        let _transition = self.archive_lock();
+        if !self.is_standby() {
+            return Err(io::Error::other("no longer a standby").into());
+        }
+        let mut lineage = self.lineage();
+        if let Some(dir) = self.data_dir() {
+            if !lineage.marked || lineage.upstream.as_ref() != Some(&upstream) {
+                // The marker also names the cluster, in place of `cluster.id`, until a promotion.
+                if !lineage.marked
+                    && let Some(old) = read_cluster_id(dir)?
+                    && old != upstream.system_id
+                {
+                    eprintln!(
+                        "bloodgres: {} now follows the cluster {} (it had the identifier {old})",
+                        dir.display(),
+                        upstream.system_id
+                    );
+                }
+                write_standby_marker(dir, &upstream)?;
+                lineage.marked = true;
+            }
+            if lineage.history != history {
+                write_history(dir, &history)?;
+            }
+        }
+        lineage.system_id = Some(Arc::clone(&upstream.system_id));
+        lineage.history = history;
+        lineage.upstream = Some(upstream);
+        Ok(())
+    }
+
+    /// Lock against changes between standby and primary, and of the archive directory.
+    fn archive_lock(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.inner.archive_dir.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make sure that no other database archives its WAL under `timeline` in `archive`.
+    fn claim_archive(&self, archive: &Path, timeline: u32) -> Result<()> {
+        // Only a database in a directory has an archive.
+        if let Some(dir) = self.data_dir() {
+            let id = load_or_create_archive_id(dir)?;
+            claim_timeline(archive, timeline, &id, crate::repl::query_wal_lsn(self)?)?;
+        }
+        Ok(())
+    }
+
+    /// Move on to the first timeline after `newest`. Only for an engine nobody else uses.
+    fn advance_timeline_past(&self, newest: u32) -> Result<()> {
+        let mut timeline = self.timeline();
+        if newest.saturating_sub(timeline) > 10_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("implausible timeline {newest} in the WAL archive"),
+            )
+            .into());
+        }
+        while timeline <= newest {
+            self.switch_standby(true)?;
+            self.switch_standby(false)?;
+            timeline += 1;
+            self.lineage().timeline = timeline;
+        }
+        Ok(())
     }
 
     /// Toggle read-only standby recovery mode (`true` enters standby mode, rejecting writes with
@@ -538,11 +891,112 @@ impl Engine {
     /// timeline).
     pub fn set_standby(&self, standby: bool) -> Result<()> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let archive = self.archive_lock();
+        if standby {
+            self.switch_standby(true)?;
+            self.inner.standby.store(true, Ordering::Release);
+            return Ok(());
+        }
+        if !self.is_standby() {
+            return self.switch_standby(false);
+        }
+
+        let old = self.timeline();
+        let new = old
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("there is no timeline left"))?;
+        if let Some(archive) = archive.as_deref() {
+            // The checkpoint that ends recovery already archives under the new timeline.
+            self.claim_archive(archive, new)?;
+        }
+        let switch_lsn = crate::repl::query_wal_lsn(self)?;
+        self.skip_timelines_before(new, archive.as_deref())?;
+        self.switch_standby(false)?;
+        self.inner.standby.store(false, Ordering::Release);
+
+        let mut lineage = self.lineage();
+        lineage.timeline = new;
+        lineage.upstream = None;
+        lineage.history.retain(|(timeline, _)| *timeline < old);
+        lineage.history.extend(switch_lsn.filter(|lsn| *lsn > 0).map(|lsn| (old, lsn)));
+        let marked = std::mem::take(&mut lineage.marked);
+        if let Some(dir) = self.data_dir() {
+            if let Err(e) = write_history(dir, &lineage.history) {
+                // Only standbys of this database miss it, and they say so.
+                eprintln!("bloodgres: cannot record the end of timeline {old}: {e}");
+            }
+            // Not before the new timeline is on disk.
+            if marked {
+                let identified = match &lineage.system_id {
+                    Some(id) => write_cluster_id(dir, id),
+                    None => Ok(()),
+                };
+                identified.and_then(|()| remove_standby_marker(dir)).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "promoted, but {} would be a standby again when reopened, because its \
+                             {STANDBY_FILE} could not be replaced: {e}",
+                            dir.display()
+                        ),
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the engine of a standby to the timeline before `new`. It follows a primary on a later
+    /// timeline than its own without noticing, and a promotion only ever takes it to the next one.
+    fn skip_timelines_before(&self, new: u32, archive: Option<&Path>) -> Result<()> {
+        let own = self.own_timeline(&mut self.lineage());
+        if own + 1 >= new {
+            return Ok(());
+        }
+        // The timelines on the way belong to others.
+        if archive.is_some() {
+            self.switch_archive("")?;
+        }
+        for timeline in own + 1..new {
+            self.switch_standby(false)?;
+            self.lineage().timeline = timeline;
+            // For a moment clients can write, and an open transaction that has is in the way.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Err(e) = self.switch_standby(true) {
+                if !matches!(e, Error::Abi(_)) || Instant::now() >= deadline {
+                    self.inner.standby.store(false, Ordering::Release);
+                    return Err(io::Error::other(format!(
+                        "promotion stopped at timeline {timeline}, which is not free: {e}; \
+                         restart the server and promote it again"
+                    ))
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        match archive.and_then(Path::to_str) {
+            Some(archive) => self.switch_archive(archive),
+            None => Ok(()),
+        }
+    }
+
+    fn switch_standby(&self, standby: bool) -> Result<()> {
+        let _thread = ensure_blood_thread();
         let on = i32::from(standby);
-        let status = retry_transient_not_found(16, || unsafe {
+        self.check(retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_set_standby(self.inner.handle, on)
-        });
+        }))
+    }
+
+    /// Archive WAL to `dir`, or nowhere if it is empty.
+    fn switch_archive(&self, dir: &str) -> Result<()> {
+        let _thread = ensure_blood_thread();
+        self.check(retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_set_archive_dir(self.inner.handle, dir.as_ptr(), dir.len())
+        }))
+    }
+
+    fn check(&self, status: i32) -> Result<()> {
         match status {
             sys::BLOODGRES_TRAP => {
                 self.inner.poisoned.store(true, Ordering::Release);
@@ -563,7 +1017,7 @@ impl Engine {
     /// streaming replication. Returns an empty `Vec` when no newer committed WAL exists yet.
     pub fn wal_read_since(&self, from_lsn: u64) -> Result<Vec<u8>> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
 
         let mut buf = vec![0u8; INITIAL_WAL_READ_BYTES];
         for attempt in 0..16u32 {
@@ -629,7 +1083,7 @@ impl Engine {
     /// onto a standby engine, returning the final applied LSN.
     pub fn apply_wal_frames(&self, data: &[u8]) -> Result<u64> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut out_lsn: u64 = 0;
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_apply_wal(
@@ -652,6 +1106,9 @@ impl Engine {
     /// Restore a `base_image` plus archived WAL segments from `archive_dir` into an empty or
     /// non-existent `target_dir`, stopping at `target` (inclusive when `inclusive == true`,
     /// exclusive otherwise). Returns the final recovered LSN.
+    ///
+    /// Holds the directory's owner lock while it writes to it, and refuses one that is locked by a
+    /// running server. The restored database gets a timeline that is not in use in `archive_dir`.
     pub fn restore_pitr_to_dir(
         base_image: &[u8],
         archive_dir: &Path,
@@ -660,7 +1117,25 @@ impl Engine {
         inclusive: bool,
     ) -> Result<u64> {
         let archive_str = prepare_pitr_archive_dir(archive_dir)?;
-        let target_str = prepare_pitr_target_dir(target_dir)?;
+        let target_dir = prepare_pitr_target_dir(target_dir)?;
+        let existed = target_dir.is_dir();
+        // Nothing but the stage is touched until the restore has succeeded. A directory that is in
+        // use is refused right away.
+        if existed {
+            let _lock = match has_owner_lock(&target_dir)? {
+                true => Some(acquire_owner_lock(&target_dir)?),
+                false => None,
+            };
+            if is_occupied(&target_dir)? {
+                return Err(occupied(&target_dir));
+            }
+        }
+        let ancestor = target_dir
+            .ancestors()
+            .find(|dir| dir.is_dir())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let stage = StageDir::reserve(ancestor)?;
+        let stage_str = stage.path().to_str().ok_or_else(not_utf8)?;
 
         let (target_kind, target_val) = match target {
             PitrTarget::Latest => (PITR_TARGET_LATEST, 0i64),
@@ -676,7 +1151,7 @@ impl Engine {
             PitrTarget::TimestampUs(us) => (PITR_TARGET_TIME_US, us),
         };
 
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut out_lsn: u64 = 0;
         let status = unsafe {
             sys::bloodgres_engine_restore_pitr(
@@ -684,8 +1159,8 @@ impl Engine {
                 base_image.len(),
                 archive_str.as_ptr(),
                 archive_str.len(),
-                target_str.as_ptr(),
-                target_str.len(),
+                stage_str.as_ptr(),
+                stage_str.len(),
                 target_kind,
                 target_val,
                 i32::from(inclusive),
@@ -697,6 +1172,26 @@ impl Engine {
         }
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
+        }
+        leave_used_timelines(stage.path(), archive_dir)?;
+
+        let _owner_lock;
+        if existed {
+            _owner_lock = acquire_owner_lock(&target_dir)?;
+            // Somebody may have been faster.
+            if is_occupied(&target_dir)? {
+                return Err(occupied(&target_dir));
+            }
+            replace_database(stage.path(), &target_dir)?;
+        } else {
+            // The directory appears with its lock held. Renaming fails if it has been created and
+            // filled in the meantime.
+            _owner_lock = acquire_owner_lock(stage.path())?;
+            if let Some(parent) = target_dir.parent() {
+                fs::create_dir_all(parent)?;
+                fs::rename(stage.path(), &target_dir)?;
+                sync_dir(parent)?;
+            }
         }
         Ok(out_lsn)
     }
@@ -722,7 +1217,7 @@ impl Engine {
     /// Open a new PostgreSQL v3.0 session against this engine.
     pub fn open_session(&self) -> Result<Session> {
         self.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
         let mut sess_handle: u64 = 0;
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_session_open(self.inner.handle, &mut sess_handle)
@@ -737,6 +1232,7 @@ impl Engine {
         Ok(Session {
             engine: self.clone(),
             handle: sess_handle,
+            last_written: 0,
         })
     }
 }
@@ -745,6 +1241,7 @@ impl Engine {
 pub struct Session {
     engine: Engine,
     handle: u64,
+    last_written: usize,
 }
 
 // SAFETY: Session handles live in Blood's atomic `std.hot` shared table and are mutated
@@ -753,9 +1250,19 @@ unsafe impl Send for Session {}
 
 impl Session {
     /// Feed PG v3.0 frontend bytes and collect all ready backend response bytes into `out`.
+    ///
+    /// A session that ends may still have something to say, usually the `ErrorResponse` explaining
+    /// why it was refused. After [`FeedStatus::Terminated`], send the client the first
+    /// [`last_written`](Self::last_written) bytes of `out` before closing the connection.
     pub fn feed(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<FeedStatus> {
         let (status, _) = self.feed_inner(input, out)?;
         Ok(status)
+    }
+
+    /// How many bytes at the start of `out` the last [`feed`](Self::feed) filled, whatever status it
+    /// returned.
+    pub fn last_written(&self) -> usize {
+        self.last_written
     }
 
     /// Internal variant that also returns the byte count written into `out` when Blood emits a
@@ -765,8 +1272,15 @@ impl Session {
         input: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(FeedStatus, usize)> {
+        self.last_written = 0;
+        let (status, written) = self.feed_raw(input, out)?;
+        self.last_written = written;
+        Ok((status, written))
+    }
+
+    fn feed_raw(&mut self, input: &[u8], out: &mut Vec<u8>) -> Result<(FeedStatus, usize)> {
         self.engine.check_not_poisoned()?;
-        ensure_blood_thread();
+        let _thread = ensure_blood_thread();
 
         if out.len() < 4096 {
             out.resize(4096, 0);
@@ -853,164 +1367,92 @@ fn grow_response(out: &mut Vec<u8>, needed: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn occupied(dir: &Path) -> Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "destination directory {} is not empty (pass --force or use restore_image_to_dir_force to overwrite)",
+            dir.display()
+        ),
+    )
+    .into()
+}
+
 fn restore_image_to_dir_inner(image: &[u8], dir: &Path, force: bool) -> Result<()> {
     // Validate CRC32C, schema, and recovery before creating or modifying anything on disk.
-    let validated = Engine::from_image(image)?;
-    drop(validated);
+    drop(Engine::from_image(image)?);
 
     let dir = prepare_db_dir(dir)?;
-
-    // Acquire and hold `owner.lock` FIRST (before checking directory emptiness or touching any
-    // files) so concurrent `shared()`, `snapshot`, or `restore` operations cannot race.
+    // An unrelated directory does not get a lock file.
+    if !force && !has_owner_lock(&dir)? && is_occupied(&dir)? {
+        return Err(occupied(&dir));
+    }
+    // Hold the lock for everything that follows, so that concurrent `shared()`, `snapshot`, or
+    // `restore` operations cannot race.
     let _owner_lock = acquire_owner_lock(&dir)?;
-
-    if !force && dir_has_non_lock_entries(&dir)? {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "destination directory {} is not empty (pass --force or use restore_image_to_dir_force to overwrite)",
-                dir.display()
-            ),
-        )
-        .into());
+    if !force && is_occupied(&dir)? {
+        return Err(occupied(&dir));
     }
 
-    // Pre-validate `db.bg` and all stale paths BEFORE staging or modifying anything on disk.
-    let db_path = dir.join("db.bg");
-    validate_not_dir(&db_path)?;
-
-    let wal_path = dir.join("wal.bg");
-    let wal_exists = validate_stale_path(&wal_path)?;
-    for stale in ["wal.bg.tmp", "db.bg.tmp"] {
-        let _ = validate_stale_path(&dir.join(stale))?;
-    }
-
-    // Stage the full image into an unpredictable 0600 temp file and fsync it first.
-    let tmp_path = write_staged_file(&dir, ".db.bg.restore", image)?;
-    swap_restored_db(&dir, &tmp_path, &db_path, &wal_path, wal_exists, |src, dst| {
-        fs::rename(src, dst)
-    })?;
+    let stage = StageDir::create(&dir)?;
+    write_new_file(&stage.path().join("db.bg"), image)?;
+    replace_database(stage.path(), &dir)?;
     Ok(())
 }
 
-/// Swap a staged `db.bg` into place without destroying an existing `wal.bg` if anything fails
-/// before the atomic `db.bg` rename succeeds.
-fn swap_restored_db<F>(
-    dir: &Path,
-    tmp_path: &Path,
-    db_path: &Path,
-    wal_path: &Path,
-    wal_exists: bool,
-    swap_db: F,
-) -> io::Result<()>
-where
-    F: FnOnce(&Path, &Path) -> io::Result<()>,
-{
-    let mut wal_backup: Option<PathBuf> = None;
-    let mut db_swapped = false;
-
-    let finish = (|| -> io::Result<()> {
-        // Rename existing `wal.bg` aside to an unpredictable backup file BEFORE swapping `db.bg`
-        // so a crash cannot pair the new `db.bg` with the old `wal.bg`, while any pre-swap error
-        // can cleanly restore `wal.bg` intact.
-        if wal_exists {
-            let bak = unique_backup_path(dir, "wal.bg.restore-bak")?;
-            fs::rename(wal_path, &bak)?;
-            wal_backup = Some(bak);
-            sync_dir(dir)?;
-        }
-
-        swap_db(tmp_path, db_path)?;
-        db_swapped = true;
-        sync_dir(dir)?;
-
-        // Only after `db.bg` is safely in place and directory-fsynced, delete the backed-up
-        // `wal.bg` and any stale temp files, then fsync the directory.
-        let mut removed_any = false;
-        if let Some(bak) = wal_backup.take() {
-            match fs::remove_file(&bak) {
-                Ok(()) => removed_any = true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        for stale in ["wal.bg.tmp", "db.bg.tmp"] {
-            let stale_path = dir.join(stale);
-            match fs::remove_file(&stale_path) {
-                Ok(()) => removed_any = true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if removed_any {
-            sync_dir(dir)?;
-        }
-        Ok(())
-    })();
-
-    if finish.is_err() && !db_swapped {
-        if let Some(bak) = wal_backup.take() {
-            let _ = fs::rename(&bak, wal_path);
-            let _ = sync_dir(dir);
-        }
-        let _ = fs::remove_file(tmp_path);
-    }
-    finish
-}
-
-fn dir_has_non_lock_entries(dir: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "owner.lock" {
-            continue;
-        }
-        if name.to_str().is_some_and(|s| s.starts_with(".bg-restore-")) {
-            continue;
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn validate_not_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is a directory", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-fn validate_stale_path(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is a directory", path.display()),
-        )),
+fn has_owner_lock(dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join("owner.lock")) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-fn unique_backup_path(dir: &Path, prefix: &str) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let candidate = dir.join(format!("{prefix}-{pid}-{}", random_hex(16)?));
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(e) => return Err(e),
-        }
+/// Give the unserved database in `dir`, restored from a backup and the WAL in `archive`, a timeline
+/// that nobody uses in that archive, like PostgreSQL does.
+///
+/// The engine takes the next one after that of the backup. Another database restored from the same
+/// backup has taken that already if it has archived anything since.
+fn leave_used_timelines(dir: &Path, archive: &Path) -> Result<()> {
+    let newest = newest_timeline(archive)?;
+    if timeline_on_disk(dir)? > newest {
+        return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique backup file path",
-    ))
+    let dir = dir.to_str().ok_or_else(not_utf8)?;
+    Engine::open(dir)?.advance_timeline_past(newest)
+}
+
+fn not_utf8() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "database path is not valid UTF-8")
+}
+
+/// The timeline in `<dir>/db.bg`. That is the current one also of an open engine, which writes a
+/// checkpoint whenever it changes.
+pub(crate) fn timeline_on_disk(dir: &Path) -> io::Result<u32> {
+    // The section with the timeline is among the last ones of the file.
+    const MAX_TAIL: u64 = 64 * 1024 * 1024;
+    let mut file = match File::open(dir.join("db.bg")) {
+        Ok(file) => file,
+        // A new database.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(1),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let mut window = 256 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        (&mut file).take(window).read_to_end(&mut tail)?;
+        if let Some(timeline) = crate::repl::timeline_in_tail(&tail) {
+            return Ok(timeline);
+        }
+        // Without the section, no timeline but the first was ever entered.
+        if start == 0 || window >= MAX_TAIL {
+            return Ok(1);
+        }
+        window *= 8;
+    }
 }
 
 /// Create/open and acquire an exclusive non-blocking lock on `dir/owner.lock`.
@@ -1029,34 +1471,15 @@ fn acquire_owner_lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-/// Write `payload` to a new unpredictable `0600` temp file in `dir` and fsync it.
-fn write_staged_file(dir: &Path, prefix: &str, payload: &[u8]) -> io::Result<PathBuf> {
-    let pid = std::process::id();
+/// Write `payload` to the new file `path`, mode `0600`, and fsync it.
+fn write_new_file(path: &Path, payload: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
-
-    for _ in 0..32 {
-        let tmp = dir.join(format!("{prefix}-{pid}-{}.tmp", random_hex(16)?));
-        match opts.open(&tmp) {
-            Ok(mut file) => {
-                let res = file.write_all(payload).and_then(|()| file.sync_all());
-                drop(file);
-                if let Err(err) = res {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(tmp);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temporary file",
-    ))
+    let mut file = opts.open(path)?;
+    file.write_all(payload)?;
+    file.sync_all()
 }
 
 fn prepare_pitr_archive_dir(path: &Path) -> io::Result<String> {
@@ -1096,7 +1519,7 @@ fn prepare_pitr_archive_dir(path: &Path) -> io::Result<String> {
     Ok(utf8.to_owned())
 }
 
-fn prepare_pitr_target_dir(path: &Path) -> io::Result<String> {
+fn prepare_pitr_target_dir(path: &Path) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1167,10 +1590,10 @@ fn prepare_pitr_target_dir(path: &Path) -> io::Result<String> {
             "invalid PITR target directory path",
         ));
     }
-    Ok(utf8.to_owned())
+    Ok(resolved)
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()?;
@@ -1188,7 +1611,9 @@ impl Drop for Session {
         if self.engine.is_poisoned() {
             return;
         }
-        ensure_blood_thread();
+        let Ok(_thread) = try_enter_blood_thread() else {
+            return;
+        };
         let status = unsafe { sys::bloodgres_session_close(self.handle) };
         if status == sys::BLOODGRES_TRAP {
             self.engine.inner.poisoned.store(true, Ordering::Release);
@@ -1201,40 +1626,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restore_swap_failure_restores_wal_and_cleans_staged_temp() {
-        let dir = std::env::temp_dir().join(format!(
-            "bloodgres-restore-rollback-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create dir");
-
-        let db_path = dir.join("db.bg");
-        let wal_path = dir.join("wal.bg");
-        let stale_tmp = dir.join("db.bg.tmp");
-        fs::write(&db_path, b"old-db-bytes").expect("write old db");
-        fs::write(&wal_path, b"old-wal-bytes").expect("write old wal");
-        fs::write(&stale_tmp, b"stale-tmp").expect("write stale tmp");
-
-        let staged = write_staged_file(&dir, ".db.bg.restore", b"new-db-bytes").expect("stage");
-        let err = swap_restored_db(&dir, &staged, &db_path, &wal_path, true, |_, _| {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected swap failure"))
-        })
-        .expect_err("injected failure must propagate");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-
-        assert_eq!(fs::read(&db_path).expect("old db intact"), b"old-db-bytes");
-        assert_eq!(fs::read(&wal_path).expect("old wal restored"), b"old-wal-bytes");
-        assert_eq!(fs::read(&stale_tmp).expect("stale tmp untouched"), b"stale-tmp");
-        assert!(!staged.exists(), "staged temp file must be cleaned up");
-        for entry in fs::read_dir(&dir).expect("read_dir") {
-            let name = entry.expect("entry").file_name();
-            assert!(
-                !name.to_string_lossy().starts_with("wal.bg.restore-bak-"),
-                "backup file should be renamed back to wal.bg: {name:?}"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&dir);
+    fn a_poisoned_engine_reports_zero_wal_bytes_and_still_drops() {
+        let engine = Engine::in_memory().expect("engine");
+        let session = engine.open_session().expect("session");
+        engine.poison();
+        assert_eq!(engine.wal_bytes_written(), 0);
+        assert!(matches!(engine.snapshot(), Err(Error::Poisoned)));
+        drop(session);
+        drop(engine);
     }
 }

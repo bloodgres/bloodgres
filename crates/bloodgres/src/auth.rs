@@ -8,14 +8,16 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-#[cfg(unix)]
-use std::io::Read as _;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use crate::ffi::{Engine, FeedStatus, Result};
+use crate::datadir::{BOOT_PASSWORD_FILE, read_state_file, write_state_file};
+use crate::ffi::{Engine, Result, Session};
+use crate::internal::{
+    Admin, BOOTSTRAP_ROLE_OID, PgRows, build_param_query_pipeline, build_simple_query_frame,
+    build_startup_frame, exchange_internal, extract_pg_error, open_admin, parse_bool, query_rows,
+};
 
 /// PostgreSQL default SCRAM-SHA-256 PBKDF2 iteration count.
 pub const DEFAULT_SCRAM_ITERATIONS: u32 = 4096;
@@ -349,19 +351,50 @@ pub enum RoleLookup {
     /// Query `pg_catalog.pg_authid` on an internal Bloodgres session (`user = "postgres"`) using a
     /// parameterized extended query (`WHERE rolname = $1`).
     ///
-    /// Only falls back to `tcp_token` for `"postgres"` when `pg_catalog.pg_authid` does not exist
-    /// yet (SQLSTATE `42P01`) or when `"postgres"` has `rolcanlogin = true` and `rolpassword IS
-    /// NULL`. Never falls back on invalid/corrupted stored verifiers, missing roles, timeouts, or
-    /// other catalog errors.
+    /// Only falls back to `tcp_token` when `pg_catalog.pg_authid` does not exist (SQLSTATE `42P01`)
+    /// or for the bootstrap superuser until its password is changed with SQL, also to `NULL`. Never
+    /// falls back on invalid/corrupted stored verifiers, missing roles, timeouts, or other catalog
+    /// errors.
     EnginePgAuthid,
 }
+
+/// `rolpassword` of a bootstrap superuser whose password is the one the server was started with.
+///
+/// Without it, `NULL` would mean two things: that no password was ever set, when the boot password
+/// has to work, and that `ALTER ROLE postgres PASSWORD NULL` disabled password authentication, when
+/// it must not. Its keys are all zero, so no password matches it as a verifier, here or in
+/// PostgreSQL. Only the bootstrap superuser (OID 10) gets the boot password through it.
+pub(crate) const BOOT_PASSWORD_MARKER: &str = "SCRAM-SHA-256$4096:Ymxvb2RncmVzLWJvb3Rwdw==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 /// Stored password state retrieved from `pg_catalog.pg_authid`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StoredPassword {
     Null,
+    /// [`BOOT_PASSWORD_MARKER`].
+    Boot,
     Invalid,
     Valid(ScramVerifier),
+}
+
+impl StoredPassword {
+    fn parse(rolpassword: Option<&str>) -> Self {
+        match rolpassword {
+            None => Self::Null,
+            Some(BOOT_PASSWORD_MARKER) => Self::Boot,
+            Some(text) => ScramVerifier::parse(text).map_or(Self::Invalid, Self::Valid),
+        }
+    }
+}
+
+/// A row of `pg_catalog.pg_authid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Role {
+    /// Whether this is the bootstrap superuser (OID 10), whatever it is called.
+    pub(crate) is_bootstrap: bool,
+    pub(crate) can_login: bool,
+    /// `rolsuper OR rolcreatedb`.
+    pub(crate) can_create_db: bool,
+    pub(crate) password: StoredPassword,
 }
 
 /// Exact outcome of querying `pg_catalog.pg_authid`.
@@ -372,12 +405,22 @@ pub(crate) enum LookupOutcome {
     /// Query succeeded cleanly, and no row matched `rolname = $1`.
     RoleAbsent,
     /// A matching row was found in `pg_catalog.pg_authid`.
-    Found {
-        can_login: bool,
-        password: StoredPassword,
-    },
+    Found(Role),
     /// Query failed (non-`42P01` SQL error, deadline exceeded, shutdown, or malformed frame).
     Failed,
+}
+
+/// What is known about a connecting role and the database it asks for.
+pub(crate) struct Lookup {
+    pub(crate) role: LookupOutcome,
+    pub(crate) database_exists: bool,
+}
+
+impl Lookup {
+    const FAILED: Self = Self {
+        role: LookupOutcome::Failed,
+        database_exists: false,
+    };
 }
 
 /// How the credentials in a [`ResolvedRole`] were sourced (used for H3 post-proof re-verification).
@@ -385,8 +428,8 @@ pub(crate) enum LookupOutcome {
 pub(crate) enum CredentialSource {
     /// From `pg_catalog.pg_authid` with an explicit SCRAM verifier.
     PgAuthidVerifier,
-    /// From `pg_catalog.pg_authid` where `postgres` had `rolcanlogin = true` and `rolpassword IS NULL`.
-    PgAuthidBootstrapNull,
+    /// The boot password, for the bootstrap superuser in `pg_catalog.pg_authid`.
+    PgAuthidBoot,
     /// Static map, default `postgres` verifier, or `CatalogMissing` fallback.
     StaticOrBoot,
     /// Deterministic fake-salt mock verifier for unknown/unusable roles.
@@ -421,8 +464,7 @@ pub(crate) fn mock_verifier(
 
 /// Resolve credentials for `username` using optional `role_lookup`, falling back to
 /// `postgres_verifier` for `"postgres"` ONLY when permitted (no `role_lookup`, `Static` without
-/// `"postgres"`, `CatalogMissing` `42P01`, or `postgres` with `rolcanlogin = true` and
-/// `rolpassword IS NULL`). Never fails open on `Invalid`, `RoleAbsent`, or `Failed` lookups!
+/// `"postgres"`, `CatalogMissing` `42P01`, or [`has_boot_password`]). Never fails open on `Invalid`, `RoleAbsent`, or `Failed` lookups!
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_role(
     engine: &Engine,
@@ -470,39 +512,32 @@ pub(crate) fn resolve_role(
                 });
             }
             RoleLookup::EnginePgAuthid => {
-                return match lookup_pg_authid(engine, username, deadline, shutdown)? {
-                    LookupOutcome::Found { can_login, password } => match (can_login, password) {
-                        (true, StoredPassword::Valid(verifier)) => Ok(ResolvedRole {
-                            verifier,
-                            can_login: true,
-                            is_real: true,
-                            source: CredentialSource::PgAuthidVerifier,
-                        }),
-                        (false, StoredPassword::Valid(verifier)) => Ok(ResolvedRole {
-                            verifier,
-                            can_login: false,
-                            is_real: true,
-                            source: CredentialSource::PgAuthidVerifier,
-                        }),
-                        (true, StoredPassword::Null) if username == "postgres" => {
-                            // Explicit bootstrap rule: `postgres` with `rolcanlogin = true` and
-                            // `rolpassword IS NULL` (never assigned a SQL password) authenticates
-                            // with the server's boot `postgres_verifier`.
-                            Ok(ResolvedRole {
-                                verifier: postgres_verifier.clone(),
-                                can_login: true,
+                return match lookup_role(engine, username, "postgres", deadline, shutdown)?.role {
+                    LookupOutcome::Found(role) => {
+                        let has_boot_password = has_boot_password(engine, &role);
+                        let can_login = role.can_login;
+                        match role.password {
+                            StoredPassword::Valid(verifier) => Ok(ResolvedRole {
+                                verifier,
+                                can_login,
                                 is_real: true,
-                                source: CredentialSource::PgAuthidBootstrapNull,
-                            })
+                                source: CredentialSource::PgAuthidVerifier,
+                            }),
+                            _ if has_boot_password => Ok(ResolvedRole {
+                                verifier: postgres_verifier.clone(),
+                                can_login,
+                                is_real: true,
+                                source: CredentialSource::PgAuthidBoot,
+                            }),
+                            // No usable password: fail closed!
+                            _ => Ok(ResolvedRole {
+                                verifier: mock_verifier(mock_secret, username, mock_iterations),
+                                can_login: false,
+                                is_real: false,
+                                source: CredentialSource::Mock,
+                            }),
                         }
-                        // `Invalid`, non-postgres `Null`, or `NOLOGIN` + `Null`: fail closed!
-                        _ => Ok(ResolvedRole {
-                            verifier: mock_verifier(mock_secret, username, mock_iterations),
-                            can_login: false,
-                            is_real: false,
-                            source: CredentialSource::Mock,
-                        }),
-                    },
+                    }
                     LookupOutcome::CatalogMissing => {
                         if username == "postgres" {
                             Ok(ResolvedRole {
@@ -555,373 +590,303 @@ pub(crate) fn resolve_role(
     })
 }
 
-/// Re-verify `pg_catalog.pg_authid` immediately after a valid SCRAM proof (closing the H3
-/// `DROP ROLE` / `ALTER ROLE ... NOLOGIN` / password-rotation race window between challenge and
-/// final authentication).
-pub(crate) fn reverify_pg_authid_after_proof(
-    engine: &Engine,
-    username: &str,
-    verified: &ResolvedRole,
-    deadline: Instant,
-    shutdown: &AtomicBool,
-) -> Result<std::result::Result<(), ScramError>> {
-    match verified.source {
-        CredentialSource::PgAuthidVerifier | CredentialSource::PgAuthidBootstrapNull => {}
-        CredentialSource::StaticOrBoot | CredentialSource::Mock => return Ok(Ok(())),
-    }
+/// Whether `role` authenticates with the server's boot password under SCRAM: the bootstrap superuser,
+/// as long as it has the marker, or has never had any password.
+fn has_boot_password(engine: &Engine, role: &Role) -> bool {
+    role.is_bootstrap
+        && match role.password {
+            StoredPassword::Boot => true,
+            StoredPassword::Null => !engine.boot_password_seeded(),
+            StoredPassword::Invalid | StoredPassword::Valid(_) => false,
+        }
+}
 
-    match lookup_pg_authid(engine, username, deadline, shutdown)? {
-        LookupOutcome::Found { can_login, password } => {
-            if !can_login {
-                return Ok(Err(ScramError::role_cannot_login()));
+/// Check that what a SCRAM proof was verified against still holds, given `current`, a lookup made
+/// after the proof (closing the H3 `DROP ROLE` / `ALTER ROLE ... NOLOGIN` / password-rotation race
+/// between challenge and final authentication).
+pub(crate) fn recheck_after_proof(
+    engine: &Engine,
+    verified: &ResolvedRole,
+    current: &LookupOutcome,
+) -> std::result::Result<(), ScramError> {
+    match verified.source {
+        CredentialSource::PgAuthidVerifier | CredentialSource::PgAuthidBoot => {}
+        CredentialSource::StaticOrBoot | CredentialSource::Mock => return Ok(()),
+    }
+    match current {
+        LookupOutcome::Found(role) => {
+            if !role.can_login {
+                return Err(ScramError::role_cannot_login());
             }
-            let still_matches = match (verified.source, password) {
-                (CredentialSource::PgAuthidVerifier, StoredPassword::Valid(current)) => {
-                    current == verified.verifier
+            let still_matches = match (verified.source, &role.password) {
+                (CredentialSource::PgAuthidVerifier, StoredPassword::Valid(now)) => {
+                    *now == verified.verifier
                 }
-                (CredentialSource::PgAuthidBootstrapNull, StoredPassword::Null) => {
-                    username == "postgres"
-                }
+                (CredentialSource::PgAuthidBoot, _) => has_boot_password(engine, role),
                 _ => false,
             };
             if still_matches {
-                Ok(Ok(()))
+                Ok(())
             } else {
-                Ok(Err(ScramError::auth_failed("password authentication failed")))
+                Err(ScramError::auth_failed("password authentication failed"))
             }
         }
         LookupOutcome::RoleAbsent => {
-            Ok(Err(ScramError::auth_failed("password authentication failed")))
+            Err(ScramError::auth_failed("password authentication failed"))
         }
-        LookupOutcome::CatalogMissing | LookupOutcome::Failed => Ok(Err(ScramError {
+        LookupOutcome::CatalogMissing | LookupOutcome::Failed => Err(ScramError {
             sqlstate: "XX000",
             message: "failed to verify role status in catalog",
-        })),
+        }),
     }
 }
 
-/// Query `pg_catalog.pg_authid` using a strictly parameterized extended query (`Parse` + `Bind` +
-/// `Execute` + `Sync`) on an internal Blood session so SQL injection via startup `user` is
-/// impossible, bounded strictly by `deadline` and `shutdown`.
-pub(crate) fn lookup_pg_authid(
+/// Check a cleartext password. `None` if the deadline passed or the server is shutting down.
+///
+/// The bootstrap superuser has the boot password `boot_token` until it gets one with SQL; every
+/// other role only has what was set with SQL. A role that does not exist passes with the boot
+/// password, for the caller to refuse by name: whoever knows that password may know the roles.
+pub(crate) fn check_cleartext_password(
+    role: &LookupOutcome,
+    given: &[u8],
+    boot_token: Option<&str>,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Option<bool> {
+    let is_boot = boot_token.is_some_and(|token| ct_eq(given, token.as_bytes()));
+    let verifier = match role {
+        LookupOutcome::Found(role) => match &role.password {
+            StoredPassword::Valid(verifier) => Some(verifier),
+            StoredPassword::Null | StoredPassword::Boot if role.is_bootstrap => {
+                return Some(is_boot);
+            }
+            _ => None,
+        },
+        LookupOutcome::RoleAbsent if is_boot => return Some(true),
+        LookupOutcome::CatalogMissing => return Some(is_boot),
+        LookupOutcome::RoleAbsent => None,
+        LookupOutcome::Failed => return Some(false),
+    };
+    // Take as long for a role without a password as for one with a wrong password.
+    let (salt, iterations) = verifier.map_or((&[0u8; DEFAULT_SALT_BYTES][..], DEFAULT_SCRAM_ITERATIONS), |v| {
+        (v.salt.as_slice(), v.iterations)
+    });
+    let mut salted =
+        pbkdf2_hmac_sha256_interruptible(given, salt, iterations, deadline, shutdown, shutdown)?;
+    let mut client_key = hmac_sha256(&salted, b"Client Key");
+    let mut stored_key = sha256(&client_key);
+    let ok = verifier.is_some_and(|v| ct_eq(&stored_key, &v.stored_key));
+    zeroize_bytes(&mut salted);
+    zeroize_bytes(&mut client_key);
+    zeroize_bytes(&mut stored_key);
+    Some(ok)
+}
+
+/// Mark the bootstrap superuser's password as the boot password if it never had one, so that a later
+/// `PASSWORD NULL` or `PASSWORD ''` can be told from that. See [`BOOT_PASSWORD_MARKER`].
+///
+/// Does nothing on a standby, which gets its roles from the primary, beyond noting what is there.
+pub(crate) fn seed_boot_password(engine: &Engine) -> Result<()> {
+    let dir = engine.data_dir();
+    let noted = match dir {
+        Some(dir) => read_state_file(&dir.join(BOOT_PASSWORD_FILE), 1)?.is_some(),
+        None => false,
+    };
+    if noted {
+        engine.note_boot_password_seeded();
+    }
+    let deadline = crate::server::deadline_after(std::time::Duration::from_secs(60));
+    let shutdown = AtomicBool::new(false);
+    let failed = || io::Error::other("cannot read the password of the bootstrap superuser");
+    let mut session = match open_admin(engine, "postgres", deadline, &shutdown)? {
+        Admin::Session(session) => session,
+        // Then the bootstrap superuser cannot log in either.
+        Admin::NoLogin(_) => return Ok(()),
+        Admin::Failed => return Err(failed().into()),
+    };
+    let query = build_simple_query_frame(
+        "SELECT rolname, rolpassword FROM pg_catalog.pg_authid WHERE oid = 10",
+    );
+    let rows = query_rows(&mut session, &query, deadline, &shutdown)?
+        .and_then(std::result::Result::ok)
+        .ok_or_else(failed)?;
+    let Some([Some(name), password]) = rows.first().map(Vec::as_slice) else {
+        return Err(failed().into());
+    };
+    if password.is_none() {
+        if engine.boot_password_seeded() || engine.is_standby() {
+            return Ok(());
+        }
+        store_password(&mut session, name, BOOT_PASSWORD_MARKER, deadline, &shutdown)?;
+    }
+    engine.note_boot_password_seeded();
+    if let Some(dir) = dir
+        && !noted
+    {
+        write_state_file(dir, BOOT_PASSWORD_FILE, b"")?;
+    }
+    Ok(())
+}
+
+/// `ALTER ROLE role PASSWORD verifier`. `verifier` is a SCRAM verifier, which the engine stores as is.
+fn store_password(
+    session: &mut Session,
+    role: &str,
+    verifier: &str,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> Result<()> {
+    let alter = build_simple_query_frame(&format!(
+        "ALTER ROLE \"{}\" PASSWORD '{verifier}'",
+        role.replace('"', "\"\"")
+    ));
+    match query_rows(session, &alter, deadline, shutdown)? {
+        Some(Ok(_)) => Ok(()),
+        Some(Err((code, message))) => Err(io::Error::other(format!(
+            "cannot set the password of role \"{role}\" ({code}): {message}"
+        ))
+        .into()),
+        None => Err(io::Error::other(format!("cannot set the password of role \"{role}\"")).into()),
+    }
+}
+
+/// Give `role` the password `password`.
+pub(crate) fn set_role_password(engine: &Engine, role: &str, password: &str) -> Result<()> {
+    if role.is_empty() || role.contains('\0') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid role name").into());
+    }
+    let verifier = ScramVerifier::from_password(password)?.to_pg_string();
+    let deadline = crate::server::deadline_after(std::time::Duration::from_secs(60));
+    let shutdown = AtomicBool::new(false);
+    let Admin::Session(mut session) = open_admin(engine, "postgres", deadline, &shutdown)? else {
+        return Err(io::Error::other("no superuser session to set a role password with").into());
+    };
+    store_password(&mut session, role, &verifier, deadline, &shutdown)
+}
+
+/// Look up the role `username` and the database `database` with strictly parameterized extended
+/// queries, so that SQL injection via startup parameters is impossible, bounded strictly by
+/// `deadline` and `shutdown`.
+pub(crate) fn lookup_role(
     engine: &Engine,
     username: &str,
+    database: &str,
     deadline: Instant,
     shutdown: &AtomicBool,
-) -> Result<LookupOutcome> {
-    if username.is_empty() || username.contains('\0') {
-        return Ok(LookupOutcome::RoleAbsent);
+) -> Result<Lookup> {
+    if username.is_empty() || username.contains('\0') || database.contains('\0') {
+        return Ok(Lookup {
+            role: LookupOutcome::RoleAbsent,
+            database_exists: false,
+        });
     }
     if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-        return Ok(LookupOutcome::Failed);
+        return Ok(Lookup::FAILED);
     }
 
-    let mut session = engine.open_session()?;
-    // No name stands for the bootstrap superuser, which may have been renamed.
-    let startup = build_internal_startup("", "postgres");
-    let Some(startup_reply) = exchange_internal(&mut session, &startup, deadline, shutdown)? else {
-        return Ok(LookupOutcome::Failed);
+    let lookup = match open_admin(engine, "postgres", deadline, shutdown)? {
+        Admin::Session(mut session) => {
+            let query = build_param_query_pipeline(
+                "SELECT rolcanlogin, rolpassword, oid, rolsuper OR rolcreatedb \
+                 FROM pg_catalog.pg_authid WHERE rolname = $1",
+                &[username],
+                1,
+            );
+            let role = match query_rows(&mut session, &query, deadline, shutdown)? {
+                Some(Ok(rows)) => role_row_outcome(&rows),
+                Some(Err((code, _))) if code == "42P01" => LookupOutcome::CatalogMissing,
+                Some(Err(_)) | None => LookupOutcome::Failed,
+            };
+            if role == LookupOutcome::Failed {
+                return Ok(Lookup::FAILED);
+            }
+            let Some(database_exists) = database_exists(&mut session, database, deadline, shutdown)?
+            else {
+                return Ok(Lookup::FAILED);
+            };
+            Lookup {
+                role,
+                database_exists,
+            }
+        }
+        Admin::NoLogin(roles) => {
+            let Some(role) = roles.iter().find(|r| r.name == username) else {
+                return Ok(Lookup {
+                    role: LookupOutcome::RoleAbsent,
+                    database_exists: false,
+                });
+            };
+            // Every role can read `pg_database`.
+            let database_exists = role.can_login && {
+                let mut session = engine.open_session()?;
+                let startup = build_startup_frame(username, "postgres", None, None);
+                match exchange_internal(&mut session, &startup, deadline, shutdown)? {
+                    // The engine will refuse the client for the same reason.
+                    Some(reply) if extract_pg_error(&reply).is_some() => true,
+                    Some(_) => match database_exists(&mut session, database, deadline, shutdown)? {
+                        Some(exists) => exists,
+                        None => return Ok(Lookup::FAILED),
+                    },
+                    None => return Ok(Lookup::FAILED),
+                }
+            };
+            Lookup {
+                role: LookupOutcome::Found(Role {
+                    is_bootstrap: role.oid == BOOTSTRAP_ROLE_OID,
+                    can_login: role.can_login,
+                    can_create_db: role.is_superuser || role.can_create_db,
+                    password: StoredPassword::parse(role.password.as_deref()),
+                }),
+                database_exists,
+            }
+        }
+        Admin::Failed => return Ok(Lookup::FAILED),
     };
-    if extract_pg_error_code(&startup_reply).is_some() {
-        return Ok(LookupOutcome::Failed);
+    if let LookupOutcome::Found(role) = &lookup.role
+        && role.is_bootstrap
+        && role.password == StoredPassword::Boot
+    {
+        // On a standby this is where a change made by the primary shows.
+        engine.note_boot_password_seeded();
     }
-
-    let pipeline = build_pg_authid_query_pipeline(username);
-    let Some(query_reply) = exchange_internal(&mut session, &pipeline, deadline, shutdown)? else {
-        return Ok(LookupOutcome::Failed);
-    };
-    if let Some(code) = extract_pg_error_code(&query_reply) {
-        return if code == "42P01" {
-            Ok(LookupOutcome::CatalogMissing)
-        } else {
-            Ok(LookupOutcome::Failed)
-        };
-    }
-
-    Ok(parse_pg_authid_outcome(&query_reply))
+    Ok(lookup)
 }
 
-fn build_internal_startup(user: &str, database: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(32 + user.len() + database.len());
-    body.extend_from_slice(&196_608u32.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0");
-    body.extend_from_slice(database.as_bytes());
-    body.push(0);
-    body.push(0);
-
-    let len = (body.len() + 4) as u32;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
-    frame
-}
-
-fn push_pg_frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
-    out.push(tag);
-    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-    out.extend_from_slice(body);
-}
-
-fn build_pg_authid_query_pipeline(username: &str) -> Vec<u8> {
-    const SQL: &str =
-        "SELECT rolcanlogin, rolpassword FROM pg_catalog.pg_authid WHERE rolname = $1";
-    const TEXT_OID: u32 = 25;
-
-    let mut out = Vec::with_capacity(160 + username.len());
-
-    // Parse ('P'): unnamed stmt "", SQL, 1 param with TEXT OID (25).
-    let mut parse_body = Vec::with_capacity(1 + SQL.len() + 1 + 2 + 4);
-    parse_body.push(0); // statement name ""
-    parse_body.extend_from_slice(SQL.as_bytes());
-    parse_body.push(0);
-    parse_body.extend_from_slice(&1u16.to_be_bytes());
-    parse_body.extend_from_slice(&TEXT_OID.to_be_bytes());
-    push_pg_frame(&mut out, b'P', &parse_body);
-
-    // Bind ('B'): unnamed portal "", unnamed stmt "", 1 text param format (0),
-    // 1 param value (raw bytes, length-prefixed), 1 text result format (0).
-    let mut bind_body = Vec::with_capacity(16 + username.len());
-    bind_body.push(0); // portal ""
-    bind_body.push(0); // statement ""
-    bind_body.extend_from_slice(&1u16.to_be_bytes()); // 1 param format code
-    bind_body.extend_from_slice(&0u16.to_be_bytes()); // text format
-    bind_body.extend_from_slice(&1u16.to_be_bytes()); // 1 param value
-    bind_body.extend_from_slice(&(username.len() as i32).to_be_bytes());
-    bind_body.extend_from_slice(username.as_bytes());
-    bind_body.extend_from_slice(&1u16.to_be_bytes()); // 1 result format code (applies to all)
-    bind_body.extend_from_slice(&0u16.to_be_bytes()); // text format
-    push_pg_frame(&mut out, b'B', &bind_body);
-
-    // Execute ('E'): unnamed portal "", max rows = 1.
-    let mut exec_body = Vec::with_capacity(5);
-    exec_body.push(0);
-    exec_body.extend_from_slice(&1u32.to_be_bytes());
-    push_pg_frame(&mut out, b'E', &exec_body);
-
-    // Sync ('S'): empty body.
-    push_pg_frame(&mut out, b'S', &[]);
-
-    out
-}
-
-fn exchange_internal(
-    session: &mut crate::ffi::Session,
-    message: &[u8],
+/// `None` if the query failed.
+fn database_exists(
+    session: &mut Session,
+    database: &str,
     deadline: Instant,
     shutdown: &AtomicBool,
-) -> Result<Option<Vec<u8>>> {
-    let mut input = message;
-    let mut scratch = vec![0u8; 4096];
-    let mut reply = Vec::new();
-    loop {
-        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Ok(None);
-        }
-        match session.feed(input, &mut scratch)? {
-            FeedStatus::Ok(written) => {
-                input = &[];
-                if written == 0 {
-                    return Ok(None);
-                }
-                reply.extend_from_slice(&scratch[..written]);
-                if frames_have_ready_for_query(&reply) {
-                    return Ok(Some(reply));
-                }
-            }
-            FeedStatus::NeedMore | FeedStatus::Terminated => return Ok(None),
-            FeedStatus::WouldBlock => {
-                input = &[];
-                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                let rem = deadline
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO);
-                if rem.is_zero() {
-                    return Ok(None);
-                }
-                thread::sleep(rem.min(Duration::from_millis(1)));
-            }
-        }
+) -> Result<Option<bool>> {
+    if database == "postgres" {
+        return Ok(Some(true));
     }
+    let query = build_param_query_pipeline(
+        "SELECT 1 FROM pg_catalog.pg_database WHERE datname = $1",
+        &[database],
+        1,
+    );
+    Ok(query_rows(session, &query, deadline, shutdown)?
+        .and_then(std::result::Result::ok)
+        .map(|rows| !rows.is_empty()))
 }
 
-fn frames_have_ready_for_query(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return false;
-        }
-        if tag == b'Z' {
-            return true;
-        }
-        pos += 1 + len;
-    }
-    false
-}
-
-/// Extract the SQLSTATE code from the first `ErrorResponse ('E')` frame in `bytes`, if any.
-/// Returns `Some("XX000")` on malformed framing so callers never treat corrupt output as healthy.
-fn extract_pg_error_code(bytes: &[u8]) -> Option<String> {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return Some("XX000".to_owned());
-        }
-        if tag == b'E' {
-            let body = &bytes[pos + 5..pos + 1 + len];
-            let mut off = 0usize;
-            while off < body.len() && body[off] != 0 {
-                let field_tag = body[off];
-                off += 1;
-                let end = body[off..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| off + p)
-                    .unwrap_or(body.len());
-                if field_tag == b'C' {
-                    return Some(String::from_utf8_lossy(&body[off..end]).into_owned());
-                }
-                off = (end + 1).min(body.len());
-            }
-            return Some("XX000".to_owned());
-        }
-        pos += 1 + len;
-    }
-    None
-}
-
-fn parse_pg_authid_outcome(bytes: &[u8]) -> LookupOutcome {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return LookupOutcome::Failed;
-        }
-        if tag == b'D' {
-            let body = &bytes[pos + 5..pos + 1 + len];
-            if body.len() < 2 {
-                return LookupOutcome::Failed;
-            }
-            let ncols = u16::from_be_bytes([body[0], body[1]]);
-            if ncols != 2 {
-                return LookupOutcome::Failed;
-            }
-            let mut off = 2usize;
-
-            // Column 0: rolcanlogin (BOOL in text format: "t" / "true")
-            if off + 4 > body.len() {
-                return LookupOutcome::Failed;
-            }
-            let col0_len =
-                i32::from_be_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
-            off += 4;
-            let can_login = if col0_len < 0 {
-                false
-            } else {
-                let n = col0_len as usize;
-                if off + n > body.len() {
-                    return LookupOutcome::Failed;
-                }
-                let val = &body[off..off + n];
-                off += n;
-                val == b"t" || val.eq_ignore_ascii_case(b"true")
-            };
-
-            // Column 1: rolpassword (TEXT or NULL)
-            if off + 4 > body.len() {
-                return LookupOutcome::Failed;
-            }
-            let col1_len =
-                i32::from_be_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
-            off += 4;
-            let password = if col1_len < 0 {
-                StoredPassword::Null
-            } else {
-                let n = col1_len as usize;
-                if off + n > body.len() {
-                    return LookupOutcome::Failed;
-                }
-                match std::str::from_utf8(&body[off..off + n])
-                    .ok()
-                    .and_then(ScramVerifier::parse)
-                {
-                    Some(v) => StoredPassword::Valid(v),
-                    None => StoredPassword::Invalid,
-                }
-            };
-
-            return LookupOutcome::Found { can_login, password };
-        }
-        pos += 1 + len;
-    }
-    LookupOutcome::RoleAbsent
-}
-
-// ---------------------------------------------------------------------------
-// StartupMessage parameter extraction
-// ---------------------------------------------------------------------------
-
-/// Extract the `user` parameter from a PostgreSQL v3.0 `StartupMessage` frame
-/// (`[u32 len][u32 196608][k\0v\0...\0]`).
-///
-/// Rejects malformed framing, invalid UTF-8, trailing non-empty garbage after the terminating
-/// NUL, or duplicate `user` keys (eliminating any parser differential between auth and the Blood
-/// session).
-pub(crate) fn extract_startup_user(startup_frame: &[u8]) -> Option<String> {
-    if startup_frame.len() < 9 {
-        return None;
-    }
-    let body = &startup_frame[8..];
-    let mut off = 0usize;
-    let mut user: Option<String> = None;
-    while off < body.len() {
-        if body[off] == 0 {
-            // Require clean end of StartupMessage right after the terminating NUL.
-            return (off + 1 == body.len()).then(|| user.unwrap_or_default());
-        }
-        let key_rel = body[off..].iter().position(|&b| b == 0)?;
-        let key = std::str::from_utf8(&body[off..off + key_rel]).ok()?;
-        off += key_rel + 1;
-        if off >= body.len() {
-            return None;
-        }
-        let val_rel = body[off..].iter().position(|&b| b == 0)?;
-        let val = std::str::from_utf8(&body[off..off + val_rel]).ok()?;
-        off += val_rel + 1;
-        if key == "user" {
-            if user.is_some() {
-                // Reject duplicate `user` keys so auth and engine can never disagree.
-                return None;
-            }
-            user = Some(val.to_owned());
-        }
-    }
-    // Missing terminating NUL byte.
-    None
+/// Interpret the rows of a role lookup.
+fn role_row_outcome(rows: &PgRows) -> LookupOutcome {
+    let Some(row) = rows.first() else {
+        return LookupOutcome::RoleAbsent;
+    };
+    let [can_login, password, oid, can_create_db] = row.as_slice() else {
+        return LookupOutcome::Failed;
+    };
+    let holds = |cell: &Option<String>| cell.as_deref().is_some_and(parse_bool);
+    LookupOutcome::Found(Role {
+        is_bootstrap: oid.as_deref().and_then(|o| o.parse().ok()) == Some(BOOTSTRAP_ROLE_OID),
+        can_login: holds(can_login),
+        can_create_db: holds(can_create_db),
+        password: StoredPassword::parse(password.as_deref()),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1462,50 +1427,10 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
         && std::hint::black_box(a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
 }
 
-/// Fill `out` with cryptographically secure random bytes (`/dev/urandom` on Unix, `ring`'s
-/// `SystemRandom` via `rustls` on non-Unix when the `tls` feature is enabled, or an OS-seeded
-/// SHA-256 fallback otherwise).
+/// Fill `out` with cryptographically secure random bytes from the operating system, failing closed
+/// where none are available.
 pub(crate) fn csprng_bytes(out: &mut [u8]) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open("/dev/urandom")?.read_exact(out)?;
-        Ok(())
-    }
-    #[cfg(all(not(unix), feature = "tls"))]
-    {
-        #[allow(deprecated)]
-        let provider = rustls::crypto::ring::default_provider();
-        provider
-            .secure_random
-            .fill(out)
-            .map_err(|_| io::Error::other("CSPRNG failed"))
-    }
-    #[cfg(all(not(unix), not(feature = "tls")))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for chunk in out.chunks_mut(32) {
-            let mut h = Sha256::new();
-            for _ in 0..4 {
-                let mut rs = RandomState::new().build_hasher();
-                rs.write_u32(std::process::id());
-                rs.write_u128(nanos);
-                rs.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-                h.update(&rs.finish().to_le_bytes());
-            }
-            let block = h.finalize();
-            chunk.copy_from_slice(&block[..chunk.len()]);
-        }
-        Ok(())
-    }
+    crate::rng::fill_random(out)
 }
 
 /// Streaming FIPS 180-4 SHA-256 hasher.
@@ -1815,6 +1740,17 @@ struct HmacSha256State {
     opad_ctx: Sha256,
 }
 
+impl Drop for HmacSha256State {
+    fn drop(&mut self) {
+        // The pad contexts are key-equivalent.
+        for ctx in [&mut self.ipad_ctx, &mut self.opad_ctx] {
+            zeroize_bytes(&mut ctx.buffer);
+            ctx.state.fill(0);
+            std::hint::black_box(&mut ctx.state);
+        }
+    }
+}
+
 impl HmacSha256State {
     fn new(key: &[u8]) -> Self {
         let mut key_block = [0u8; 64];
@@ -1985,7 +1921,16 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
         return None;
     }
 
+    // Sized up front so the buffer never reallocates and leaves a stray copy of decoded key bytes.
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    if base64_decode_into(bytes, &mut out).is_none() {
+        zeroize_bytes(&mut out);
+        return None;
+    }
+    Some(out)
+}
+
+fn base64_decode_into(bytes: &[u8], out: &mut Vec<u8>) -> Option<()> {
     let (quartets, _) = bytes.as_chunks::<4>();
     let num_quartets = quartets.len();
     for (idx, q) in quartets.iter().enumerate() {
@@ -2015,7 +1960,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
             out.push((v2 << 6) | v3);
         }
     }
-    Some(out)
+    Some(())
 }
 
 #[cfg(test)]
@@ -2227,76 +2172,83 @@ mod tests {
     }
 
     #[test]
-    fn parse_pg_authid_outcome_and_error_codes() {
+    fn role_rows_map_to_exact_outcomes() {
         let verifier = ScramVerifier::from_password("pg-authid-pass").unwrap();
-        let v_str = verifier.to_pg_string();
-
-        let make_row = |col0: Option<&[u8]>, col1: Option<&[u8]>| -> Vec<u8> {
-            let mut body = Vec::new();
-            body.extend_from_slice(&2u16.to_be_bytes());
-            for col in [col0, col1] {
-                match col {
-                    Some(b) => {
-                        body.extend_from_slice(&(b.len() as i32).to_be_bytes());
-                        body.extend_from_slice(b);
-                    }
-                    None => body.extend_from_slice(&(-1i32).to_be_bytes()),
-                }
-            }
-            let mut out = encode_backend_frame(b'D', &body);
-            out.extend_from_slice(&encode_backend_frame(b'Z', b"I"));
-            out
+        let text = verifier.to_pg_string();
+        let outcome = |login: &str, password: Option<&str>, oid: &str| {
+            role_row_outcome(&vec![vec![
+                Some(login.to_owned()),
+                password.map(str::to_owned),
+                Some(oid.to_owned()),
+                Some("f".to_owned()),
+            ]])
         };
-
+        let found = |is_bootstrap, can_login, password| {
+            LookupOutcome::Found(Role {
+                is_bootstrap,
+                can_login,
+                can_create_db: false,
+                password,
+            })
+        };
+        let valid = StoredPassword::Valid(verifier);
+        assert_eq!(outcome("t", Some(&text), "10"), found(true, true, valid.clone()));
+        assert_eq!(outcome("f", Some(&text), "16384"), found(false, false, valid));
+        assert_eq!(outcome("t", None, "16384"), found(false, true, StoredPassword::Null));
         assert_eq!(
-            parse_pg_authid_outcome(&make_row(Some(b"t"), Some(v_str.as_bytes()))),
-            LookupOutcome::Found {
-                can_login: true,
-                password: StoredPassword::Valid(verifier.clone()),
-            }
+            outcome("t", Some(BOOT_PASSWORD_MARKER), "10"),
+            found(true, true, StoredPassword::Boot)
         );
         assert_eq!(
-            parse_pg_authid_outcome(&make_row(Some(b"f"), Some(v_str.as_bytes()))),
-            LookupOutcome::Found {
-                can_login: false,
-                password: StoredPassword::Valid(verifier),
-            }
+            outcome("t", Some("md5deadbeef"), "16384"),
+            found(false, true, StoredPassword::Invalid)
         );
-        assert_eq!(
-            parse_pg_authid_outcome(&make_row(Some(b"t"), None)),
-            LookupOutcome::Found {
-                can_login: true,
-                password: StoredPassword::Null,
-            }
-        );
-        assert_eq!(
-            parse_pg_authid_outcome(&make_row(Some(b"t"), Some(b"md5deadbeef"))),
-            LookupOutcome::Found {
-                can_login: true,
-                password: StoredPassword::Invalid,
-            }
-        );
-        assert_eq!(
-            parse_pg_authid_outcome(&encode_backend_frame(b'Z', b"I")),
-            LookupOutcome::RoleAbsent
-        );
-
-        let err_42p01 = encode_backend_frame(b'E', b"SERROR\0C42P01\0Mmissing\0\0");
-        assert_eq!(extract_pg_error_code(&err_42p01).as_deref(), Some("42P01"));
+        assert_eq!(role_row_outcome(&Vec::new()), LookupOutcome::RoleAbsent);
+        assert_eq!(role_row_outcome(&vec![vec![None]]), LookupOutcome::Failed);
     }
 
     #[test]
-    fn extract_startup_user_rejects_duplicate_user_keys() {
-        let body = b"\0\x03\0\0user\0alice\0user\0postgres\0database\0app\0\0";
-        let mut frame = Vec::new();
-        frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-        frame.extend_from_slice(body);
-        assert_eq!(extract_startup_user(&frame), None);
+    fn the_boot_marker_is_a_verifier_that_no_password_matches() {
+        let marker = ScramVerifier::parse(BOOT_PASSWORD_MARKER).expect("PostgreSQL verifier");
+        assert_eq!(marker.to_pg_string(), BOOT_PASSWORD_MARKER);
+        assert_eq!(marker.salt, b"bloodgres-bootpw");
+        assert_eq!((marker.stored_key, marker.server_key), ([0u8; 32], [0u8; 32]));
+    }
 
-        let good_body = b"\0\x03\0\0user\0alice\0database\0app\0\0";
-        let mut good = Vec::new();
-        good.extend_from_slice(&((good_body.len() + 4) as u32).to_be_bytes());
-        good.extend_from_slice(good_body);
-        assert_eq!(extract_startup_user(&good).as_deref(), Some("alice"));
+    #[test]
+    fn cleartext_passwords_are_those_of_the_role() {
+        let role = |is_bootstrap, password| {
+            LookupOutcome::Found(Role {
+                is_bootstrap,
+                can_login: true,
+                can_create_db: false,
+                password,
+            })
+        };
+        let check = |role: &LookupOutcome, given: &str| {
+            check_cleartext_password(
+                role,
+                given.as_bytes(),
+                Some("boot"),
+                Instant::now() + std::time::Duration::from_secs(30),
+                &AtomicBool::new(false),
+            )
+            .expect("in time")
+        };
+        let own = StoredPassword::Valid(ScramVerifier::from_password("own").unwrap());
+        for (role, boot, sql) in [
+            (role(true, StoredPassword::Null), true, false),
+            (role(true, StoredPassword::Boot), true, false),
+            (role(true, own.clone()), false, true),
+            (role(true, StoredPassword::Invalid), false, false),
+            (role(false, StoredPassword::Null), false, false),
+            (role(false, StoredPassword::Boot), false, false),
+            (role(false, own), false, true),
+            (LookupOutcome::RoleAbsent, true, false),
+            (LookupOutcome::Failed, false, false),
+        ] {
+            assert_eq!((check(&role, "boot"), check(&role, "own")), (boot, sql), "{role:?}");
+            assert!(!check(&role, ""), "{role:?}");
+        }
     }
 }

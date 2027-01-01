@@ -22,6 +22,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 #[cfg(feature = "tls")]
 use bloodgres::TlsConfig;
+use bloodgres::__cli::random_hex;
 use bloodgres::{
     AuthMode, Engine, FeedStatus, PitrTarget, Server, ServerConfig, Session, SharedHandle,
 };
@@ -171,7 +172,7 @@ fn print_main_help() -> io::Result<()> {
          \n\
          Usage:\n\
          \x20 bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
-         \x20                 [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
+         \x20                 [--archive-dir PATH] [--replica-of PRIMARY_URL | --promote]\n\
          \x20                 [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
          \x20                 [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
          \x20                 [--user NAME] [--extension NAME ...]\n\
@@ -206,6 +207,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let mut ready_file: Option<PathBuf> = None;
     let mut archive_dir: Option<PathBuf> = None;
     let mut replica_of: Option<String> = None;
+    let mut promote = false;
     let mut auth_mode = AuthMode::Cleartext;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -255,16 +257,20 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
             tls_cert = Some(PathBuf::from(val));
         } else if let Some(val) = take_opt_os(&arg, "--tls-key", &mut args)? {
             tls_key = Some(PathBuf::from(val));
+        } else if arg == "--promote" {
+            promote = true;
         } else if arg == "--require-tls" {
             require_tls = true;
         } else if arg == "-h" || arg == "--help" {
             write_stdout(
                 "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
-                 \x20                      [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
+                 \x20                      [--archive-dir PATH] [--replica-of PRIMARY_URL | --promote]\n\
                  \x20                      [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
                  \x20                      [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
                  \x20                      [--user NAME] [--extension NAME ...]\n\
                  \n\
+                 \x20 --replica-of URL  follow a primary, read-only; the directory stays a standby from then on\n\
+                 \x20 --promote         make a standby directory a primary of its own\n\
                  \x20 --user NAME       create a non-superuser role (LOGIN CREATEDB) and print its URLs\n\
                  \x20 --extension NAME  install an extension in each database (repeatable)\n",
             )?;
@@ -279,6 +285,12 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     }
     if archive_dir.is_some() && data_dir.is_none() {
         return Err("serve: --archive-dir requires --dir PATH".into());
+    }
+    if promote && replica_of.is_some() {
+        return Err("serve: --promote and --replica-of cannot be used together".into());
+    }
+    if promote && data_dir.is_none() {
+        return Err("serve: --promote requires --dir PATH".into());
     }
     if replica_of.is_some() && !dbs.is_empty() {
         return Err(
@@ -376,7 +388,22 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
                 .into());
             }
             if !is_replica {
-                precreate_databases(shared.server().expect("owner").engine(), &dbs)?;
+                let server = shared.server().expect("owner");
+                if server.is_standby() {
+                    if !promote {
+                        return Err(format!(
+                            "serve: {} belongs to a standby; use --replica-of PRIMARY_URL to go on \
+                             following its primary, or --promote to make it a primary of its own, \
+                             which cannot be undone",
+                            dir.display()
+                        )
+                        .into());
+                    }
+                    server
+                        .promote()
+                        .map_err(|e| format!("serve: cannot promote {}: {e}", dir.display()))?;
+                }
+                precreate_databases(server.engine(), &dbs)?;
             }
             ServeHandle::Dir(shared)
         }
@@ -392,12 +419,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let server = handle.server();
     let serve_user = user.as_deref().unwrap_or("postgres");
     if !is_replica {
-        // SCRAM modes read role passwords from `pg_authid`; cleartext accepts the token as is.
-        let password = match auth_mode {
-            AuthMode::Cleartext => None,
-            _ => server.tcp_token(),
-        };
-        provision(server.engine(), serve_user, password, &dbs, &extensions)?;
+        provision(server, serve_user, &dbs, &extensions)?;
     }
     let primary_db = dbs.first().map(String::as_str).unwrap_or("postgres");
     let uds_url = server.url_for_user(serve_user, primary_db);
@@ -466,7 +488,7 @@ fn check_extensions(extensions: &[String]) -> Result<(), Box<dyn std::error::Err
         return Ok(());
     }
     let engine = Engine::in_memory()?;
-    let mut session = LocalSession::connect(&engine, "postgres", "postgres")?;
+    let mut session = LocalSession::admin(&engine, "postgres")?;
     for ext in extensions {
         let create = format!("CREATE EXTENSION IF NOT EXISTS {}", quote_ident(ext));
         run_setup(&mut session, &create, &format!("--extension {ext}"), None)?;
@@ -474,33 +496,28 @@ fn check_extensions(extensions: &[String]) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Create the `--user` role, then grant it `public` and install the `--extension`s in each
+/// Create the `--user` role and give it a password of its own, then grant it `public` and install the `--extension`s in each
 /// target database. Runs as `postgres` in process, before readiness is published.
 fn provision(
-    engine: &Engine,
+    server: &Server,
     user: &str,
-    password: Option<&str>,
     dbs: &[String],
     extensions: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let engine = server.engine();
     let role = (user != "postgres").then(|| quote_ident(user));
     if role.is_none() && extensions.is_empty() {
         return Ok(());
     }
 
     if let Some(role) = &role {
-        let mut session = LocalSession::connect(engine, "postgres", "postgres")?;
+        let mut session = LocalSession::admin(engine, "postgres")?;
         let create =
             format!("CREATE ROLE {role} LOGIN CREATEDB NOSUPERUSER NOCREATEROLE NOBYPASSRLS");
         run_setup(&mut session, &create, "CREATE ROLE", Some("42710"))?;
-        // Set on every start: the token changes between restarts.
-        if let Some(password) = password {
-            let alter = format!(
-                "ALTER ROLE {role} WITH PASSWORD {}",
-                quote_sql_literal(password)
-            );
-            run_setup(&mut session, &alter, "ALTER ROLE ... PASSWORD", None)?;
-        }
+        // On every start: the printed URLs carry it, and only its verifier is stored. Never the
+        // password of `postgres`, which would make the role a superuser.
+        server.issue_role_password(user)?;
     }
 
     let mut targets: Vec<&str> = dbs.iter().map(String::as_str).collect();
@@ -508,7 +525,7 @@ fn provision(
         targets.push("postgres");
     }
     if !extensions.is_empty() {
-        let mut session = LocalSession::connect(engine, "postgres", "postgres")?;
+        let mut session = LocalSession::admin(engine, "postgres")?;
         run_setup(
             &mut session,
             "CREATE DATABASE \"template1\"",
@@ -521,7 +538,7 @@ fn provision(
     targets.retain(|db| seen.insert(*db));
 
     for db in targets {
-        let mut session = LocalSession::connect(engine, "postgres", db)?;
+        let mut session = LocalSession::admin(engine, db)?;
         if let Some(role) = &role {
             let grant = format!("GRANT USAGE, CREATE ON SCHEMA public TO {role}");
             run_setup(&mut session, &grant, "GRANT ON SCHEMA public", None)?;
@@ -567,42 +584,12 @@ fn precreate_databases(engine: &Engine, dbs: &[String]) -> Result<(), Box<dyn st
         return Ok(());
     }
 
-    let mut session = engine.open_session()?;
-    let startup = pg_startup_message("postgres", "postgres");
-    let startup_reply = exchange_pg_message(&mut session, &startup)?;
-    if let Some((code, msg)) = find_pg_error(&startup_reply)? {
-        return Err(format!("startup failed ({code}): {msg}").into());
-    }
-
+    let mut session = LocalSession::admin(engine, "postgres")?;
     for db in targets {
-        let sql = format!("CREATE DATABASE {}", quote_ident(db));
-        let query = pg_simple_query(&sql);
-        let reply = exchange_pg_message(&mut session, &query)?;
-        if let Some((code, msg)) = find_pg_error(&reply)?
-            && code != "42P04"
-        {
-            return Err(format!("CREATE DATABASE {db} failed ({code}): {msg}").into());
-        }
+        let create = format!("CREATE DATABASE {}", quote_ident(db));
+        run_setup(&mut session, &create, &format!("CREATE DATABASE {db}"), Some("42P04"))?;
     }
     Ok(())
-}
-
-fn pg_startup_message(user: &str, database: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(32 + user.len() + database.len());
-    body.extend_from_slice(&196_608u32.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0");
-    body.extend_from_slice(database.as_bytes());
-    body.push(0);
-    body.push(0);
-
-    let len = (body.len() + 4) as u32;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
-    frame
 }
 
 fn pg_simple_query(sql: &str) -> Vec<u8> {
@@ -672,7 +659,11 @@ fn exchange_pg_message(
                 thread::sleep(Duration::from_millis(1));
             }
             FeedStatus::Terminated => {
-                return Err("local PostgreSQL session terminated unexpectedly".into());
+                let last = &scratch[..session.last_written()];
+                return Err(match find_pg_error(last)? {
+                    Some((code, msg)) => format!("local session refused ({code}): {msg}").into(),
+                    None => "local PostgreSQL session terminated unexpectedly".into(),
+                });
             }
         }
     }
@@ -1167,7 +1158,7 @@ fn restore_pitr_atomic(
             let _ = File::open(parent).and_then(|d| d.sync_all());
         }
     } else {
-        swap_pitr_dir_contents(stage.path(), &norm_dir)?;
+        bloodgres::__cli::replace_database(stage.path(), &norm_dir)?;
     }
     drop(owner_lock);
 
@@ -1192,105 +1183,6 @@ fn copy_pitr_files(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
             copy_to_private_file(&mut f, &dst)?;
             File::open(&dst)?.sync_all()?;
         }
-    }
-    Ok(())
-}
-
-fn unique_pitr_backup_path(dest_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    for attempt in 0..32u32 {
-        let candidate = dest_dir.join(format!(
-            ".pitr-bak-{pid}-{}-{file_name}",
-            random_hex(16, attempt)?
-        ));
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique PITR backup path",
-    ))
-}
-
-/// Swap all restored database files from `stage_dir` into an existing (locked) `dest_dir` with
-/// rollback if any rename fails before commit.
-fn swap_pitr_dir_contents(stage_dir: &Path, dest_dir: &Path) -> io::Result<()> {
-    const DB_FILES: [&str; 4] = ["db.bg", "wal.bg", "toast.bg", "pages.bg"];
-    const STALE_TMP_FILES: [&str; 4] = ["db.bg.tmp", "wal.bg.tmp", "toast.bg.tmp", "pages.bg.tmp"];
-
-    // M4: Pre-validate that none of `DB_FILES` or `STALE_TMP_FILES` are directories BEFORE
-    // renaming or modifying anything in `dest_dir`!
-    for name in DB_FILES.into_iter().chain(STALE_TMP_FILES) {
-        let path = dest_dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} is a directory", path.display()),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut installed: Vec<PathBuf> = Vec::new();
-
-    let result = (|| -> io::Result<()> {
-        // 1. Move any existing DB files aside to unique non-colliding backup names.
-        for name in DB_FILES {
-            let dst = dest_dir.join(name);
-            if path_exists_nofollow(&dst)? {
-                let bak = unique_pitr_backup_path(dest_dir, name)?;
-                fs::rename(&dst, &bak)?;
-                backups.push((bak, dst));
-            }
-        }
-        // 2. Rename all newly restored files from sibling `stage_dir` into `dest_dir`.
-        for name in DB_FILES {
-            let src = stage_dir.join(name);
-            if path_exists_nofollow(&src)? {
-                let dst = dest_dir.join(name);
-                fs::rename(&src, &dst)?;
-                installed.push(dst);
-            }
-        }
-        #[cfg(unix)]
-        {
-            File::open(dest_dir)?.sync_all()?;
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = result {
-        for dst in installed {
-            let _ = fs::remove_file(dst);
-        }
-        for (bak, orig) in backups {
-            let _ = fs::rename(bak, orig);
-        }
-        #[cfg(unix)]
-        {
-            let _ = File::open(dest_dir).and_then(|d| d.sync_all());
-        }
-        return Err(err);
-    }
-
-    // 3. Remove backups and stale temp files only after the new DB files are synced in place.
-    for (bak, _) in backups {
-        let _ = fs::remove_file(bak);
-    }
-    for stale in STALE_TMP_FILES {
-        let _ = fs::remove_file(dest_dir.join(stale));
-    }
-    #[cfg(unix)]
-    {
-        File::open(dest_dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -1473,7 +1365,7 @@ fn restore_sql_to_dir(
                 )
                 .into());
             }
-            if norm_dir.join("owner.lock").exists() {
+            if path_exists_nofollow(&norm_dir.join("owner.lock"))? {
                 let _lock = open_and_lock_owner_lock(&norm_dir)?;
             }
             if !force && dir_has_user_entries(&norm_dir)? {
@@ -1494,7 +1386,7 @@ fn restore_sql_to_dir(
         precreate_databases(&engine, &[db_name.to_owned()])?;
     }
 
-    let mut session = LocalSession::connect(&engine, "postgres", db_name)?;
+    let mut session = LocalSession::admin(&engine, db_name)?;
     let stmt_count = exec_sql_script(&mut session, &sql_text)?;
     drop(session);
 
@@ -1504,14 +1396,6 @@ fn restore_sql_to_dir(
 
     if force {
         Engine::restore_image_to_dir_force(&image, &norm_dir)?;
-        // Remove any stale Phase 12 sidecars since `dump_image()` is self-contained.
-        for sidecar in ["toast.bg", "pages.bg", "toast.bg.tmp", "pages.bg.tmp"] {
-            match fs::remove_file(norm_dir.join(sidecar)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
     } else {
         Engine::restore_image_to_dir(&image, &norm_dir)?;
     }
@@ -1692,8 +1576,8 @@ impl TempDirGuard {
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        for attempt in 0..32u32 {
-            let dir = base.join(format!("{prefix}-{pid}-{}", random_hex(16, attempt)?));
+        for _ in 0..32u32 {
+            let dir = base.join(format!("{prefix}-{pid}-{}", random_hex(16)?));
             match builder.create(&dir) {
                 Ok(()) => {
                     #[cfg(unix)]
@@ -1818,40 +1702,6 @@ fn open_and_lock_owner_lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-fn random_hex(bytes: usize, attempt: u32) -> io::Result<String> {
-    let mut buf = vec![0u8; bytes];
-    #[cfg(unix)]
-    {
-        let _ = attempt;
-        File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    }
-    #[cfg(not(unix))]
-    {
-        use std::collections::hash_map::RandomState;
-        use std::hash::{BuildHasher, Hasher};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        for (i, chunk) in buf.chunks_mut(8).enumerate() {
-            let mut hasher = RandomState::new().build_hasher();
-            hasher.write_u32(std::process::id());
-            hasher.write_u128(nanos);
-            hasher.write_u32(attempt);
-            hasher.write_usize(i);
-            let word = hasher.finish().to_le_bytes();
-            chunk.copy_from_slice(&word[..chunk.len()]);
-        }
-    }
-    let mut hex = String::with_capacity(bytes * 2);
-    for byte in buf {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    Ok(hex)
-}
-
 /// Atomically write `payload` to `path` via an unpredictable `0600` temp file in `path`'s parent
 /// directory, fsyncing both file and parent directory. Refuses symlink or directory destinations.
 fn write_file_atomic_0600(path: &Path, payload: &[u8], prefix: &str) -> io::Result<()> {
@@ -1882,8 +1732,8 @@ fn write_file_atomic_0600(path: &Path, payload: &[u8], prefix: &str) -> io::Resu
     #[cfg(unix)]
     opts.mode(0o600);
 
-    for attempt in 0..32u32 {
-        let suffix = random_hex(16, attempt)?;
+    for _ in 0..32u32 {
+        let suffix = random_hex(16)?;
         let tmp = parent.join(format!("{prefix}-{pid}-{suffix}.tmp"));
         match opts.open(&tmp) {
             Ok(mut file) => {
@@ -1978,17 +1828,9 @@ struct LocalSession {
 }
 
 impl LocalSession {
-    fn connect(
-        engine: &Engine,
-        user: &str,
-        database: &str,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut session = engine.open_session()?;
-        let startup = pg_startup_message(user, database);
-        let reply = exchange_pg_message(&mut session, &startup)?;
-        if let Some((code, msg)) = find_pg_error(&reply)? {
-            return Err(format!("startup failed ({code}): {msg}").into());
-        }
+    /// A session with superuser rights, whether or not `postgres` may log in.
+    fn admin(engine: &Engine, database: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let session = bloodgres::__cli::admin_session(engine, database)?;
         Ok(Self { session })
     }
 
@@ -4700,7 +4542,7 @@ fn dump_database_sql(
          AND schemaname NOT LIKE 'pg_toast_temp%'";
 
     // 1. Verify target database exists via `pg_database` before connecting to it.
-    let mut admin = LocalSession::connect(engine, "postgres", "postgres")?;
+    let mut admin = LocalSession::admin(engine, "postgres")?;
     let dbs = admin.query("SELECT datname FROM pg_database ORDER BY datname")?;
     let exists = dbs
         .iter()
@@ -4715,7 +4557,7 @@ fn dump_database_sql(
     let meta = parse_image_meta(&image, db_name)?;
     drop(image);
 
-    let mut sess = LocalSession::connect(engine, "postgres", db_name)?;
+    let mut sess = LocalSession::admin(engine, db_name)?;
 
     // Query catalog metadata over the in-process Session across ALL user schemas.
     let schema_rows = sess.query(&format!(

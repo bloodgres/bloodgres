@@ -847,6 +847,18 @@ async fn test_role_lookup_static_and_engine_pg_authid_and_mock_salt() {
         .role_lookup(RoleLookup::Static(roles))
         .build()
         .expect("start server with Static RoleLookup");
+    // The map holds passwords; the roles themselves must exist.
+    let (admin, conn) = tokio_postgres::connect(&srv.tcp_url("app"), NoTls)
+        .await
+        .expect("postgres login");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    admin
+        .batch_execute("CREATE ROLE alice LOGIN; CREATE ROLE bob LOGIN; CREATE ROLE emptypw LOGIN")
+        .await
+        .expect("create the roles");
+    drop(admin);
     let port = srv.port();
 
     for (user, pass) in [

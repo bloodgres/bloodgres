@@ -11,7 +11,7 @@ use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +19,16 @@ use crate::auth::{
     base64_decode, base64_encode, csprng_bytes, ct_eq, hmac_sha256,
     pbkdf2_hmac_sha256_interruptible, sha256, zeroize_bytes,
 };
+use crate::datadir::{History, Upstream, parse_history};
 use crate::ffi::{Engine, Error, FeedStatus, PG_EPOCH_UNIX_MICROS, Result, Session};
-use crate::server::{ClientTransport, deadline_after, shut_down_poisoned};
+use crate::internal::{
+    Admin, PgQueryOutcome, build_param_query_pipeline, build_simple_query_frame,
+    build_startup_frame, encode_frame, exchange_internal, extract_pg_error, open_admin, parse_bool,
+    parse_data_rows, query_rows, read_bgrp_str, read_leb128_u64,
+};
+use crate::server::{
+    ClientTransport, LINGER_TIMEOUT, deadline_after, final_error_as_fatal, shut_down_poisoned,
+};
 
 /// Maximum size of a Simple Query (`'Q'`) or control message accepted by the walsender.
 const MAX_WALSENDER_MSG_BYTES: usize = 1024 * 1024;
@@ -28,10 +36,18 @@ const MAX_WALSENDER_MSG_BYTES: usize = 1024 * 1024;
 const MAX_WALRECV_FRAME_BYTES: usize = 64 * 1024 * 1024 + 4096;
 /// Maximum SCRAM PBKDF2 iterations accepted by the WAL receiver client (caps DoS latency).
 const MAX_CLIENT_SCRAM_ITERATIONS: u32 = 1_000_000;
-/// Maximum rows peeked per logical streaming batch.
+/// How many timelines a primary may be ahead of a standby that starts to follow it.
+const MAX_TIMELINE_STEP: u32 = 10_000;
+/// Rows of a logical slot that the first peek asks for. Later ones ask for more; see
+/// [`LogicalCursor`].
 const LOGICAL_STREAM_BATCH_ROWS: usize = 256;
-/// Maximum unacknowledged logical rows kept in flight before pausing for standby `'r'` acks.
-const MAX_UNACKED_LOGICAL_ROWS: usize = 4096;
+/// Bytes of logical changes gathered into one write.
+const LOGICAL_WRITE_BATCH_BYTES: usize = 64 * 1024;
+/// How long reading or advancing a logical slot may take. A transaction with very many changes
+/// takes a while, and the slot may be locked.
+const LOGICAL_SLOT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Look at a logical slot this often even if the WAL has not grown.
+const LOGICAL_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval between idle Primary Keepalive (`'k'`) messages sent by the walsender.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Interval between periodic Standby Status Updates (`'r'`) sent by the WAL receiver when idle.
@@ -61,9 +77,6 @@ const BLOOD_XID_LIMIT: u64 = 4_611_686_018_427_387_904;
 const PG_OID_INT4: u32 = 23;
 const PG_OID_TEXT: u32 = 25;
 
-type PgRows = Vec<Vec<Option<String>>>;
-type PgQueryOutcome = std::result::Result<PgRows, (String, String)>;
-
 /// Replication startup mode parsed from the PostgreSQL `StartupMessage` `replication` parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReplicationMode {
@@ -77,127 +90,109 @@ pub(crate) enum ReplicationMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StartupInfo {
     pub(crate) user: String,
+    /// The database of a walsender: as in PostgreSQL, the user name unless given.
     pub(crate) database: String,
+    /// The database of a SQL session: what the engine opens, which is `postgres` unless given.
+    pub(crate) sql_database: String,
     pub(crate) replication: Option<ReplicationMode>,
+    /// A value of `replication` that is none, to be refused once the client is authenticated.
+    pub(crate) invalid_replication: Option<String>,
 }
 
-/// Failure while parsing `StartupMessage` parameters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StartupParseError {
-    Malformed(&'static str),
-    InvalidReplication(String),
-}
-
-/// Parse `user`, `database`, and `replication` from a PostgreSQL v3.0 `StartupMessage` frame.
+/// Parse `user`, `database`, and `replication` from a PostgreSQL v3.0 `StartupMessage` frame, or
+/// tell what is malformed.
 pub(crate) fn parse_startup_info(
     startup_frame: &[u8],
-) -> std::result::Result<StartupInfo, StartupParseError> {
+) -> std::result::Result<StartupInfo, &'static str> {
     if startup_frame.len() < 9 {
-        return Err(StartupParseError::Malformed("malformed StartupMessage"));
+        return Err("malformed StartupMessage");
     }
     let body = &startup_frame[8..];
     let mut off = 0usize;
     let mut user: Option<String> = None;
     let mut database: Option<String> = None;
-    let mut replication: Option<Option<ReplicationMode>> = None;
+    let mut replication: Option<std::result::Result<Option<ReplicationMode>, String>> = None;
 
     while off < body.len() {
         if body[off] == 0 {
             if off + 1 != body.len() {
-                return Err(StartupParseError::Malformed(
-                    "trailing bytes after StartupMessage terminator",
-                ));
+                return Err("trailing bytes after StartupMessage terminator");
             }
             let user_s = user.unwrap_or_default();
-            let db_s = match database {
-                Some(d) if !d.is_empty() => d,
-                _ if !user_s.is_empty() => user_s.clone(),
-                _ => "postgres".to_owned(),
+            let database = database.filter(|d| !d.is_empty());
+            let (replication, invalid_replication) = match replication {
+                Some(Ok(mode)) => (mode, None),
+                Some(Err(value)) => (None, Some(value)),
+                None => (None, None),
             };
             return Ok(StartupInfo {
+                sql_database: database.clone().unwrap_or_else(|| "postgres".to_owned()),
+                database: database.unwrap_or_else(|| user_s.clone()),
                 user: user_s,
-                database: db_s,
-                replication: replication.flatten(),
+                replication,
+                invalid_replication,
             });
         }
         let Some(key_rel) = body[off..].iter().position(|&b| b == 0) else {
-            return Err(StartupParseError::Malformed(
-                "unterminated StartupMessage key",
-            ));
+            return Err("unterminated StartupMessage key");
         };
         let key = std::str::from_utf8(&body[off..off + key_rel])
-            .map_err(|_| StartupParseError::Malformed("non-UTF-8 StartupMessage key"))?;
+            .map_err(|_| "non-UTF-8 StartupMessage key")?;
         off += key_rel + 1;
         if off >= body.len() {
-            return Err(StartupParseError::Malformed(
-                "missing StartupMessage parameter value",
-            ));
+            return Err("missing StartupMessage parameter value");
         }
         let Some(val_rel) = body[off..].iter().position(|&b| b == 0) else {
-            return Err(StartupParseError::Malformed(
-                "unterminated StartupMessage value",
-            ));
+            return Err("unterminated StartupMessage value");
         };
         let val = std::str::from_utf8(&body[off..off + val_rel])
-            .map_err(|_| StartupParseError::Malformed("non-UTF-8 StartupMessage value"))?;
+            .map_err(|_| "non-UTF-8 StartupMessage value")?;
         off += val_rel + 1;
 
         match key {
             "user" => {
                 if user.is_some() {
-                    return Err(StartupParseError::Malformed(
-                        "duplicate user parameter in StartupMessage",
-                    ));
+                    return Err("duplicate user parameter in StartupMessage");
                 }
                 user = Some(val.to_owned());
             }
             "database" => {
                 if database.is_some() {
-                    return Err(StartupParseError::Malformed(
-                        "duplicate database parameter in StartupMessage",
-                    ));
+                    return Err("duplicate database parameter in StartupMessage");
                 }
                 database = Some(val.to_owned());
             }
             "replication" => {
                 if replication.is_some() {
-                    return Err(StartupParseError::Malformed(
-                        "duplicate replication parameter in StartupMessage",
-                    ));
+                    return Err("duplicate replication parameter in StartupMessage");
                 }
-                let parsed = parse_replication_param(val)?;
-                replication = Some(parsed);
+                replication = Some(parse_replication_param(val).ok_or_else(|| val.to_owned()));
             }
             _ => {}
         }
     }
 
-    Err(StartupParseError::Malformed(
-        "missing StartupMessage terminator",
-    ))
+    Err("missing StartupMessage terminator")
 }
 
-fn parse_replication_param(
-    val: &str,
-) -> std::result::Result<Option<ReplicationMode>, StartupParseError> {
+/// `None` if `val` is not a value of `replication`.
+fn parse_replication_param(val: &str) -> Option<Option<ReplicationMode>> {
     if val.eq_ignore_ascii_case("true")
         || val.eq_ignore_ascii_case("on")
         || val.eq_ignore_ascii_case("yes")
         || val == "1"
     {
-        Ok(Some(ReplicationMode::Physical))
+        Some(Some(ReplicationMode::Physical))
     } else if val.eq_ignore_ascii_case("database") {
-        Ok(Some(ReplicationMode::Database))
+        Some(Some(ReplicationMode::Database))
     } else if val.eq_ignore_ascii_case("false")
         || val.eq_ignore_ascii_case("off")
         || val.eq_ignore_ascii_case("no")
         || val == "0"
     {
-        Ok(None)
+        Some(None)
     } else {
-        Err(StartupParseError::InvalidReplication(format!(
-            "invalid value for parameter \"replication\": \"{val}\""
-        )))
+        None
     }
 }
 
@@ -211,192 +206,109 @@ pub(crate) enum ReplPrivResult {
 }
 
 /// Verify that `username` holds `rolcanlogin && (rolsuper || rolreplication)` in
-/// `pg_catalog.pg_roles` (checking `oid = 10` for empty bootstrap username rather than
-/// short-circuiting).
+/// `pg_catalog.pg_roles`.
 pub(crate) fn check_replication_privilege(
     engine: &Engine,
     username: &str,
     deadline: Instant,
     shutdown: &AtomicBool,
 ) -> Result<ReplPrivResult> {
-    if username.contains('\0') {
+    if username.is_empty() || username.contains('\0') {
         return Ok(ReplPrivResult::Denied);
     }
     if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
         return Ok(ReplPrivResult::Failed);
     }
 
-    let mut session = engine.open_session()?;
-    let startup = build_startup_frame("", "postgres", None, None);
-    let Some(startup_reply) = exchange_internal(&mut session, &startup, deadline, shutdown)? else {
-        return Ok(ReplPrivResult::Failed);
-    };
-    if let Some((code, _)) = extract_pg_error(&startup_reply) {
-        if code == "28000" {
-            if username.is_empty() {
-                // Bootstrap superuser (oid 10) is NOLOGIN.
+    let mut session = match open_admin(engine, "postgres", deadline, shutdown)? {
+        Admin::Session(session) => session,
+        Admin::NoLogin(roles) => {
+            // No superuser may log in, so `username` is none. `pg_roles` is readable by every role
+            // that may.
+            if !roles.iter().any(|r| r.name == username && r.can_login) {
                 return Ok(ReplPrivResult::CannotLogin);
             }
-            // Bootstrap role (oid 10) may have been altered NOLOGIN while another SUPERUSER LOGIN
-            // role is connecting; fall back to opening the session as `username` itself (pg_roles
-            // is readable by any login role, and Blood's login_role checks rolcanlogin).
-            session = engine.open_session()?;
-            let user_startup = build_startup_frame(username, "postgres", None, None);
-            let Some(user_reply) =
-                exchange_internal(&mut session, &user_startup, deadline, shutdown)?
-            else {
-                return Ok(ReplPrivResult::Failed);
-            };
-            if let Some((ucode, _)) = extract_pg_error(&user_reply) {
-                if ucode == "28000" {
-                    return Ok(ReplPrivResult::CannotLogin);
-                }
+            let mut session = engine.open_session()?;
+            let startup = build_startup_frame(username, "postgres", None, None);
+            let reply = exchange_internal(&mut session, &startup, deadline, shutdown)?;
+            if reply.is_none_or(|r| extract_pg_error(&r).is_some()) {
                 return Ok(ReplPrivResult::Failed);
             }
-        } else {
-            return Ok(ReplPrivResult::Failed);
+            session
         }
-    }
-
-    let query_msg = if username.is_empty() {
-        build_simple_query_frame(
-            "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE oid = 10",
-        )
-    } else {
-        build_param_query_pipeline(
-            "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1",
-            &[username],
-            1,
-        )
+        Admin::Failed => return Ok(ReplPrivResult::Failed),
     };
-    let Some(query_reply) = exchange_internal(&mut session, &query_msg, deadline, shutdown)? else {
-        return Ok(ReplPrivResult::Failed);
-    };
-    if let Some((code, _)) = extract_pg_error(&query_reply) {
-        if code == "42P01" {
-            return Ok(if username.is_empty() || username == "postgres" {
-                ReplPrivResult::Allowed
-            } else {
-                ReplPrivResult::Denied
-            });
-        }
-        return Ok(ReplPrivResult::Failed);
-    }
 
-    let Some(rows) = parse_data_rows(&query_reply) else {
-        return Ok(ReplPrivResult::Failed);
+    let query = build_param_query_pipeline(
+        "SELECT rolcanlogin, rolsuper, rolreplication FROM pg_catalog.pg_roles WHERE rolname = $1",
+        &[username],
+        1,
+    );
+    let rows = match query_rows(&mut session, &query, deadline, shutdown)? {
+        Some(Ok(rows)) => rows,
+        Some(Err(_)) | None => return Ok(ReplPrivResult::Failed),
     };
     let Some(row) = rows.first() else {
         return Ok(ReplPrivResult::Denied);
     };
-    if row.len() != 3 {
+    let [can_login, is_super, is_repl] = row.as_slice() else {
         return Ok(ReplPrivResult::Failed);
-    }
-    let parse_bool = |cell: &Option<String>| {
-        cell.as_deref()
-            .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"))
     };
-    let can_login = parse_bool(&row[0]);
-    let is_super = parse_bool(&row[1]);
-    let is_repl = parse_bool(&row[2]);
-    if !can_login {
-        return Ok(ReplPrivResult::CannotLogin);
-    }
-    if is_super || is_repl {
-        Ok(ReplPrivResult::Allowed)
+    let holds = |cell: &Option<String>| cell.as_deref().is_some_and(parse_bool);
+    Ok(if !holds(can_login) {
+        ReplPrivResult::CannotLogin
+    } else if holds(is_super) || holds(is_repl) {
+        ReplPrivResult::Allowed
     } else {
-        Ok(ReplPrivResult::Denied)
-    }
+        ReplPrivResult::Denied
+    })
 }
 
-/// Query `SELECT pg_is_in_recovery()` directly from Blood via an internal session.
-pub(crate) fn query_is_in_recovery(engine: &Engine) -> bool {
-    if engine.is_poisoned() {
-        return false;
-    }
-    let shutdown = AtomicBool::new(false);
-    let deadline = deadline_after(Duration::from_secs(2));
-    let Ok(mut session) = engine.open_session() else {
-        return false;
-    };
-    let startup = build_startup_frame("", "postgres", None, None);
-    let Ok(Some(startup_reply)) = exchange_internal(&mut session, &startup, deadline, &shutdown)
-    else {
-        return false;
-    };
-    if extract_pg_error(&startup_reply).is_some() {
-        return false;
-    }
-    let query = build_simple_query_frame("SELECT pg_is_in_recovery()");
-    let Ok(Some(reply)) = exchange_internal(&mut session, &query, deadline, &shutdown) else {
-        return false;
-    };
-    parse_data_rows(&reply)
-        .and_then(|rows| rows.into_iter().next())
-        .and_then(|mut row| row.drain(..).next().flatten())
-        .is_some_and(|v| v == "t" || v.eq_ignore_ascii_case("true"))
-}
-
-/// Query the real persisted WAL timeline of `engine` by inspecting the trailing `"BGRP"` section
-/// of [`Engine::dump_image`], defaulting to `1` if no `"BGRP"` section is present.
-pub(crate) fn query_engine_timeline(engine: &Engine) -> u32 {
-    if engine.is_poisoned() {
-        return 1;
-    }
-    match engine.dump_image() {
-        Ok(img) => parse_bgrp_timeline(&img),
-        Err(_) => 1,
-    }
-}
-
-/// Strictly parse the trailing `"BGRP"` replication trailer from a `BGDB0001` snapshot image,
-/// verifying exact end-of-body alignment at `image.len() - 4` before the CRC32C checksum.
+/// Timeline in the trailing `"BGRP"` section of a `BGDB0001` image, or 1 without one.
 pub(crate) fn parse_bgrp_timeline(image: &[u8]) -> u32 {
-    // 40-byte BGDB0001 header + 4-byte trailing CRC32C.
     if image.len() < 44 || &image[0..8] != b"BGDB0001" {
         return 1;
     }
-    let body = &image[40..image.len() - 4];
-    if body.len() < 22 {
-        return 1;
-    }
+    timeline_in_tail(&image[40..]).unwrap_or(1)
+}
+
+/// Strictly parse the `"BGRP"` replication section in `tail`, the end of a `BGDB0001` image,
+/// verifying exact end-of-body alignment before the trailing CRC32C checksum.
+pub(crate) fn timeline_in_tail(tail: &[u8]) -> Option<u32> {
+    let body = &tail[..tail.len().checked_sub(4)?];
     // Scan right-to-left for `"BGRP"` so table payloads containing the 4 bytes cannot spoof it,
     // and verify the entire section parses strictly to exact end-of-body.
-    let mut pos = body.len() - 4;
-    loop {
-        if &body[pos..pos + 4] == b"BGRP"
-            && let Some(tl) = validate_bgrp_at(&body[pos + 4..])
-        {
-            return tl;
-        }
-        if pos == 0 {
-            break;
-        }
-        pos -= 1;
-    }
-    1
+    (0..body.len().checked_sub(21)?)
+        .rev()
+        .filter(|&pos| body[pos..].starts_with(b"BGRP"))
+        .find_map(|pos| validate_bgrp_at(&body[pos + 4..]))
 }
 
-fn read_leb128_u64(data: &[u8], off: &mut usize) -> Option<u64> {
-    let mut v = 0u64;
-    let mut shift = 0u32;
-    while shift < 64 {
-        let b = *data.get(*off)?;
-        *off += 1;
-        v |= u64::from(b & 0x7F) << shift;
-        if b < 0x80 {
-            return Some(v);
-        }
-        shift += 7;
-    }
-    None
+/// How far `engine` has written or replayed its WAL. `None` if nobody may ask.
+pub(crate) fn query_wal_lsn(engine: &Engine) -> Result<Option<u64>> {
+    let shutdown = AtomicBool::new(false);
+    let deadline = deadline_after(Duration::from_secs(10));
+    let Admin::Session(mut session) = open_admin(engine, "postgres", deadline, &shutdown)? else {
+        return Ok(None);
+    };
+    let query = build_simple_query_frame(WAL_POSITION_SQL);
+    Ok(query_rows(&mut session, &query, deadline, &shutdown)?
+        .and_then(std::result::Result::ok)
+        .and_then(|rows| first_lsn(&rows)))
 }
 
-fn read_bgrp_str<'a>(data: &'a [u8], off: &mut usize) -> Option<&'a str> {
-    let n = usize::try_from(read_leb128_u64(data, off)?).ok()?;
-    let slice = data.get(*off..off.checked_add(n)?)?;
-    *off += n;
-    std::str::from_utf8(slice).ok()
+/// How far the WAL was written, or replayed on a standby.
+const WAL_POSITION_SQL: &str = "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END";
+
+fn first_lsn(rows: &[Vec<Option<String>>]) -> Option<u64> {
+    parse_lsn_strict(rows.first()?.first()?.as_deref()?)
+}
+
+/// A row of `SELECT lsn, data`.
+fn logical_row(row: Vec<Option<String>>) -> Option<LogicalRow> {
+    let mut cells = row.into_iter();
+    let lsn = parse_lsn_strict(cells.next()??.as_str())?;
+    Some((lsn, cells.next()?.unwrap_or_default()))
 }
 
 fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
@@ -459,13 +371,6 @@ fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
             Some(b"BGCM" | b"BGNS" | b"BGRL" | b"BGCL" | b"BGFD" | b"BG2P")
         );
     valid_end.then_some(timeline)
-}
-
-/// Shared server-level metadata exposed to walsender connections.
-pub(crate) struct WalsenderContext {
-    pub(crate) system_id: Arc<str>,
-    pub(crate) timeline: Arc<AtomicU32>,
-    pub(crate) was_standby: Arc<AtomicBool>,
 }
 
 /// Generate a 64-bit PostgreSQL-style decimal cluster system identifier.
@@ -577,6 +482,11 @@ impl<'a> BufferedTransport<'a> {
         self.transport.shutdown_write();
     }
 
+    /// Let the client read a final error before the connection goes away.
+    fn linger_close(&mut self) {
+        self.transport.linger_close(deadline_after(LINGER_TIMEOUT));
+    }
+
     fn try_pop_frame(&mut self, max_len: usize) -> Option<ClientFrame> {
         if self.rx_buf.len() < 5 {
             return None;
@@ -650,11 +560,34 @@ impl<'a> BufferedTransport<'a> {
     }
 }
 
+/// A session for catalog and slot queries on behalf of the admitted walsender `user`: with superuser
+/// rights if any superuser may log in, and otherwise as `user` itself, which holds `REPLICATION`.
+fn open_repl_session(
+    engine: &Engine,
+    user: &str,
+    db: &str,
+    shutdown: &AtomicBool,
+) -> Result<Session> {
+    let deadline = deadline_after(Duration::from_secs(5));
+    match open_admin(engine, db, deadline, shutdown)? {
+        Admin::Session(session) => return Ok(session),
+        Admin::NoLogin(_) => {
+            let mut session = engine.open_session()?;
+            let startup = build_startup_frame(user, db, None, None);
+            let reply = exchange_internal(&mut session, &startup, deadline, shutdown)?;
+            if reply.is_some_and(|r| extract_pg_error(&r).is_none()) {
+                return Ok(session);
+            }
+        }
+        Admin::Failed => {}
+    }
+    Err(io::Error::other("failed to initialize internal replication session").into())
+}
+
 struct WalsenderState<'a> {
     io: BufferedTransport<'a>,
     engine: Engine,
     shutdown: &'a AtomicBool,
-    ctx: &'a WalsenderContext,
     mode: ReplicationMode,
     user: String,
     database: String,
@@ -669,56 +602,15 @@ struct WalsenderState<'a> {
 }
 
 impl<'a> WalsenderState<'a> {
-    fn current_timeline(&self) -> u32 {
-        // Refresh cached timeline if engine transitioned out of standby (e.g., direct `engine().promote()`).
-        if self.ctx.was_standby.load(Ordering::Acquire) && !query_is_in_recovery(&self.engine) {
-            let tl = query_engine_timeline(&self.engine);
-            self.ctx.timeline.store(tl, Ordering::Release);
-            self.ctx.was_standby.store(false, Ordering::Release);
-        }
-        self.ctx.timeline.load(Ordering::Acquire)
-    }
-
     fn ensure_admin_session(&mut self) -> Result<&mut Session> {
         if self.admin_session.is_none() {
-            let mut s = self.engine.open_session()?;
-            // M1: Physical replication NEVER binds to or auto-creates `self.database`.
+            // M1: Physical replication NEVER binds to or auto-creates `self.database`. In Database
+            // mode, admission has checked that it exists.
             let db = match self.mode {
-                ReplicationMode::Physical => "postgres",
-                ReplicationMode::Database => {
-                    if self.database.is_empty() {
-                        "postgres"
-                    } else {
-                        &self.database
-                    }
-                }
+                ReplicationMode::Database if !self.database.is_empty() => &self.database,
+                _ => "postgres",
             };
-            let startup = build_startup_frame("", db, None, None);
-            let deadline = deadline_after(Duration::from_secs(5));
-            let reply = exchange_internal(&mut s, &startup, deadline, self.shutdown)?;
-            if reply
-                .as_deref()
-                .and_then(extract_pg_error)
-                .is_some_and(|(c, _)| c == "28000")
-                && !self.user.is_empty()
-            {
-                s = self.engine.open_session()?;
-                let user_startup = build_startup_frame(&self.user, db, None, None);
-                let user_reply =
-                    exchange_internal(&mut s, &user_startup, deadline, self.shutdown)?;
-                if user_reply.is_none()
-                    || user_reply.as_deref().and_then(extract_pg_error).is_some()
-                {
-                    return Err(io::Error::other(
-                        "failed to initialize internal replication session",
-                    )
-                    .into());
-                }
-            } else if reply.is_none() || reply.as_deref().and_then(extract_pg_error).is_some() {
-                return Err(
-                    io::Error::other("failed to initialize internal replication session").into(),
-                );
-            }
+            let s = open_repl_session(&self.engine, &self.user, db, self.shutdown)?;
             self.admin_session = Some(s);
         }
         Ok(self.admin_session.as_mut().expect("admin session initialized"))
@@ -846,7 +738,6 @@ pub(crate) fn run_walsender(
     transport: &mut ClientTransport,
     engine: Engine,
     shutdown: &AtomicBool,
-    ctx: &WalsenderContext,
     mode: ReplicationMode,
     user: &str,
     database: &str,
@@ -859,7 +750,6 @@ pub(crate) fn run_walsender(
         io: BufferedTransport::new(transport),
         engine,
         shutdown,
-        ctx,
         mode,
         user: user.to_owned(),
         database: database.to_owned(),
@@ -876,6 +766,7 @@ pub(crate) fn run_walsender(
             Ok(Err((code, msg))) => {
                 let err = build_error_response("FATAL", &code, &msg);
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 return;
             }
             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
@@ -885,6 +776,7 @@ pub(crate) fn run_walsender(
             Err(e) => {
                 let err = build_error_response("FATAL", "XX000", &e.to_string());
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 return;
             }
         },
@@ -920,6 +812,7 @@ pub(crate) fn run_walsender(
             ClientFrame::Error(msg) => {
                 let err = build_error_response("FATAL", "08P01", msg);
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 break;
             }
             ClientFrame::Frame { tag: b'X', .. } => {
@@ -979,6 +872,7 @@ pub(crate) fn run_walsender(
                     "unsupported frontend message in replication connection",
                 );
                 let _ = state.io.write_all_checked(&err, shutdown);
+                state.io.linger_close();
                 break;
             }
         }
@@ -1096,7 +990,18 @@ fn forward_sql_bytes(state: &mut WalsenderState<'_>, raw_frame: &[u8]) -> Result
                 }
                 thread::sleep(Duration::from_millis(1));
             }
-            FeedStatus::Terminated => return Ok(false),
+            FeedStatus::Terminated => {
+                // The session's last words: why it ended.
+                let output = &tx[..session.last_written()];
+                let error = final_error_as_fatal(output);
+                let sent = state
+                    .io
+                    .write_all_checked(error.as_deref().unwrap_or(output), shutdown);
+                if sent && error.is_some() {
+                    state.io.linger_close();
+                }
+                return Ok(false);
+            }
         }
     }
 }
@@ -1114,8 +1019,18 @@ fn handle_identify_system(
             },
         );
     }
+    let system_id = match state.engine.system_id() {
+        Ok(id) => id,
+        Err(e) => {
+            return Ok(if state.send_error_and_ready("57P03", &e.to_string()) {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        }
+    };
     let xlogpos = state.current_wal_lsn_str()?;
-    let timeline = state.current_timeline().to_string();
+    let timeline = state.engine.settled_timeline().to_string();
     let dbname = match state.mode {
         ReplicationMode::Physical => None,
         ReplicationMode::Database => Some(state.database.as_str()),
@@ -1127,7 +1042,7 @@ fn handle_identify_system(
         ("dbname", PG_OID_TEXT, -1),
     ]);
     out.extend_from_slice(&build_data_row(&[
-        Some(state.ctx.system_id.as_ref()),
+        Some(system_id.as_ref()),
         Some(timeline.as_str()),
         Some(xlogpos.as_str()),
         dbname,
@@ -1167,14 +1082,17 @@ fn handle_timeline_history(
             },
         );
     };
-    let cur_tli = state.current_timeline();
+    let cur_tli = state.engine.settled_timeline();
     // L4: Timeline 1 has no history file (58P01); promoted/PITR timelines 2..=cur_tli return
     // standard PG 2-column history content (`filename`, `content`).
     if tli >= 2 && tli <= cur_tli {
         let filename = format!("{tli:08X}.history");
+        let history = state.engine.history();
         let mut content = String::new();
         for prev in 1..tli {
-            let _ = writeln!(content, "{prev}\t0/0\tpromoted");
+            // 0/0 if nobody knows, as for timelines from before this was recorded.
+            let lsn = history.iter().find(|(tl, _)| *tl == prev).map_or(0, |(_, lsn)| *lsn);
+            let _ = writeln!(content, "{prev}\t{}\tpromoted", format_lsn(lsn));
         }
         let mut out = build_row_description(&[
             ("filename", PG_OID_TEXT, -1),
@@ -1604,6 +1522,7 @@ fn handle_start_replication(
     }
 
     // Optional TIMELINE <tli> for physical replication
+    let cur_tli = state.engine.settled_timeline();
     if let Some(tok) = tokens.get(idx) {
         if tok
             .as_word()
@@ -1626,7 +1545,6 @@ fn handle_start_replication(
                 });
             };
             idx += 1;
-            let cur_tli = state.current_timeline();
             if tli != cur_tli {
                 return Ok(if state.send_error_and_ready(
                     "22023",
@@ -1682,7 +1600,7 @@ fn handle_start_replication(
         }
     }
 
-    run_physical_streaming(state, start_lsn)
+    run_physical_streaming(state, start_lsn, cur_tli)
 }
 
 /// Verify a replication slot exists with the expected `slot_type` (`"physical"` or `"logical"`).
@@ -1720,6 +1638,7 @@ fn verify_slot_type(
 fn run_physical_streaming(
     state: &mut WalsenderState<'_>,
     start_lsn: u64,
+    timeline: u32,
 ) -> Result<WalsenderStep> {
     if !state
         .io
@@ -1742,7 +1661,13 @@ fn run_physical_streaming(
 
         // Poll Blood for committed WAL v3 frames after `cursor_lsn`.
         let mut sent_wal = false;
-        match state.engine.wal_read_since(cursor_lsn) {
+        let wal = state.engine.wal_read_since(cursor_lsn);
+        // After a promotion, which may have been before that, the client has to look up how the
+        // timelines connect and ask for the new one.
+        if state.engine.settled_timeline() != timeline {
+            return Ok(end_physical_stream(state));
+        }
+        match wal {
             Ok(wal_bytes) if !wal_bytes.is_empty() => {
                 let Some(wal_end) = scan_wal_v3_last_lsn(&wal_bytes, cursor_lsn) else {
                     let _ = state.send_error_and_ready(
@@ -1816,14 +1741,104 @@ fn run_physical_streaming(
     }
 }
 
-/// H3: Delivery-safe, bounded logical streaming:
-/// - Peeks at most `LOGICAL_STREAM_BATCH_ROWS` (256) new rows per poll via
-///   `pg_logical_slot_peek_changes` (capped at `MAX_UNACKED_LOGICAL_ROWS` in flight).
-/// - Emits `XLogData ('w')` frames without prematurely advancing `confirmed_flush_lsn`.
-/// - Advances the slot via `pg_logical_slot_get_changes($1, $2, NULL)` ONLY when the client
-///   acknowledges `flush_lsn` via Standby Status Update (`'r'`), so disconnects before `'r'`
-///   preserve unacknowledged events intact in the slot.
-/// - Aborts cleanly on `exchange_internal` timeout so a desynchronized session is never reused.
+/// End a stream on a timeline that is over.
+fn end_physical_stream(state: &mut WalsenderState<'_>) -> WalsenderStep {
+    if !state.io.write_all_checked(&copy_done_frame(), state.shutdown) {
+        return WalsenderStep::Abort;
+    }
+    let deadline = deadline_after(REPL_WRITE_STALL_LIMIT);
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match state.io.next_frame(MAX_WALSENDER_MSG_BYTES, wait, state.shutdown) {
+            ClientFrame::Frame { tag: b'c', .. } => break,
+            ClientFrame::Frame { tag: b'X', .. } | ClientFrame::Eof => {
+                return WalsenderStep::Terminate;
+            }
+            ClientFrame::Frame { .. } => {}
+            ClientFrame::Timeout | ClientFrame::Error(_) => return WalsenderStep::Abort,
+        }
+    }
+    let mut out = command_complete_frame("START_REPLICATION");
+    out.extend_from_slice(&ready_for_query_frame(b'I'));
+    if state.io.write_all_checked(&out, state.shutdown) {
+        WalsenderStep::Continue
+    } else {
+        WalsenderStep::Abort
+    }
+}
+
+/// One change of a logical slot: the commit LSN of its transaction, and the decoded text.
+type LogicalRow = (u64, String);
+
+/// What a logical walsender has done with the changes of its slot.
+///
+/// Changes stay in the slot until the client acknowledges them, so every peek returns those that
+/// were sent already again. They are told apart by LSN and not by counting them: another consumer
+/// or the size limit of the slot may have removed some meanwhile. All changes of a transaction
+/// have the LSN of its commit, which is why an LSN is only ever sent, and may only be
+/// acknowledged, as a whole.
+struct LogicalCursor {
+    /// The client has everything before this and does not want it again.
+    start_lsn: u64,
+    /// All changes up to this LSN were sent or skipped.
+    done_lsn: u64,
+    confirmed_lsn: u64,
+    /// How many rows to peek at.
+    limit: usize,
+}
+
+impl LogicalCursor {
+    fn new(start_lsn: u64) -> Self {
+        Self {
+            start_lsn,
+            done_lsn: 0,
+            confirmed_lsn: 0,
+            limit: LOGICAL_STREAM_BATCH_ROWS,
+        }
+    }
+
+    /// The changes to send now out of `rows`, which a peek at `self.limit` rows returned, and
+    /// whether the slot has more.
+    fn take(&mut self, mut rows: Vec<LogicalRow>) -> (Vec<LogicalRow>, bool) {
+        let seen = rows.len();
+        let more = seen >= self.limit;
+        if more {
+            // The limit may have cut off the last transaction. Leave it for the next peek.
+            let last = rows.last().map_or(0, |row| row.0);
+            while rows.last().is_some_and(|row| row.0 == last) {
+                rows.pop();
+            }
+        }
+        // Growing in proportion keeps the cost of peeking at the same changes again linear, and
+        // gets past a transaction of any size.
+        self.limit = (seen * 2 + LOGICAL_STREAM_BATCH_ROWS).min(i32::MAX as usize);
+        let done = self.done_lsn;
+        if let Some(row) = rows.last() {
+            self.done_lsn = done.max(row.0);
+        }
+        rows.retain(|row| row.0 > done && row.0 >= self.start_lsn);
+        (rows, more)
+    }
+
+    /// Where the client is told the stream is.
+    fn position(&self) -> u64 {
+        self.done_lsn.max(self.start_lsn)
+    }
+
+    /// How far to advance the slot now that the client has flushed up to `flush_lsn`: never past
+    /// changes it has not been sent.
+    fn acknowledge(&self, flush_lsn: u64) -> Option<u64> {
+        let lsn = flush_lsn.min(self.done_lsn);
+        (lsn > self.confirmed_lsn).then_some(lsn)
+    }
+}
+
+/// Stream the changes of a logical slot, whole transactions at a time and without waiting for
+/// acknowledgements, as PostgreSQL does. What limits a fast stream is how fast the client reads.
+///
+/// The slot advances only when the client reports in a Standby Status Update (`'r'`) that it has
+/// flushed something, so that whatever it has not is sent again after a disconnect. The stream
+/// ends if the slot does not answer in time, because its session cannot be used afterwards.
 fn run_logical_streaming(
     state: &mut WalsenderState<'_>,
     slot_name: &str,
@@ -1854,42 +1869,21 @@ fn run_logical_streaming(
     }
 
     // Open a dedicated internal session connected to `slot_db` so logical changes match the slot's DB.
-    let mut slot_sess = state.engine.open_session()?;
-    let startup = build_startup_frame("", &slot_db, None, None);
-    let init_reply = exchange_internal(
-        &mut slot_sess,
-        &startup,
-        deadline_after(Duration::from_secs(5)),
-        state.shutdown,
-    )?;
-    let init_failed = if init_reply
-        .as_deref()
-        .and_then(extract_pg_error)
-        .is_some_and(|(c, _)| c == "28000")
-        && !state.user.is_empty()
-    {
-        slot_sess = state.engine.open_session()?;
-        let user_startup = build_startup_frame(&state.user, &slot_db, None, None);
-        let user_reply = exchange_internal(
-            &mut slot_sess,
-            &user_startup,
-            deadline_after(Duration::from_secs(5)),
-            state.shutdown,
-        )?;
-        user_reply.is_none() || user_reply.as_deref().and_then(extract_pg_error).is_some()
-    } else {
-        init_reply.is_none() || init_reply.as_deref().and_then(extract_pg_error).is_some()
-    };
-    if init_failed {
-        return Ok(if state.send_error_and_ready(
-            "XX000",
-            "failed to open logical replication database session",
-        ) {
-            WalsenderStep::Continue
-        } else {
-            WalsenderStep::Abort
-        });
-    }
+    let mut slot_sess =
+        match open_repl_session(&state.engine, &state.user, &slot_db, state.shutdown) {
+            Ok(session) => session,
+            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => return Err(e),
+            Err(_) => {
+                return Ok(if state.send_error_and_ready(
+                    "XX000",
+                    "failed to open logical replication database session",
+                ) {
+                    WalsenderStep::Continue
+                } else {
+                    WalsenderStep::Abort
+                });
+            }
+        };
 
     if !state
         .io
@@ -1898,10 +1892,10 @@ fn run_logical_streaming(
         return Ok(WalsenderStep::Abort);
     }
 
-    let mut cursor_lsn = start_lsn;
-    let mut confirmed_lsn = 0u64;
-    let mut sent_skip = 0usize;
+    let mut cursor = LogicalCursor::new(start_lsn);
     let mut last_keepalive = Instant::now();
+    // The position of the WAL before the last peek that returned everything, and its time.
+    let mut peeked: Option<(u64, Instant)> = None;
 
     loop {
         if state.shutdown.load(Ordering::Acquire) {
@@ -1912,56 +1906,70 @@ fn run_logical_streaming(
             return Ok(WalsenderStep::Abort);
         }
 
-        let mut sent_any = false;
-        if sent_skip < MAX_UNACKED_LOGICAL_ROWS {
-            let limit = (sent_skip + LOGICAL_STREAM_BATCH_ROWS).min(MAX_UNACKED_LOGICAL_ROWS);
-            let peek_sql = format!(
-                "SELECT lsn, xid, data FROM pg_logical_slot_peek_changes($1, NULL, {limit})"
-            );
-            let peek_pipeline = build_param_query_pipeline(&peek_sql, &[slot_name], 0);
-            let deadline = deadline_after(Duration::from_secs(5));
-            let Some(reply) =
-                exchange_internal(&mut slot_sess, &peek_pipeline, deadline, state.shutdown)?
-            else {
-                // H3: never reuse a timed-out/desynced internal session.
-                return Ok(WalsenderStep::Abort);
-            };
-            if let Some((code, msg)) = extract_pg_error(&reply) {
+        // Without a new commit there is nothing new in the slot, and the unacknowledged changes in
+        // it may be many.
+        let deadline = deadline_after(LOGICAL_SLOT_TIMEOUT);
+        let position = build_simple_query_frame(WAL_POSITION_SQL);
+        let wal_lsn = match query_rows(&mut slot_sess, &position, deadline, state.shutdown)? {
+            Some(Ok(rows)) => first_lsn(&rows),
+            Some(Err((code, msg))) => {
                 let _ = state.send_error_and_ready(&code, &msg);
                 return Ok(WalsenderStep::Continue);
             }
-            if let Some(rows) = parse_data_rows(&reply) {
-                for row in rows.into_iter().skip(sent_skip) {
-                    let lsn = row
-                        .first()
-                        .and_then(|v| v.as_deref())
-                        .and_then(parse_lsn_strict)
-                        .unwrap_or(cursor_lsn);
-                    sent_skip += 1;
-                    if start_lsn > 0 && lsn < start_lsn {
-                        continue;
-                    }
-                    let data = row.get(2).and_then(|v| v.as_deref()).unwrap_or("");
-                    let frame = build_xlog_data_frame(lsn, lsn, now_pg_micros(), data.as_bytes());
-                    if !state.io.write_all_checked(&frame, state.shutdown) {
+            None => return Ok(WalsenderStep::Abort),
+        };
+        let idle = peeked.is_some_and(|(lsn, at)| {
+            Some(lsn) == wal_lsn && at.elapsed() < LOGICAL_RECHECK_INTERVAL
+        });
+        let mut more = false;
+        if !idle {
+            let peek = build_param_query_pipeline(
+                &format!(
+                    "SELECT lsn, data FROM pg_logical_slot_peek_changes($1, NULL, {})",
+                    cursor.limit
+                ),
+                &[slot_name],
+                0,
+            );
+            let rows = match query_rows(&mut slot_sess, &peek, deadline, state.shutdown)? {
+                Some(Ok(rows)) => rows,
+                Some(Err((code, msg))) => {
+                    let _ = state.send_error_and_ready(&code, &msg);
+                    return Ok(WalsenderStep::Continue);
+                }
+                None => return Ok(WalsenderStep::Abort),
+            };
+            let Some(rows) = rows.into_iter().map(logical_row).collect() else {
+                let _ = state.send_error_and_ready("XX000", "unexpected change in logical slot");
+                return Ok(WalsenderStep::Continue);
+            };
+            let (changes, rest) = cursor.take(rows);
+            more = rest;
+            peeked = wal_lsn.filter(|_| !more).map(|lsn| (lsn, Instant::now()));
+
+            let mut out = Vec::new();
+            for (i, (lsn, data)) in changes.iter().enumerate() {
+                let frame = build_xlog_data_frame(*lsn, *lsn, now_pg_micros(), data.as_bytes());
+                out.extend_from_slice(&frame);
+                if out.len() >= LOGICAL_WRITE_BATCH_BYTES || i + 1 == changes.len() {
+                    if !state.io.write_all_checked(&out, state.shutdown) {
                         return Ok(WalsenderStep::Abort);
                     }
-                    cursor_lsn = cursor_lsn.max(lsn);
+                    out.clear();
                     last_keepalive = Instant::now();
-                    sent_any = true;
                 }
             }
         }
 
         if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            let ka = build_keepalive_frame(cursor_lsn, now_pg_micros(), false);
+            let ka = build_keepalive_frame(cursor.position(), now_pg_micros(), false);
             if !state.io.write_all_checked(&ka, state.shutdown) {
                 return Ok(WalsenderStep::Abort);
             }
             last_keepalive = Instant::now();
         }
 
-        let wait = if sent_any {
+        let wait = if more {
             Duration::from_millis(1)
         } else {
             WALSENDER_IDLE_POLL
@@ -1986,7 +1994,7 @@ fn run_logical_streaming(
             }
             ClientFrame::Frame { tag: b'd', body } => {
                 let Some(ack_opt) =
-                    handle_standby_copy_data(&mut state.io, &body, cursor_lsn, state.shutdown)
+                    handle_standby_copy_data(&mut state.io, &body, cursor.position(), state.shutdown)
                 else {
                     return Ok(WalsenderStep::Abort);
                 };
@@ -1994,31 +2002,21 @@ fn run_logical_streaming(
                     if body.len() == 34 && body[33] != 0 {
                         last_keepalive = Instant::now();
                     }
-                    let ack_lsn = flush_lsn.min(cursor_lsn);
-                    if ack_lsn > confirmed_lsn {
-                        let ack_str = format_lsn(ack_lsn);
-                        let adv_pipeline = build_param_query_pipeline(
-                            "SELECT lsn FROM pg_logical_slot_get_changes($1, $2, NULL)",
-                            &[slot_name, &ack_str],
+                    if let Some(lsn) = cursor.acknowledge(flush_lsn) {
+                        let advance = build_param_query_pipeline(
+                            "SELECT count(*) FROM pg_logical_slot_get_changes($1, $2, NULL)",
+                            &[slot_name, &format_lsn(lsn)],
                             0,
                         );
-                        let deadline = deadline_after(Duration::from_secs(5));
-                        let Some(reply) = exchange_internal(
-                            &mut slot_sess,
-                            &adv_pipeline,
-                            deadline,
-                            state.shutdown,
-                        )?
-                        else {
-                            return Ok(WalsenderStep::Abort);
-                        };
-                        if let Some((code, msg)) = extract_pg_error(&reply) {
-                            let _ = state.send_error_and_ready(&code, &msg);
-                            return Ok(WalsenderStep::Continue);
+                        let deadline = deadline_after(LOGICAL_SLOT_TIMEOUT);
+                        match query_rows(&mut slot_sess, &advance, deadline, state.shutdown)? {
+                            Some(Ok(_)) => cursor.confirmed_lsn = lsn,
+                            Some(Err((code, msg))) => {
+                                let _ = state.send_error_and_ready(&code, &msg);
+                                return Ok(WalsenderStep::Continue);
+                            }
+                            None => return Ok(WalsenderStep::Abort),
                         }
-                        let consumed = parse_data_rows(&reply).map(|r| r.len()).unwrap_or(0);
-                        confirmed_lsn = ack_lsn;
-                        sent_skip = sent_skip.saturating_sub(consumed);
                     }
                 }
             }
@@ -2185,6 +2183,16 @@ pub(crate) enum PrimaryTransportAddr {
     Tcp { host: String, port: u16 },
     #[cfg(unix)]
     Unix { socket_path: PathBuf },
+}
+
+impl std::fmt::Display for PrimaryTransportAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp { host, port } => write!(f, "{host}:{port}"),
+            #[cfg(unix)]
+            Self::Unix { socket_path } => write!(f, "{}", socket_path.display()),
+        }
+    }
 }
 
 /// Parsed primary connection details for [`ServerConfig::with_replica_of`](crate::ServerConfig::with_replica_of).
@@ -2689,6 +2697,36 @@ impl RecvClient {
         Some(RecvFrame::Frame { tag, body })
     }
 
+    /// The rows of a replication command.
+    fn query(
+        &mut self,
+        command: &str,
+        deadline: Instant,
+        stop: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        self.write_all_by(&build_simple_query_frame(command), deadline)?;
+        let mut reply = Vec::new();
+        loop {
+            match self.read_frame_until(deadline, stop, shutdown) {
+                RecvFrame::Frame { tag: b'E', body } => return Err(server_error(&body)),
+                RecvFrame::Frame { tag: b'Z', .. } => break,
+                RecvFrame::Frame { tag: b'D', body } => {
+                    if reply.len() + body.len() > MAX_WALRECV_FRAME_BYTES {
+                        return Err(lost(format!("the reply to {command} is too long")));
+                    }
+                    reply.extend_from_slice(&encode_frame(b'D', &body));
+                }
+                RecvFrame::Frame { .. } => {}
+                _ => return Err(lost(format!("no reply to {command}"))),
+            }
+        }
+        if reply.is_empty() {
+            return Ok(Vec::new());
+        }
+        parse_data_rows(&reply).ok_or_else(|| lost(format!("invalid reply to {command}")))
+    }
+
     fn read_frame_until(
         &mut self,
         deadline: Instant,
@@ -2750,26 +2788,35 @@ pub(crate) fn run_wal_receiver(
     shutdown: Arc<AtomicBool>,
 ) {
     let mut backoff = WALRECV_INITIAL_BACKOFF;
+    let mut reported = String::new();
     while !stop.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
         if engine.is_poisoned() {
             shut_down_poisoned(&shutdown, None);
             break;
         }
 
-        let established = match run_wal_receiver_session(&engine, &endpoint, &stop, &shutdown) {
-            Ok(est) => est,
-            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
-                shut_down_poisoned(&shutdown, Some(&e));
-                break;
-            }
-            Err(_) => false,
-        };
-
+        let mut streamed = false;
+        let end = run_wal_receiver_session(&engine, &endpoint, &stop, &shutdown, &mut streamed);
+        if let Err(e @ (Error::Trap { .. } | Error::Poisoned)) = &end {
+            shut_down_poisoned(&shutdown, Some(e));
+            break;
+        }
         if stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             break;
         }
-        if established {
+        if streamed {
             backoff = WALRECV_INITIAL_BACKOFF;
+            reported.clear();
+        }
+        // Once, and not on every attempt.
+        let message = match end {
+            Ok(()) => "the primary ended the stream".to_owned(),
+            Err(Error::Io(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        if message != reported {
+            eprintln!("bloodgres: standby of {}: {message}; will keep trying", endpoint.addr);
+            reported = message;
         }
         sleep_interruptible(backoff, &stop, &shutdown);
         backoff = (backoff * 2).min(WALRECV_MAX_BACKOFF);
@@ -2790,40 +2837,92 @@ fn sleep_interruptible(dur: Duration, stop: &AtomicBool, shutdown: &AtomicBool) 
 fn query_standby_start_lsn(engine: &Engine) -> Result<u64> {
     let shutdown = AtomicBool::new(false);
     let deadline = deadline_after(Duration::from_secs(2));
-    if let Ok(mut sess) = engine.open_session() {
-        let startup = build_startup_frame("", "postgres", None, None);
-        if let Ok(Some(s_reply)) = exchange_internal(&mut sess, &startup, deadline, &shutdown)
-            && extract_pg_error(&s_reply).is_none()
+    if let Admin::Session(mut session) = open_admin(engine, "postgres", deadline, &shutdown)? {
+        let query = build_simple_query_frame(
+            "SELECT COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_lsn())",
+        );
+        if let Some(Ok(rows)) = query_rows(&mut session, &query, deadline, &shutdown)?
+            && let Some(lsn) = rows
+                .first()
+                .and_then(|row| row.first()?.as_deref())
+                .and_then(parse_lsn_strict)
         {
-            let q = build_simple_query_frame(
-                "SELECT COALESCE(pg_last_wal_replay_lsn(), pg_current_wal_lsn())",
-            );
-            if let Ok(Some(q_reply)) = exchange_internal(&mut sess, &q, deadline, &shutdown)
-                && let Some(lsn) = parse_data_rows(&q_reply)
-                    .and_then(|rows| rows.into_iter().next())
-                    .and_then(|mut row| row.drain(..).next().flatten())
-                    .and_then(|s| parse_lsn_strict(&s))
-            {
-                return Ok(lsn);
-            }
+            return Ok(lsn);
         }
     }
     engine.apply_wal_frames(&[])
 }
 
+/// Why a stream cannot be had, or is over.
+fn lost(why: impl Into<String>) -> Error {
+    io::Error::other(why.into()).into()
+}
+
+/// Whether a standby on `timeline` that has replayed up to `lsn` can go on with the WAL of `primary`,
+/// whose earlier timelines are `history`. `known` is the primary it has followed until now.
+fn check_primary(
+    known: Option<&Upstream>,
+    timeline: u32,
+    lsn: u64,
+    primary: &Upstream,
+    history: &History,
+) -> std::result::Result<(), String> {
+    if let Some(known) = known
+        && known.system_id != primary.system_id
+    {
+        return Err(format!(
+            "it belongs to another cluster: its system identifier is {}, this standby's is {}",
+            primary.system_id, known.system_id
+        ));
+    }
+    if primary.timeline == timeline {
+        return Ok(());
+    }
+    if primary.timeline < timeline {
+        return Err(format!(
+            "it is on timeline {}, and this standby already on timeline {timeline}",
+            primary.timeline
+        ));
+    }
+    // An implausible one would take as many steps to get past when this standby is promoted.
+    if primary.timeline - timeline > MAX_TIMELINE_STEP {
+        return Err(format!("implausible timeline {}", primary.timeline));
+    }
+    let left = history.iter().find(|(tl, _)| *tl == timeline).map(|(_, lsn)| *lsn);
+    match left {
+        // An empty database is the beginning of every timeline.
+        _ if lsn == 0 => Ok(()),
+        Some(left) if lsn <= left => Ok(()),
+        Some(left) => Err(format!(
+            "it left timeline {timeline} at {} for timeline {}, and this standby is already at {}; \
+             create the standby again from a snapshot of it",
+            format_lsn(left),
+            primary.timeline,
+            format_lsn(lsn)
+        )),
+        None => Err(format!(
+            "it is on timeline {} and does not know where it left timeline {timeline}, which this \
+             standby is on; create the standby again from a snapshot of it",
+            primary.timeline
+        )),
+    }
+}
+
+/// Stream from the primary until `stop`, `shutdown` or an error. Sets `streamed` once it has
+/// started.
 fn run_wal_receiver_session(
     engine: &Engine,
     endpoint: &PrimaryEndpoint,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
-) -> Result<bool> {
+    streamed: &mut bool,
+) -> Result<()> {
     // H2: One single absolute deadline covers connect + auth + IDENTIFY_SYSTEM + CopyBoth setup
     // so a malicious/trickling peer cannot reset timeouts indefinitely with 'N'/'S' frames.
     let handshake_deadline = deadline_after(WALRECV_CONNECT_TIMEOUT);
 
-    let Ok(stream) = RecvStream::connect(&endpoint.addr, handshake_deadline, stop, shutdown) else {
-        return Ok(false);
-    };
+    let stream = RecvStream::connect(&endpoint.addr, handshake_deadline, stop, shutdown)
+        .map_err(|e| lost(format!("cannot connect: {e}")))?;
     let mut client = RecvClient::new(stream);
 
     // 1. M1: Physical replication startup (`replication=true`)
@@ -2833,9 +2932,7 @@ fn run_wal_receiver_session(
         Some("true"),
         Some(&endpoint.application_name),
     );
-    if client.write_all_by(&startup, handshake_deadline).is_err() {
-        return Ok(false);
-    }
+    client.write_all_by(&startup, handshake_deadline)?;
 
     // 2. C2: Strict mutual-auth client state machine (Peer-trust / Cleartext / SCRAM-SHA-256)
     if !complete_client_auth(
@@ -2847,52 +2944,67 @@ fn run_wal_receiver_session(
         stop,
         shutdown,
     ) {
-        return Ok(false);
+        return Err(lost("authentication failed"));
     }
 
-    // 3. M1: IDENTIFY_SYSTEM with response validation (`systemid`, `timeline >= 1`, `xlogpos`)
-    if client
-        .write_all_by(
-            &build_simple_query_frame("IDENTIFY_SYSTEM"),
-            handshake_deadline,
-        )
-        .is_err()
-    {
-        return Ok(false);
+    // 3. Is this our primary, and does its WAL continue ours?
+    let mut ask = |command: &str| client.query(command, handshake_deadline, stop, shutdown);
+    let invalid = || lost("invalid reply to IDENTIFY_SYSTEM");
+    let rows = ask("IDENTIFY_SYSTEM")?;
+    let [Some(system_id), Some(timeline), Some(lsn), ..] =
+        rows.first().map(Vec::as_slice).ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    if system_id.parse::<u64>().is_err() || parse_lsn_strict(lsn).is_none() {
+        return Err(invalid());
     }
-    if !read_and_validate_identify_system(&mut client, handshake_deadline, stop, shutdown) {
-        return Ok(false);
-    }
-
-    // 4. Determine standby starting LSN and send START_REPLICATION <lsn>
+    let primary = Upstream {
+        system_id: Arc::from(system_id.as_str()),
+        timeline: timeline.parse().ok().filter(|tl| *tl >= 1).ok_or_else(invalid)?,
+    };
+    let history = match primary.timeline {
+        1 => History::new(),
+        // The first column is the name of the file.
+        tl => ask(&format!("TIMELINE_HISTORY {tl}"))?
+            .first()
+            .and_then(|row| row.get(1)?.as_deref())
+            .map(parse_history)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(earlier, _)| *earlier < tl)
+            .collect(),
+    };
     let mut current_lsn = query_standby_start_lsn(engine)?;
-    let start_cmd = format!("START_REPLICATION {}", format_lsn(current_lsn));
-    if client
-        .write_all_by(&build_simple_query_frame(&start_cmd), handshake_deadline)
-        .is_err()
-    {
-        return Ok(false);
-    }
+    let known = engine.upstream();
+    check_primary(known.as_ref(), engine.timeline(), current_lsn, &primary, &history)
+        .map_err(|why| lost(format!("refusing to follow this primary: {why}")))?;
 
+    // 4. Ask for the WAL of that timeline, so that the primary refuses if it has just left it.
+    let start = format!(
+        "START_REPLICATION {} TIMELINE {}",
+        format_lsn(current_lsn),
+        primary.timeline
+    );
+    client.write_all_by(&build_simple_query_frame(&start), handshake_deadline)?;
     // Wait for CopyBothResponse ('W') under the same handshake deadline.
     loop {
         match client.read_frame_until(handshake_deadline, stop, shutdown) {
             RecvFrame::Frame { tag: b'W', .. } => break,
-            RecvFrame::Frame { tag: b'N' | b'S', .. } => continue,
-            _ => return Ok(false),
+            RecvFrame::Frame { tag: b'N' | b'S', .. } => {}
+            RecvFrame::Frame { tag: b'E', body } => return Err(server_error(&body)),
+            _ => return Err(lost("no reply to START_REPLICATION")),
         }
     }
+    engine.follow(primary, history)?;
+    *streamed = true;
 
     // Streaming established! Send an initial standby status update right away.
     let mut last_status = Instant::now();
     let init_status = build_standby_status_frame(current_lsn, now_pg_micros(), false);
-    if client
-        .write_all_by(&init_status, deadline_after(Duration::from_secs(2)))
-        .is_err()
-    {
-        return Ok(true);
-    }
+    client.write_all_by(&init_status, deadline_after(Duration::from_secs(2)))?;
 
+    let mut end = Ok(());
     // 5. Continuous streaming receive & atomic WAL apply loop
     while !stop.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
         match client.read_frame_until(deadline_after(Duration::from_millis(50)), stop, shutdown) {
@@ -2903,6 +3015,7 @@ fn run_wal_receiver_session(
                         .write_all_by(&st, deadline_after(Duration::from_secs(2)))
                         .is_err()
                     {
+                        end = Err(lost("connection lost"));
                         break;
                     }
                     last_status = Instant::now();
@@ -2927,12 +3040,19 @@ fn run_wal_receiver_session(
                                     .write_all_by(&st, deadline_after(Duration::from_secs(2)))
                                     .is_err()
                                 {
+                                    end = Err(lost("connection lost"));
                                     break;
                                 }
                                 last_status = Instant::now();
                             }
                             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => return Err(e),
-                            Err(_) => break,
+                            Err(e) => {
+                                end = Err(lost(format!(
+                                    "cannot apply its WAL after {}: {e}",
+                                    format_lsn(current_lsn)
+                                )));
+                                break;
+                            }
                         }
                     }
                 } else if body.len() >= 18 && body[0] == b'k' {
@@ -2943,6 +3063,7 @@ fn run_wal_receiver_session(
                             .write_all_by(&st, deadline_after(Duration::from_secs(2)))
                             .is_err()
                         {
+                            end = Err(lost("connection lost"));
                             break;
                         }
                         last_status = Instant::now();
@@ -2954,7 +3075,18 @@ fn run_wal_receiver_session(
                 break;
             }
             RecvFrame::Frame { tag: b'N' | b'S', .. } => {}
-            _ => break,
+            RecvFrame::Frame { tag: b'E', body } => {
+                end = Err(server_error(&body));
+                break;
+            }
+            RecvFrame::Closed => {
+                end = Err(lost("connection closed"));
+                break;
+            }
+            _ => {
+                end = Err(lost("protocol violation"));
+                break;
+            }
         }
     }
 
@@ -2965,7 +3097,7 @@ fn run_wal_receiver_session(
         let _ = client.write_all_by(&bye, deadline_after(WALRECV_BYE_TIMEOUT));
     }
     client.stream.shutdown();
-    Ok(true)
+    end
 }
 
 enum ClientAuthState {
@@ -3204,138 +3336,15 @@ fn parse_scram_server_first(
     Some((full_nonce.to_owned(), salt, iters))
 }
 
-/// M1 + H2: Read and validate the `IDENTIFY_SYSTEM` response under `deadline`: requires a
-/// DataRow with valid decimal `systemid`, `timeline >= 1`, and valid `xlogpos` LSN.
-fn read_and_validate_identify_system(
-    client: &mut RecvClient,
-    deadline: Instant,
-    stop: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> bool {
-    let mut valid_row = false;
-    loop {
-        match client.read_frame_until(deadline, stop, shutdown) {
-            RecvFrame::Frame { tag: b'D', body } => {
-                let mut raw = Vec::with_capacity(5 + body.len());
-                raw.push(b'D');
-                raw.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-                raw.extend_from_slice(&body);
-                if let Some(rows) = parse_data_rows(&raw)
-                    && let Some(row) = rows.first()
-                    && row.len() >= 3
-                {
-                    let sysid_ok = row[0]
-                        .as_deref()
-                        .is_some_and(|s| !s.is_empty() && s.parse::<u64>().is_ok());
-                    let tl_ok = row[1]
-                        .as_deref()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .is_some_and(|t| t >= 1);
-                    let lsn_ok = row[2].as_deref().and_then(parse_lsn_strict).is_some();
-                    valid_row = sysid_ok && tl_ok && lsn_ok;
-                }
-            }
-            RecvFrame::Frame { tag: b'Z', .. } => return valid_row,
-            RecvFrame::Frame { tag: b'E', .. } => return false,
-            RecvFrame::Frame { .. } => {}
-            _ => return false,
-        }
-    }
+/// The `ErrorResponse` with the body `body`.
+fn server_error(body: &[u8]) -> Error {
+    let (code, message) = extract_pg_error(&encode_frame(b'E', body)).unwrap_or_default();
+    lost(format!("it reports: {message} ({code})"))
 }
 
 // ---------------------------------------------------------------------------
 // PG v3.0 Wire Frame Builders & Parsers
 // ---------------------------------------------------------------------------
-
-fn encode_frame(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(5 + body.len());
-    out.push(tag);
-    out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-    out.extend_from_slice(body);
-    out
-}
-
-fn build_startup_frame(
-    user: &str,
-    database: &str,
-    replication: Option<&str>,
-    application_name: Option<&str>,
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(64 + user.len() + database.len());
-    body.extend_from_slice(&196_608u32.to_be_bytes());
-    body.extend_from_slice(b"user\0");
-    body.extend_from_slice(user.as_bytes());
-    body.push(0);
-    body.extend_from_slice(b"database\0");
-    body.extend_from_slice(database.as_bytes());
-    body.push(0);
-    if let Some(rep) = replication {
-        body.extend_from_slice(b"replication\0");
-        body.extend_from_slice(rep.as_bytes());
-        body.push(0);
-    }
-    if let Some(app) = application_name {
-        body.extend_from_slice(b"application_name\0");
-        body.extend_from_slice(app.as_bytes());
-        body.push(0);
-    }
-    body.push(0);
-
-    let len = (body.len() + 4) as u32;
-    let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&len.to_be_bytes());
-    frame.extend_from_slice(&body);
-    frame
-}
-
-fn build_simple_query_frame(sql: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(sql.len() + 1);
-    body.extend_from_slice(sql.as_bytes());
-    body.push(0);
-    encode_frame(b'Q', &body)
-}
-
-fn build_param_query_pipeline(sql: &str, params: &[&str], max_rows: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128 + sql.len());
-
-    // Parse ('P')
-    let mut parse_body = Vec::with_capacity(1 + sql.len() + 1 + 2 + 4 * params.len());
-    parse_body.push(0);
-    parse_body.extend_from_slice(sql.as_bytes());
-    parse_body.push(0);
-    parse_body.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for _ in params {
-        parse_body.extend_from_slice(&PG_OID_TEXT.to_be_bytes());
-    }
-    out.extend_from_slice(&encode_frame(b'P', &parse_body));
-
-    // Bind ('B')
-    let mut bind_body = Vec::with_capacity(32);
-    bind_body.push(0);
-    bind_body.push(0);
-    bind_body.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for _ in params {
-        bind_body.extend_from_slice(&0u16.to_be_bytes());
-    }
-    bind_body.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    for p in params {
-        bind_body.extend_from_slice(&(p.len() as i32).to_be_bytes());
-        bind_body.extend_from_slice(p.as_bytes());
-    }
-    bind_body.extend_from_slice(&1u16.to_be_bytes());
-    bind_body.extend_from_slice(&0u16.to_be_bytes());
-    out.extend_from_slice(&encode_frame(b'B', &bind_body));
-
-    // Execute ('E')
-    let mut exec_body = Vec::with_capacity(5);
-    exec_body.push(0);
-    exec_body.extend_from_slice(&max_rows.to_be_bytes());
-    out.extend_from_slice(&encode_frame(b'E', &exec_body));
-
-    // Sync ('S')
-    out.extend_from_slice(&encode_frame(b'S', &[]));
-    out
-}
 
 fn random_backend_key_data() -> (i32, i32) {
     let mut rand_bytes = [0u8; 8];
@@ -3517,174 +3526,93 @@ fn extract_cstr_body(body: &[u8]) -> Option<&str> {
     std::str::from_utf8(s).ok()
 }
 
-fn exchange_internal(
-    session: &mut Session,
-    message: &[u8],
-    deadline: Instant,
-    shutdown: &AtomicBool,
-) -> Result<Option<Vec<u8>>> {
-    let mut input = message;
-    let mut scratch = vec![0u8; 4096];
-    let mut reply = Vec::new();
-    loop {
-        if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Ok(None);
-        }
-        match session.feed_inner(input, &mut scratch)? {
-            (FeedStatus::Ok(written), _) => {
-                input = &[];
-                if written == 0 {
-                    return Ok((!reply.is_empty()).then_some(reply));
-                }
-                reply.extend_from_slice(&scratch[..written]);
-                if frames_have_ready_for_query(&reply) || extract_pg_error(&reply).is_some() {
-                    return Ok(Some(reply));
-                }
-            }
-            (FeedStatus::NeedMore, _) => return Ok(None),
-            (FeedStatus::Terminated, written) => {
-                if written > 0 {
-                    reply.extend_from_slice(&scratch[..written]);
-                }
-                return Ok((!reply.is_empty()).then_some(reply));
-            }
-            (FeedStatus::WouldBlock, _) => {
-                input = &[];
-                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
-                    return Ok(None);
-                }
-                let rem = deadline
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO);
-                if rem.is_zero() {
-                    return Ok(None);
-                }
-                thread::sleep(rem.min(Duration::from_millis(1)));
-            }
-        }
-    }
-}
-
-fn frames_have_ready_for_query(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return false;
-        }
-        if tag == b'Z' {
-            return true;
-        }
-        pos += 1 + len;
-    }
-    false
-}
-
-fn extract_pg_error(bytes: &[u8]) -> Option<(String, String)> {
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return Some(("XX000".to_owned(), "malformed backend frame".to_owned()));
-        }
-        if tag == b'E' {
-            let body = &bytes[pos + 5..pos + 1 + len];
-            let mut code = String::from("XX000");
-            let mut msg = String::new();
-            let mut off = 0usize;
-            while off < body.len() && body[off] != 0 {
-                let ft = body[off];
-                off += 1;
-                let end = body[off..]
-                    .iter()
-                    .position(|&b| b == 0)
-                    .map(|p| off + p)
-                    .unwrap_or(body.len());
-                let val = String::from_utf8_lossy(&body[off..end]);
-                match ft {
-                    b'C' => code = val.into_owned(),
-                    b'M' => msg = val.into_owned(),
-                    _ => {}
-                }
-                off = (end + 1).min(body.len());
-            }
-            if msg.is_empty() {
-                let _ = write!(msg, "database error ({code})");
-            }
-            return Some((code, msg));
-        }
-        pos += 1 + len;
-    }
-    None
-}
-
-fn parse_data_rows(bytes: &[u8]) -> Option<PgRows> {
-    let mut rows = Vec::new();
-    let mut pos = 0usize;
-    while pos + 5 <= bytes.len() {
-        let tag = bytes[pos];
-        let len = u32::from_be_bytes([
-            bytes[pos + 1],
-            bytes[pos + 2],
-            bytes[pos + 3],
-            bytes[pos + 4],
-        ]) as usize;
-        if len < 4 || pos + 1 + len > bytes.len() {
-            return None;
-        }
-        if tag == b'D' {
-            let body = &bytes[pos + 5..pos + 1 + len];
-            if body.len() < 2 {
-                return None;
-            }
-            let ncols = u16::from_be_bytes([body[0], body[1]]) as usize;
-            let mut at = 2usize;
-            let mut row = Vec::with_capacity(ncols);
-            for _ in 0..ncols {
-                if at + 4 > body.len() {
-                    return None;
-                }
-                let clen = i32::from_be_bytes([
-                    body[at],
-                    body[at + 1],
-                    body[at + 2],
-                    body[at + 3],
-                ]);
-                at += 4;
-                if clen < 0 {
-                    row.push(None);
-                } else {
-                    let ulen = clen as usize;
-                    if at + ulen > body.len() {
-                        return None;
-                    }
-                    let txt = std::str::from_utf8(&body[at..at + ulen]).ok()?.to_owned();
-                    row.push(Some(txt));
-                    at += ulen;
-                }
-            }
-            rows.push(row);
-        }
-        pos += 1 + len;
-    }
-    Some(rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feed a cursor peeks at a slot holding `slot`, and return all it sends.
+    fn drain(cursor: &mut LogicalCursor, slot: &[LogicalRow], whole_transactions: bool) -> Vec<LogicalRow> {
+        let mut sent = Vec::new();
+        for _ in 0..64 {
+            let mut n = cursor.limit.min(slot.len());
+            // PostgreSQL checks the limit only after a transaction.
+            while whole_transactions && n > 0 && n < slot.len() && slot[n].0 == slot[n - 1].0 {
+                n += 1;
+            }
+            let (rows, more) = cursor.take(slot[..n].to_vec());
+            sent.extend(rows);
+            if !more {
+                return sent;
+            }
+        }
+        panic!("no end");
+    }
+
+    #[test]
+    fn logical_cursor_sends_every_transaction_once_and_whole() {
+        let tx = |lsn: u64, rows: usize| (0..rows).map(move |i| (lsn, format!("{lsn}/{i}")));
+        let batch = LOGICAL_STREAM_BATCH_ROWS;
+        for whole in [false, true] {
+            for sizes in [
+                vec![3],
+                vec![batch],
+                vec![batch - 3, 3, 3],
+                vec![batch - 1, 2, 3],
+                vec![5000, 3, 20_000, 3],
+                vec![3; 3000],
+            ] {
+                let slot: Vec<LogicalRow> = sizes
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, rows)| tx(i as u64 * 10 + 10, *rows))
+                    .collect();
+                let mut cursor = LogicalCursor::new(0);
+                assert_eq!(drain(&mut cursor, &slot, whole), slot);
+                let last = slot.last().unwrap().0;
+                assert_eq!(cursor.position(), last);
+                // Still in the slot, but sent.
+                assert_eq!(drain(&mut cursor, &slot, whole), []);
+                assert_eq!(cursor.acknowledge(u64::MAX), Some(last));
+                assert_eq!(cursor.acknowledge(5), Some(5));
+                cursor.confirmed_lsn = last;
+                assert_eq!(cursor.acknowledge(u64::MAX), None);
+            }
+        }
+
+        // Nothing is confirmed that was not seen, however far ahead the client starts or claims to be.
+        let mut cursor = LogicalCursor::new(25);
+        assert_eq!(cursor.acknowledge(25), None);
+        let slot: Vec<LogicalRow> = tx(10, 9000).chain(tx(20, 3)).chain(tx(25, 2)).chain(tx(30, 3)).collect();
+        assert_eq!(drain(&mut cursor, &slot, false), slot[9003..]);
+        assert_eq!(cursor.acknowledge(22), Some(22));
+    }
+
+    #[test]
+    fn a_primary_is_followed_only_if_its_wal_continues_ours() {
+        let at = |id: &str, timeline| Upstream {
+            system_id: id.into(),
+            timeline,
+        };
+        let history = parse_history("1\t0/50\tx\n2\t0/0\tx\n\nx\n3\t0/90\ty z\n");
+        assert_eq!(history, [(1, 0x50), (3, 0x90)]);
+        let (a1, a4, b1) = (at("7", 1), at("7", 4), at("8", 1));
+        for (known, timeline, lsn, primary, ok) in [
+            (None, 1, 5, &a1, true),
+            (Some(&a1), 1, 5, &a1, true),
+            (Some(&a1), 1, 0, &b1, false),
+            (Some(&a1), 2, 5, &a1, false),
+            (None, 2, 0, &a1, false),
+            (Some(&a1), 1, 0x50, &a4, true),
+            (Some(&a1), 1, 0x51, &a4, false),
+            (Some(&a1), 2, 5, &a4, false),
+            (None, 2, 0, &a4, true),
+            (None, 3, 0x90, &a4, true),
+            (None, 1, 0, &at("7", u32::MAX), false),
+        ] {
+            let result = check_primary(known, timeline, lsn, primary, &history);
+            assert_eq!(result.is_ok(), ok, "{timeline} {lsn:x} {primary:?}: {result:?}");
+        }
+    }
 
     #[test]
     fn lsn_format_and_strict_parse() {
@@ -3719,10 +3647,28 @@ mod tests {
         for v in ["false", "off", "no", "0"] {
             assert_eq!(parse_startup_info(&make(Some(v))).unwrap().replication, None);
         }
-        assert!(matches!(
-            parse_startup_info(&make(Some("bogus"))),
-            Err(StartupParseError::InvalidReplication(_))
-        ));
+        let info = parse_startup_info(&make(Some("bogus"))).unwrap();
+        assert_eq!(info.invalid_replication.as_deref(), Some("bogus"));
+        assert_eq!(info.replication, None);
+
+        // The engine and admission must never disagree on who or what was asked for.
+        let raw = |params: &[u8]| {
+            let mut frame = (params.len() as u32 + 8).to_be_bytes().to_vec();
+            frame.extend_from_slice(&196_608u32.to_be_bytes());
+            frame.extend_from_slice(params);
+            parse_startup_info(&frame)
+        };
+        for twice in [
+            &b"user\0alice\0user\0postgres\0\0"[..],
+            b"user\0alice\0database\0a\0database\0b\0\0",
+        ] {
+            assert!(raw(twice).is_err());
+        }
+        let info = raw(b"user\0alice\0\0").unwrap();
+        assert_eq!((&*info.database, &*info.sql_database), ("alice", "postgres"));
+        let info = raw(b"user\0alice\0database\0app\0\0").unwrap();
+        assert_eq!((&*info.database, &*info.sql_database), ("app", "app"));
+        assert_eq!(raw(b"database\0app\0\0").unwrap().user, "");
     }
 
     #[test]
