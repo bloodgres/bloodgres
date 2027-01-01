@@ -6,7 +6,7 @@ namespace bloodgres
 //   - jsonb_ops       (default for jsonb)     : @>, <@, ?, ?|, ?&
 //   - jsonb_path_ops  (explicit for jsonb)    : @>, <@ (compact leaf path-value hashes)
 //   - tsvector_ops    (default for tsvector)  : @@ (AND / OR / NOT / phrase / prefix)
-//   - array_ops       (default for 1-D array) : @>, <@, &&
+//   - array_ops       (default for 1-D array) : @>, <@ (either way round), &&
 //   - gin_trgm_ops    (default for text)      : LIKE, ILIKE, %, similarity() > / >= threshold
 //
 // MVCC invariant (identical to SecondaryIndex): postings hold candidate `row_id`s across all live
@@ -23,6 +23,7 @@ pub const GIN_TRGM_OPS: u8 = 5u8
 const GIN_PATH_SEED: u64 = 11400714819323198485u64
 const FN_TRGM_SIMILARITY: u32 = 331u32
 const GIN_PREFIX_SCAN_LIMIT: u64 = 8192u64
+const GIN_EMPTY_ARRAY: str = "0"            // what a row with an empty array is found by; the keys of elements begin with a letter
 
 /// Seeded SipHash key from engine/build entropy so untrusted JSON/text terms are HashDoS-safe.
 @overflow(wrap)
@@ -339,6 +340,7 @@ fn gin_extract_terms(opclass: u8, val: Val) -> Vec<str> {
                 let k = gin_array_elem_key(it)
                 if k.len() > 0u64 { terms.push(move k) }
             }
+            if flat.len() == 0u64 { terms.push(GIN_EMPTY_ARRAY.clone()) }
         }
         return gin_dedupe_terms(move terms)
     }
@@ -754,21 +756,68 @@ fn gin_lookup_trgm_sim(gin: GinIndex, query: str, threshold: f64, strict: bool, 
 
 // --- Query integration: find built GIN indexes & match WHERE conjuncts ------------------------
 
-/// Find a built, non-partial, visible GIN index on `(table_oid, col)` accepting `want_op`
-/// (or either JSONB opclass when `want_op == 0u8` and `allow_path` is true).
-fn gin_find_index(st: EngineState, snap: Snapshot, ti: u64, col: u64, want_op: u8, allow_path: bool) -> i64 {
+/// One side of an operator: `[start, end)` of `prog`, made of the row, and the program of the other side, which is not.
+struct GinSide {
+    start: u64
+    end: u64
+    other: ExprProg
+    flipped: bool           // the other side comes first
+}
+
+/// The sides `[start, mid)` and `[mid, end)` of an operator, if only one of them depends on the row.
+fn gin_sides(prog: ExprProg, start: u64, mid: u64, end: u64) -> Option<GinSide> {
+    if mid <= start || end <= mid { return .None }
+    if gin_row_independent(prog, mid, end) is .Some(r) { return .Some(GinSide { start, end: mid, other: r.clone(), flipped: false }) }
+    if gin_row_independent(prog, start, mid) is .Some(l) { return .Some(GinSide { start: mid, end, other: l.clone(), flipped: true }) }
+    .None
+}
+
+/// Find a built, visible GIN index of operator class `want_op` (or also jsonb_path_ops, with `allow_path`) on table
+/// `ti` whose key is `[start, end)` of the condition `prog` and whose WHERE clause follows from `prog`.
+fn gin_find_index(st: EngineState, snap: Snapshot, ti: u64, prog: ExprProg, start: u64, end: u64, want_op: u8, allow_path: bool) -> i64 {
     let tbl: view TableDef = st.tables[ti]
-    if col >= tbl.cols.len() { return -1i64 }
+    let plain = end - start == 1u64 && prog.code[start].op == OP_LOAD_COL
+    let whole: i64 = -1i64          // the first that has every row; one with fewer is better
     for i in 0u64..st.indexes.len() {
         let ix: view IndexDef = st.indexes[i]
-        if ix.table_oid != tbl.oid || !sidx_uses_gin(ix) || !ix.sec_index.built { continue }
-        if ix.where_toks.len() > 0u64 || ix.expr_toks.len() > 0u64 || ix.col_names.len() != 1u64 { continue }
-        if !index_visible(st, snap, ix) { continue }
-        if resolve_col(tbl.cols, ix.col_names[0u64]) != col.to_i64() { continue }
+        if ix.table_oid != tbl.oid || !sidx_uses_gin(ix) || !ix.sec_index.built || ix.col_names.len() != 1u64 || plain != (ix.expr_toks.len() == 0u64) { continue }
         let oc = ix.sec_index.gin.opclass
-        if oc == want_op || (allow_path && oc == GIN_JSONB_PATH_OPS) { return i.to_i64() }
+        if oc != want_op && !(allow_path && oc == GIN_JSONB_PATH_OPS) { continue }
+        if whole >= 0i64 && ix.where_toks.len() == 0u64 { continue }
+        if !index_visible(st, snap, ix) { continue }
+        let same = if plain { resolve_col(tbl.cols, ix.col_names[0u64]) == prog.code[start].arg.to_i64() }
+            else { gin_key_expr(st, ix, ti) is .Some(key) && is_key_expr(prog, start, end, key) }
+        if same && ix.where_toks.len() == 0u64 { whole = i.to_i64() }
+        else if same && index_covers_filter(st, ix, ti, prog) { return i.to_i64() }
     }
-    -1i64
+    whole
+}
+
+pub const SIMILARITY_GUC: str = "pg_trgm.similarity_threshold"
+
+/// Active `pg_trgm.similarity_threshold`, which `%` compares with.
+pub fn active_similarity_threshold(st: EngineState, pending: Vec<TxnGuc>) -> f64 {
+    let .Some(raw) = read_setting(st, pending, SIMILARITY_GUC, st.running_iso) else { return 0.3f64 }
+    let v = val_as_f64(Val.Numeric(raw.trim().clone()))
+    if v >= 0.0f64 && v <= 1.0f64 { v } else { 0.3f64 }
+}
+
+/// show_limit()
+pub fn eval_show_limit(st: EngineState, cx: ExecCx) -> Val fails { PgError } {
+    val_coerce(Val.Float(active_similarity_threshold(st, cx.gucs)), OID_FLOAT4)?
+}
+
+/// set_limit(real)
+pub fn eval_set_limit(v: Val, st: EngineState, mut cx: ExecCx) -> Val fails { PgError } {
+    if val_is_null(v) { return Val.Null }
+    let to = val_coerce(v, OID_FLOAT4)?
+    let f = val_as_f64(to)
+    let digits = std.bytes.Bytes.new()
+    push_f32_text(f.to_f32(), mut digits)
+    let shown = bs(digits)
+    if !(f >= 0.0f64 && f <= 1.0f64) { fail pg_err(SqlState.InvalidArgument, "${shown} is outside the valid range for parameter \"${SIMILARITY_GUC}\" (0 .. 1)") }
+    cx.gucs.push(TxnGuc { name: SIMILARITY_GUC.clone(), value: .Some(move shown), local: false, session_id: st.running_session })
+    move to
 }
 
 /// Evaluate a row-independent sub-program, returning .None on ordinary SQL errors (so the scan
@@ -810,23 +859,14 @@ fn gin_row_independent(prog: ExprProg, start: u64, end: u64) -> Option<ExprProg>
     .Some(move out)
 }
 
-/// Match `similarity(col, rhs)` or `similarity(rhs, col)` in `prog[start..end]`.
+/// Match `similarity(key, rhs)` or `similarity(rhs, key)` in `prog[start..end]`.
 @overflow(wrap)
-fn gin_match_similarity_call(prog: ExprProg, start: u64, end: u64) -> Option<(u64, ExprProg)> {
+fn gin_match_similarity_call(prog: ExprProg, start: u64, end: u64) -> Option<GinSide> {
     if end <= start + 2u64 { return .None }
     let last = prog.code[end - 1u64]
     if last.op != OP_CALL_FN || last.arg != FN_TRGM_SIMILARITY || last.aux != 2u8 { return .None }
     let .Some(mid) = operand_start(prog, end - 1u64) else { return .None }
-    if mid <= start { return .None }
-    if mid - start == 1u64 && prog.code[start].op == OP_LOAD_COL {
-        let .Some(rhs) = gin_row_independent(prog, mid, end - 1u64) else { return .None }
-        return .Some((prog.code[start].arg.to_u64(), move rhs))
-    }
-    if end - 1u64 - mid == 1u64 && prog.code[mid].op == OP_LOAD_COL {
-        let .Some(lhs) = gin_row_independent(prog, start, mid) else { return .None }
-        return .Some((prog.code[mid].arg.to_u64(), move lhs))
-    }
-    .None
+    gin_sides(prog, start, mid, end - 1u64)
 }
 
 /// Match one top-level AND conjunct `[start, end)` against any built GIN index of table `ti`.
@@ -840,23 +880,11 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
     // 1. tsvector @@ tsquery (aux 0 = col @@ q, aux 1 = q @@ col)
     if last.op == OP_TS_MATCH {
         let .Some(mid) = operand_start(prog, end - 1u64) else { return no_hit }
-        if mid <= start { return no_hit }
-        let col: u64 = 0u64
-        let q_prog = empty_prog()
-        if last.aux == 0u8 && mid - start == 1u64 && prog.code[start].op == OP_LOAD_COL {
-            let .Some(r) = gin_row_independent(prog, mid, end - 1u64) else { return no_hit }
-            col = prog.code[start].arg.to_u64()
-            q_prog = move r
-        } else if last.aux == 1u8 && end - 1u64 - mid == 1u64 && prog.code[mid].op == OP_LOAD_COL {
-            let .Some(l) = gin_row_independent(prog, start, mid) else { return no_hit }
-            col = prog.code[mid].arg.to_u64()
-            q_prog = move l
-        } else {
-            return no_hit
-        }
-        let idx = gin_find_index(st, env.snap, ti, col, GIN_TSVECTOR_OPS, false)
+        let .Some(side) = gin_sides(prog, start, mid, end - 1u64) else { return no_hit }
+        if side.flipped != (last.aux == 1u8) { return no_hit }
+        let idx = gin_find_index(st, env.snap, ti, prog, side.start, side.end, GIN_TSVECTOR_OPS, false)
         if idx < 0i64 { return no_hit }
-        let .Some(qv) = gin_eval_rhs(q_prog, st, env, mut cx)? else { return no_hit }
+        let .Some(qv) = gin_eval_rhs(side.other, st, env, mut cx)? else { return no_hit }
         if !fetch { return (idx, .None) }
         if val_is_null(qv) { return (idx, .Some([])) }
         return (idx, gin_eval_tsquery(st.indexes[idx.to_u64()].sec_index.gin, val_to_str(qv), mut cx)?)
@@ -865,29 +893,12 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
     // 2. JSONB @>, <@ and 1-D Array @>, <@, &&
     if last.op == OP_JSON_CONTAINS {
         let .Some(mid) = operand_start(prog, end - 1u64) else { return no_hit }
-        if mid <= start { return no_hit }
-        let col: u64 = 0u64
-        let rhs_prog = empty_prog()
-        let ok = false
-        if (last.aux == 0u8 || last.aux == 2u8 || last.aux == 4u8) && mid - start == 1u64 && prog.code[start].op == OP_LOAD_COL {
-            if gin_row_independent(prog, mid, end - 1u64) is .Some(r) {
-                col = prog.code[start].arg.to_u64()
-                rhs_prog = move r
-                ok = true
-            }
-        }
-        if !ok && (last.aux == 1u8 || last.aux == 3u8 || last.aux == 4u8) && end - 1u64 - mid == 1u64 && prog.code[mid].op == OP_LOAD_COL {
-            if gin_row_independent(prog, start, mid) is .Some(l) {
-                col = prog.code[mid].arg.to_u64()
-                rhs_prog = move l
-                ok = true
-            }
-        }
-        if !ok { return no_hit }
+        let .Some(side) = gin_sides(prog, start, mid, end - 1u64) else { return no_hit }
         if last.aux <= 1u8 {
-            let idx = gin_find_index(st, env.snap, ti, col, GIN_JSONB_OPS, true)
+            if side.flipped != (last.aux == 1u8) { return no_hit }
+            let idx = gin_find_index(st, env.snap, ti, prog, side.start, side.end, GIN_JSONB_OPS, true)
             if idx < 0i64 { return no_hit }
-            let .Some(rv) = gin_eval_rhs(rhs_prog, st, env, mut cx)? else { return no_hit }
+            let .Some(rv) = gin_eval_rhs(side.other, st, env, mut cx)? else { return no_hit }
             if val_is_null(rv) { return (idx, if fetch { .Some([]) } else { .None }) }
             let doc = match rv {
                 Val.Jsonb(s) => s,
@@ -898,9 +909,9 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
             return (idx, gin_lookup_jsonb_contains(st.indexes[idx.to_u64()].sec_index.gin, doc, mut cx)?)
         }
         // Array @>, <@, &&
-        let idx = gin_find_index(st, env.snap, ti, col, GIN_ARRAY_OPS, false)
+        let idx = gin_find_index(st, env.snap, ti, prog, side.start, side.end, GIN_ARRAY_OPS, false)
         if idx < 0i64 { return no_hit }
-        let .Some(rv) = gin_eval_rhs(rhs_prog, st, env, mut cx)? else { return no_hit }
+        let .Some(rv) = gin_eval_rhs(side.other, st, env, mut cx)? else { return no_hit }
         if val_is_null(rv) { return (idx, if fetch { .Some([]) } else { .None }) }
         let gin: view GinIndex = st.indexes[idx.to_u64()].sec_index.gin
         let parse_elem = if gin.elem_oid != 0u32 { gin.elem_oid } else { OID_TEXT }
@@ -913,9 +924,12 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
         for x in raw_items { arr_flatten(x, mut items) }
         let terms: Vec<str> = []
         let overlap = last.aux == 4u8
+        // Within the value: rows with any of its elements, or with none at all.
+        let within = !overlap && side.flipped == (last.aux == 2u8)
+        if within { terms.push(GIN_EMPTY_ARRAY.clone()) }
         for it in items {
             if val_is_null(it) {
-                if !overlap { return (idx, if fetch { .Some([]) } else { .None }) }
+                if !overlap && !within { return (idx, if fetch { .Some([]) } else { .None }) }
                 continue
             }
             if (gin.elem_oid == OID_NUMERIC || gin.elem_oid == OID_INT8) && it is Val.Float(_) { return no_hit }
@@ -926,18 +940,17 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
         let uniq = gin_dedupe_terms(move terms)
         if uniq.len() == 0u64 { return if overlap { (idx, if fetch { .Some([]) } else { .None }) } else { no_hit } }
         if !fetch { return (idx, .None) }
-        return (idx, .Some(if overlap { gin_union_terms(gin, uniq, mut cx)? } else { gin_intersect_terms(gin, uniq, mut cx)? }))
+        return (idx, .Some(if overlap || within { gin_union_terms(gin, uniq, mut cx)? } else { gin_intersect_terms(gin, uniq, mut cx)? }))
     }
 
     // 3. JSONB ?, ?|, ?&
     if last.op == OP_JSON_HAS_KEY {
         let .Some(mid) = operand_start(prog, end - 1u64) else { return no_hit }
-        if mid != start + 1u64 || prog.code[start].op != OP_LOAD_COL { return no_hit }
-        let .Some(rhs_prog) = gin_row_independent(prog, mid, end - 1u64) else { return no_hit }
-        let col = prog.code[start].arg.to_u64()
-        let idx = gin_find_index(st, env.snap, ti, col, GIN_JSONB_OPS, false)
+        let .Some(side) = gin_sides(prog, start, mid, end - 1u64) else { return no_hit }
+        if side.flipped { return no_hit }
+        let idx = gin_find_index(st, env.snap, ti, prog, side.start, side.end, GIN_JSONB_OPS, false)
         if idx < 0i64 { return no_hit }
-        let .Some(rv) = gin_eval_rhs(rhs_prog, st, env, mut cx)? else { return no_hit }
+        let .Some(rv) = gin_eval_rhs(side.other, st, env, mut cx)? else { return no_hit }
         if val_is_null(rv) { return (idx, if fetch { .Some([]) } else { .None }) }
         let gin: view GinIndex = st.indexes[idx.to_u64()].sec_index.gin
         if last.aux == 0u8 {
@@ -950,13 +963,7 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
             _ => return no_hit,
         }
         let terms: Vec<str> = []
-        for it in items {
-            if val_is_null(it) {
-                if last.aux == 2u8 { return (idx, if fetch { .Some([]) } else { .None }) }
-                continue
-            }
-            terms.push("K${val_to_str(it)}")
-        }
+        for it in items { if !val_is_null(it) { terms.push("K${val_to_str(it)}") } }
         let uniq = gin_dedupe_terms(move terms)
         if uniq.len() == 0u64 { return if last.aux == 1u8 { (idx, if fetch { .Some([]) } else { .None }) } else { no_hit } }
         if !fetch { return (idx, .None) }
@@ -974,10 +981,9 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
             pat_end = esc_start
         }
         let .Some(pat_start) = operand_start(prog, pat_end) else { return no_hit }
-        if pat_start != start + 1u64 || prog.code[start].op != OP_LOAD_COL { return no_hit }
+        if pat_start <= start { return no_hit }
         let .Some(pat_prog) = gin_row_independent(prog, pat_start, pat_end) else { return no_hit }
-        let col = prog.code[start].arg.to_u64()
-        let idx = gin_find_index(st, env.snap, ti, col, GIN_TRGM_OPS, false)
+        let idx = gin_find_index(st, env.snap, ti, prog, start, pat_start, GIN_TRGM_OPS, false)
         if idx < 0i64 { return no_hit }
         let .Some(pv) = gin_eval_rhs(pat_prog, st, env, mut cx)? else { return no_hit }
         let esc = "\\"
@@ -997,59 +1003,27 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
     // 5. pg_trgm `col % query`
     if last.op == OP_MOD && last.aux == ARITH_TRGM {
         let .Some(mid) = operand_start(prog, end - 1u64) else { return no_hit }
-        if mid <= start { return no_hit }
-        let col: u64 = 0u64
-        let q_prog = empty_prog()
-        if mid - start == 1u64 && prog.code[start].op == OP_LOAD_COL {
-            let .Some(r) = gin_row_independent(prog, mid, end - 1u64) else { return no_hit }
-            col = prog.code[start].arg.to_u64()
-            q_prog = move r
-        } else if end - 1u64 - mid == 1u64 && prog.code[mid].op == OP_LOAD_COL {
-            let .Some(l) = gin_row_independent(prog, start, mid) else { return no_hit }
-            col = prog.code[mid].arg.to_u64()
-            q_prog = move l
-        } else {
-            return no_hit
-        }
-        let idx = gin_find_index(st, env.snap, ti, col, GIN_TRGM_OPS, false)
+        let .Some(side) = gin_sides(prog, start, mid, end - 1u64) else { return no_hit }
+        let idx = gin_find_index(st, env.snap, ti, prog, side.start, side.end, GIN_TRGM_OPS, false)
         if idx < 0i64 { return no_hit }
-        let .Some(qv) = gin_eval_rhs(q_prog, st, env, mut cx)? else { return no_hit }
+        let .Some(qv) = gin_eval_rhs(side.other, st, env, mut cx)? else { return no_hit }
         if !fetch { return (idx, .None) }
         if val_is_null(qv) { return (idx, .Some([])) }
-        return (idx, gin_lookup_trgm_sim(st.indexes[idx.to_u64()].sec_index.gin, val_to_str(qv), 0.3f32.to_f64(), false, mut cx)?)
+        return (idx, gin_lookup_trgm_sim(st.indexes[idx.to_u64()].sec_index.gin, val_to_str(qv), active_similarity_threshold(st, cx.gucs), false, mut cx)?)
     }
 
     // 6. pg_trgm `similarity(col, query) > / >= threshold` (or reversed `<` / `<=`)
     if last.op == OP_GT || last.op == OP_GE || last.op == OP_LT || last.op == OP_LE {
         let .Some(mid) = operand_start(prog, end - 1u64) else { return no_hit }
         if mid <= start { return no_hit }
-        let col: u64 = 0u64
-        let q_prog = empty_prog()
-        let th_prog = empty_prog()
-        let strict = false
-        let matched = false
-        if (last.op == OP_GT || last.op == OP_GE) && gin_match_similarity_call(prog, start, mid) is .Some(pair) {
-            if gin_row_independent(prog, mid, end - 1u64) is .Some(tp) {
-                col = pair.0
-                q_prog = pair.1
-                th_prog = move tp
-                strict = last.op == OP_GT
-                matched = true
-            }
-        } else if (last.op == OP_LT || last.op == OP_LE) && gin_match_similarity_call(prog, mid, end - 1u64) is .Some(pair) {
-            if gin_row_independent(prog, start, mid) is .Some(tp) {
-                col = pair.0
-                q_prog = pair.1
-                th_prog = move tp
-                strict = last.op == OP_LT
-                matched = true
-            }
-        }
-        if !matched { return no_hit }
-        let idx = gin_find_index(st, env.snap, ti, col, GIN_TRGM_OPS, false)
+        let .Some(cmp) = gin_sides(prog, start, mid, end - 1u64) else { return no_hit }
+        let strict = last.op == OP_GT || last.op == OP_LT
+        if cmp.flipped != (last.op == OP_LT || last.op == OP_LE) { return no_hit }
+        let .Some(side) = gin_match_similarity_call(prog, cmp.start, cmp.end) else { return no_hit }
+        let idx = gin_find_index(st, env.snap, ti, prog, side.start, side.end, GIN_TRGM_OPS, false)
         if idx < 0i64 { return no_hit }
-        let .Some(qv) = gin_eval_rhs(q_prog, st, env, mut cx)? else { return no_hit }
-        let .Some(tv) = gin_eval_rhs(th_prog, st, env, mut cx)? else { return no_hit }
+        let .Some(qv) = gin_eval_rhs(side.other, st, env, mut cx)? else { return no_hit }
+        let .Some(tv) = gin_eval_rhs(cmp.other, st, env, mut cx)? else { return no_hit }
         if val_is_null(qv) || val_is_null(tv) { return (idx, if fetch { .Some([]) } else { .None }) }
         let th = val_as_f64(tv)
         if (strict && th < 0.0f64) || (!strict && th <= 0.0f64) { return no_hit }
@@ -1063,9 +1037,7 @@ fn gin_conjunct_match(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, p
 fn table_has_gin(st: EngineState, ti: u64) -> bool {
     let tbl_oid = st.tables[ti].oid
     for ix in st.indexes {
-        if ix.table_oid == tbl_oid && sidx_uses_gin(ix) && ix.sec_index.built && ix.where_toks.len() == 0u64 && ix.expr_toks.len() == 0u64 {
-            return true
-        }
+        if ix.table_oid == tbl_oid && sidx_uses_gin(ix) && ix.sec_index.built { return true }
     }
     false
 }

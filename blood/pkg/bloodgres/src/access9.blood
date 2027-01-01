@@ -89,7 +89,12 @@ fn key_exprs(st: EngineState, ti: u64, filter: ExprProg) -> Vec<KeyExpr> {
 fn same_const(a: Val, b: Val) -> bool {
     match a {
         Val.Null => val_is_null(b),
+        Val.Bool(x) => b is Val.Bool(y) && x == y,
         Val.Int(x) => b is Val.Int(y) && x == y,
+        Val.Float(x) => b is Val.Float(y) && std.f64.to_bits(x) == std.f64.to_bits(y),
+        Val.Date(x) => b is Val.Date(y) && x == y,
+        Val.Timestamp(x) => b is Val.Timestamp(y) && x == y,
+        Val.Uuid(x) => b is Val.Uuid(y) && x == y,
         Val.Text(x) => b is Val.Text(y) && x == y,
         Val.Jsonb(x) => b is Val.Jsonb(y) && x == y,
         Val.Numeric(_) => b is Val.Numeric(_) && val_to_str(a) == val_to_str(b),
@@ -98,14 +103,58 @@ fn same_const(a: Val, b: Val) -> bool {
     }
 }
 
-/// Is `[start, end)` of `prog` the expression `key`? Constants must be the same, not only equal: 1.0 and 1.00 differ as text.
+/// Is `[start, end)` of `prog` the expression `key`? Constants must be the same, not only equal: 1.0 and 1.00 differ as
+/// text. ARRAY['a', 'b'] and '{a,b}' are the same array.
 @overflow(wrap)
 fn is_key_expr(prog: ExprProg, start: u64, end: u64, key: ExprProg) -> bool {
-    if end - start != key.code.len() || !subexpr_matches(prog, start, key) { return false }
-    for i in 0u64..key.code.len() {
-        if key.code[i].op == OP_PUSH_CONST && !same_const(prog.consts[prog.code[start + i].arg.to_u64()], key.consts[key.code[i].arg.to_u64()]) { return false }
+    let n = key.code.len()
+    let i = start
+    let k: u64 = 0u64
+    while i < end && k < n {
+        let a = prog.code[i]
+        let b = key.code[k]
+        let same = a.op == b.op && a.aux == b.aux && (if a.op == OP_PUSH_CONST { same_const(prog.consts[a.arg.to_u64()], key.consts[b.arg.to_u64()]) }
+            else if a.op == OP_JUMP || a.op == OP_JUMP_IF_NOT_TRUE { a.arg.to_u64() + k == b.arg.to_u64() + i }
+            else { a.arg == b.arg })
+        if same { i += 1u64; k += 1u64; continue }
+        let .Some(x) = array_const(prog, i, end) else { return false }
+        let .Some(y) = array_const(key, k, n) else { return false }
+        if x.0 != y.0 || x.1 != y.1 { return false }
+        i = x.2
+        k = y.2
     }
-    true
+    i == end && k == n
+}
+
+/// The array that begins at `at` of `prog`, written as ARRAY[...] of text or whole numbers or as a literal: its type,
+/// its items as text, and what comes behind it.
+@overflow(wrap)
+fn array_const(prog: ExprProg, at: u64, end: u64) -> Option<(u32, Vec<str>, u64)> {
+    let i = at
+    while i < end && prog.code[i].op == OP_PUSH_CONST { i += 1u64 }
+    if i == at { return .None }
+    let items: Vec<str> = []
+    let made = i < end && prog.code[i].op == OP_MAKE_ARRAY && prog.code[i].arg.to_u64() == i - at
+    if made {
+        for j in at..i {
+            match prog.consts[prog.code[j].arg.to_u64()] { Val.Text(s) => items.push(s.clone()), Val.Int(n) => items.push("${n}"), _ => return .None }
+        }
+        i += 1u64
+    } else { i = at + 1u64 }
+    let oid: u32 = 0u32
+    while i < end && prog.code[i].op == OP_CAST && prog.code[i].aux == 0u8 && (oid == 0u32 || prog.code[i].arg == oid) && array_elem_oid(prog.code[i].arg) != 0u32 { oid = prog.code[i].arg; i += 1u64 }
+    if !made {
+        // Only what is made of it tells that a text is an array: a cast, or an operator with a path.
+        let path = i < prog.code.len() && prog.code[i].op == OP_JSON_GET && (prog.code[i].aux & JSON_PATH) != 0u8
+        if oid == 0u32 && !path { return .None }
+        let raw = match prog.consts[prog.code[at].arg.to_u64()] {
+            Val.Text(s) => parse_pg_array_text(OID_TEXT, s) catch { PgError { .. } => return .None },
+            Val.Array(_, xs) => xs.clone(),
+            _ => return .None,
+        }
+        for v in raw { match v { Val.Text(s) => items.push(s.clone()), Val.Int(n) => items.push("${n}"), _ => return .None } }
+    }
+    .Some((if oid == 0u32 { OID_TEXT_ARR } else { oid }, move items, i))
 }
 
 /// The column, or else the one of `exprs`, that `[start, end)` of `prog` is.
@@ -769,21 +818,25 @@ fn order_columns(plan: QueryPlan, st: EngineState) -> Option<Vec<SortKey>> {
     .Some(move out)
 }
 
-/// How many leading columns of an index, read in the direction of the first key, put the rows in the
-/// order `keys`, and whether the first sort key needs its NULLs split out (DESC NULLS LAST or ASC NULLS FIRST).
+/// How many leading columns of an index put the rows in the order `keys`, whether the first sort key needs its
+/// NULLs split out (they are at the other end of the index), and whether that order is the index's backwards.
 @overflow(wrap)
-fn i10_order_run(st: EngineState, ti: u64, terms: Vec<IndexTerm>, cols: Vec<u64>, path: AccessPath, keys: Vec<SortKey>) -> Option<(u64, bool)> {
+fn i10_order_run(st: EngineState, ti: u64, terms: Vec<IndexTerm>, cols: Vec<u64>, path: AccessPath, keys: Vec<SortKey>) -> Option<(u64, bool, bool)> {
     let i = path.cols.len()
     let nulls_flip = false
+    let back = false
     for k in 0u64..keys.len() {
         while i < cols.len() && cols[i] != keys[k].col && term_of(terms, cols[i], OP_EQ) is .Some(_) { i = i + 1u64 }
-        if i == cols.len() || cols[i] != keys[k].col || keys[k].desc != keys[0u64].desc { return .None }
+        if i == cols.len() || cols[i] != keys[k].col { return .None }
         if path.kind == ACCESS_INDEX && cols[i] < st.tables[ti].cols.len() && is_text_oid(domain_root_oid(st, st.tables[ti].cols[cols[i]].oid)) {
             let ix: view IndexDef = st.indexes[path.at]
             if idx_key_coll_spec(ix.key_coll_specs, i, ix.opclass) != keys[k].coll_spec { return .None }
         }
+        let opt = if path.kind == ACCESS_INDEX { sidx_key_opt(st.indexes[path.at].sec_index, i) } else { 0u8 }
+        if k == 0u64 { back = keys[k].desc != ((opt & ORD_DESC) != 0u8) }
+        if (keys[k].desc != ((opt & ORD_DESC) != 0u8)) != back { return .None }
         let no_nulls = st.tables[ti].cols[cols[i]].not_null || (k == 0u64 && cols[i] == path.next && path_is_bounded(path))
-        if keys[k].nulls_first != keys[k].desc && !no_nulls {
+        if keys[k].nulls_first != (((opt & ORD_NULLS_FIRST) != 0u8) != back) && !no_nulls {
             if k == 0u64 && path.kind == ACCESS_INDEX && !path_is_bounded(path) && !table_is_paged(st, ti) && i == path.cols.len() {
                 nulls_flip = true
             } else {
@@ -792,7 +845,7 @@ fn i10_order_run(st: EngineState, ti: u64, terms: Vec<IndexTerm>, cols: Vec<u64>
         }
         i = i + 1u64
     }
-    .Some((i, nulls_flip))
+    .Some((i, nulls_flip, back))
 }
 
 /// Ordered index path on table `ti` for `order` under `filter`. If `must_beat_sort` is true, only
@@ -826,6 +879,9 @@ fn i10_choose_ordered_table(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: 
             let plain = access_for_terms(st, mut cx, ti, terms, quals)
             plain = choose_or_access(st, env, mut cx, ti, filter, terms, quals, move plain)?
             if plain.kind == ACCESS_NONE { return .None }
+            // A GIN index on an expression spares making it, which costs far more than a sort of the rows found.
+            let gin = gin_plan_index(st, env, mut cx, ti, filter)?
+            if gin >= 0i64 && st.indexes[gin.to_u64()].expr_toks.len() > 0u64 { return .None }
             if (flags & PLAN_NO_SEQSCAN) != 0u8 && terms.len() == 0u64 { plain.cost = plain.cost + COST_DISABLED }
             matching = estimate_table_rows(st, env.snap.self_xid, ti) * filter_selectivity(st, env, mut cx, ti, filter)?
             if matching > plain.entries { matching = plain.entries }
@@ -860,14 +916,16 @@ fn i10_choose_ordered_table(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: 
         let path = path_start(st, ti, terms, cols, if n == 0u64 { ACCESS_PK } else { ACCESS_INDEX }, if n == 0u64 { 0u64 } else { n - 1u64 }, true)
         let run: u64 = 1u64
         let nulls_flip = false
+        let back = keys[0u64].desc
         if n > 0u64 {
             let .Some(found_run) = i10_order_run(st, ti, terms, cols, path, keys) else { continue }
             run = found_run.0
             nulls_flip = found_run.1
+            back = found_run.2
         }
         if !count_entries(st, ti, mut path) { continue }
         path.ordered = true
-        path.desc = keys[0u64].desc
+        path.desc = back
         path.run = run
         path.i10_nulls_flip = nulls_flip
         if path.entries > 0.0f64 { path.pass = stats_unit(matching / path.entries) }
@@ -909,12 +967,22 @@ fn entry_is_current(st: EngineState, si: SecondaryIndex, cols: Vec<u64>, key: Ve
         if val_is_null(key[i]) { return false }
         let held = if is_toast(row[cols[i]]) { detoast_val(st, row[cols[i]])? } else { Val.Null }
         let have: view Val = if is_toast(row[cols[i]]) { held } else { row[cols[i]] }
-        if val_cmp(have, key[i]) == 0i32 { continue }
+        // The index keeps its entry when a row changes to a value that is equal by the collation.
+        let spec = if si.pattern_ops { COLL_SPEC_C } else { idx_key_coll_spec(si.key_coll_specs, i, "") }
+        if val_cmp_spec(have, key[i], spec) == 0i32 { continue }
         // A version from before ALTER COLUMN TYPE was indexed by what it converts to.
         let v = val_coerce(have, si.key_oids[i]) catch { PgError { .. } => return false }
-        if val_cmp(v, key[i]) != 0i32 { return false }
+        if val_cmp_spec(v, key[i], spec) != 0i32 { return false }
     }
     true
+}
+
+/// The runs of `walk` in the order of `path`, NULLs apart if they are to come from the other end.
+fn null_runs(si: SecondaryIndex, ix: IndexDef, path: AccessPath, walk: IndexWalk) -> Vec<IndexWalk> {
+    if !path.i10_nulls_flip { return [walk] }
+    let .Some((values, nulls)) = i10_index_split_null(ix, path.range, walk) else { return [walk] }
+    let nulls_end = (sidx_key_opt(si, path.range.eq.len()) & ORD_NULLS_FIRST) == 0u8
+    if path.desc == nulls_end { [values, nulls] } else { [nulls, values] }
 }
 
 /// The visible rows of table `ti` that satisfy `filter`, in the order of `path`, which is ordered:
@@ -945,17 +1013,7 @@ fn ordered_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: A
     let si: view SecondaryIndex = ix.sec_index
     let cols = searchable_columns(st, ti, path.at) ?? []
     let walk = if path.i10_walk is .Some(w) { w } else { index_walk(ix, path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 } }
-    let walks: Vec<IndexWalk> = []
-    if path.i10_nulls_flip {
-        if i10_index_split_null(ix, path.range, walk) is .Some((nn, nl)) {
-            if path.desc { walks.push(nn); walks.push(nl) }
-            else { walks.push(nl); walks.push(nn) }
-        } else {
-            walks.push(walk)
-        }
-    } else {
-        walks.push(walk)
-    }
+    let walks = null_runs(si, ix, path, walk)
     let settled = settled_before(st, env.snap)
     let clean_idx = si.i10_all_live && si.stale == 0u64 && st.tables[ti].page_max_xid > 0u64 && st.tables[ti].page_max_xid < settled
     for w in mut walks {
