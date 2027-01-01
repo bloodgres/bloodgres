@@ -163,12 +163,17 @@ pub fn lock_query(mut st: EngineState, tx: TxnState, plan: QueryPlan, env: Query
             if plan.skip_locked { continue }
             if plan.nowait { fail pg_err(SqlState.LockNotAvailable, "could not obtain lock on row") }
             // Resumable lock wait: the caller yields and retries under a fresh snapshot.
+            for k in 0u64..tables.len() {
+                if val_is_null(projected[i][ids_at + k]) { continue }
+                let (loid, _, rid) = decode_lock_target(st, tables[k], projected[i][ids_at + k])
+                note_lock_holders(mut st, loid, rid, tx.xid, modes[k])
+            }
             return holder
         }
         for k in 0u64..tables.len() {
             if val_is_null(projected[i][ids_at + k]) { continue }
             let (loid, lti, rid) = decode_lock_target(st, tables[k], projected[i][ids_at + k])
-            let _ = acquire_row_lock_as(mut st, loid, rid, tx.xid, modes[k])
+            let _ = lock_row(mut st, loid, rid, tx.xid, modes[k])
             // READ COMMITTED reads what is newest; an older snapshot may not lock a row it sees stale.
             if tx.iso != IsolationLevel.ReadCommitted && lti < st.tables.len() && visible_row_at(st, tx.snapshot, lti, rid) is .Some(found) && concurrently_changed(st, tx.snapshot, st.tables[lti].rows[found], tx.xid) {
                 fail pg_err(SqlState.SerializationFailure, "could not serialize access due to concurrent update")
@@ -219,4 +224,188 @@ pub fn needs_driver(ctes: Vec<CtePlan>) -> bool {
         if c.dml.len() > 0u64 || c.base[0u64].for_update { return true }
     }
     false
+}
+
+// --- Who else holds what a statement waits for ---
+//
+// What makes a statement wait names one transaction, but a lock can have several holders, and a deadlock may
+// go through any of them. The others get edges of their own in `wait_edges`, next to that of begin_wait.
+
+/// Lock a row in `mode`: 0, or a transaction to wait for, after noting all of them.
+pub fn lock_row(mut st: EngineState, table_oid: u32, row_id: i64, xid: u64, mode: u8) -> u64 {
+    let holder = acquire_row_lock_as(mut st, table_oid, row_id, xid, mode)
+    if holder != 0u64 { note_lock_holders(mut st, table_oid, row_id, xid, mode) }
+    holder
+}
+
+/// Transaction `xid` waits for a lock on a row: note all who stand in the way of `mode`, if others wait too.
+pub fn note_lock_holders(mut st: EngineState, table_oid: u32, row_id: i64, xid: u64, mode: u8) {
+    if st.wait_edges.len() == 0u64 { return }
+    let all: Vec<u64> = []
+    for lk in st.locks { if lk.table_oid == table_oid && lk.row_id == row_id && lk.owner_xid != xid && lock_modes_conflict(mode, lk.mode) { all.push(lk.owner_xid) } }
+    note_waits(mut st, xid, all)
+}
+
+/// Transaction `xid` waits for all of `holders`.
+pub fn note_waits(mut st: EngineState, xid: u64, holders: Vec<u64>) {
+    for h in holders { if h != 0u64 && h != xid && !st.wait_edges.contains((xid, h)) { st.wait_edges.push((xid, h)) } }
+}
+
+/// Statement `toks` of `tx` has to wait: note who else holds locks that it needs as well.
+@overflow(wrap)
+pub fn note_statement_waits(mut st: EngineState, tx: TxnState, toks: Vec<Token>) {
+    let head = statement_head(toks)
+    let all: Vec<u64> = []
+    if text_is(head, "checkpoint") { for x in st.ddl_xids { all.push(x) } }
+    let ddl = text_is(head, "alter") || text_is(head, "drop") || text_is(head, "truncate") || text_is(head, "create")
+    let mode = if text_is(head, "lock") { lock_mode_of(toks) } else if ddl { TLOCK_ACCESS_EXCL } else if is_dml_head(main_head(toks)) { TLOCK_ROW_EXCLUSIVE } else { TLOCK_ACCESS_SHARE }
+    let seen: Vec<u32> = []
+    for i in 0u64..toks.len() {
+        if toks[i].kind != TOK_IDENT || p_follows_dot(toks, i) { continue }
+        let name = toks[i].text.clone()
+        if i + 2u64 < toks.len() && toks[i + 1u64].kind == TOK_SYM && text_is(toks[i + 1u64].text, ".") { name = "${name}.${toks[i + 2u64].text}" }
+        let at = find_rel(st, tx.snapshot, name)
+        if at < 0i64 || seen.contains(st.tables[at.to_u64()].oid) { continue }
+        let ti = at.to_u64()
+        seen.push(st.tables[ti].oid)
+        // In a statement that changes one table, the others are only read.
+        let need = if mode == TLOCK_ROW_EXCLUSIVE && seen.len() > 1u64 { TLOCK_ACCESS_SHARE } else { mode }
+        for lk in st.locks {
+            if lk.table_oid != st.tables[ti].oid || lk.owner_xid == tx.xid { continue }
+            if if lk.row_id == TLOCK_ROW_ID { lock_modes_conflict(need, lk.mode) } else { need == TLOCK_ACCESS_EXCL } { all.push(lk.owner_xid) }
+        }
+        if need < TLOCK_SHARE { continue }
+        for row in st.tables[ti].rows {
+            for x in [row.xmin, row.xmax] { if x != 0u64 && x != tx.xid && st.active_xids.contains(x) && !all.contains(x) { all.push(x) } }
+        }
+    }
+    note_waits(mut st, tx.xid, all)
+}
+
+@overflow(wrap)
+fn p_follows_dot(toks: Vec<Token>, i: u64) -> bool { i > 0u64 && toks[i - 1u64].kind == TOK_SYM && text_is(toks[i - 1u64].text, ".") }
+
+/// Does anyone `xid` waits for wait for `xid` in turn?
+pub fn waits_in_circle(st: EngineState, xid: u64, session_id: u32) -> bool {
+    if xid == 0u64 { return false }
+    let me: Vec<u64> = [xid, session_node(session_id)]
+    let todo: Vec<u64> = []
+    for e in st.wait_edges { if e.0 == xid && !todo.contains(e.1) { todo.push(e.1) } }
+    let i: u64 = 0u64
+    while i < todo.len() {
+        let node = todo[i]
+        i = i + 1u64
+        if node == 0u64 { continue }
+        if me.contains(node) { return true }
+        for e in st.wait_edges { if e.0 == node && !todo.contains(e.1) { todo.push(e.1) } }
+    }
+    false
+}
+
+// --- LOCK TABLE ---
+
+const LOCK_MODES: str = "access share,row share,row exclusive,share update exclusive,share,share row exclusive,exclusive,access exclusive"
+
+/// The mode `words` stand for, or 0.
+fn lock_mode_named(words: str) -> u8 {
+    let mode = TLOCK_ACCESS_SHARE
+    for m in LOCK_MODES.split(",") {
+        if m == words { return mode }
+        mode = mode + 1u8
+    }
+    0u8
+}
+
+/// The mode a LOCK statement asks for.
+@overflow(wrap)
+fn lock_mode_of(toks: Vec<Token>) -> u8 {
+    for i in 0u64..toks.len() {
+        if toks[i].kind != TOK_IDENT || toks[i].num != 0i64 || !text_is(toks[i].text, "in") { continue }
+        let words = ""
+        for k in i + 1u64..toks.len() {
+            if text_is(toks[k].text, "mode") { let m = lock_mode_named(words); return if m == 0u8 { TLOCK_ACCESS_EXCL } else { m } }
+            words = if words.len() > 0u64 { "${words} ${toks[k].text}" } else { toks[k].text.clone() }
+        }
+    }
+    TLOCK_ACCESS_EXCL
+}
+
+/// Any of the privileges that let a role take a lock of `mode`.
+fn lock_rights(mode: u8) -> u32 {
+    let w = PRIV_UPDATE | PRIV_DELETE | PRIV_TRUNCATE
+    if mode <= TLOCK_ROW_EXCLUSIVE { w = w | PRIV_INSERT }
+    if mode == TLOCK_ACCESS_SHARE { w = w | PRIV_SELECT }
+    w
+}
+
+/// `LOCK [TABLE] [ONLY] name [*] [, ...] [IN mode MODE] [NOWAIT]`, also of what a view reads, with its owner's rights.
+@overflow(wrap)
+pub fn lock_tables(mut st: EngineState, tx: TxnState, move toks: Vec<Token>, implicit_tx: bool) -> ExecOutput fails { PgError } {
+    if implicit_tx { fail pg_err(SqlState.NoActiveSqlTransaction, "LOCK TABLE can only be used in transaction blocks") }
+    let mode = lock_mode_of(toks)
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let _ = p_eat_kw(mut p, "table")
+    let all: Vec<(u64, u32)> = []      // table, whose rights count (0: has been seen to)
+    while true {
+        let only = p_eat_kw(mut p, "only")
+        let paren = only && p_eat_sym(mut p, "(")
+        let (schema, name) = parse_qualified_object(mut p)?
+        need_schema_usage(st, tx.snapshot, schema)?
+        let idx = if schema.len() > 0u64 { rel_in_ns(st, tx.snapshot, schema, name) } else { find_rel(st, tx.snapshot, name) }
+        if idx < 0i64 { fail pg_err(SqlState.UndefinedTable, "relation \"${if schema.len() > 0u64 { "${schema}." } else { "" }}${name}\" does not exist") }
+        if paren { p_require_sym(mut p, ")")? } else { let _ = p_eat_sym(mut p, "*") }
+        lock_closure(st, tx, idx.to_u64(), tx.snapshot.role, only, mut all)?
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    if p_eat_kw(mut p, "in") {
+        let words = ""
+        while !p_at_end(p) && !p_is_kw(p, "mode") {
+            words = if words.len() > 0u64 { "${words} ${p_peek(p).text}" } else { p_peek(p).text.clone() }
+            p.pos = p.pos + 1u64
+        }
+        if lock_mode_named(words) == 0u8 { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", words) }
+        p_require_kw(mut p, "mode")?
+    }
+    let nowait = p_eat_kw(mut p, "nowait")
+    expect_statement_end(p)?
+    if mode >= TLOCK_ROW_EXCLUSIVE { check_not_standby(st, "LOCK TABLE")? }
+    for e in all {
+        if e.1 == 0u32 || (rights_of(st, tx.snapshot, e.1, SEC_RELATION, st.tables[e.0].oid, false) & lock_rights(mode)) != 0u32 { continue }
+        fail denied("permission denied for ${if st.tables[e.0].relkind == REL_VIEW { "view" } else { "table" }} ${st.tables[e.0].name}")
+    }
+    for e in all {
+        let ti = e.0
+        let holder = table_altered_by_other(st, ti, tx.xid)
+        if holder == 0u64 { holder = check_table_lock(st, st.tables[ti].oid, tx.xid, mode) }
+        if holder == 0u64 && mode >= TLOCK_SHARE { holder = foreign_row_writer(st, ti, tx.xid) }
+        if holder == 0u64 && mode >= TLOCK_SHARE {
+            holder = foreign_row_lock(st, st.tables[ti].oid, tx.xid, if mode >= TLOCK_EXCLUSIVE { LOCK_KEY_SHARE } else { LOCK_NO_KEY_UPDATE })
+        }
+        if holder != 0u64 {
+            if nowait { fail pg_err_of(SqlState.LockNotAvailable, "could not obtain lock on relation \"%\"", st.tables[ti].name) }
+            return exec_would_block(holder)
+        }
+    }
+    for e in all { let _ = acquire_table_lock(mut st, st.tables[e.0].oid, tx.xid, mode) }
+    exec_tag_only("LOCK TABLE")
+}
+
+/// Table `ti`, its children unless `only`, and if it is a view what it reads.
+fn lock_closure(st: EngineState, tx: TxnState, ti: u64, role: u32, only: bool, mut all: Vec<(u64, u32)>) fails { PgError } {
+    for e in all { if e.0 == ti { return } }
+    let kind = st.tables[ti].relkind
+    if kind != REL_VIEW && !is_table_rel(kind) { fail pg_err_detail(SqlState.WrongObjectType, "cannot lock relation \"${st.tables[ti].name}\"", "This operation is not supported for ${if kind == REL_SEQUENCE { "sequences" } else if kind == REL_MATVIEW { "materialized views" } else if kind == REL_FOREIGN_TABLE { "foreign tables" } else { "composite types" }}.") }
+    all.push((ti, role))
+    if kind == REL_VIEW {
+        let owner = owner_of(st, tx.snapshot, SEC_RELATION, st.tables[ti].oid)
+        for oid in st.tables[ti].view_deps {
+            let at = live_table(st, oid, tx.xid)
+            if at >= 0i64 && (st.tables[at.to_u64()].relkind == REL_VIEW || is_table_rel(st.tables[at.to_u64()].relkind)) { lock_closure(st, tx, at.to_u64(), owner, false, mut all)? }
+        }
+        return
+    }
+    if only { return }
+    let kids: Vec<u64> = if kind == REL_PARTITIONED_TABLE { part_target_tis(st, tx, ti, false) } else { [] }
+    if kind != REL_PARTITIONED_TABLE { collect_inherit_tree(st, tx.snapshot, ti, mut kids) }
+    for k in kids { let known = false; for e in all { if e.0 == k { known = true } }; if !known { all.push((k, 0u32)) } }
 }
