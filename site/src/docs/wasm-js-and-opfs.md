@@ -3,7 +3,7 @@ title: JavaScript, WebAssembly and OPFS
 description: The npm and JSR package @bloodgres/bloodgres for Node, Deno, browsers and workers, with every export, type mapping, limit and error, OPFS persistence, the wire helpers and the raw WebAssembly ABI.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wasm-js-and-opfs.md
 order: 12
-applies_to: Package @bloodgres/bloodgres, version 0.6.1 (Phases 0-18), Node 18 or later, Deno, current browsers
+applies_to: Package @bloodgres/bloodgres, version 0.6.2 (Phases 0-18), Node 18 or later, Deno, current browsers
 scope: Install, Bloodgres, BloodgresSession, type decoding and parameters, transactions, branches, images, OPFS storage, wire module, WASM ABI, differences from the native engine
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wire.ts, js/dist/mod.d.ts, js/dist/opfs.d.ts, js/dist/wire.d.ts, blood/pkg/bloodgres_wasm/src, docs/PACKAGING.md
@@ -24,7 +24,7 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 
 ## Install {#install}
 
-`@bloodgres/bloodgres@0.6.1` is published on npm and JSR with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
+`@bloodgres/bloodgres@0.6.2` ships with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
 
 ```sh
 npm install @bloodgres/bloodgres          # Node 18+, bundlers, browsers
@@ -45,7 +45,7 @@ npm install ./js               # in your project, give the full path
 | Entry points | `@bloodgres/bloodgres`, `@bloodgres/bloodgres/opfs`, `@bloodgres/bloodgres/wire` |
 | Module format | ES modules only; `require()` of CommonJS is not provided |
 | Dependencies | None |
-| WASM file | `dist/bloodgres.oz.wasm`, 3.58 MiB (3,754,222 bytes); 1,538.8 KiB (1.50 MiB / 1,575,751 bytes) with gzip; imports nothing |
+| WASM file | `dist/bloodgres.oz.wasm`, 3.74 MiB (3,922,644 bytes); 1,587.1 KiB (1.55 MiB / 1,625,202 bytes) with gzip; 4 MiB stack; imports nothing |
 | Where the file is searched | Beside the module, through `import.meta.url` |
 
 A bundler may move the module away from the WASM file. Then pass `wasmUrl`, `wasmBytes` or `wasmModule`.
@@ -92,8 +92,8 @@ These names do NOT exist: `openOpfsSync`, `execWire`, `Notification`, `ColumnTyp
 | `onNotification` | `(listener: (n: PgNotification) => void) => () => void` | Returns the function that stops it |
 | `pollNotifications` | `() => PgNotification[]` | Collects what other sessions sent |
 | `execProtocolRaw` | `(input: Uint8Array) => Uint8Array` | PostgreSQL protocol messages in and out |
-| `snapshot` | `() => number` | Committed state |
-| `branch` | `(snapshot: number) => Bloodgres` | Copy-on-write copy in the same instance. Unknown number: `RangeError` |
+| `snapshot` | `() => BloodgresSnapshot` | Committed state handle with `.id`, `.free()`, `.dispose()`, and `[Symbol.dispose]` (releases snapshot memory in the WASM engine) |
+| `branch` | `(snapshot: BloodgresSnapshot \| number) => Bloodgres` | Copy-on-write copy in the same instance. Unknown handle/id: `RangeError` |
 | `dumpImage` | `() => Uint8Array` | All databases; same format as `db.bg` |
 | `walBytesWritten` | `() => bigint` | |
 | `close` | `() => void` | Branches stay open |
@@ -245,7 +245,7 @@ db.close();
 | Topic | In WASM |
 | --- | --- |
 | Storage | Memory only; `CHECKPOINT` and `VACUUM` run and write no file |
-| `COPY … FROM STDIN` through `exec` / `query` | Rejected cleanly with `BloodgresError("0A000")`; session stays usable. Use `INSERT`, or `execProtocolRaw` |
+| `COPY … FROM STDIN` through `exec` / `query` | Rejected cleanly with `BloodgresError("57014")`; session stays usable. Use `INSERT`, or `execProtocolRaw` |
 | `COPY … TO STDOUT` through `exec` | Runs, but the rows are thrown away. Use `SELECT`, or `execProtocolRaw` |
 | `statement_timeout` | Does not stop a running statement; the clock stands still during a call |
 | Lock wait | `55P03` at once |

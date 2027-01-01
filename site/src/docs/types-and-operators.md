@@ -3,7 +3,7 @@ title: Types and operators
 description: Every Bloodgres data type with OID, array OID, wire formats, literals and limits, plus every operator, vector distance, interval rule and time zone name.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/types-and-operators.md
 order: 3
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Data types, OIDs, text and binary encodings, casts, literal formats, operators by type, vector distances, time zones, missing types and operators
 related: [functions-and-aggregates.md](functions-and-aggregates.md), [ddl-and-schema.md](ddl-and-schema.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md)
 sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood
@@ -96,7 +96,7 @@ Using one fails with `42704`.
 | `varchar(n)`, `char(n)` | `n` 1 to 10,485,760, counted in characters | `22023` in the declaration, `22001` for a value |
 | `vector(n)` | `n` 1 to 16,000 | `22023` in the declaration, `22P02` for a value |
 | `date` input | Years 0001 to 9999 | `22P02` |
-| `json` and `jsonb` nesting | 64 levels | `0A000` |
+| `json` and `jsonb` nesting | 64 levels | `54001` |
 | A `tsvector` lexeme | 2,046 bytes | `54000` |
 | One stored value after decompression | 64 MiB | `54000` |
 

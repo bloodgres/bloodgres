@@ -4,7 +4,7 @@ Bloodgres is written in Blood, but building a Rust program against it need not i
 compiler: `bloodgres-sys` links an already built native library. `cargo build` never downloads
 one.
 
-> **`v0.6.1` is published** on [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) (`@bloodgres/bloodgres`), [JSR](https://jsr.io/@bloodgres/bloodgres), [PyPI](https://pypi.org/project/bloodgres/) (`bloodgres`), the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.6.1`), and [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.1). On `bloodgres-sys 0.6.1` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
+> **`v0.6.2` is released** on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) and the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.6.2`), with [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) (`@bloodgres/bloodgres`), [JSR](https://jsr.io/@bloodgres/bloodgres), and [PyPI](https://pypi.org/project/bloodgres/) (`bloodgres`) manifests at `0.6.2`. On `bloodgres-sys` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
 
 ## Supplying the native library
 
@@ -39,7 +39,7 @@ release's `SHA256SUMS.txt`, unpack it and point at it:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.6.1.tar.gz
+tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.6.2.tar.gz
 export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
 ```
 
@@ -114,15 +114,16 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 ## Size budgets
 
-| Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.6.1) |
+| Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.6.2) |
 |---|---|---|---|
-| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 9,311,370 bytes (8.88 MiB, compacted; `.text` 3,848,040 B / 3.67 MiB) |
-| Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | ~3.0 MB |
-| `bloodgres.oz.wasm`, gzipped | ≤ 1.60 MiB (`1677728` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,538.8 KiB (1,575,751 B / 1.50 MiB; `bloodgres.oz.wasm` 3,754,222 B / 3.58 MiB, zero imports) |
+| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 6,542,746 bytes (6.24 MiB, ELF-compacted; `.text` 4,617,816 B / 4.40 MiB) |
+| Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | ~2.7 MB |
+| `bloodgres` CLI (stripped release) | — | `[profile.release]` `strip = "symbols"` | 8,528,512 bytes (8.13 MiB) |
+| `bloodgres.oz.wasm`, gzipped | ≤ 1.60 MiB (`1677728` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,587.1 KiB (1.55 MiB / 1,625,202 B; `bloodgres.oz.wasm` 3,922,644 B / 3.74 MiB, 4 MiB stack, zero imports) |
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
 it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1677728`,
-1.60 MiB) covers all of Phases 0–18 (`v0.6.1`) at ~2× smaller than PGlite with zero imports.
+1.60 MiB) covers all of Phases 0–18 and `v0.6.2` at ~2× smaller than PGlite with zero imports.
 
 ## Symbol hygiene
 

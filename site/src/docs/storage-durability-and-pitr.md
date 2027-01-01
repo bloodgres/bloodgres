@@ -3,7 +3,7 @@ title: Storage, durability, backup and point-in-time recovery
 description: Files of a Bloodgres database directory, WAL and page formats, checkpoints, group commit, TOAST, VACUUM, snapshots, images, WAL archiving and point-in-time recovery, with exact limits.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/storage-durability-and-pitr.md
 order: 8
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
 scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, pg_dump and pg_restore, archive, PITR
 related: [replication-and-cdc.md](replication-and-cdc.md), [rust-api-and-cli.md](rust-api-and-cli.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/persist.blood, blood/pkg/bloodgres/src/pitr13.blood, blood/pkg/bloodgres/src/bufpool12.blood, blood/pkg/bloodgres/src/toast12.blood, blood/pkg/bloodgres/src/spill12.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/bin/bloodgres.rs
@@ -34,6 +34,8 @@ sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/per
 | `owner.lock` | `0600` | Lock file of the process that owns the directory |
 | `endpoint.meta` | `0600` | Address and token of the running server; removed at shutdown |
 | `cluster.id` | `0600` | System identifier for replication |
+| `standby.signal` | `0600` | Marks a standby directory read-only until promoted (`--promote` or `Server::promote()`) |
+| `timeline.history`, `archive.id`, `boot_password.seeded` | `0600` | Timeline lineage, archive identity, and bootstrap password marker |
 | `scram_mock.key` | `0600` | Key for fake SCRAM salts |
 | `tmp/` | `0700` | Spill files of running statements |
 | `*.tmp`, `.db.bg.restore*`, `wal.bg.restore-bak-*` | `0600` | Short-lived files of checkpoints and restores |
@@ -82,7 +84,8 @@ This is not the PostgreSQL WAL format. PostgreSQL tools such as `pg_waldump` can
 | 8 | Partitions | 19 | Collations (`BGCL`) |
 | 9 | TOAST value put | 20 | Foreign data wrappers, servers, mappings & foreign tables (`BGFD`) |
 | 10 | TOAST value drop | 21 | Two-phase commit (`PREPARE`/`COMMIT`/`ROLLBACK PREPARED`, `BG2P`) |
-| 11 | Vacuum compaction | | |
+| 11 | Vacuum compaction | 22 | External TOAST reference (`OP_TOAST_REF`) |
+| | | 23 | Logical CDC record (`OP_LOGICAL`) |
 
 ## Group commit {#group-commit}
 
@@ -108,6 +111,7 @@ More sessions that commit together give more commits per second. Many statements
 | `BGFD` | Foreign data wrappers, servers, user mappings, and foreign tables | Any FDW object exists |
 | `BG2P` | Active prepared transactions (`PREPARE TRANSACTION`) | Any unresolved 2PC transaction exists |
 | `BGRP` | Timeline, WAL LSN, archived LSN, replication slots | The engine is durable and has written WAL |
+| `BGLC` | Durable unread logical CDC backlog | Unread logical replication slot changes exist |
 
 An unknown section, a section twice or a wrong checksum gives `XX001`. An unknown section version gives `0A000`.
 

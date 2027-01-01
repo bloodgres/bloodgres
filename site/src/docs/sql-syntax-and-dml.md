@@ -3,7 +3,7 @@ title: SQL syntax and DML
 description: Every SQL statement, clause and expression form the Bloodgres parser accepts, what it accepts but ignores, and the SQLSTATE of everything it rejects.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/sql-syntax-and-dml.md
 order: 1
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Lexical rules, SELECT, INSERT, UPDATE, DELETE, MERGE, COPY, EXPLAIN, PREPARE and EXECUTE, utility statements, hard limits, unsupported grammar
 related: [ddl-and-schema.md](ddl-and-schema.md), [types-and-operators.md](types-and-operators.md), [functions-and-aggregates.md](functions-and-aggregates.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/query.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/dml6b.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/explain6b.blood, blood/pkg/bloodgres/src/join9.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/session_state.blood

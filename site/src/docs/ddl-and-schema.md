@@ -3,7 +3,7 @@ title: DDL and schema
 description: Every CREATE, ALTER, DROP, TRUNCATE and COMMENT form in Bloodgres, with constraint rules, index methods, partitioning, ignored options and exact SQLSTATEs.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/ddl-and-schema.md
 order: 2
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Databases, tables, columns, constraints, sequences, indexes (B-tree, GIN, HNSW), views, materialized views, enums, extensions, partitioning, ALTER, DROP, TRUNCATE, COMMENT
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [security-auth-and-rls.md](security-auth-and-rls.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/ddl.blood, blood/pkg/bloodgres/src/constraints.blood, blood/pkg/bloodgres/src/fk.blood, blood/pkg/bloodgres/src/fk_ddl.blood, blood/pkg/bloodgres/src/secindex.blood, blood/pkg/bloodgres/src/partition11.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/hnsw.blood, blood/pkg/bloodgres/src/gin9.blood, blood/pkg/bloodgres/src/range_net10.blood
@@ -18,7 +18,7 @@ DDL is transactional: `ROLLBACK` undoes any statement on this page except `CREAT
 | Object | CREATE | ALTER | DROP |
 | --- | --- | --- | --- |
 | `DATABASE` | [Yes](#databases) | `OWNER TO`, `SET`/`RESET` | Yes |
-| `SCHEMA` | Yes (`CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]`; needs superuser or owner of `public`, `42501`) | `RENAME TO`, `OWNER TO` | Yes (`CASCADE`/`RESTRICT`) |
+| `SCHEMA` | Yes (`CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` + inline elements; needs superuser, DB owner, or `CREATE ON DATABASE`, `42501`) | `RENAME TO`, `OWNER TO` | Yes (`CASCADE`/`RESTRICT`, case-sensitive) |
 | `TABLE` | [Yes](#create-table) | [Yes](#alter-table) | Yes |
 | `INDEX` | [Yes](#indexes) | `RENAME TO`, `ATTACH PARTITION` | Yes |
 | `SEQUENCE` | [Yes](#sequences) | `RESTART`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `CYCLE`, `OWNER TO`, `OWNED BY` | Yes |
@@ -34,7 +34,7 @@ DDL is transactional: `ROLLBACK` undoes any statement on this page except `CREAT
 | `ROLE`, `USER`, `POLICY` | [security-auth-and-rls.md](security-auth-and-rls.md) | Yes (`SET`/`RESET` too) | Yes |
 | `AGGREGATE`, `OPERATOR`, `CAST`, `STATISTICS`, `EVENT TRIGGER`, `PUBLICATION`, `SUBSCRIPTION`, `LANGUAGE`, `TABLESPACE` | `0A000` | `0A000` | `0A000` |
 
-Multiple user schemas are supported (`CREATE SCHEMA`, `SET search_path`, per-schema `USAGE`/`CREATE` privileges). The default `search_path` is `"$user", public`. `CREATE SCHEMA` requires a superuser or the owner of `public` (`42501` for plain login roles), and `AUTHORIZATION role` requires membership in `role` or superuser; see [privilege rules](security-auth-and-rls.md#superuser-only). For FDW objects, `CREATE`/`ALTER`/`DROP FOREIGN DATA WRAPPER` and `CREATE SERVER` require superuser (`42501`), while `ALTER`/`DROP SERVER`, `CREATE`/`ALTER`/`DROP USER MAPPING`, and `CREATE`/`ALTER`/`DROP FOREIGN TABLE` enforce PostgreSQL 18 ownership and schema `CREATE` privileges.
+Multiple user schemas are supported (`CREATE SCHEMA`, `SET search_path`, per-schema `USAGE`/`CREATE` privileges, dotted and case-sensitive quoted names, inline `CREATE SCHEMA ... CREATE TABLE/VIEW` elements). The default `search_path` is `"$user", public`. `CREATE SCHEMA` requires a superuser, the database owner, or `CREATE ON DATABASE` (`42501` otherwise), and `AUTHORIZATION role` requires membership in `role` or superuser; see [privilege rules](security-auth-and-rls.md#superuser-only). Following PostgreSQL 15+ (CVE-2018-1058), `PUBLIC` does **not** have `CREATE` on `public` by default. For FDW objects, `CREATE`/`ALTER`/`DROP FOREIGN DATA WRAPPER` and `CREATE SERVER` require superuser (`42501`), while `ALTER`/`DROP SERVER`, `CREATE`/`ALTER`/`DROP USER MAPPING`, and `CREATE`/`ALTER`/`DROP FOREIGN TABLE` enforce PostgreSQL 18 ownership and schema `CREATE` privileges.
 
 ## Options that are accepted but do nothing {#ignored-options}
 
@@ -42,8 +42,7 @@ No error tells you about these. Check generated migrations for them.
 
 | Text | Actual behaviour |
 | --- | --- |
-| `CREATE TEMP TABLE`, `TEMPORARY`, `UNLOGGED`, `GLOBAL`, `LOCAL` | Creates a normal, permanent, logged table that all sessions see |
-| `ON COMMIT DROP`, `ON COMMIT DELETE ROWS` | Nothing happens at commit |
+| `GLOBAL`, `LOCAL` (on `CREATE TEMP TABLE`) | Ignored (session-scoped `TEMP`/`TEMPORARY`, `ON COMMIT PRESERVE ROWS \| DELETE ROWS \| DROP`, and non-persistent `UNLOGGED` tables are supported) |
 | `WITH (fillfactor = ...)`, `TABLESPACE x` after a table definition | Ignored |
 | Index key `ASC`, `DESC`, `NULLS FIRST/LAST`, `WITH (...)`, `TABLESPACE` | Ignored (except `IVFFlat` `lists` and `INCLUDE (...)`, which are supported) |
 | `WITH (m = ..., ef_construction = ...)` on an HNSW index | Ignored; see [HNSW](#hnsw) |

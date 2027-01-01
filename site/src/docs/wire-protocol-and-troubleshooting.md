@@ -3,7 +3,7 @@ title: Wire protocol, compatibility boundaries and error recovery
 description: PostgreSQL v3 protocol messages that Bloodgres accepts and sends, parameter type inference, binary formats, COPY framing, cancel, limits, every unsupported feature with its error code, and a playbook from error to fix.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.md
 order: 14
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18); protocol version 3.0
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18); protocol version 3.0
 scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, Phases 14 to 18, silent differences, error recovery
 related: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [security-auth-and-rls.md](security-auth-and-rls.md), [replication-and-cdc.md](replication-and-cdc.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/query.blood, crates/bloodgres/src/server.rs, crates/bloodgres/src/repl.rs, README.md
@@ -29,7 +29,7 @@ After login the server sends `AuthenticationOk`, these `ParameterStatus` values,
 
 | Parameter | Value |
 | --- | --- |
-| `server_version` | `16.0 (Bloodgres)` (`SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.1)`; differential oracle & `pg_dump`/`pg_restore` verified against PostgreSQL 18.7) |
+| `server_version` | `16.0 (Bloodgres)` (`SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.2)`; differential oracles & `pg_dump`/`pg_restore` verified against PostgreSQL 18.7) |
 | `server_encoding`, `client_encoding` | `UTF8` |
 | `DateStyle` | `ISO, MDY` |
 | `TimeZone` | `UTC` |
@@ -46,7 +46,7 @@ After login the server sends `AuthenticationOk`, these `ParameterStatus` values,
 | Parse | `P` | One statement; two give `42601`. An existing name is **replaced** without an error |
 | Bind | `B` | Text and binary parameters and results. **The number of parameters is not checked**: a missing one is `NULL`, an extra one is ignored |
 | Describe | `D` | `S` statement: parameter types, then columns with format 0. `P` portal: columns with the formats of Bind |
-| Execute | `E` | Runs to the end. **The row limit is ignored**; `PortalSuspended` is never sent |
+| Execute | `E` | Honors `max_rows` and sends `PortalSuspended` (`s`) when more rows remain without re-executing the statement |
 | Close | `C` | Always `CloseComplete`, also for an unknown name |
 | Sync | `S` | Ends the group; `ReadyForQuery` |
 | Flush | `H` | Accepted; replies are sent anyway |
@@ -167,7 +167,7 @@ A cancel request is accepted without TLS, also with `--require-tls`. In process,
 
 ## What is not supported {#boundaries}
 
-Version 0.6.1 builds on `v0.6.0` (**all 19 roadmap phases, Phases 0 to 18**) with privilege enforcement for schemas/extensions/FDWs (#11), PostgreSQL ARE bracket escapes & POSIX classes (#12), multi-schema `bloodgres dump` & `restore --sql` (#13), SQL-standard `POSITION(substring IN string)` (#14), and live **PostgreSQL 18.7** oracle & `pg_dump`/`pg_restore` verification. The sections below summarize what moved from unsupported to supported in `v0.6.0` (preserving section anchors) and list the remaining PostgreSQL differences.
+Version 0.6.2 builds on `v0.6.0`–`v0.6.1` (**all 19 roadmap phases, Phases 0 to 18**) with ordered-set aggregates (`percentile_cont`/`percentile_disc`/`mode`, #15), all 8 `pg_*_size` / `pg_size_pretty` / `pg_size_bytes` functions (#16), PostgreSQL 18 `CREATE SCHEMA` authorization & extended `search_path` (#17), P0 stability/security/wire/storage/replication/FFI/OPFS hardening (#18–#22), 5,080× GIN & binary/WASM compaction (#23), SHA-pinned CI + MIT `LICENSE` (#24), and 3/3 live **PostgreSQL 18.7** differential oracles & `pg_dump`/`pg_restore` verification. The sections below summarize what moved from unsupported to supported in `v0.6.0`–`v0.6.2` (preserving section anchors) and list the remaining PostgreSQL differences.
 
 ### Phase 14: schemas and DDL (Shipped in v0.6.0) {#phase-14}
 
@@ -257,8 +257,6 @@ No error tells you about these. Check for them when you move an application from
 
 | You write | What happens |
 | --- | --- |
-| `BEGIN READ ONLY` | Writes still work |
-| `CREATE TEMP TABLE`, `UNLOGGED` | A normal, durable table that everyone sees |
 | `SET timezone = '…'` | Output stays in UTC |
 | `SET wrong_name = 1` | Accepted |
 | `x::varchar(3)`, `timestamp(3)` | Not cut, not rounded |

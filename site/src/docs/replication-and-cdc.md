@@ -3,7 +3,7 @@ title: Replication, standbys and change data capture
 description: Physical streaming to read-only Bloodgres standbys, promotion, replication slots, test_decoding and pgoutput change streams, the walsender protocol, and what differs from PostgreSQL.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/replication-and-cdc.md
 order: 9
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18). Streaming needs the native Rust server or CLI; slot functions work in every engine
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18). Streaming needs the native Rust server or CLI; slot functions work in every engine
 scope: Standby setup, promotion, read-only errors, slots, logical decoding by SQL and by protocol, replication commands, message layouts, limits
 related: [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [security-auth-and-rls.md](security-auth-and-rls.md)
 sources: blood/pkg/bloodgres/src/repl13.blood, crates/bloodgres/src/repl.rs, crates/bloodgres/src/server.rs, crates/bloodgres/tests/phase13_repl_pitr.rs
@@ -102,7 +102,7 @@ Message: `cannot execute % in a read-only transaction`.
 | --- | --- |
 | Rust server | `server.promote()`: stops the receiver, then makes the engine writable |
 | Rust engine | `engine.promote()` or `engine.set_standby(false)` |
-| CLI | None. There is no `bloodgres promote` and no signal for it |
+| CLI | `bloodgres serve --dir ./standby --promote` (clears `standby.signal` and promotes the standby to a writable primary on a new timeline) |
 | SQL | None. `pg_promote()` does not exist (`42883`) |
 
 Promotion increases the timeline by one. Nothing stops the old primary: make sure that it is down before you promote. There is no automatic failover and no rewind; to use an old primary as a standby, [seed](#seed) it again from the new primary.
@@ -228,7 +228,7 @@ The server answers `W` (CopyBothResponse). After that every `d` (CopyData) messa
 | Payload, physical | One or more WAL v3 frames |
 | Payload, logical | One text line of the plugin |
 | Confirming | The slot moves only when the client sends `r` with a flush position |
-| Flow control | At most 4096 changes without a confirmation, then the server waits |
+| Flow control | Transactions of any size stream whole without deadlocking at 4096 lines; active slots enforce single-consumer exclusion (`55006`); unread changes survive clean restart via `BGLC` |
 | End | Client sends `c` (CopyDone); the server answers `c` and the tag `START_REPLICATION` |
 
 Every line of a transaction has the same position. Confirm only after you have handled the `COMMIT` line: confirming at `BEGIN` skips the rest of that transaction after a reconnect. A client that never confirms stops getting changes after 4096 lines.

@@ -3,7 +3,7 @@ title: Security, authentication and row-level security
 description: Roles, GRANT and REVOKE, SET ROLE, privilege functions, row-level security, cleartext and SCRAM login, TLS 1.3, Unix socket trust, files on disk and connection limits in Bloodgres.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/security-auth-and-rls.md
 order: 7
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
 scope: Role statements and options, object privileges, membership, RLS policies, authentication modes, channel binding, TLS, socket trust, credential files, admission limits
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/engine.blood, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs
@@ -92,6 +92,7 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...]
 | Column list `priv (col, ...) ON table` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES` |
 | `SEQUENCE name`, `ALL SEQUENCES IN SCHEMA s` | `USAGE`, `SELECT`, `UPDATE`, `ALL` |
 | `SCHEMA name` | `USAGE`, `CREATE`, `ALL` |
+| `LARGE OBJECT oid` | `SELECT`, `UPDATE`, `ALL` |
 | `FUNCTION \| PROCEDURE name(args)`, `ALL FUNCTIONS IN SCHEMA s` | `EXECUTE`, `ALL` |
 
 | Not supported | SQLSTATE |
@@ -101,7 +102,7 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...]
 | `GRANTED BY` | `42601` |
 | Circular membership | `0LP01` |
 
-`PUBLIC` can create tables in schema `public` by default (PostgreSQL 15 and later do not allow this). Take the right away with `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
+Following PostgreSQL 15+ (CVE-2018-1058), `PUBLIC` does **not** have `CREATE` on schema `public` by default (only `USAGE`). Grant it explicitly when needed with `GRANT CREATE ON SCHEMA public TO role`. Role membership `REVOKE` enforces `RESTRICT` / `CASCADE` (`2BP01` on dependent privileges without `CASCADE`).
 
 ```sql
 CREATE TABLE invoice (id int PRIMARY KEY, total numeric);

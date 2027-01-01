@@ -3,7 +3,7 @@ title: Functions and aggregates
 description: Complete inventory of the built-in Bloodgres functions, aggregates, window functions and set-returning functions, with return types, and the PostgreSQL functions that are absent.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.md
 order: 4
-applies_to: Bloodgres engine 0.6.1 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Text, regex, math, date, JSON, array, range, network, full-text, trigram, vector, hash, XML, catalog, privilege, advisory and replication functions; aggregates; window functions; absent functions
 related: [types-and-operators.md](types-and-operators.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [replication-and-cdc.md](replication-and-cdc.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/fns6b.blood, blood/pkg/bloodgres/src/fromfn.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood, blood/pkg/bloodgres/src/row6b.blood, blood/pkg/bloodgres/src/window6b.blood, blood/pkg/bloodgres/src/xml6b.blood
@@ -243,7 +243,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.6.1)` |
+| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.6.2)` |
 | `current_database()`, `current_catalog` | `text` | |
 | `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | First existing schema on `search_path`; e.g. `public` / `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |
@@ -256,6 +256,9 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `pg_stat_reset()` | `void` | |
 | `txid_current()`, `pg_current_xact_id()` | `int8` | |
 | `pg_column_size(any)` | `int4` | Size of the value, not of its compressed form |
+| `pg_database_size(name \| oid)` | `int8` | Estimated size in bytes of the database (`3D000` unknown name, `42704` unknown OID) |
+| `pg_relation_size(regclass [, fork])`, `pg_table_size(regclass)`, `pg_total_relation_size(regclass)`, `pg_indexes_size(regclass)`, `pg_tablespace_size(name \| oid)` | `int8` | Relation, table, total relation, indexes, and tablespace sizes in bytes |
+| `pg_size_pretty(int8 \| numeric)`, `pg_size_bytes(text)` | `text`, `int8` | Human-readable byte formatting and parsing (`'10 kB'`, `'2 MB'`, `'1 GB'`) |
 
 ## Catalog functions {#catalog}
 
@@ -359,9 +362,12 @@ All accept `DISTINCT`, `ORDER BY` inside the call and `FILTER (WHERE ...)`. With
 | `min(x)`, `max(x)` | Type of `x` | Any comparable type |
 | `bool_and(x)`, `every(x)`, `bool_or(x)` | `boolean` | |
 | `string_agg(text, sep)` | `text` | |
-| `array_agg(x)` | Array text, **declared as `text` (OID 25)** | Cast: `array_agg(x)::int[]` |
+| `array_agg(x)` | Typed array of `x` (e.g. `int4[]`, `text[]`) | Reports the real array type OID |
 | `jsonb_agg(x)` | `jsonb` | |
 | `json_agg(x)` | `json` | |
+| `percentile_cont(fraction \| float8[]) WITHIN GROUP (ORDER BY x)` | `float8` / `float8[]` | Ordered-set continuous percentile (supports `GROUP BY`, `FILTER`; out-of-range fraction: `22003`) |
+| `percentile_disc(fraction \| float8[]) WITHIN GROUP (ORDER BY x)` | Type of `x` / array | Ordered-set discrete percentile (supports `GROUP BY`, `FILTER`) |
+| `mode() WITHIN GROUP (ORDER BY x)` | Type of `x` | Most frequent non-null value (ties broken by `ORDER BY`) |
 
 `sum` and `avg` of `interval` fail with `0A000`: use `sum(extract(epoch FROM x))`. `avg(vector)` returns a meaningless value.
 
@@ -425,13 +431,12 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `ts_headline`, `strip`, `tsvector_to_array`, `numnode`, `querytree` | None |
 | `word_similarity`, `show_trgm`, `show_limit` | `similarity` |
 | `cosine_distance`, `l2_distance`, `inner_product`, `l1_distance`, `vector_dims`, `vector_norm`, `l2_normalize` | [Vector operators](types-and-operators.md#vector-operators) |
-| `stddev`, `variance`, `corr`, `covar_pop`, `percentile_cont`, `percentile_disc`, `mode`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
+| `stddev`, `variance`, `corr`, `covar_pop`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
 | `currval`, `lastval` | `INSERT ... RETURNING` |
 | `pg_typeof` | The type OID in the result description |
 | `pg_get_functiondef`, `pg_get_keywords` | `pg_proc.prosrc` |
 | `to_regtype`, `to_regproc` | `SELECT oid FROM pg_type WHERE typname = …`, `to_regprocedure` |
 | `pg_collation_is_visible`, `pg_opclass_is_visible`, `pg_operator_is_visible`, `pg_ts_config_is_visible`, `pg_tablespace_location`, `pg_partition_ancestors`, `getdatabaseencoding` | None |
-| `pg_relation_size`, `pg_total_relation_size`, `pg_table_size`, `pg_database_size`, `pg_size_pretty` | File sizes in the data directory |
 | `pg_cancel_backend`, `pg_terminate_backend` | The protocol's CancelRequest |
 | `pg_postmaster_start_time`, `inet_server_addr`, `inet_client_addr`, `pg_wal_lsn_diff` | None |
 | `enum_range`, `enum_first`, `enum_last` | `pg_enum` |

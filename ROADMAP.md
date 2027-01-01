@@ -8,9 +8,11 @@ All tracking issues and milestones live on GitHub:
 
 ---
 
-## Milestone 1: `v0.6.2` — Security, Stability, Durability & Open Issues `#15`–`#17` (In Progress)
+## Milestone 1: `v0.6.2` — Security, Stability, Durability & Open Issues `#15`–`#17` (Shipped)
 
 **Goal:** Close all three user-reported open issues (`#15`, `#16`, `#17`), eliminate all P0 server traps/crashes, privilege/auth bypasses, silent data-corruption/durability defects, and land the highest-ROI low-risk performance & binary/WASM size wins.
+
+*Verified on `v0.6.2`: `745/745` Blood core tests (`0 unsafe`/FFI in `124` files), `197/197` Rust release tests (including 3/3 live **PostgreSQL 18.7** differential oracles & `pg_dump`/`pg_restore`), `61/61` Node + `63/63` Deno WASM tests, `5/5` live connector suites, `6.24 MiB` compacted `libbloodgres.a` (`-2.77 MB`), `1.55 MiB` gzipped zero-import WASM, and `8.13 MiB` stripped CLI.*
 
 | Issue | Area | Scope & Deliverables | Priority |
 |---|---|---|---|
