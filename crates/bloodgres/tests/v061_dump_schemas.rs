@@ -1174,3 +1174,424 @@ async fn multi_schema_schema_only_and_data_only() {
         assert_eq!(next_q, 2);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_schema_edge_cases_and_verifier_regressions() {
+    let scratch = Scratch::new("regressions");
+    let src_dir = scratch.path("src");
+    let dst_dir = scratch.path("dst");
+    let dump1 = scratch.path("reg1.sql");
+    let dump2 = scratch.path("reg2.sql");
+
+    // Seed all regression scenarios:
+    // 1. Domain defaults (`CURRENT_DATE`, numeric literal) vs enum bare defaults.
+    // 2. Partitioned table with cross-schema FK + multi-level sub-partitioned table with FK.
+    // 3. Interleaved materialized view -> view -> materialized view -> view chain.
+    // 4. Functions referenced by domain CHECK (with transitive callee), table DEFAULT/CHECK/
+    //    GENERATED, expression index, table-querying LANGUAGE sql, and view-querying LANGUAGE sql.
+    // 5. Embedded double-quote schema/sequence/table identifiers (`"My ""Quoted"" Schema"`).
+    {
+        let srv = Server::open(&src_dir).expect("open src");
+        let c = connect(&srv.url("app")).await;
+        c.batch_execute(
+            r#"
+            CREATE SCHEMA other;
+            CREATE SCHEMA analytics;
+            CREATE SCHEMA "My ""Quoted"" Schema";
+
+            -- (1) Domain defaults vs enum defaults
+            CREATE DOMAIN other.my_date AS date;
+            CREATE DOMAIN other.my_score AS integer CHECK (VALUE >= 0);
+            CREATE TYPE other.status_t AS ENUM ('open', 'closed');
+
+            CREATE TABLE other.dom_defs (
+                id serial PRIMARY KEY,
+                dt other.my_date NOT NULL DEFAULT CURRENT_DATE,
+                sc other.my_score NOT NULL DEFAULT 7,
+                st other.status_t NOT NULL DEFAULT 'open',
+                tag text NOT NULL
+            );
+            INSERT INTO other.dom_defs (tag) VALUES ('  Hello World  '), ('  Second  ');
+
+            -- (4a) Pre-domain functions (with transitive helper callee)
+            CREATE FUNCTION other.str_len_ok(s text, min_len integer) RETURNS boolean
+                LANGUAGE sql IMMUTABLE AS $$ SELECT length(s) >= min_len $$;
+            CREATE FUNCTION other.ok_code(s text) RETURNS boolean
+                LANGUAGE sql IMMUTABLE AS $$ SELECT other.str_len_ok(s, 3) $$;
+            CREATE DOMAIN other.checked_code AS text CHECK (other.ok_code(VALUE));
+
+            -- (4b) Pre-table functions (DEFAULT / CHECK / GENERATED)
+            CREATE FUNCTION other.def_tag() RETURNS text
+                LANGUAGE sql VOLATILE AS $$ SELECT 'auto-tag'::text $$;
+            CREATE FUNCTION other.valid_n(x integer) RETURNS boolean
+                LANGUAGE sql IMMUTABLE AS $$ SELECT x > 0 AND x < 1000 $$;
+            CREATE FUNCTION other.dbl(x integer) RETURNS integer
+                LANGUAGE sql IMMUTABLE AS $$ SELECT x * 2 $$;
+
+            CREATE TABLE other.fn_tbl (
+                id serial PRIMARY KEY,
+                code other.checked_code NOT NULL,
+                n integer NOT NULL CHECK (other.valid_n(n)),
+                n2 integer GENERATED ALWAYS AS (other.dbl(n)) STORED,
+                tag text NOT NULL DEFAULT other.def_tag()
+            );
+            INSERT INTO other.fn_tbl (code, n) VALUES ('ABC', 21);
+
+            -- (4c) Expression index calling user function
+            CREATE FUNCTION other.norm_str(s text) RETURNS text
+                LANGUAGE sql IMMUTABLE AS $$ SELECT lower(trim(s)) $$;
+            CREATE INDEX idx_dom_defs_norm_tag ON other.dom_defs ((other.norm_str(tag)));
+
+            -- (2) Partitioned table + multi-level sub-partitioned table with cross-schema FKs
+            CREATE TABLE other.ref_parent (
+                id integer PRIMARY KEY,
+                label text NOT NULL
+            );
+            INSERT INTO other.ref_parent VALUES (1, 'one'), (2, 'two');
+
+            CREATE TABLE other.p_hash (
+                id integer PRIMARY KEY,
+                pid integer NOT NULL REFERENCES other.ref_parent(id)
+            ) PARTITION BY HASH (id);
+            CREATE TABLE other.p_hash_0 PARTITION OF other.p_hash
+                FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+            CREATE TABLE analytics.p_hash_1 PARTITION OF other.p_hash
+                FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+            INSERT INTO other.p_hash VALUES (1, 1), (2, 2), (3, 1), (4, 2);
+
+            CREATE TABLE other.sub_root (
+                id integer NOT NULL,
+                grp integer NOT NULL,
+                pid integer NOT NULL REFERENCES other.ref_parent(id),
+                PRIMARY KEY (id, grp)
+            ) PARTITION BY RANGE (grp);
+            CREATE TABLE other.sub_mid PARTITION OF other.sub_root
+                FOR VALUES FROM (0) TO (100) PARTITION BY LIST (id);
+            CREATE TABLE analytics.sub_leaf PARTITION OF other.sub_mid
+                FOR VALUES IN (1, 2);
+            INSERT INTO other.sub_root VALUES (1, 10, 1), (2, 20, 2);
+
+            -- (3) Interleaved matview -> view -> matview -> view chain
+            CREATE MATERIALIZED VIEW analytics.mv_base AS
+                SELECT id, label FROM other.ref_parent;
+            CREATE VIEW other.v_on_mv AS
+                SELECT id, upper(label) AS ulabel FROM analytics.mv_base;
+            CREATE MATERIALIZED VIEW analytics.mv_on_v AS
+                SELECT id, ulabel || '!' AS shout FROM other.v_on_mv;
+            CREATE VIEW other.v_top AS
+                SELECT id, shout FROM analytics.mv_on_v;
+
+            -- (4d) LANGUAGE sql functions querying a table vs querying a view
+            CREATE FUNCTION other.count_refs() RETURNS bigint
+                LANGUAGE sql STABLE AS $$ SELECT count(*) FROM other.ref_parent $$;
+            CREATE FUNCTION other.count_top_view() RETURNS bigint
+                LANGUAGE sql STABLE AS $$ SELECT count(*) FROM other.v_top $$;
+
+            -- (5) Embedded double-quote schema, sequence, table, and comment
+            CREATE SEQUENCE "My ""Quoted"" Schema"."q""seq" START WITH 77;
+            CREATE TABLE "My ""Quoted"" Schema"."t""1" (
+                id bigint PRIMARY KEY DEFAULT nextval('"My ""Quoted"" Schema"."q""seq"'),
+                val text NOT NULL
+            );
+            INSERT INTO "My ""Quoted"" Schema"."t""1" (val) VALUES ('embedded-quote-ok');
+            COMMENT ON SCHEMA "My ""Quoted"" Schema" IS 'embedded double quotes';
+            "#,
+        )
+        .await
+        .expect("seed regression db");
+        srv.checkpoint().expect("checkpoint src");
+    }
+
+    // 1. Dump deterministically and inspect critical DDL ordering & quoting.
+    let sql1 = run_bloodgres_dump(&src_dir, "app", &[], &dump1);
+    let sql2 = run_bloodgres_dump(&src_dir, "app", &[], &dump2);
+    assert_eq!(sql1, sql2, "regression dump must be deterministic");
+
+    // Bug #1: domain default must NOT be single-quoted into `'CURRENT_DATE'::other.my_date`
+    assert!(
+        !sql1.contains("'CURRENT_DATE'") && !sql1.contains("'current_date'"),
+        "domain CURRENT_DATE default must not be single-quoted:\n{sql1}"
+    );
+    // Bug #2: child partitions must not emit duplicate inherited FK constraints
+    assert!(
+        !sql1.contains("ALTER TABLE analytics.p_hash_1 ADD CONSTRAINT"),
+        "child partition analytics.p_hash_1 must not duplicate parent FK:\n{sql1}"
+    );
+    assert!(
+        !sql1.contains("ALTER TABLE other.p_hash_0 ADD CONSTRAINT"),
+        "child partition other.p_hash_0 must not duplicate parent FK:\n{sql1}"
+    );
+    assert!(
+        !sql1.contains("ALTER TABLE analytics.sub_leaf ADD CONSTRAINT"),
+        "sub-partition analytics.sub_leaf must not duplicate ancestor FK:\n{sql1}"
+    );
+    // Bug #3: interleaved matview -> view -> matview -> view emission order
+    let pos_mv_base = sql1
+        .find("CREATE MATERIALIZED VIEW analytics.mv_base")
+        .expect("mv_base in dump");
+    let pos_v_on_mv = sql1
+        .find("CREATE VIEW other.v_on_mv")
+        .expect("v_on_mv in dump");
+    let pos_mv_on_v = sql1
+        .find("CREATE MATERIALIZED VIEW analytics.mv_on_v")
+        .expect("mv_on_v in dump");
+    let pos_v_top = sql1
+        .find("CREATE VIEW other.v_top")
+        .expect("v_top in dump");
+    assert!(
+        pos_mv_base < pos_v_on_mv && pos_v_on_mv < pos_mv_on_v && pos_mv_on_v < pos_v_top,
+        "views/matviews out of dependency order:\n{sql1}"
+    );
+    // Bug #4: function ordering (pre-domain, pre-table, pre-index, post-view)
+    let pos_fn_len = sql1
+        .find("CREATE OR REPLACE FUNCTION other.str_len_ok")
+        .expect("str_len_ok in dump");
+    let pos_fn_ok = sql1
+        .find("CREATE OR REPLACE FUNCTION other.ok_code")
+        .expect("ok_code in dump");
+    let pos_dom_chk = sql1
+        .find("CREATE DOMAIN other.checked_code")
+        .expect("checked_code domain in dump");
+    assert!(
+        pos_fn_len < pos_fn_ok && pos_fn_ok < pos_dom_chk,
+        "domain CHECK helper functions must precede CREATE DOMAIN:\n{sql1}"
+    );
+    let pos_fn_norm = sql1
+        .find("CREATE OR REPLACE FUNCTION other.norm_str")
+        .expect("norm_str in dump");
+    let pos_idx_norm = sql1
+        .find("CREATE INDEX idx_dom_defs_norm_tag")
+        .expect("idx_dom_defs_norm_tag in dump");
+    assert!(
+        pos_fn_norm < pos_idx_norm,
+        "expression index function must precede CREATE INDEX:\n{sql1}"
+    );
+    let pos_fn_top = sql1
+        .find("CREATE OR REPLACE FUNCTION other.count_top_view")
+        .expect("count_top_view in dump");
+    assert!(
+        pos_v_top < pos_fn_top,
+        "view-querying SQL function must follow CREATE VIEW:\n{sql1}"
+    );
+    // Embedded double-quote schema DDL
+    assert!(
+        sql1.contains(r#"CREATE SCHEMA "My ""Quoted"" Schema";"#),
+        "embedded double-quote schema missing:\n{sql1}"
+    );
+
+    // 2. Restore via `bloodgres restore --sql` and verify EVERY scenario!
+    run_bloodgres_restore_sql(&dump1, &dst_dir, "app");
+    {
+        let srv = Server::open(&dst_dir).expect("open restored regression dst");
+        let c = connect(&srv.url("app")).await;
+
+        // Bug #1: insert using domain defaults & enum default on restored DB
+        c.execute("INSERT INTO other.dom_defs (tag) VALUES ('  Third  ')", &[])
+            .await
+            .expect("insert with domain CURRENT_DATE default");
+        let drow = c
+            .query_one(
+                "SELECT (dt::date = CURRENT_DATE), sc::integer, st::text \
+                 FROM other.dom_defs WHERE other.norm_str(tag) = 'third'",
+                &[],
+            )
+            .await
+            .expect("query restored dom_defs");
+        assert_eq!(
+            (drow.get::<_, bool>(0), drow.get::<_, i32>(1), drow.get::<_, String>(2)),
+            (true, 7, "open".to_owned())
+        );
+
+        // Bug #2: partitioned + sub-partitioned rows survived AND FKs are enforced
+        let ph_cnt: i64 = c
+            .query_one("SELECT count(*) FROM other.p_hash", &[])
+            .await
+            .expect("p_hash count")
+            .get(0);
+        assert_eq!(ph_cnt, 4);
+        let fk_err1 = c
+            .execute("INSERT INTO other.p_hash VALUES (99, 999)", &[])
+            .await
+            .expect_err("p_hash FK must be enforced");
+        assert_eq!(sqlstate(&fk_err1), "23503");
+
+        let sub_cnt: i64 = c
+            .query_one("SELECT count(*) FROM other.sub_root", &[])
+            .await
+            .expect("sub_root count")
+            .get(0);
+        assert_eq!(sub_cnt, 2);
+        let fk_err2 = c
+            .execute("INSERT INTO other.sub_root VALUES (1, 30, 999)", &[])
+            .await
+            .expect_err("sub_root FK must be enforced");
+        assert_eq!(sqlstate(&fk_err2), "23503");
+
+        // Bug #3: interleaved matview -> view -> matview -> view returns exact rows
+        let top_rows: Vec<(i32, String)> = c
+            .query("SELECT id, shout FROM other.v_top ORDER BY id", &[])
+            .await
+            .expect("other.v_top")
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(
+            top_rows,
+            vec![(1, "ONE!".to_owned()), (2, "TWO!".to_owned())]
+        );
+
+        // Bug #4: domain CHECK fn, table DEFAULT/CHECK/GENERATED fns, SQL table & view fns
+        c.execute("INSERT INTO other.fn_tbl (code, n) VALUES ('XYZ', 15)", &[])
+            .await
+            .expect("insert fn_tbl with defaults & generated");
+        let bad_dom = c
+            .execute("INSERT INTO other.fn_tbl (code, n) VALUES ('NO', 15)", &[])
+            .await
+            .expect_err("checked_code domain CHECK must reject len < 3");
+        assert_eq!(sqlstate(&bad_dom), "23514");
+        let fn_rows: Vec<(String, i32, i32, String)> = c
+            .query(
+                "SELECT code::text, n, n2, tag FROM other.fn_tbl ORDER BY id",
+                &[],
+            )
+            .await
+            .expect("other.fn_tbl")
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        assert_eq!(
+            fn_rows,
+            vec![
+                ("ABC".to_owned(), 21, 42, "auto-tag".to_owned()),
+                ("XYZ".to_owned(), 15, 30, "auto-tag".to_owned()),
+            ]
+        );
+        let ref_cnt: i64 = c
+            .query_one("SELECT other.count_refs()", &[])
+            .await
+            .expect("other.count_refs()")
+            .get(0);
+        let top_cnt: i64 = c
+            .query_one("SELECT other.count_top_view()", &[])
+            .await
+            .expect("other.count_top_view()")
+            .get(0);
+        assert_eq!((ref_cnt, top_cnt), (2, 2));
+
+        // Embedded double-quote schema, table, sequence, and comment
+        let qrow: (i64, String) = {
+            let r = c
+                .query_one(
+                    r#"SELECT id, val FROM "My ""Quoted"" Schema"."t""1""#,
+                    &[],
+                )
+                .await
+                .expect("embedded quoted schema row");
+            (r.get(0), r.get(1))
+        };
+        assert_eq!(qrow, (77, "embedded-quote-ok".to_owned()));
+        let qnext: i64 = c
+            .query_one(
+                r#"SELECT nextval('"My ""Quoted"" Schema"."q""seq"')"#,
+                &[],
+            )
+            .await
+            .expect("embedded quoted schema nextval")
+            .get(0);
+        assert_eq!(qnext, 78);
+        let qcmt: String = c
+            .query_one(
+                r#"SELECT obj_description(oid, 'pg_namespace') FROM pg_namespace WHERE nspname = 'My "Quoted" Schema'"#,
+                &[],
+            )
+            .await
+            .expect("embedded quoted schema comment")
+            .get(0);
+        assert_eq!(qcmt, "embedded double quotes");
+    }
+
+    // 3. Verify live PostgreSQL 18 loads the dump cleanly with 100% parity!
+    //    (Route HASH-partition leaf COPY blocks through the partition root for PG 18, like
+    //    `pg_dump --load-via-partition-root`, because Bloodgres's internal HASH partition hash
+    //    function assigns different remainders than PostgreSQL's `hashint4extended`.)
+    if let Some(pg) = EphemeralPg18::start().await {
+        let admin = connect(&pg.url("postgres")).await;
+        admin
+            .batch_execute("CREATE DATABASE app")
+            .await
+            .expect("create app db on pg18");
+        drop(admin);
+
+        let pg18_sql = sql1
+            .replace("COPY analytics.p_hash_1 ", "COPY other.p_hash ")
+            .replace("COPY other.p_hash_0 ", "COPY other.p_hash ");
+        pg.psql_load("app", &pg18_sql).unwrap_or_else(|e| {
+            panic!("PG 18 psql failed on regression dump: {e}\nSQL:\n{pg18_sql}")
+        });
+
+        let pg_c = connect(&pg.url("app")).await;
+        pg_c.execute("INSERT INTO other.dom_defs (tag) VALUES ('  PG18  ')", &[])
+            .await
+            .expect("pg18 insert domain CURRENT_DATE default");
+        let pg_ph_cnt: i64 = pg_c
+            .query_one("SELECT count(*) FROM other.p_hash", &[])
+            .await
+            .expect("pg18 p_hash count")
+            .get(0);
+        let pg_sub_cnt: i64 = pg_c
+            .query_one("SELECT count(*) FROM other.sub_root", &[])
+            .await
+            .expect("pg18 sub_root count")
+            .get(0);
+        assert_eq!((pg_ph_cnt, pg_sub_cnt), (4, 2));
+        let pg_fk_err1 = pg_c
+            .execute("INSERT INTO other.p_hash VALUES (99, 999)", &[])
+            .await
+            .expect_err("pg18 p_hash FK enforced");
+        assert_eq!(sqlstate(&pg_fk_err1), "23503");
+        let pg_fk_err2 = pg_c
+            .execute("INSERT INTO other.sub_root VALUES (1, 30, 999)", &[])
+            .await
+            .expect_err("pg18 sub_root FK enforced");
+        assert_eq!(sqlstate(&pg_fk_err2), "23503");
+        let pg_top: Vec<(i32, String)> = pg_c
+            .query("SELECT id, shout FROM other.v_top ORDER BY id", &[])
+            .await
+            .expect("pg18 other.v_top")
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(
+            pg_top,
+            vec![(1, "ONE!".to_owned()), (2, "TWO!".to_owned())]
+        );
+        let pg_cnts: (i64, i64) = {
+            let r = pg_c
+                .query_one("SELECT other.count_refs(), other.count_top_view()", &[])
+                .await
+                .expect("pg18 sql funcs");
+            (r.get(0), r.get(1))
+        };
+        assert_eq!(pg_cnts, (2, 2));
+        let pg_q: (i64, String) = {
+            let r = pg_c
+                .query_one(
+                    r#"SELECT id, val FROM "My ""Quoted"" Schema"."t""1""#,
+                    &[],
+                )
+                .await
+                .expect("pg18 embedded quoted schema");
+            (r.get(0), r.get(1))
+        };
+        assert_eq!(pg_q, (77, "embedded-quote-ok".to_owned()));
+        let pg_qnext: i64 = pg_c
+            .query_one(
+                r#"SELECT nextval('"My ""Quoted"" Schema"."q""seq"')"#,
+                &[],
+            )
+            .await
+            .expect("pg18 embedded quoted nextval")
+            .get(0);
+        assert_eq!(pg_qnext, 78);
+    }
+}

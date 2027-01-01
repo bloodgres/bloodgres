@@ -2611,6 +2611,7 @@ struct MetaType {
     name: String,
     typtype: String,
     typelem: u32,
+    typrelid: u32,
 }
 
 struct MetaIndex {
@@ -3000,7 +3001,7 @@ fn parse_image_meta(
         } else {
             raw_nspname
         };
-        let _typrelid = r.u32_le()?;
+        let typrelid = r.u32_le()?;
         let db_name = r.str()?;
         let _labels = r.strs()?;
         if db_name == target_db {
@@ -3011,6 +3012,7 @@ fn parse_image_meta(
                     name: typname,
                     typtype,
                     typelem,
+                    typrelid,
                 },
             );
         }
@@ -3835,7 +3837,8 @@ fn fix_default_expr(expr: &str, col_type_oid: u32, meta: &ImageMeta) -> String {
     if let Some(prefix) = expr.strip_suffix("::-") {
         return format!("{prefix}::{ut_sql}");
     }
-    if let Some(ut) = meta.user_types.get(&col_type_oid)
+    let ut_opt = meta.user_types.get(&col_type_oid);
+    if let Some(ut) = ut_opt
         && ut.schema != "public"
     {
         for suffix in [
@@ -3847,7 +3850,10 @@ fn fix_default_expr(expr: &str, col_type_oid: u32, meta: &ImageMeta) -> String {
             }
         }
     }
-    if !expr.starts_with('\'')
+    // Only wrap bare unquoted default literals for enum types (not domains/ranges/composites,
+    // whose defaults may be SQL keywords/expressions such as `CURRENT_DATE` or numeric literals).
+    if ut_opt.is_some_and(|ut| ut.typtype == "e")
+        && !expr.starts_with('\'')
         && !expr.contains('(')
         && !expr.contains("::")
         && !expr.eq_ignore_ascii_case("null")
@@ -3855,6 +3861,356 @@ fn fix_default_expr(expr: &str, col_type_oid: u32, meta: &ImageMeta) -> String {
         return format!("{}::{ut_sql}", quote_sql_literal(expr));
     }
     expr.to_owned()
+}
+
+/// Lightweight SQL token scanner (skipping string literals and comments) for dependency analysis.
+enum SqlScanTok {
+    Ident(String),
+    Dot,
+    LParen,
+}
+
+fn scan_sql_tokens(sql: &str) -> Vec<SqlScanTok> {
+    let b = sql.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < n {
+        let c = b[i];
+        if c == b'\'' {
+            i += 1;
+            while i < n {
+                if b[i] == b'\'' {
+                    i += 1;
+                    if i < n && b[i] == b'\'' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            i += 2;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == b'"' {
+            i += 1;
+            let mut ident = String::new();
+            while i < n {
+                if b[i] == b'"' {
+                    i += 1;
+                    if i < n && b[i] == b'"' {
+                        ident.push('"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let start = i;
+                    while i < n && b[i] != b'"' {
+                        i += 1;
+                    }
+                    ident.push_str(&sql[start..i]);
+                }
+            }
+            out.push(SqlScanTok::Ident(ident.to_ascii_lowercase()));
+        } else if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            out.push(SqlScanTok::Ident(sql[start..i].to_ascii_lowercase()));
+        } else if c == b'.' {
+            out.push(SqlScanTok::Dot);
+            i += 1;
+        } else if c == b'(' {
+            out.push(SqlScanTok::LParen);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn sql_mentions_ident(sql: &str, ident_lower: &str) -> bool {
+    scan_sql_tokens(sql).iter().any(|tok| match tok {
+        SqlScanTok::Ident(s) => s == ident_lower,
+        _ => false,
+    })
+}
+
+fn func_body_text(f: &MetaFunc) -> String {
+    if !f.source.is_empty() {
+        f.source.clone()
+    } else if !f.expr_toks.is_empty() {
+        render_select_expr_tokens(&f.expr_toks)
+    } else {
+        String::new()
+    }
+}
+
+/// True when a `LANGUAGE sql` function body references a relation in `rel_names` via
+/// `FROM`/`JOIN`/`INTO`/`UPDATE` (so it cannot be created before those relations exist).
+fn sql_func_queries_relation(f: &MetaFunc, rel_names: &HashSet<String>) -> bool {
+    if f.lang != LANG_SQL || rel_names.is_empty() {
+        return false;
+    }
+    let body = func_body_text(f);
+    let toks = scan_sql_tokens(&body);
+    let mut after_rel_kw = false;
+    for i in 0..toks.len() {
+        match &toks[i] {
+            SqlScanTok::Ident(w) => {
+                if after_rel_kw {
+                    if w == "only" {
+                        continue;
+                    }
+                    let next_dot = matches!(toks.get(i + 1), Some(SqlScanTok::Dot));
+                    let next_lparen = matches!(toks.get(i + 1), Some(SqlScanTok::LParen));
+                    if next_dot {
+                        // Schema qualifier before `.table`; keep `after_rel_kw` true.
+                        continue;
+                    }
+                    after_rel_kw = false;
+                    if !next_lparen && rel_names.contains(w) {
+                        return true;
+                    }
+                } else if matches!(w.as_str(), "from" | "join" | "into" | "update") {
+                    after_rel_kw = true;
+                }
+            }
+            SqlScanTok::Dot => {}
+            SqlScanTok::LParen => {
+                after_rel_kw = false;
+            }
+        }
+    }
+    false
+}
+
+/// True when a function's parameter/return type references a view or materialized view, or when a
+/// `LANGUAGE sql` function queries a view or materialized view.
+fn func_depends_on_views(
+    f: &MetaFunc,
+    view_oids: &HashSet<u32>,
+    view_rel_names: &HashSet<String>,
+    meta: &ImageMeta,
+) -> bool {
+    if view_oids.is_empty() {
+        return false;
+    }
+    let oid_is_view = |mut oid: u32| -> bool {
+        if let Some(ut) = meta.user_types.get(&oid)
+            && ut.typtype == "b"
+            && ut.typelem != 0
+        {
+            oid = ut.typelem;
+        }
+        if view_oids.contains(&oid) {
+            return true;
+        }
+        meta.user_types
+            .get(&oid)
+            .is_some_and(|ut| ut.typrelid != 0 && view_oids.contains(&ut.typrelid))
+    };
+    if f.arg_oids.iter().copied().any(&oid_is_view)
+        || oid_is_view(f.ret_oid)
+        || f.ret_cols.iter().any(|&(_, oid, _)| oid_is_view(oid))
+    {
+        return true;
+    }
+    sql_func_queries_relation(f, view_rel_names)
+}
+
+/// True when `f` is a scalar (non-procedure, non-trigger) function whose parameter and return
+/// types do not depend on tables or not-yet-emitted non-enum user types.
+fn func_types_available(
+    f: &MetaFunc,
+    available_non_enum_types: &HashSet<u32>,
+    meta: &ImageMeta,
+) -> bool {
+    if f.is_proc || f.ret_oid == OID_TRIGGER || f.arg_is_row.iter().any(|&r| r) {
+        return false;
+    }
+    let check_oid = |mut oid: u32| -> bool {
+        if let Some(ut) = meta.user_types.get(&oid)
+            && ut.typtype == "b"
+            && ut.typelem != 0
+        {
+            oid = ut.typelem;
+        }
+        if meta.tables.contains_key(&oid) {
+            return false;
+        }
+        if let Some(ut) = meta.user_types.get(&oid)
+            && matches!(ut.typtype.as_str(), "c" | "r" | "d" | "m")
+            && !available_non_enum_types.contains(&oid)
+        {
+            return false;
+        }
+        true
+    };
+    f.arg_oids.iter().copied().all(&check_oid)
+        && check_oid(f.ret_oid)
+        && f.ret_cols.iter().all(|&(_, oid, _)| check_oid(oid))
+}
+
+/// Topologically sort a set of functions so callees are emitted before callers, tie-broken
+/// deterministically by `(schema, name, oid)`.
+fn topo_sort_funcs<'a>(funcs: &[&'a MetaFunc]) -> Vec<&'a MetaFunc> {
+    let mut sorted: Vec<&'a MetaFunc> = funcs.to_vec();
+    sorted.sort_by(|a, b| {
+        a.schema
+            .cmp(&b.schema)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.oid.cmp(&b.oid))
+    });
+    let bodies: HashMap<u32, Vec<SqlScanTok>> = sorted
+        .iter()
+        .map(|f| (f.oid, scan_sql_tokens(&func_body_text(f))))
+        .collect();
+    let lower_names: HashMap<u32, String> = sorted
+        .iter()
+        .map(|f| (f.oid, f.name.to_ascii_lowercase()))
+        .collect();
+    let mut placed: HashSet<u32> = HashSet::new();
+    let mut out = Vec::with_capacity(sorted.len());
+    while out.len() < sorted.len() {
+        let mut progressed = false;
+        for &f in &sorted {
+            if placed.contains(&f.oid) {
+                continue;
+            }
+            let toks = &bodies[&f.oid];
+            let deps_ready = sorted.iter().all(|&other| {
+                if other.oid == f.oid || placed.contains(&other.oid) {
+                    return true;
+                }
+                let oname = &lower_names[&other.oid];
+                !toks.iter().any(|t| matches!(t, SqlScanTok::Ident(s) if s == oname))
+            });
+            if deps_ready {
+                placed.insert(f.oid);
+                out.push(f);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            for &f in &sorted {
+                if placed.insert(f.oid) {
+                    out.push(f);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Emit any unemitted pre-type/pre-table scalar functions referenced by `seed_sqls` (plus their
+/// transitive helper callees), returning whether any function was emitted.
+#[allow(clippy::too_many_arguments)]
+fn emit_referenced_scalar_funcs(
+    out: &mut String,
+    seed_sqls: &[String],
+    all_funcs: &[&MetaFunc],
+    available_non_enum_types: &HashSet<u32>,
+    non_seq_rel_names: &HashSet<String>,
+    proc_meta: &HashMap<u32, (u32, bool)>,
+    meta: &ImageMeta,
+    emitted_func_oids: &mut HashSet<u32>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    if seed_sqls.is_empty() {
+        return Ok(false);
+    }
+    let eligible: Vec<&MetaFunc> = all_funcs
+        .iter()
+        .copied()
+        .filter(|f| {
+            !emitted_func_oids.contains(&f.oid)
+                && func_types_available(f, available_non_enum_types, meta)
+                && !sql_func_queries_relation(f, non_seq_rel_names)
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Ok(false);
+    }
+    let mut selected_oids: HashSet<u32> = HashSet::new();
+    for &f in &eligible {
+        let lo = f.name.to_ascii_lowercase();
+        if seed_sqls.iter().any(|s| sql_mentions_ident(s, &lo)) {
+            selected_oids.insert(f.oid);
+        }
+    }
+    // Expand transitive callees among eligible functions.
+    loop {
+        let mut added = false;
+        let current_bodies: Vec<String> = eligible
+            .iter()
+            .filter(|f| selected_oids.contains(&f.oid))
+            .map(|f| func_body_text(f))
+            .collect();
+        for &f in &eligible {
+            if selected_oids.contains(&f.oid) {
+                continue;
+            }
+            let lo = f.name.to_ascii_lowercase();
+            if current_bodies.iter().any(|b| sql_mentions_ident(b, &lo)) {
+                selected_oids.insert(f.oid);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    if selected_oids.is_empty() {
+        return Ok(false);
+    }
+    let picked: Vec<&MetaFunc> = eligible
+        .into_iter()
+        .filter(|f| selected_oids.contains(&f.oid))
+        .collect();
+    for f in topo_sort_funcs(&picked) {
+        let secdef = proc_meta.get(&f.oid).map(|t| t.1).unwrap_or(false);
+        emit_create_function(out, f, secdef, meta)?;
+        emitted_func_oids.insert(f.oid);
+    }
+    Ok(true)
+}
+
+fn normalize_fk_def(def: &str) -> &str {
+    def.strip_suffix(" NOT VALID").unwrap_or(def)
+}
+
+fn part_ancestor_depth(oid: u32, part_links: &HashMap<u32, MetaPartLink>) -> usize {
+    let mut depth = 0usize;
+    let mut cur = oid;
+    while depth < 32
+        && let Some(link) = part_links.get(&cur)
+    {
+        depth += 1;
+        cur = link.parent_oid;
+    }
+    depth
 }
 
 /// Convert PG epoch days (since 2000-01-01) to civil `(year, month, day)`.
@@ -4696,6 +5052,20 @@ fn dump_database_sql(
         }
     }
 
+    let mut all_funcs: Vec<&MetaFunc> = meta.functions.iter().collect();
+    all_funcs.sort_by(|a, b| {
+        a.schema
+            .cmp(&b.schema)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.oid.cmp(&b.oid))
+    });
+    let mut emitted_func_oids: HashSet<u32> = HashSet::new();
+    let non_seq_rel_names: HashSet<String> = rels_by_oid
+        .values()
+        .filter(|r| r.kind != "S")
+        .map(|r| r.name.to_ascii_lowercase())
+        .collect();
+
     let mut out = String::new();
     writeln!(out, "-- Bloodgres SQL dump")?;
     writeln!(out, "-- Database: {db_name}")?;
@@ -5020,6 +5390,18 @@ fn dump_database_sql(
                     .iter()
                     .all(|d| !type_id_set.contains(d) || placed_types.contains(d))
                 {
+                    // Emit any scalar functions referenced by range CANONICAL/SUBTYPE_DIFF or
+                    // domain CHECK/DEFAULT before emitting the type/domain itself.
+                    let _ = emit_referenced_scalar_funcs(
+                        &mut out,
+                        std::slice::from_ref(&entry.ddl),
+                        &all_funcs,
+                        &placed_types,
+                        &non_seq_rel_names,
+                        &proc_meta,
+                        &meta,
+                        &mut emitted_func_oids,
+                    )?;
                     writeln!(out, "{}", entry.ddl)?;
                     placed_types.insert(entry.oid);
                     emitted_types = true;
@@ -5029,6 +5411,16 @@ fn dump_database_sql(
             if !progressed {
                 for entry in &typed_ddls {
                     if placed_types.insert(entry.oid) {
+                        let _ = emit_referenced_scalar_funcs(
+                            &mut out,
+                            std::slice::from_ref(&entry.ddl),
+                            &all_funcs,
+                            &placed_types,
+                            &non_seq_rel_names,
+                            &proc_meta,
+                            &meta,
+                            &mut emitted_func_oids,
+                        )?;
                         writeln!(out, "{}", entry.ddl)?;
                         emitted_types = true;
                     }
@@ -5134,6 +5526,55 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
+        // 4b. Pre-table scalar functions referenced by table DEFAULT / CHECK / GENERATED /
+        //     EXCLUDE / PARTITION BY expressions (emitted after sequences & types, before tables).
+        let mut table_expr_seeds: Vec<String> = Vec::new();
+        for (&toid, cols) in &attrs_by_rel {
+            if !rels_by_oid
+                .get(&toid)
+                .is_some_and(|r| r.kind == "r" || r.kind == "p")
+            {
+                continue;
+            }
+            for col in cols {
+                if let Some(expr) = &col.default_expr {
+                    table_expr_seeds.push(expr.clone());
+                }
+            }
+        }
+        for (&toid, cons) in &cons_by_rel {
+            if !rels_by_oid
+                .get(&toid)
+                .is_some_and(|r| r.kind == "r" || r.kind == "p")
+            {
+                continue;
+            }
+            for c in cons {
+                if c.contype == "c" || c.contype == "x" {
+                    table_expr_seeds.push(c.def.clone());
+                }
+            }
+        }
+        for spec in meta.part_specs.values() {
+            for toks in &spec.key_exprs {
+                if !toks.is_empty() {
+                    table_expr_seeds.push(render_tokens(toks, true));
+                }
+            }
+        }
+        if emit_referenced_scalar_funcs(
+            &mut out,
+            &table_expr_seeds,
+            &all_funcs,
+            &placed_types,
+            &non_seq_rel_names,
+            &proc_meta,
+            &meta,
+            &mut emitted_func_oids,
+        )? {
+            writeln!(out)?;
+        }
+
         // 5. Tables, Partitions, Inherited Tables & Foreign Tables in topological parent-before-child order
         let mut table_oids: Vec<u32> = rels_by_oid
             .values()
@@ -5219,18 +5660,24 @@ fn dump_database_sql(
                     out,
                     "CREATE TABLE {qrel} PARTITION OF {qparent} {bound}{part_clause};",
                 )?;
-                // Emit any child-local constraints not already inherited from parent.
-                let parent_defs: HashSet<(&str, &str)> = cons_by_rel
-                    .get(&parent.oid)
-                    .map(|cs| {
-                        cs.iter()
-                            .map(|c| (c.contype.as_str(), c.def.as_str()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                // Emit any child-local constraints not already inherited from any partition ancestor.
+                let mut ancestor_defs: HashSet<(&str, &str)> = HashSet::new();
+                let mut cur = toid;
+                let mut hops = 0usize;
+                while hops < 32
+                    && let Some(plink) = meta.part_links.get(&cur)
+                {
+                    if let Some(pcs) = cons_by_rel.get(&plink.parent_oid) {
+                        for c in pcs {
+                            ancestor_defs.insert((c.contype.as_str(), c.def.as_str()));
+                        }
+                    }
+                    cur = plink.parent_oid;
+                    hops += 1;
+                }
                 if let Some(child_cons) = cons_by_rel.get(&toid) {
                     for c in child_cons {
-                        if !parent_defs.contains(&(c.contype.as_str(), c.def.as_str())) {
+                        if !ancestor_defs.contains(&(c.contype.as_str(), c.def.as_str())) {
                             writeln!(
                                 out,
                                 "ALTER TABLE {qrel} ADD CONSTRAINT {} {};",
@@ -5518,7 +5965,77 @@ fn dump_database_sql(
 
     // --- SCHEMA POST-DATA ---
     if mode != DumpMode::DataOnly {
-        // 6. Secondary Indexes on tables (skip PK/UNIQUE constraint indexes; preserve partitioned
+        // Partition remaining functions into pre-view (emitted right after data and BEFORE
+        // secondary indexes, views, and matviews so expression indexes and views can call them)
+        // vs post-view (functions returning/taking a view/matview row type or `LANGUAGE sql`
+        // functions querying a view/matview, which must wait until views/matviews exist).
+        let view_oids: HashSet<u32> = rels_by_oid
+            .values()
+            .filter(|r| r.kind == "v" || r.kind == "m")
+            .map(|r| r.oid)
+            .collect();
+        let view_rel_names: HashSet<String> = rels_by_oid
+            .values()
+            .filter(|r| r.kind == "v" || r.kind == "m")
+            .map(|r| r.name.to_ascii_lowercase())
+            .collect();
+        let remaining_funcs: Vec<&MetaFunc> = all_funcs
+            .iter()
+            .copied()
+            .filter(|f| !emitted_func_oids.contains(&f.oid))
+            .collect();
+        let mut deferred_view_func_oids: HashSet<u32> = remaining_funcs
+            .iter()
+            .filter(|f| func_depends_on_views(f, &view_oids, &view_rel_names, &meta))
+            .map(|f| f.oid)
+            .collect();
+        if !deferred_view_func_oids.is_empty() {
+            loop {
+                let mut added = false;
+                let deferred_names: Vec<String> = remaining_funcs
+                    .iter()
+                    .filter(|f| deferred_view_func_oids.contains(&f.oid))
+                    .map(|f| f.name.to_ascii_lowercase())
+                    .collect();
+                for &f in &remaining_funcs {
+                    if deferred_view_func_oids.contains(&f.oid) || f.lang != LANG_SQL {
+                        continue;
+                    }
+                    let lo = f.name.to_ascii_lowercase();
+                    let used_by_view = view_defs_by_oid
+                        .values()
+                        .any(|d| sql_mentions_ident(d, &lo));
+                    if used_by_view {
+                        continue;
+                    }
+                    let body = func_body_text(f);
+                    if deferred_names.iter().any(|dn| sql_mentions_ident(&body, dn)) {
+                        deferred_view_func_oids.insert(f.oid);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+        }
+
+        // 6. Pre-view Functions & Procedures (after tables, before secondary indexes & views)
+        let pre_view_funcs: Vec<&MetaFunc> = remaining_funcs
+            .iter()
+            .copied()
+            .filter(|f| !deferred_view_func_oids.contains(&f.oid))
+            .collect();
+        for f in topo_sort_funcs(&pre_view_funcs) {
+            let secdef = proc_meta.get(&f.oid).map(|t| t.1).unwrap_or(false);
+            emit_create_function(&mut out, f, secdef, &meta)?;
+            emitted_func_oids.insert(f.oid);
+        }
+        if !pre_view_funcs.is_empty() {
+            writeln!(out)?;
+        }
+
+        // 7. Secondary Indexes on tables (skip PK/UNIQUE constraint indexes; preserve partitioned
         //    index links with `ON ONLY` + `ALTER INDEX ... ATTACH PARTITION`).
         let mut eligible_idx_oids: HashSet<u32> = HashSet::new();
         for r in &idx_rows {
@@ -5618,8 +6135,13 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
-        // 7. Foreign Key Constraints (skip duplicate child FKs inherited from parent)
+        // 8. Foreign Key Constraints (parent partitioned tables first; deduplicate child FKs
+        //    inherited from any partition ancestor even when the child copy carries `NOT VALID`).
         fk_cons.sort_by(|a, b| {
+            let da = part_ancestor_depth(a.relid, &meta.part_links);
+            let db = part_ancestor_depth(b.relid, &meta.part_links);
+            let pa = rels_by_oid.get(&a.relid).is_some_and(|r| r.kind == "p");
+            let pb = rels_by_oid.get(&b.relid).is_some_and(|r| r.kind == "p");
             let as_ = rels_by_oid
                 .get(&a.relid)
                 .map(|r| (r.schema.as_str(), r.name.as_str()))
@@ -5628,22 +6150,38 @@ fn dump_database_sql(
                 .get(&b.relid)
                 .map(|r| (r.schema.as_str(), r.name.as_str()))
                 .unwrap_or(("", ""));
-            as_.cmp(&bs_).then_with(|| a.name.cmp(&b.name))
+            da.cmp(&db)
+                .then_with(|| pb.cmp(&pa))
+                .then_with(|| as_.cmp(&bs_))
+                .then_with(|| a.name.cmp(&b.name))
         });
         let parent_fks: HashSet<(u32, String)> = fk_cons
             .iter()
-            .map(|c| (c.relid, c.def.clone()))
+            .map(|c| (c.relid, normalize_fk_def(&c.def).to_owned()))
             .collect();
         let mut emitted_fk = false;
         for fk in &fk_cons {
             let Some(rel) = rels_by_oid.get(&fk.relid) else {
                 continue;
             };
-            if rel.is_partition
-                && let Some(link) = meta.part_links.get(&fk.relid)
-                && parent_fks.contains(&(link.parent_oid, fk.def.clone()))
-            {
-                continue;
+            if rel.is_partition {
+                let norm = normalize_fk_def(&fk.def);
+                let mut cur = fk.relid;
+                let mut inherited = false;
+                let mut hops = 0usize;
+                while hops < 32
+                    && let Some(link) = meta.part_links.get(&cur)
+                {
+                    if parent_fks.contains(&(link.parent_oid, norm.to_owned())) {
+                        inherited = true;
+                        break;
+                    }
+                    cur = link.parent_oid;
+                    hops += 1;
+                }
+                if inherited {
+                    continue;
+                }
             }
             writeln!(
                 out,
@@ -5658,63 +6196,37 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
-        // 8. Functions & Procedures (emitted before views & triggers so both can reference them)
-        let mut funcs: Vec<&MetaFunc> = meta.functions.iter().collect();
-        funcs.sort_by(|a, b| {
-            a.schema
-                .cmp(&b.schema)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.oid.cmp(&b.oid))
-        });
-        for f in &funcs {
-            let secdef = proc_meta.get(&f.oid).map(|t| t.1).unwrap_or(false);
-            emit_create_function(&mut out, f, secdef, &meta)?;
-        }
-        if !funcs.is_empty() {
-            writeln!(out)?;
-        }
-
-        // 9. Views across all user schemas (topological order via `view_deps`)
-        let ordered_views = topo_sort_views(&rels_by_oid, &meta, "v");
-        for void in &ordered_views {
+        // 9. Views & Materialized Views across all user schemas in a single combined topological
+        //    dependency order via `view_deps` (handles view -> matview -> view chains cleanly),
+        //    followed by Materialized View indexes.
+        let ordered_view_like = topo_sort_views_and_matviews(&rels_by_oid, &meta);
+        for void in &ordered_view_like {
             let rel = &rels_by_oid[void];
             if let Some(def) = view_defs_by_oid.get(void) {
                 let qrel = qualify_ident(&rel.schema, &rel.name);
-                let cols = attrs_by_rel
-                    .get(void)
-                    .map(|cs| {
-                        cs.iter()
-                            .map(|c| quote_ident(&c.name))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                if cols.is_empty() {
-                    writeln!(out, "CREATE VIEW {qrel} AS {def};")?;
+                if rel.kind == "v" {
+                    let cols = attrs_by_rel
+                        .get(void)
+                        .map(|cs| {
+                            cs.iter()
+                                .map(|c| quote_ident(&c.name))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    if cols.is_empty() {
+                        writeln!(out, "CREATE VIEW {qrel} AS {def};")?;
+                    } else {
+                        writeln!(out, "CREATE VIEW {qrel} ({cols}) AS {def};")?;
+                    }
                 } else {
-                    writeln!(out, "CREATE VIEW {qrel} ({cols}) AS {def};")?;
+                    let with_data = if mode == DumpMode::SchemaOnly || !rel.is_populated {
+                        "WITH NO DATA"
+                    } else {
+                        "WITH DATA"
+                    };
+                    writeln!(out, "CREATE MATERIALIZED VIEW {qrel} AS {def} {with_data};")?;
                 }
-            }
-        }
-        if !ordered_views.is_empty() {
-            writeln!(out)?;
-        }
-
-        // 10. Materialized Views + their Indexes across all user schemas
-        let ordered_matviews = topo_sort_views(&rels_by_oid, &meta, "m");
-        for mvoid in &ordered_matviews {
-            let rel = &rels_by_oid[mvoid];
-            if let Some(def) = view_defs_by_oid.get(mvoid) {
-                let with_data = if mode == DumpMode::SchemaOnly || !rel.is_populated {
-                    "WITH NO DATA"
-                } else {
-                    "WITH DATA"
-                };
-                writeln!(
-                    out,
-                    "CREATE MATERIALIZED VIEW {} AS {def} {with_data};",
-                    qualify_ident(&rel.schema, &rel.name)
-                )?;
             }
         }
         matview_indexes.sort_by(|a, b| {
@@ -5729,7 +6241,23 @@ fn dump_database_sql(
             let rel = &rels_by_oid[&ix.table_oid];
             emit_create_index(&mut out, ix, &rel.schema, &rel.name, false)?;
         }
-        if !ordered_matviews.is_empty() || !matview_indexes.is_empty() {
+        if !ordered_view_like.is_empty() || !matview_indexes.is_empty() {
+            writeln!(out)?;
+        }
+
+        // 10. Post-view Functions & Procedures (functions referencing view/matview row types or
+        //     `LANGUAGE sql` functions querying views/matviews, emitted before rules & triggers).
+        let post_view_funcs: Vec<&MetaFunc> = remaining_funcs
+            .iter()
+            .copied()
+            .filter(|f| deferred_view_func_oids.contains(&f.oid))
+            .collect();
+        for f in topo_sort_funcs(&post_view_funcs) {
+            let secdef = proc_meta.get(&f.oid).map(|t| t.1).unwrap_or(false);
+            emit_create_function(&mut out, f, secdef, &meta)?;
+            emitted_func_oids.insert(f.oid);
+        }
+        if !post_view_funcs.is_empty() {
             writeln!(out)?;
         }
 
@@ -5948,7 +6476,7 @@ fn dump_database_sql(
                 owners_emitted = true;
             }
         }
-        for f in &funcs {
+        for f in &all_funcs {
             if let Some(&(owner, _)) = proc_meta.get(&f.oid)
                 && owner != ROLE_POSTGRES_OID
                 && let Some(owner_name) = role_names.get(&owner)
@@ -6210,6 +6738,8 @@ fn dump_database_sql(
                             })
                         })
                     } else if let Some(rel) = rels_by_oid.get(&objoid) {
+                        // Bloodgres's `COMMENT ON` accepts `TABLE` (not `FOREIGN TABLE`) for
+                        // relkind `'f'`, so `'r'`, `'p'`, and `'f'` all map to `TABLE`.
                         let kw = match rel.kind.as_str() {
                             "v" => "VIEW",
                             "m" => "MATERIALIZED VIEW",
@@ -6583,17 +7113,16 @@ fn emit_create_function(
     Ok(())
 }
 
-fn topo_sort_views<T>(
+fn topo_sort_views_and_matviews<T>(
     rels_by_oid: &HashMap<u32, T>,
     meta: &ImageMeta,
-    _kind: &str,
 ) -> Vec<u32>
 where
     T: ViewSortable,
 {
     let mut ids: Vec<u32> = rels_by_oid
         .iter()
-        .filter(|(_, r)| r.rel_kind() == _kind)
+        .filter(|(_, r)| r.rel_kind() == "v" || r.rel_kind() == "m")
         .map(|(&oid, _)| oid)
         .collect();
     ids.sort_by(|a, b| {
@@ -6842,5 +7371,73 @@ mod tests {
             "\"App Data\".\"My Table\""
         );
         assert_eq!(qualify_ident("", "a"), "public.a");
+        assert_eq!(
+            qualify_ident("My \"Quoted\" Schema", "t"),
+            "\"My \"\"Quoted\"\" Schema\".t"
+        );
+    }
+
+    #[test]
+    fn fix_default_expr_and_fk_normalization() {
+        let mut user_types = HashMap::new();
+        user_types.insert(
+            5001,
+            MetaType {
+                schema: "other".into(),
+                name: "order_state".into(),
+                typtype: "e".into(),
+                typelem: 0,
+                typrelid: 0,
+            },
+        );
+        user_types.insert(
+            5002,
+            MetaType {
+                schema: "other".into(),
+                name: "my_date".into(),
+                typtype: "d".into(),
+                typelem: 0,
+                typrelid: 0,
+            },
+        );
+        let meta = ImageMeta {
+            tables: HashMap::new(),
+            indexes: HashMap::new(),
+            functions: Vec::new(),
+            triggers: Vec::new(),
+            roles: Vec::new(),
+            secs: Vec::new(),
+            part_specs: HashMap::new(),
+            part_links: HashMap::new(),
+            propagated_child_indexes: HashSet::new(),
+            part_index_links: Vec::new(),
+            inherits: HashMap::new(),
+            user_types,
+        };
+        // Enum bare default gets single-quoted + schema-qualified cast
+        assert_eq!(
+            fix_default_expr("new", 5001, &meta),
+            "'new'::other.order_state"
+        );
+        assert_eq!(
+            fix_default_expr("'new'::public.order_state", 5001, &meta),
+            "'new'::other.order_state"
+        );
+        // Domain default expression (CURRENT_DATE, numeric literal) must NOT be single-quoted
+        assert_eq!(fix_default_expr("CURRENT_DATE", 5002, &meta), "CURRENT_DATE");
+        assert_eq!(fix_default_expr("42", 5002, &meta), "42");
+        assert_eq!(
+            fix_default_expr("'2026-01-01'::public.my_date", 5002, &meta),
+            "'2026-01-01'::other.my_date"
+        );
+        // FK normalization strips trailing NOT VALID
+        assert_eq!(
+            normalize_fk_def("FOREIGN KEY (pid) REFERENCES other.orders(id) NOT VALID"),
+            "FOREIGN KEY (pid) REFERENCES other.orders(id)"
+        );
+        assert_eq!(
+            normalize_fk_def("FOREIGN KEY (pid) REFERENCES other.orders(id)"),
+            "FOREIGN KEY (pid) REFERENCES other.orders(id)"
+        );
     }
 }
