@@ -15,9 +15,9 @@ sources: blood/pkg/bloodgres/src/plpgsql.blood, blood/pkg/bloodgres/src/sql.bloo
 
 | Pitfall | Do this |
 | --- | --- |
-| `RAISE NOTICE`, `WARNING`, `INFO`, `LOG`, `DEBUG` send nothing to the client | Write to a table, or `RAISE EXCEPTION` while debugging |
+| `RAISE LOG` and `RAISE DEBUG` do not reach the client by default | `NOTICE`, `WARNING` and `INFO` do. Lower `client_min_messages` to see the others; `INFO` is always sent |
 | A function that writes must be a whole column of its own `SELECT` | `SELECT f(x)` works; `SELECT f(x) + 1`, `INSERT ... SELECT f(x)` and `SELECT * FROM f(x)` are `0A000`. Inside PL/pgSQL use `PERFORM f(x)` |
-| No transaction control inside a `FUNCTION` (`COMMIT` is `2D000`) | Use `CREATE PROCEDURE` + top-level `CALL` for non-atomic `COMMIT`/`ROLLBACK`, or control transactions from the client |
+| No transaction control inside a `FUNCTION` (`COMMIT` is `2D000`) | Use `CREATE PROCEDURE` + top-level `CALL`, or a `DO` block outside a transaction, for `COMMIT`/`ROLLBACK`; or control transactions from the client |
 | An unknown column in a PL/pgSQL body is reported only when it runs | Call the function once in a test. `LANGUAGE sql` bodies are checked at creation |
 
 ## CREATE FUNCTION {#create-function}
@@ -80,7 +80,7 @@ SELECT * FROM squares(3) WHERE x > 1;                 -- => 2|4 / 3|9
 | Statement | Forms |
 | --- | --- |
 | Block | `[<<label>>] [DECLARE ...] BEGIN ... [EXCEPTION WHEN ...] END;` |
-| `DECLARE` | `x type [NOT NULL] [:= \| DEFAULT expr]`, `x CONSTANT type := ...`, `x table.col%TYPE`, `x table%ROWTYPE`, `x record`, `c refcursor`, `c [NO SCROLL \| SCROLL] CURSOR [(args)] FOR query` |
+| `DECLARE` | `x type [NOT NULL] [:= \| DEFAULT expr]`, `x CONSTANT type := ...`, `x ALIAS FOR $1`, `x table.col%TYPE`, `x table%ROWTYPE`, `x record`, `c refcursor`, `c [NO SCROLL \| SCROLL] CURSOR [(args)] FOR query` |
 | Assignment | `x := expr`, `x = expr`, `rec.field := expr`. An array element, `a[1] := ...`, is `0A000` |
 | Condition | `IF ... THEN ... ELSIF ... ELSE ... END IF`; `CASE [x] WHEN ... THEN ... [ELSE ...] END CASE`, no match without `ELSE`: `20000` |
 | Loops | `LOOP`, `WHILE cond LOOP`, `FOR i IN [REVERSE] a..b [BY n] LOOP`, `FOR rec IN query LOOP`, `FOR rec IN EXECUTE text [USING ...] LOOP`, `FOR rec IN cursor[(args)] LOOP`, `FOREACH x [SLICE 0\|1] IN ARRAY arr LOOP` |
@@ -88,16 +88,17 @@ SELECT * FROM squares(3) WHERE x > 1;                 -- => 2|4 / 3|9
 | Queries | `SELECT ... INTO [STRICT] vars`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` with or without `RETURNING ... INTO`, `PERFORM query` |
 | Dynamic SQL | `EXECUTE text [INTO [STRICT] vars] [USING expr, ...]` |
 | Return | `RETURN expr`, `RETURN` for `void`, `OUT`, and SRF functions; `RETURN NEXT [expr]`, `RETURN QUERY select`, `RETURN QUERY EXECUTE text [USING ...]`. Falling off the end of a scalar function: `2F005` |
-| Procedures | `CALL proc(args)` inside PL/pgSQL; `COMMIT` / `ROLLBACK` inside a top-level non-atomic `PROCEDURE` |
+| Procedures | `CALL proc(args)` inside PL/pgSQL; `COMMIT` / `ROLLBACK` inside a top-level non-atomic `PROCEDURE` or `DO` block |
 | Errors | `RAISE ...`, `ASSERT cond [, message]` |
 | Diagnostics | `GET [CURRENT] DIAGNOSTICS`, `GET STACKED DIAGNOSTICS` |
 | Settings | `SET`, `SET LOCAL`; not `role`, `TIME ZONE`, `TRANSACTION` or `CONSTRAINTS` (`0A000`) |
-| DDL | `CREATE`, `ALTER`, `DROP`, `TRUNCATE` |
+| DDL | `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `COMMENT ON` |
+| Nested `DO` | `DO $x$ ... $x$` |
 | `NULL` | Does nothing |
 
 `FOUND` is set by `SELECT INTO`, DML, `PERFORM`, `FETCH` and `FOR`. `INTO STRICT` fails with `P0002` for no row and `P0003` for several. A bare `SELECT` without `INTO` is `42601`: use `PERFORM`.
 
-Rejected inside functions with `0A000`: `DO`, `COPY`, `LOCK`, `COMMENT`, `ANALYZE`, `LISTEN`, `NOTIFY` as plain statements, and `EXECUTE 'commit'`. Use `PERFORM pg_notify(...)` to notify. `ALIAS FOR` does not exist: name the parameter.
+Rejected inside functions with `0A000`: `COPY`, `LOCK`, `ANALYZE`, `LISTEN`, `NOTIFY` as plain statements, and `EXECUTE 'commit'`. Use `PERFORM pg_notify(...)` to notify.
 
 ```sql
 CREATE TABLE acct (id int PRIMARY KEY, bal numeric NOT NULL CHECK (bal >= 0));
@@ -160,13 +161,26 @@ END;
 | `USING` options | `ERRCODE`, `MESSAGE`, `DETAIL`, `HINT`, `COLUMN`, `CONSTRAINT`, `DATATYPE`, `TABLE`, `SCHEMA` |
 | Default SQLSTATE | `P0001` |
 | `RAISE;` | Re-raises; outside a handler `0Z002` |
-| `ASSERT` | `P0004`, message always `assertion failed` |
+| `ASSERT cond [, message]` | `P0004` with your message, or `assertion failed` without one |
 | `SQLSTATE`, `SQLERRM` | Available in a handler |
 | Handler | Undoes the changes of its block, like a savepoint |
 | `GET DIAGNOSTICS` | `ROW_COUNT`, `PG_CONTEXT` |
 | `GET STACKED DIAGNOSTICS` | `RETURNED_SQLSTATE`, `MESSAGE_TEXT`, `PG_EXCEPTION_DETAIL`, `PG_EXCEPTION_HINT`, `PG_EXCEPTION_CONTEXT`, `CONSTRAINT_NAME`, `TABLE_NAME`, `COLUMN_NAME`, `SCHEMA_NAME`, `PG_DATATYPE_NAME` |
 
-The client receives only severity, SQLSTATE and message: `DETAIL`, `HINT` and the names are readable inside the function, but are not sent. For errors raised by the engine, `CONSTRAINT_NAME` and similar items are empty; read the constraint name from `MESSAGE_TEXT`.
+The client receives the severity, SQLSTATE and message, and also `DETAIL`, `HINT`, the context and the schema, table, column, type and constraint names when they are set: see [error fields](wire-protocol-and-troubleshooting.md#error-fields). Errors raised by the engine fill them too, so a handler can read `CONSTRAINT_NAME` after a `unique_violation`.
+
+```sql
+CREATE FUNCTION why(new_id int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE c text; d text;
+BEGIN
+  INSERT INTO acct VALUES (new_id, 0);
+  RETURN 'created';
+EXCEPTION WHEN unique_violation THEN
+  GET STACKED DIAGNOSTICS c = CONSTRAINT_NAME, d = PG_EXCEPTION_DETAIL;
+  RETURN c || ': ' || d;
+END $$;
+SELECT why(1);  -- => acct_pkey: Key (id)=(1) already exists.
+```
 
 ```sql
 CREATE FUNCTION add_acct(new_id int) RETURNS text LANGUAGE plpgsql AS $$
@@ -179,7 +193,10 @@ END $$;
 SELECT add_acct(3);                                -- => created
 SELECT add_acct(3);                                -- => exists 23505
 DO $$ BEGIN RAISE EXCEPTION 'no %', 1 USING ERRCODE = '22023'; END $$;  -- ERROR 22023
-DO $$ BEGIN COMMIT; END $$;                        -- ERROR 2D000
+CREATE FUNCTION no_commit() RETURNS void LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$;
+SELECT no_commit();                                -- ERROR 2D000
+DO $$ BEGIN COMMIT; END $$;                        -- Works outside a transaction block
+DO $$ BEGIN ASSERT false, 'must not happen'; END $$;  -- ERROR P0004
 ```
 
 ### Condition names {#condition-names}

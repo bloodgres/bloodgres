@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Bloodgres, BloodgresError, type BloodgresSession } from "@bloodgres/bloodgres";
 
 function transfer(s: BloodgresSession, from: string, to: string, amount: number) {
@@ -13,7 +14,7 @@ function transfer(s: BloodgresSession, from: string, to: string, amount: number)
   s.query(
     `INSERT INTO entries (account_id, amount, transfer_id)
      VALUES ($1, -$3::numeric, $4::uuid), ($2, $3::numeric, $4::uuid)`,
-    [from, to, amount.toFixed(2), crypto.randomUUID()],
+    [from, to, amount.toFixed(2), randomUUID()],
   );
 }
 

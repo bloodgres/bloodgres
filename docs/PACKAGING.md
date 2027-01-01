@@ -4,7 +4,7 @@ Bloodgres is written in Blood, but building a Rust program against it need not i
 compiler: `bloodgres-sys` links an already built native library. `cargo build` never downloads
 one.
 
-> **`v0.6.2` is released** on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) and the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.6.2`), with [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) (`@bloodgres/bloodgres`), [JSR](https://jsr.io/@bloodgres/bloodgres), and [PyPI](https://pypi.org/project/bloodgres/) (`bloodgres`) manifests at `0.6.2`. On `bloodgres-sys` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
+> **`v0.6.2` is released** on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) and the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.6.2`). The manifests in this repository say `0.6.2` for every package, but [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres), [JSR](https://jsr.io/@bloodgres/bloodgres), and [PyPI](https://pypi.org/project/bloodgres/) still serve `0.5.0`. So `bloodgres = "0.6.2"` does not resolve from crates.io: use the tag as a Git dependency together with a [prebuilt package](#prebuilt-packages), or [`from-source`](#from-source).
 
 ## Supplying the native library
 
@@ -17,7 +17,7 @@ one.
 | 3 | `BLOODGRES_PREBUILT_DIR` | You unpacked a prebuilt release tarball |
 | 4 | `blood/target` in this repository | Developing Bloodgres locally (`./scripts/build-native.sh`) |
 | 5 | `from-source` feature | A git checkout and Blood are available |
-| 6 | `bloodgres-lib-<target>` crate dependency | Installing `bloodgres` from crates.io (automatic) |
+| 6 | `bloodgres-lib-<target>` crate dependency | `bloodgres-sys` depends on the crate for your target; see [below](#platform-crates) |
 
 A directory named by 2 or 3 that lacks the library is an error; the script does not fall back to
 another source. All decisions follow the target being built for, not the host.
@@ -46,8 +46,22 @@ export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
 The same directory is a Cargo crate. It links nothing itself; it hands its `lib` directory to
 `bloodgres-sys` as build metadata (`DEP_BLOODGRES_PREBUILT_<TARGET>_LIB_DIR`). Cargo passes that
 metadata only to direct dependents, so **adding the crate to your own application does nothing**.
-It takes effect when `bloodgres-sys` depends on it. The published platform crates are declared as
-target dependencies in `crates/bloodgres-sys/Cargo.toml`. Never add a target dependency for a new
+It takes effect when `bloodgres-sys` depends on it.
+
+With a released library and the crate from the same tag, no Blood compiler is needed:
+
+```toml
+bloodgres = { git = "https://github.com/bloodgres/bloodgres", tag = "v0.6.2" }
+```
+
+### Platform crates
+
+| `bloodgres-sys` | Platform crates it links by itself |
+|---|---|
+| `0.5.0` on crates.io | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` |
+| This repository | None: the 5 target dependencies in `crates/bloodgres-sys/Cargo.toml` (those three, `aarch64-unknown-linux-musl` and `x86_64-pc-windows-msvc`) are commented out until the crates of the same version are on crates.io |
+
+crates.io has all 5 of these platform crates at `0.5.0`, and none for `x86_64-unknown-linux-musl`. Never add a target dependency for a new
 platform before publishing its crate first: Cargo resolves the dependencies of every target, so a
 missing crate breaks every build.
 
@@ -82,17 +96,20 @@ needs `lld`.
 
 | Target | Library | Linked as | Status |
 |---|---|---|---|
-| `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified; prebuilt on crates.io & GitHub Releases |
-| `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Built in release CI; prebuilt on crates.io & GitHub Releases |
-| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; experimental release job |
-| `aarch64-unknown-linux-musl` | `.a` | static | Built in release CI; prebuilt on crates.io & GitHub Releases |
-| `aarch64-apple-darwin` | `.a` | static | Verified in CI; prebuilt on crates.io & GitHub Releases |
-| `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental |
-| `x86_64-pc-windows-msvc` | `.dll` | dynamic | Built in release CI; prebuilt on crates.io & GitHub Releases (experimental) |
+| `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified; in the `v0.6.2` release, with the CLI |
+| `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Built in release CI; in the `v0.6.2` release, with the CLI |
+| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; in the `v0.6.2` release (experimental) |
+| `aarch64-unknown-linux-musl` | `.a` | static | Built in release CI; in the `v0.6.2` release (experimental) |
+| `aarch64-apple-darwin` | `.a` | static | Verified in CI; **not in the `v0.6.2` release** (crates.io has `0.5.0`) |
+| `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental; not in the `v0.6.2` release |
+| `x86_64-pc-windows-msvc` | `.dll` | dynamic | Built in release CI; in the `v0.6.2` release (experimental) |
 
 Requirements of the built code, from Blood's own platform support:
 
-- **Linux x86-64:** glibc 2.27 or newer (or musl), and an x86-64-v3 CPU (Intel Haswell, AMD Zen or
+- **glibc:** the static library works with glibc 2.27 or newer when your program is linked on that
+  system. The `bloodgres` CLI in the `v0.6.2` release was linked on a newer system and needs
+  **glibc 2.34** or newer on both architectures.
+- **Linux x86-64:** glibc or musl, and an x86-64-v3 CPU (Intel Haswell, AMD Zen or
   newer). Older CPUs fail with an illegal instruction.
 - **Linux arm64:** Armv8.2 with dot product (for example AWS Graviton2, Raspberry Pi 5).
 - **macOS:** 15.0 or newer. Set `MACOSX_DEPLOYMENT_TARGET=15.0`; the build warns if you do not.
@@ -151,7 +168,7 @@ directory given as its second argument.
 
 Pushing a tag `v<version>` that matches `Cargo.toml` runs `.github/workflows/release.yml`, which
 publishes the per-target packages, `bloodgres.oz.wasm` and `SHA256SUMS.txt` as a GitHub release.
-An experimental target that fails is left out of the release.
+A target that fails is left out of the release if it is experimental.
 
 No workflow publishes to crates.io. Publish in dependency order: the platform crates, then
 `bloodgres-sys` (with `BLOODGRES_LIB_DIR` set, because `cargo publish` compiles the package), then

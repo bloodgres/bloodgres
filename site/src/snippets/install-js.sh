@@ -1,6 +1,9 @@
-# Install from npm or JSR (includes prebuilt zero-import bloodgres.oz.wasm):
-npm install @bloodgres/bloodgres         # Node 18+, bundlers, browsers
-deno add jsr:@bloodgres/bloodgres        # Deno / JSR
+# Version 0.6.2: the repository, with the WebAssembly file of the release (Node 18+, bundlers, browsers).
+git clone --branch v0.6.2 https://github.com/bloodgres/bloodgres
+curl -L -o bloodgres/js/dist/bloodgres.oz.wasm \
+  https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres.oz.wasm
+npm install ./bloodgres/js
 
-# Or build the WebAssembly module from a checkout:
-./scripts/build-wasm.sh                  # -> js/dist/bloodgres.oz.wasm
+# npm and JSR still have 0.5.0:
+npm install @bloodgres/bloodgres
+deno add jsr:@bloodgres/bloodgres

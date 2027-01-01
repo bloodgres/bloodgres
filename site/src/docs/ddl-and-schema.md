@@ -47,7 +47,6 @@ No error tells you about these. Check generated migrations for them.
 | Index key `ASC`, `DESC`, `NULLS FIRST/LAST`, `WITH (...)`, `TABLESPACE` | Ignored (except `IVFFlat` `lists` and `INCLUDE (...)`, which are supported) |
 | `WITH (m = ..., ef_construction = ...)` on an HNSW index | Ignored; see [HNSW](#hnsw) |
 | `CHECK (...) NO INHERIT` | Behaves as a plain `CHECK` |
-| `GENERATED ALWAYS AS IDENTITY` | Behaves as `BY DEFAULT`: explicit values are accepted |
 | Sequence `CACHE` | Ignored (sequences allocate one value at a time) |
 | `COMMENT ON FUNCTION f()` for a function that does not exist | No error, nothing is stored |
 | Options after `CREATE DATABASE name` | Ignored |
@@ -77,11 +76,29 @@ CREATE TABLE name PARTITION OF parent [ ( { column NOT NULL | column DEFAULT exp
 | --- | --- |
 | Name exists | `42P07`, or nothing with `IF NOT EXISTS` |
 | Column named twice, or two primary keys | `42601` |
-| `CREATE TABLE ... AS query` (`0A000`), `SELECT ... INTO` (`42601`) | Not supported: create the table, then `INSERT INTO ... SELECT` |
+| `CREATE TABLE ... AS query` | Supported, see [below](#create-table-as). `SELECT ... INTO` is `42601` |
 | `(LIKE other [INCLUDING\|EXCLUDING ...])` | Supported (copies columns, defaults, constraints, indexes, comments per option) |
 | `INHERITS (parent [, ...])` | Supported (parent queries include child rows unless `ONLY parent`) |
 | `CREATE TABLE t ()` | Supported |
 | Column types | [types-and-operators.md](types-and-operators.md). Unknown type: `42704` |
+
+### CREATE TABLE AS {#create-table-as}
+
+```sql Template: CREATE TABLE AS grammar
+CREATE [ TEMP | TEMPORARY | UNLOGGED ] TABLE [ IF NOT EXISTS ] name [ (column_name [, ...]) ]
+  [ ON COMMIT { PRESERVE ROWS | DELETE ROWS | DROP } ]
+  AS query [ WITH [ NO ] DATA ]
+```
+
+| Case | Result |
+| --- | --- |
+| Query | `SELECT`, `VALUES` or `WITH`. `AS TABLE name` and `AS EXECUTE name` are `42601` |
+| Copied | Column names, types and rows. No constraint, default, index or comment |
+| Integer literal in the query | The column becomes `bigint`, not `integer`: write `1::int` |
+| Two columns with the same name, or more names than columns | `42601` |
+| `WITH (fillfactor = ...)` before `AS` | `0A000` |
+| `ON COMMIT` on a table that is not temporary | `42P16` |
+| Command tag | `SELECT n`. With `WITH NO DATA` it is `SELECT 0`; PostgreSQL sends `CREATE TABLE AS` |
 
 ### Column constraints {#column-constraints}
 
@@ -99,7 +116,9 @@ CREATE TABLE name PARTITION OF parent [ ( { column NOT NULL | column DEFAULT exp
 | `CONSTRAINT name` prefix | Names the constraint that follows |
 | `DEFERRABLE`, `INITIALLY DEFERRED` | Works for unique, primary key, foreign key and exclusion constraints |
 
-Generated columns: `VIRTUAL` fails with `42601`; a non-immutable expression or a reference to another generated column with `42P17`; a column with both `DEFAULT` and `GENERATED` with `42601`; writing to one with `42601`.
+Generated columns: `VIRTUAL` fails with `42601`; a non-immutable expression or a reference to another generated column with `42P17`; a column with both `DEFAULT` and `GENERATED` with `42601`; writing anything but `DEFAULT` to one with `428C9`.
+
+Identity columns: with `GENERATED ALWAYS`, an explicit value fails with `428C9` unless the `INSERT` says `OVERRIDING SYSTEM VALUE`. With `BY DEFAULT` an explicit value is stored. `OVERRIDING USER VALUE` [has no effect](sql-syntax-and-dml.md#insert).
 
 **WARNING:** two `serial` columns in one table share one counter. The first row of `CREATE TABLE t (a serial, b serial)` is `a = 1, b = 2`.
 
@@ -128,9 +147,12 @@ INSERT INTO org (name) VALUES ('Acme') RETURNING id;  -- => 1
 INSERT INTO invoice (org_id, net, tax) VALUES (1, 10, 2.5) RETURNING total;  -- => 12.50
 INSERT INTO invoice (org_id, net) VALUES (9, 1);   -- ERROR 23503
 INSERT INTO invoice (org_id, net) VALUES (1, -1);  -- ERROR 23514
-CREATE TABLE copy_of AS SELECT * FROM org;         -- ERROR 0A000
+CREATE TABLE copy_of AS SELECT id, name FROM org;  -- Columns and rows, no constraints
+SELECT * FROM copy_of;                             -- => 1|Acme
+CREATE TEMP TABLE copy_empty (n) AS SELECT id FROM org WITH NO DATA;
+SELECT count(*) FROM copy_empty;                   -- => 0
 CREATE SCHEMA app;
-CREATE TABLE app.t (a int);                        -- Requires superuser or owner of public to create the schema
+CREATE TABLE app.t (a int);
 ```
 
 ## Foreign keys {#foreign-keys}
@@ -178,9 +200,9 @@ INSERT INTO booking VALUES (1, '[2026-01-01 10:30Z,2026-01-01 10:45Z)');  -- ERR
 | `CACHE n` | Accepted, no effect |
 | `OWNED BY { t.c \| NONE }` | Supported in both `CREATE SEQUENCE` and `ALTER SEQUENCE`; dropping the column or table drops the sequence too |
 | `ALTER SEQUENCE` | Supports `RESTART [WITH n]`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `[NO] CYCLE`, `OWNER TO`, `OWNED BY`, `RENAME TO`, `SET SCHEMA` |
-| `DROP SEQUENCE s` while a column default uses it | `2BP01` |
+| `DROP SEQUENCE s` while a column default uses it, or for the sequence of a `serial` or identity column | `2BP01` |
 
-The sequence of a `serial` or identity column is called `<table>_<column>_seq`. `nextval`, `setval`, `ALTER SEQUENCE ... RESTART`, `GRANT` and `SELECT` accept that name. `DROP SEQUENCE`, `COMMENT ON SEQUENCE` and a default in another table do not (`42P01`).
+The sequence of a `serial` or identity column is called `<table>_<column>_seq`. `nextval`, `setval`, `ALTER SEQUENCE ... RESTART`, `GRANT` and `SELECT` accept that name. `COMMENT ON SEQUENCE` and a default in another table do not (`42P01`), and `DROP SEQUENCE` is refused with `2BP01`.
 
 Read the state of a sequence with `SELECT last_value, log_cnt, is_called FROM name`.
 
@@ -278,7 +300,7 @@ Inner product (`<#>`) has no index; it runs as an exact scan. For exact results 
 
 | Case | Result |
 | --- | --- |
-| `INSERT`, `UPDATE`, `DELETE` on a view | Supported via `INSTEAD OF` triggers or `CREATE RULE ... DO INSTEAD`; plain views fail with `42809` |
+| `INSERT`, `UPDATE`, `DELETE` on a view | Supported via `INSTEAD OF` triggers or `CREATE RULE ... DO INSTEAD`; otherwise `55000`, also for a simple view that PostgreSQL would update |
 | `WITH CHECK OPTION`, `WITH (security_invoker = ...)` | `42601` |
 | `RECURSIVE VIEW`, `FOR UPDATE` inside | `0A000` |
 | Drop an object the view needs | `2BP01` without `CASCADE` |
@@ -321,7 +343,7 @@ DROP VIEW org_total;                                 -- ERROR 2BP01
 
 ## Extensions {#extensions}
 
-`CREATE EXTENSION [IF NOT EXISTS] name` (for any uninstalled extension) and `DROP EXTENSION` require a superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`). Matching PostgreSQL 18.7, already-installed extensions (`IF NOT EXISTS` skip with notice / `42710`) and unknown extensions (`0A000`, `extension "..." is not available`) are checked before the superuser check. Bloodgres ships 11 built-in and contrib extensions:
+`CREATE EXTENSION [IF NOT EXISTS] name` (for any uninstalled extension) and `DROP EXTENSION` require a superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`). Matching PostgreSQL 18.7, already-installed extensions (skipped with `IF NOT EXISTS`, otherwise `42710`) and unknown extensions (`0A000`, `extension "..." is not available`) are checked before the superuser check. No notice is sent when `IF NOT EXISTS` skips an extension; PostgreSQL sends one. Bloodgres ships 11 built-in and contrib extensions:
 
 | Name | Reported version | Provides |
 | --- | --- | --- |
@@ -441,9 +463,9 @@ ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 | `COLUMN table.column` | `col_description('table'::regclass, attnum)` |
 | `FUNCTION f(types)`, `PROCEDURE`, `ROUTINE` | `obj_description(oid, 'pg_proc')` |
 | `CONSTRAINT name ON table`, `TRIGGER name ON table` | `obj_description(oid, 'pg_constraint')`, `obj_description(oid, 'pg_trigger')` |
-| `TYPE`, `EXTENSION`, `SCHEMA` | `obj_description(oid, 'pg_type')`, `… 'pg_extension'`, `… 'pg_namespace'` |
+| `TYPE`, `DOMAIN`, `EXTENSION`, `SCHEMA` | `obj_description(oid, 'pg_type')` (also for a domain), `… 'pg_extension'`, `… 'pg_namespace'` |
 | `DATABASE` | `shobj_description(oid, 'pg_database')` |
-| `ROLE`, `POLICY`, `DOMAIN`, `LANGUAGE`, `AGGREGATE` | Not supported (`0A000`) |
+| `ROLE`, `POLICY`, `LANGUAGE`, `AGGREGATE`, `COLLATION`, `RULE`, `SERVER` | Not supported (`0A000`) |
 
 | Case | Result |
 | --- | --- |
@@ -474,8 +496,7 @@ COMMENT ON ROLE postgres IS 'x';                      -- ERROR 0A000
 
 | Your migration contains | Do this |
 | --- | --- |
-| `CREATE TEMP TABLE` | Use a uniquely named table and drop it yourself |
-| `CREATE TABLE AS` | `CREATE TABLE` plus `INSERT ... SELECT` |
+| `CREATE TEMP TABLE`, `CREATE TABLE AS` | Nothing: both work. `CREATE TABLE ... AS EXECUTE`, `SELECT ... INTO` and `WITH (...)` before `AS` do not |
 | `currval`, `lastval` | `INSERT ... RETURNING` |
 | `GENERATED ... AS IDENTITY` added with `ALTER COLUMN`, as `pg_dump` of PostgreSQL writes it | `0A000`: use `bigserial` or put the identity in `CREATE TABLE` |
 | `CREATE PUBLICATION` | Not needed for `pgoutput` slots; see [replication-and-cdc.md](replication-and-cdc.md) |

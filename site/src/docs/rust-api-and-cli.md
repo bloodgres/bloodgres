@@ -28,18 +28,18 @@ sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodg
 
 ## Add the crate {#cargo}
 
-`bloodgres 0.6.2` and `bloodgres-sys 0.6.2` manifests ([packaging state](c-abi-and-connectors.md#packaging)): on all 5 supported prebuilt targets (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`), `bloodgres-sys` links its prebuilt `bloodgres-lib-*` crate automatically with no Blood compiler needed. For other targets or custom builds, supply the engine from one of these places:
+Rust 1.88 or later. **crates.io still has `0.5.0`**, so `bloodgres = "0.6.2"` does not resolve there ([packaging state](c-abi-and-connectors.md#packaging)). Take `0.6.2` from the Git tag and supply the engine from one of these places:
 
 | Way | What you need |
 | --- | --- |
-| crates.io default (`bloodgres = "0.6.2"`) | Nothing extra on the 5 prebuilt targets; CLI installs with `cargo install bloodgres --locked` |
-| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.6.2.tar.gz` from GitHub Releases |
+| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.6.2.tar.gz` from GitHub Releases. No Blood compiler. [Targets](c-abi-and-connectors.md#platforms) |
 | Variable `BLOODGRES_LIB_DIR` | Absolute path of a directory with `libbloodgres.a` (or `.dylib` / `.dll`) |
 | Feature `from-source` | Git checkout + Blood `0.0.23` on `PATH`, Clang 16 or later; Linux or Apple arm64 |
+| Version `0.5.0` from crates.io | Nothing extra on `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`. An older engine: this reference describes `0.6.2` |
 
 ```toml Cargo.toml
 [dependencies]
-bloodgres = "0.6.2"
+bloodgres = { git = "https://github.com/bloodgres/bloodgres", tag = "v0.6.2" }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
 ```
@@ -91,6 +91,9 @@ A database name in a URL is created at the first connection to it. The names mus
 | `url` | `(&self, database: &str) -> String` | Unix socket on Unix, loopback TCP or TLS elsewhere |
 | `tcp_url` | `(&self, database: &str) -> String` | `sslmode=disable`; holds the password |
 | `tls_url` | `(&self, database: &str) -> String` | `sslmode=require`; same as `tcp_url` without TLS |
+| `url_for_user`, `tcp_url_for_user`, `tls_url_for_user` | `(&self, user: &str, database: &str) -> String` | The same URLs for another role. The TCP and TLS forms carry the password from `issue_role_password`, otherwise none; never the password of `postgres` |
+| `issue_role_password` | `(&self, role: &str) -> Result<()>` | Gives an existing role a new random password. `postgres`: `Error::Io` with kind `InvalidInput` |
+| `tcp_token` | `(&self) -> Option<&str>` | The password of `postgres`; `None` when only `postgres_verifier` was set |
 | `port` | `(&self) -> u16` | |
 | `socket_dir` | `(&self) -> &Path` | Unix only |
 | `auth_mode` | `const (&self) -> AuthMode` | |
@@ -109,7 +112,28 @@ postgres://postgres@localhost:PORT/DB?host=/tmp/bg-PID-HEX&sslmode=disable     u
 postgres://postgres:TOKEN@127.0.0.1:PORT/DB?sslmode=disable                     tcp_url()
 ```
 
-DO NOT log `tcp_url()` or `tls_url()`: `TOKEN` is the password of the superuser `postgres`.
+DO NOT log `tcp_url()`, `tls_url()` or `tcp_token()`: `TOKEN` is the password of the superuser `postgres`.
+
+```rust An application role that is not a superuser
+use bloodgres::Server;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let server = Server::in_memory()?;
+    let (admin, connection) =
+        tokio_postgres::connect(&server.url("app"), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    admin.batch_execute("CREATE ROLE appuser LOGIN").await?;
+    server.issue_role_password("appuser")?;
+
+    let url = server.tcp_url_for_user("appuser", "app");
+    let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let row = client.query_one("SELECT current_user::text", &[]).await?;
+    assert_eq!(row.get::<_, String>(0), "appuser");
+    Ok(())
+}
+```
 
 ### Server options {#server-config}
 
@@ -415,7 +439,7 @@ Safe helpers in `bloodgres::ffi`: `abi_version() -> u32` (returns 1) and `trigge
 
 ## CLI {#cli}
 
-Build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `--flag value` or `--flag=value`.
+Download it for Linux from the [release](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) (`bloodgres-cli-<target>-0.6.2.tar.gz`, glibc 2.34 or later), or build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `--flag value` or `--flag=value`.
 
 | Rule | Value |
 | --- | --- |
@@ -440,11 +464,14 @@ bloodgres serve --dir ./data --db app --ready-file ./bloodgres.env
 | `--db NAME` | `postgres` | Database to create if missing. Repeatable; the first one is in the URLs. Not with `--replica-of` |
 | `--ready-file PATH` | None | File with the URLs, written when the server accepts connections |
 | `--archive-dir PATH` | None | WAL archive. Needs `--dir` |
-| `--replica-of URL` | None | Run as a read-only standby of this primary |
+| `--replica-of URL` | None | Run as a read-only standby of this primary. A directory stays a standby from then on |
+| `--promote` | Off | Make a standby directory a primary of its own, on a new timeline. Needs `--dir`; not with `--replica-of` |
 | `--auth MODE` | `cleartext` | `cleartext`, `scram-sha-256` or `scram-sha-256-plus` (needs TLS). Both SCRAM modes also accept SQL role passwords |
 | `--tls-cert PATH` | None | PEM certificate chain. Only together with `--tls-key` |
 | `--tls-key PATH` | None | PEM key; mode `0600` |
 | `--require-tls` | Off | Refuse TCP without TLS. Needs both TLS files |
+| `--user NAME` | None | Creates the role if it is missing (`LOGIN CREATEDB`, not a superuser), makes it the owner of each `--db` and of schema `public` there, and prints the URLs for it with a password of its own. Not with `--replica-of` |
+| `--extension NAME` | None | Installs the extension in each `--db` (or in `postgres` without one) and in `template1`. Repeatable. An unknown name stops the start before any file is made. Not with `--replica-of` |
 
 There is no flag for the port, the host, the session limit or the login timeout. The server listens on `127.0.0.1` with a free port. Use the [Rust API](#server-config) for the limits.
 
@@ -533,6 +560,6 @@ Checks the checksum and the schema of an image; `--in FILE` works too. Output: `
 | Missing | Use |
 | --- | --- |
 | Interactive SQL shell | `psql "$DATABASE_URL"` for SQL. Most listing commands work, `\d table` does not: [list](c-abi-and-connectors.md#psql) |
-| Promote a standby | `Server::promote()` in Rust |
+| Promote a standby that is running | `Server::promote()` in Rust. From the shell, stop it and start it with `serve --dir DIR --promote` |
 | Backup of a running server | [`pg_dump`](storage-durability-and-pitr.md#pg-dump), a WAL archive with a base image, or `dump_image()` in the owner process |
 | Parts of a database, compressed dumps | [`pg_dump` and `pg_restore`](storage-durability-and-pitr.md#pg-dump) of PostgreSQL 16 and 18 (verified live against 18.7) |

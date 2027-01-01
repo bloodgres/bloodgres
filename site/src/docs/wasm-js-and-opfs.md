@@ -24,14 +24,23 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 
 ## Install {#install}
 
-`@bloodgres/bloodgres@0.6.2` ships with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
+The package contains the prebuilt `dist/bloodgres.oz.wasm`. **npm and JSR still have version `0.5.0`** ([packaging state](c-abi-and-connectors.md#packaging)); this page describes `0.6.2`, which you get from a checkout of the tag as shown below.
 
 ```sh
-npm install @bloodgres/bloodgres          # Node 18+, bundlers, browsers
-deno add jsr:@bloodgres/bloodgres         # Deno / JSR
+npm install @bloodgres/bloodgres          # 0.5.0: Node 18+, bundlers, browsers
+deno add jsr:@bloodgres/bloodgres         # 0.5.0: Deno / JSR
 ```
 
-To build the WebAssembly module from a repository checkout instead, `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node:
+For `0.6.2`, take the repository and put the WebAssembly file of the release beside the JavaScript files:
+
+```sh
+git clone --branch v0.6.2 https://github.com/bloodgres/bloodgres
+curl -L -o bloodgres/js/dist/bloodgres.oz.wasm \
+  https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres.oz.wasm
+npm install ./bloodgres/js
+```
+
+To build the WebAssembly module yourself, `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node:
 
 ```sh
 git clone https://github.com/bloodgres/bloodgres
@@ -184,15 +193,33 @@ All branches share one WASM instance. If the engine crashes in one, all are lost
 | `smallint`, `integer`, `real`, `double precision`, `oid`, `xid` | `number` |
 | `bigint` | `number`, or `bigint` when it is beyond 2^53 - 1 |
 | `numeric` | `string` |
-| `text`, `varchar`, `char`, `name`, `uuid`, `time`, `inet`, `cidr`, enums, ranges, `tsvector`, `tsquery`, `citext` | `string` |
+| `text`, `varchar`, `char`, `name`, `uuid`, `time`, `inet`, `cidr`, `macaddr`, `macaddr8`, `tsvector`, `tsquery`, `tid`, enums, domains (also over numbers) | `string` |
+| `money`, `bit`, `varbit` | `string`: `$12.34`, `101` |
+| Ranges and multiranges, built in and your own | `string`: `[1,5)`, `{[1,3),[5,7)}` |
+| `point`, `lseg`, `box`, `path`, `polygon`, `line`, `circle` | `string`: `(1,2)`, `<(0,0),1>` |
+| Composite types | `string`: `(1,x)` |
+| `hstore`, `ltree`, `lquery`, `ltxtquery`, `citext` | `string`: `"a"=>"1", "b"=>"2"`, `Top.Science` |
 | `json`, `jsonb` | Parsed value |
 | `bytea` | `Uint8Array` |
 | `vector` | `Float32Array` |
 | `date`, `timestamp`, `timestamptz` | `Date` with milliseconds (microseconds are lost); `Infinity` or `-Infinity` |
-| One-dimensional arrays | `Array` |
-| Arrays with more dimensions | `Array` of strings such as `{1,2}` |
+| Arrays | `Array`, nested for more dimensions: `{{1,2},{3,4}}` is `[[1, 2], [3, 4]]`. Elements are converted as above, `NULL` to `null` |
 | `NULL` | `null` |
 | `interval` | `string` (PostgreSQL text format, e.g. `1 year 2 mons 3 days 04:05:06.5`) |
+
+```js
+import { Bloodgres } from "@bloodgres/bloodgres";
+
+const db = await Bloodgres.create();
+const one = (sql, params) => db.query(`SELECT ${sql} AS v`, params).rows[0].v;
+console.log(one("ARRAY[[1,2],[3,4]]::int[]"));           // [ [ 1, 2 ], [ 3, 4 ] ]
+console.log(one("$1::int[]", [[[1, 2], [3, 4]]]));       // [ [ 1, 2 ], [ 3, 4 ] ]
+console.log(one("'$12.34'::money"));                     // $12.34
+console.log(one("'(1,2)'::point"));                      // (1,2)
+console.log(one("'{[1,3),[5,7)}'::int4multirange"));     // {[1,3),[5,7)}
+console.log(one("'08:00:2b:01:02:03'::macaddr"));        // 08:00:2b:01:02:03
+db.close();
+```
 
 ### Parameters {#params}
 
@@ -202,7 +229,7 @@ All branches share one WASM instance. If the engine crashes in one, all are lost
 | `number`, `bigint`, `boolean`, `string` | Text in the type that the statement expects |
 | `Date` | ISO 8601 |
 | `Uint8Array` | `bytea` |
-| `Array` | SQL array; `vector` when the parameter is a vector |
+| `Array` | SQL array, nested arrays as more dimensions; `vector` when the parameter is a vector |
 | `Float32Array`, `Float64Array` | `vector` or number array |
 | Object for `json` or `jsonb` | `JSON.stringify` |
 | String for `json` or `jsonb` | Taken as JSON text. For a JSON string, pass `JSON.stringify(value)` |
