@@ -543,8 +543,13 @@ fn provision(
             let grant = format!("GRANT USAGE, CREATE ON SCHEMA public TO {role}");
             run_setup(&mut session, &grant, "GRANT ON SCHEMA public", None)?;
             if dbs.iter().any(|d| d == db) {
+                let own_db = format!("ALTER DATABASE {} OWNER TO {role}", quote_ident(db));
+                run_setup(&mut session, &own_db, "ALTER DATABASE OWNER", None)?;
                 let own = format!("ALTER SCHEMA public OWNER TO {role}");
                 run_setup(&mut session, &own, "ALTER SCHEMA public OWNER", None)?;
+            } else if dbs.is_empty() && db == "postgres" {
+                let grant_db = format!("GRANT CREATE ON DATABASE {} TO {role}", quote_ident(db));
+                run_setup(&mut session, &grant_db, "GRANT CREATE ON DATABASE", None)?;
             }
         }
         for ext in extensions {

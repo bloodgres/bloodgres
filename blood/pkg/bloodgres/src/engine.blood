@@ -134,6 +134,7 @@ pub linear struct SessionBox {
     pub seated: bool = false        // `engine` is the right one
     pub shard: u64 = 0u64           // which that is
     pub logged_in: bool = false     // and the cluster knows as whom
+    pub rng_key: Vec<u8> = []       // secret for the engine's `rng_key`, if it has none yet
 }
 
 fn drop_engine_box(move eb: EngineBox) {
@@ -353,6 +354,14 @@ pub fn engine_snapshot_handle(raw: u64) -> Option<u64> needs { std.sys.Fs } {
     if res is .Ok(id) { .Some(id) } else { .None }
 }
 
+/// Release a previously created snapshot so its memory is reclaimed.
+pub fn engine_snapshot_free_handle(raw: u64, snap_id: u64) -> bool {
+    let .Some(eb) = share_engine_box(raw) else { return false }
+    let ok = std.sync.Shared.with_mutex(eb.state) { mut st => engine_free_snapshot(mut st, snap_id) }
+    drop_engine_box(move eb)
+    ok
+}
+
 pub fn engine_branch_handle(raw: u64, snap_id: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } {
     let .Some(state) = share_engine_state(raw) else { return 0u64 }
     let tok = cancel_token_none()
@@ -376,7 +385,7 @@ pub fn engine_dump_image(raw: u64, mut out: [u8], mut needed: u64) -> i32 needs 
     let .Some(eb) = share_engine_box(raw) else { return -2i32 }
     let made = std.sync.Shared.with_mutex(eb.state) { mut st =>
         try {
-            if st.cl.on { let copy = cluster_copy(mut st, eb.cluster)?; encode_image(state_of_copy(st, move copy), st.wal_last_xid, false)? }
+            if target_has_disk() && st.cl.on { let copy = cluster_copy(mut st, eb.cluster)?; encode_image(state_of_copy(st, move copy), st.wal_last_xid, false)? }
             else { engine_image(st)? }
         }
     }
@@ -425,6 +434,10 @@ pub fn engine_cancel_all(raw: u64) -> i32 {
 pub fn engine_read_wal_bytes(raw: u64) -> u64 {
     let .Some(eb) = share_engine_box(raw) else { return 0u64 }
     let n = std.sync.Shared.with_mutex(eb.state) { mut st => st.wal_bytes_written }
+    if !target_has_disk() {
+        drop_engine_box(move eb)
+        return n
+    }
     n = sat_add_u64(n, std.sync.Shared.with_mutex(eb.cluster) { mut r => r.gone_wal })
     let shards = share_shards(eb.cluster)
     for s in std.Vec.view_linear(shards) { n = sat_add_u64(n, std.sync.Shared.with_mutex(s.state) { mut st => st.wal_bytes_written }) }
@@ -588,6 +601,7 @@ pub fn engine_restore_pitr_handle(
 
 pub fn session_open_handle(engine_raw: u64) -> u64 needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let raw_rand = std.sys.Random.bytes(4u64) catch { _ => [] }
+    let rng_key = std.sys.Random.bytes(32u64) catch { _ => [] }
     let rand_u32: u32 = if raw_rand.len() == 4u64 { read_u32_be(raw_rand.view_of(), 0u64) } else { 0u32 }
     let .Some(eb) = share_engine_box(engine_raw) else { return 0u64 }
     let EngineBox { state, wal, queue, next_session_id, cancel_reg, secret_seed, cluster, cluster_ver } = move eb
@@ -612,6 +626,7 @@ pub fn session_open_handle(engine_raw: u64) -> u64 needs { std.sys.Fs, std.sys.R
         session: session_new_with_secret(pid.to_u32(), secret),
         cluster: move cluster,
         cluster_ver: move cluster_ver,
+        rng_key: move rng_key,
     }
     let res = std.hot.try_box_new_shared(move sb)
     match move res {
@@ -720,16 +735,19 @@ fn session_locked(mut sb: SessionBox, now: i64, input: [u8], cancel: bool) -> Tu
     let turn = provide { QueryWatch.Active(true, sb.cancel_token) } {
         std.sync.Shared.with_mutex(sb.engine) { mut st =>
             st.now_pg_us = now
+            if st.rng_key.len() == 0u64 { st.rng_key = sb.rng_key.clone() }
             cluster_enter(mut st, sb.cluster, sb.cluster_ver, sb.want, !sb.session.started, at_ns)
             st.cl.view = std.mem.take(mut others)
-            let status = if st.cl.on && (st.cl.retired || st.cl.kicked.contains(sb.session.id)) { end_of_database(mut sb.session, mut st) }
+            let status = if target_has_disk() && st.cl.on && (st.cl.retired || st.cl.kicked.contains(sb.session.id)) { end_of_database(mut sb.session, mut st) }
                 else if cancel { session_cancel_wait_watched(mut sb.session, mut st) }
                 else { session_step_watched(mut sb.session, mut st, input) }
-            let seat: Option<Seat> = match move std.mem.take(mut st.staged) {
-                .Some(c) => .Some(std.sync.Shared.with_mutex(sb.queue) { mut q => queue_push(mut q, move c) }),
-                .None => .None,
-            }
-            if st.cl.on {
+            let seat: Option<Seat> = if target_has_disk() {
+                match move std.mem.take(mut st.staged) {
+                    .Some(c) => .Some(std.sync.Shared.with_mutex(sb.queue) { mut q => queue_push(mut q, move c) }),
+                    .None => .None,
+                }
+            } else { .None }
+            if target_has_disk() && st.cl.on {
                 status = note_wants(mut sb.want, mut st, status, at_ns)
                 if !sb.logged_in && sb.session.started && !sb.session.terminated {
                     sb.logged_in = true
@@ -780,6 +798,7 @@ fn end_of_database(mut sess: Session, mut st: EngineState) -> i32 needs { std.sy
 /// What the states of other databases have to tell. Each is locked by itself, and none of this session's.
 fn look_around(sb: SessionBox) -> ClusterView {
     let out = ClusterView {}
+    if !target_has_disk() { return move out }
     let shards = share_shards(sb.cluster)
     if sb.shard != 0u64 { std.sync.Shared.with_mutex(sb.primary) { mut st => cluster_look(st, mut out) } }
     for s in std.Vec.view_linear(shards) { if s.id != sb.shard { std.sync.Shared.with_mutex(s.state) { mut st => cluster_look(st, mut out) } } }
@@ -790,6 +809,10 @@ fn look_around(sb: SessionBox) -> ClusterView {
 /// Find the state with the database a client names in its StartupMessage, the first `len` bytes received.
 /// False if that database is being dropped, and it must be asked again.
 fn take_seat(mut sb: SessionBox, len: u64) -> bool needs { std.sys.Fs } {
+    if !target_has_disk() {
+        sb.seated = true
+        return true
+    }
     let db = ""
     let user = ""
     let program = ""
@@ -815,11 +838,13 @@ fn take_seat(mut sb: SessionBox, len: u64) -> bool needs { std.sys.Fs } {
 
 /// After FEED_EXCLUSIVE: the same while nobody else commits, and with commits logged at once.
 fn session_alone(mut sb: SessionBox, now: i64) -> Turn needs { std.sys.Clock, std.sys.Fs } {
+    if !target_has_disk() { return Turn { status: FEED_OK, blocked_by_commit: false, seat: .None } }
     provide { QueryWatch.Active(true, sb.cancel_token) } {
         std.sync.Shared.with_mutex(sb.wal) { mut w =>
             std.sync.Shared.with_mutex(sb.engine) { mut st =>
                 let grouped = enter_alone_watched(mut w, sb.queue, mut st)
                 st.now_pg_us = now
+                if st.rng_key.len() == 0u64 { st.rng_key = sb.rng_key.clone() }
                 let status = session_step_watched(mut sb.session, mut st, [])
                 leave_alone(mut w, mut st, grouped)
                 Turn { status, blocked_by_commit: false, seat: .None }

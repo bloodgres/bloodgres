@@ -160,6 +160,8 @@ export declare class Bloodgres {
      * it is no longer needed.
      */
     snapshot(): BloodgresSnapshot;
+    /** @internal Release a snapshot's memory inside the engine. */
+    releaseSnapshot(id: number): void;
     /**
      * An independent copy of the database as it was at a snapshot. It has to be closed on its own, and
      * neither database affects the other. A snapshot can be given by its number as well.

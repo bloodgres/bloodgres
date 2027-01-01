@@ -1586,8 +1586,8 @@ fn handle_start_replication(
         });
     }
 
-    // Verify physical slot if requested.
-    if let Some(ref slot) = slot_name {
+    // Verify and acquire physical slot if requested (held until the streaming session ends).
+    let _phys_slot_sess = if let Some(ref slot) = slot_name {
         match verify_slot_type(state, slot, "physical")? {
             Ok(_) => {}
             Err((code, msg)) => {
@@ -1598,7 +1598,49 @@ fn handle_start_replication(
                 });
             }
         }
-    }
+        let mut sess = match open_repl_session(
+            &state.engine,
+            &state.user,
+            &state.database,
+            state.shutdown,
+        ) {
+            Ok(session) => session,
+            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => return Err(e),
+            Err(_) => {
+                return Ok(if state.send_error_and_ready(
+                    "XX000",
+                    "failed to open physical replication slot session",
+                ) {
+                    WalsenderStep::Continue
+                } else {
+                    WalsenderStep::Abort
+                });
+            }
+        };
+        let acq = build_param_query_pipeline("SELECT bg_replication_slot_acquire($1)", &[slot], 1);
+        let Some(reply) = exchange_internal(
+            &mut sess,
+            &acq,
+            deadline_after(Duration::from_secs(10)),
+            state.shutdown,
+        )? else {
+            return Ok(if state.send_error_and_ready("XX000", "timed out acquiring replication slot") {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        };
+        if let Some((code, msg)) = extract_pg_error(&reply) {
+            return Ok(if state.send_error_and_ready(&code, &msg) {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        }
+        Some(sess)
+    } else {
+        None
+    };
 
     run_physical_streaming(state, start_lsn, cur_tli)
 }
@@ -1884,6 +1926,29 @@ fn run_logical_streaming(
                 });
             }
         };
+
+    // Mark the slot active in the engine for the lifetime of `slot_sess` (`55006` if already active).
+    let acquire =
+        build_param_query_pipeline("SELECT bg_replication_slot_acquire($1)", &[slot_name], 1);
+    let Some(acq_reply) = exchange_internal(
+        &mut slot_sess,
+        &acquire,
+        deadline_after(Duration::from_secs(10)),
+        state.shutdown,
+    )? else {
+        return Ok(if state.send_error_and_ready("XX000", "timed out acquiring logical replication slot") {
+            WalsenderStep::Continue
+        } else {
+            WalsenderStep::Abort
+        });
+    };
+    if let Some((code, msg)) = extract_pg_error(&acq_reply) {
+        return Ok(if state.send_error_and_ready(&code, &msg) {
+            WalsenderStep::Continue
+        } else {
+            WalsenderStep::Abort
+        });
+    }
 
     if !state
         .io

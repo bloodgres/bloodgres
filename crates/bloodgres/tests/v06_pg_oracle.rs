@@ -646,3 +646,219 @@ async fn pg18_differential_oracle_v061_issues_11_12_14() {
         diffs.join("\n\n")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg18_differential_oracle_v062_issues_15_16_17_and_p0s() {
+    let Some(pg_inst) = Pg18Instance::try_start() else {
+        eprintln!(
+            "skipping PG18 differential oracle (v0.6.2): neither /usr/lib/postgresql/18/bin/postgres nor Docker image {PG18_DOCKER_IMAGE} is available"
+        );
+        return;
+    };
+    let pg = pg_inst.wait_ready().await;
+
+    let bg_srv = Server::in_memory().expect("start bloodgres");
+    let bg = connect_url(&bg_srv.url("postgres")).await;
+
+    let mut diffs = Vec::new();
+
+    // -------------------------------------------------------------------------
+    // Issue #15: Ordered-set aggregates (percentile_cont, percentile_disc, mode)
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "CREATE TABLE i15 (grp text, v int)",
+            "INSERT INTO i15 VALUES ('a', 10), ('a', 20), ('a', 30), ('a', 40), ('a', NULL), ('b', 5), ('b', 5), ('b', 15), ('b', 25)",
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM i15",
+            "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY v), percentile_cont(0.75) WITHIN GROUP (ORDER BY v) FROM i15",
+            "SELECT pg_typeof(percentile_cont(ARRAY[0.0, 0.25, 0.5, 0.75, 1.0]) WITHIN GROUP (ORDER BY v)), (percentile_cont(ARRAY[0.0, 0.25, 0.5, 0.75, 1.0]) WITHIN GROUP (ORDER BY v))[2], (percentile_cont(ARRAY[0.0, 0.25, 0.5, 0.75, 1.0]) WITHIN GROUP (ORDER BY v))[3], (percentile_cont(ARRAY[0.0, 0.25, 0.5, 0.75, 1.0]) WITHIN GROUP (ORDER BY v))[4] FROM i15",
+            "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY v), percentile_disc(ARRAY[0.25, 0.5, 0.75]) WITHIN GROUP (ORDER BY v) FROM i15",
+            "SELECT mode() WITHIN GROUP (ORDER BY v) FROM i15",
+            "SELECT grp, (percentile_cont(0.5) WITHIN GROUP (ORDER BY v))::numeric, percentile_disc(0.5) WITHIN GROUP (ORDER BY v), mode() WITHIN GROUP (ORDER BY v) FROM i15 GROUP BY grp ORDER BY grp",
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FILTER (WHERE v >= 20), mode() WITHIN GROUP (ORDER BY v) FILTER (WHERE grp = 'b') FROM i15",
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v), percentile_disc(0.5) WITHIN GROUP (ORDER BY v), mode() WITHIN GROUP (ORDER BY v) FROM i15 WHERE false",
+            "SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY v) FROM i15",
+            "SELECT percentile_disc(-0.1) WITHIN GROUP (ORDER BY v) FROM i15",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // -------------------------------------------------------------------------
+    // Issue #16: Size functions (pg_database_size, pg_*_size, pg_size_pretty/bytes)
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "CREATE TABLE i16_t (id int PRIMARY KEY, body text)",
+            "INSERT INTO i16_t VALUES (1, repeat('x', 500)), (2, repeat('y', 500))",
+            "SELECT pg_size_pretty(0::bigint), pg_size_pretty(1024::bigint), pg_size_pretty(1048576::bigint), pg_size_pretty(-2048::bigint), pg_size_pretty(NULL::bigint)",
+            "SELECT pg_size_bytes('512 bytes'), pg_size_bytes('10 kB'), pg_size_bytes('2 MB'), pg_size_bytes('1 GB')",
+            "SELECT pg_size_bytes('not_a_size')",
+            "SELECT pg_database_size('postgres') > 0, pg_relation_size('i16_t') >= 0, pg_table_size('i16_t') >= 0, pg_total_relation_size('i16_t') >= pg_table_size('i16_t'), pg_indexes_size('i16_t') >= 0, pg_tablespace_size('pg_default') > 0",
+            "SELECT pg_typeof(pg_database_size('postgres')), pg_typeof(pg_size_pretty(1024::bigint)), pg_typeof(pg_size_bytes('1 kB'))",
+            "SELECT pg_database_size('no_such_db_v062')",
+            "SELECT pg_database_size(999999::oid)",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // -------------------------------------------------------------------------
+    // Issue #17 & #19: Schemas, CVE-2018-1058, DB ownership, dotted/cased schemas, GUC/LO auth
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            "CREATE ROLE u17 LOGIN",
+            "CREATE ROLE u17_owner LOGIN",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    let pg_u17 = connect_url(&pg_inst.url_for_user("u17")).await;
+    let bg_u17 = connect_url(&bg_srv.url_for_user("u17", "postgres")).await;
+
+    // Without CREATE on DB or schema public: CVE-2018-1058 blocks CREATE TABLE in public,
+    // CREATE SCHEMA fails 42501, ALTER DATABASE SET fails 42501, pg_largeobject fails 42501.
+    check_parity(
+        &pg_u17,
+        &bg_u17,
+        &[
+            "CREATE TABLE should_fail_pub (id int)",
+            "CREATE SCHEMA should_fail_s",
+            "ALTER DATABASE postgres SET work_mem = '8MB'",
+            "SELECT count(*) FROM pg_largeobject",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // Grant CREATE ON DATABASE postgres to u17; u17 can now CREATE SCHEMA with inline elements,
+    // case-sensitive & dotted schema names, and DROP SCHEMA respects exact case.
+    check_parity(
+        &pg,
+        &bg,
+        &["GRANT CREATE ON DATABASE postgres TO u17"],
+        &mut diffs,
+    )
+    .await;
+
+    check_parity(
+        &pg_u17,
+        &bg_u17,
+        &[
+            r#"CREATE SCHEMA "CamelS" CREATE TABLE items (id int PRIMARY KEY, label text)"#,
+            r#"INSERT INTO "CamelS".items VALUES (1, 'ok')"#,
+            r#"SELECT id, label FROM "CamelS".items"#,
+            "DROP SCHEMA camels",
+            r#"CREATE SCHEMA "dot.ns""#,
+            r#"CREATE TABLE "dot.ns".t (x int)"#,
+            r#"INSERT INTO "dot.ns".t VALUES (42)"#,
+            r#"SELECT x FROM "dot.ns".t"#,
+            r#"DROP SCHEMA "dot.ns" CASCADE"#,
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    // Extended query protocol search_path resolution & re-planning on SET search_path
+    check_parity(
+        &pg_u17,
+        &bg_u17,
+        &[
+            r#"CREATE SCHEMA "AltS" CREATE TABLE items (id int PRIMARY KEY, label text)"#,
+            r#"INSERT INTO "AltS".items VALUES (1, 'alt')"#,
+            r#"SET search_path TO "CamelS""#,
+        ],
+        &mut diffs,
+    )
+    .await;
+    let pg_ext1: String = pg_u17
+        .query_one("SELECT label FROM items WHERE id = $1", &[&1i32])
+        .await
+        .expect("pg ext1")
+        .get(0);
+    let bg_ext1: String = bg_u17
+        .query_one("SELECT label FROM items WHERE id = $1", &[&1i32])
+        .await
+        .expect("bg ext1")
+        .get(0);
+    if bg_ext1 != pg_ext1 {
+        diffs.push(format!("Extended search_path #1: Bloodgres={bg_ext1:?}, PG={pg_ext1:?}"));
+    }
+    check_parity(&pg_u17, &bg_u17, &[r#"SET search_path TO "AltS""#], &mut diffs).await;
+    let pg_ext2: String = pg_u17
+        .query_one("SELECT label FROM items WHERE id = $1", &[&1i32])
+        .await
+        .expect("pg ext2")
+        .get(0);
+    let bg_ext2: String = bg_u17
+        .query_one("SELECT label FROM items WHERE id = $1", &[&1i32])
+        .await
+        .expect("bg ext2")
+        .get(0);
+    if bg_ext2 != pg_ext2 {
+        diffs.push(format!("Extended search_path #2: Bloodgres={bg_ext2:?}, PG={pg_ext2:?}"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Issues #18, #20, #21: P0 traps, numeric/array/codec & DDL/DML parity
+    // -------------------------------------------------------------------------
+    check_parity(
+        &pg,
+        &bg,
+        &[
+            // Multibyte bit/hex literals (22P02, never trap)
+            "SELECT X'é'",
+            "SELECT B'é'",
+            "SELECT 'é'::bit(4)",
+            // Window / SRF inside aggregate
+            "SELECT sum(row_number() OVER ()) FROM (VALUES (1)) AS t(x)",
+            "SELECT sum(generate_series(1, 2))",
+            // int2/int4 overflow (22003) & jagged array concat (2202E) & typed array_agg
+            "SELECT 32767::int2 + 1::int2",
+            "SELECT 2147483647::int4 + 1::int4",
+            "SELECT ARRAY[[1,2]] || ARRAY[3,4,5]",
+            "SELECT pg_typeof(array_agg(v)) FROM (VALUES (1::int), (2::int)) AS t(v)",
+            // ON UPDATE CASCADE shifted keys (1->10, 2->1, 3->2: no double-cascade)
+            "CREATE TABLE p21_p (id int PRIMARY KEY)",
+            "CREATE TABLE p21_c (pid int REFERENCES p21_p(id) ON UPDATE CASCADE)",
+            "INSERT INTO p21_p VALUES (1), (2), (3)",
+            "INSERT INTO p21_c VALUES (1), (2), (3)",
+            "UPDATE p21_p SET id = CASE id WHEN 1 THEN 10 WHEN 2 THEN 1 ELSE 2 END",
+            "SELECT pid FROM p21_c ORDER BY pid",
+            // ONLY on partitioned table & PK DROP NOT NULL
+            "CREATE TABLE p21_part (id int) PARTITION BY RANGE (id)",
+            "CREATE TABLE p21_part_1 PARTITION OF p21_part FOR VALUES FROM (1) TO (10)",
+            "INSERT INTO p21_part VALUES (5)",
+            "SELECT count(*) FROM p21_part",
+            "SELECT count(*) FROM ONLY p21_part",
+            "ALTER TABLE p21_p ALTER COLUMN id DROP NOT NULL",
+            // SELECT * view column stability after ADD COLUMN
+            "CREATE TABLE p21_vt (a int, b text)",
+            "INSERT INTO p21_vt VALUES (1, 'x')",
+            "CREATE VIEW p21_v AS SELECT * FROM p21_vt",
+            "ALTER TABLE p21_vt ADD COLUMN c int DEFAULT 99",
+            "SELECT * FROM p21_v",
+            // READ ONLY transaction blocks writes (25006)
+            "BEGIN TRANSACTION READ ONLY",
+            "INSERT INTO p21_vt VALUES (2, 'y', 0)",
+            "ROLLBACK",
+        ],
+        &mut diffs,
+    )
+    .await;
+
+    assert!(
+        diffs.is_empty(),
+        "PG18 vs Bloodgres differential oracle (v0.6.2) found {} mismatch(es):\n\n{}",
+        diffs.len(),
+        diffs.join("\n\n")
+    );
+}

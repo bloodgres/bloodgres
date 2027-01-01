@@ -410,11 +410,10 @@ pub fn type_visible(st: EngineState, snap: Snapshot, ty: PgTypeEntry) -> bool {
 
 /// Position in `st.types` of the visible user type `name` in `schema`, or -1.
 pub fn find_user_type_in_schema(st: EngineState, snap: Snapshot, schema: str, name: str) -> i64 {
-    let qs = ascii_lower(schema)
     let want = ascii_lower(name)
     for i in 0u64..st.types.len() {
         let ns = if st.types[i].nspname.len() > 0u64 { st.types[i].nspname.clone() } else { "public" }
-        if is_user_type(st.types[i].oid) && ascii_lower(ns) == qs && ascii_lower(st.types[i].typname) == want && type_visible(st, snap, st.types[i]) {
+        if is_user_type(st.types[i].oid) && ns == schema && ascii_lower(st.types[i].typname) == want && type_visible(st, snap, st.types[i]) {
             return i.to_i64()
         }
     }
@@ -423,11 +422,11 @@ pub fn find_user_type_in_schema(st: EngineState, snap: Snapshot, schema: str, na
 
 /// Position in `st.types` of the visible user type `raw_name` (`schema.name` or along `search_path`), or -1.
 pub fn find_user_type(st: EngineState, snap: Snapshot, raw_name: str) -> i64 {
-    let (qs, qn) = split_qualified_name(raw_name)
+    let (qs, qn) = split_schema_exact(st, snap, raw_name)
     if qs.len() > 0u64 {
         let hit = find_user_type_in_schema(st, snap, qs, qn)
         if hit >= 0i64 { return hit }
-        if schema_oid_in(st, snap, qs) != 0i64 { return -1i64 }
+        if ns_oid(st, snap, qs) != 0i64 { return -1i64 }
     }
     let path = active_search_path(st, snap, st.running_gucs)
     for sp in path {
@@ -689,6 +688,7 @@ pub struct DbSnapshot {
     pub db_gucs: Vec<(str, str, str)> = []
     pub prepared_xacts: Vec<PgTypeEntry> = []
     pub prepared_payloads: Vec<Val> = []
+    pub freed: bool = false
 }
 
 /// A transaction that rolled back, for as long as somebody may come across its XID.
@@ -743,6 +743,7 @@ pub struct EngineState {
     pub wal_tail_dirty: bool = false            // wal.bg may end in a frame whose write failed, or not be on
                                                 // stable storage under its name (see clean_wal_tail)
     pub wal_seed: u64 = 0u64                    // secret from which the salts follow
+    pub rng_key: Vec<u8> = []                   // what csprng_bytes is keyed with: 32 bytes `.Random` gave the first session
     pub wal_salt: u64 = 0u64                    // that of the present wal.bg, which all its frames repeat
     pub checkpoint_at: u64 = CHECKPOINT_WAL_BYTES   // wal_file_bytes that makes a commit checkpoint
     // Sessions that share a durable engine commit in groups (see groupcommit.blood).
@@ -1573,6 +1574,7 @@ pub fn engine_rollback_txn(mut st: EngineState, move txn: TxnState) needs { std.
 
 pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) needs { std.sys.Fs, QueryWatch } {
     let TxnState { xid, snapshot, ddl_backup, ddl_types_backup, ddl_indexes_backup, ddl_ext_backup, ddl_schemas_backup, ddl_db_gucs_backup, database_undo, touched_tables, pending_wal, retired_rows, index_undo, .. } = move txn
+    revert_sequences(mut st, xid, [])
     count_in_database(mut st, snapshot.db_name, COUNT_ROLLBACK)
     if move database_undo is .Some(undo) { undo_database_change(mut st, move undo) }
     // Scoped to the transaction's own database so other databases are never rewound.
@@ -2348,6 +2350,27 @@ pub fn engine_keep_copy(mut st: EngineState, move copy: DbSnapshot) -> u64 {
     st.snapshots.len() - 1u64
 }
 
+/// Release the memory held by snapshot `snap_id`, keeping subsequent snapshot ids stable.
+pub fn engine_free_snapshot(mut st: EngineState, snap_id: u64) -> bool {
+    if snap_id >= st.snapshots.len() || st.snapshots[snap_id].freed { return false }
+    st.snapshots[snap_id] = DbSnapshot {
+        next_oid: 0u32,
+        catalog_epoch: 0u64,
+        tables: [],
+        types: [],
+        indexes: [],
+        extensions: [],
+        functions: [],
+        triggers: [],
+        databases: [],
+        unfinished: [],
+        roles: [],
+        secs: [],
+        freed: true,
+    }
+    true
+}
+
 /// A copy of everything committed. Any in-flight open transaction's uncommitted DDL/DML is scrubbed
 /// so branches and images observe strictly committed state without false unique conflicts or leaked
 /// ALTER TABLE columns. Materializes paged rows from pages.bg and brings home external values from
@@ -2558,7 +2581,7 @@ pub fn engine_state_from_snapshot(st: EngineState, snap_id: u64) -> Option<Engin
 }
 
 pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Option<EngineState> needs { std.sys.Fs, QueryWatch } {
-    if snap_id >= st.snapshots.len() { return .None }
+    if snap_id >= st.snapshots.len() || st.snapshots[snap_id].freed { return .None }
     let out = state_of_copy(st, st.snapshots[snap_id].clone())
     // Rebuild any indexes that were reset during open-tx snapshot scrubbing.
     for idx in 0u64..out.indexes.len() {
@@ -2619,13 +2642,28 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     }
 }
 
+/// Split `raw` into `(schema, name)` respecting exact schema names (including schemas containing dots).
+fn split_schema_exact(st: EngineState, snap: Snapshot, raw: str) -> (str, str) {
+    // Try every dot from right to left so dotted schema names like `a.b` match before splitting inside them.
+    let i = raw.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if raw.byte(i) == 46u8 {
+            let sc = raw[0u64..i].clone()
+            if ns_oid(st, snap, sc) != 0i64 { return (move sc, raw[i + 1u64..].clone()) }
+        }
+    }
+    let dot = byte_idx(raw, 0u64, 46u8)
+    if dot < raw.len() { return (raw[0u64..dot].clone(), raw[dot + 1u64..].clone()) }
+    ("", raw.clone())
+}
+
 pub fn find_table_in_schema(st: EngineState, snap: Snapshot, schema: str, name: str) -> i64 {
-    let qs = ascii_lower(schema)
     let want = ascii_lower(name)
     for i in 0u64..st.tables.len() {
         let t: view TableDef = st.tables[i]
         if is_internal_lo_rel(t.relkind) || t.db_name != snap.db_name { continue }
-        if ascii_lower(table_seen_schema(st, snap, t)) == qs && ascii_lower(table_seen_name(st, snap, t)) == want && relation_visible(st, snap, t) {
+        if table_seen_schema(st, snap, t) == schema && ascii_lower(table_seen_name(st, snap, t)) == want && relation_visible(st, snap, t) {
             return i.to_i64()
         }
     }
@@ -2641,7 +2679,7 @@ pub fn find_table_in_path(st: EngineState, snap: Snapshot, name: str) -> i64 {
         for i in 0u64..st.tables.len() {
             let t: view TableDef = st.tables[i]
             if is_internal_lo_rel(t.relkind) || t.db_name != snap.db_name { continue }
-            if lowers_to(table_seen_schema(st, snap, t), sp) && lowers_to(table_seen_name(st, snap, t), want) && relation_visible(st, snap, t) {
+            if table_seen_schema(st, snap, t) == sp && lowers_to(table_seen_name(st, snap, t), want) && relation_visible(st, snap, t) {
                 return i.to_i64()
             }
         }
@@ -2650,12 +2688,12 @@ pub fn find_table_in_path(st: EngineState, snap: Snapshot, name: str) -> i64 {
 }
 
 pub fn find_table_idx(st: EngineState, snap: Snapshot, raw_name: str) -> i64 {
-    let (qschema, qname) = split_qualified_name(raw_name)
+    let (qschema, qname) = split_schema_exact(st, snap, raw_name)
     if qschema.len() > 0u64 {
         let found = find_table_in_schema(st, snap, qschema, qname)
         if found >= 0i64 { return found }
         // A quoted table name itself may contain a dot (e.g. `"a.b"`).
-        if schema_oid_in(st, snap, qschema) != 0i64 { return -1i64 }
+        if ns_oid(st, snap, qschema) != 0i64 { return -1i64 }
     }
     find_table_in_path(st, snap, raw_name)
 }

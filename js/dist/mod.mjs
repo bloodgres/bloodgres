@@ -164,6 +164,10 @@ class Instance {
     snapshot(engine) {
         return Number(this.#fetch((w, out) => w.bloodgres_engine_snapshot(engine, out)));
     }
+    freeSnapshot(engine, snap) {
+        if (!this.#dead)
+            this.#call((w) => w.bloodgres_engine_snapshot_free?.(engine, BigInt(snap)) ?? OK);
+    }
     branch(engine, snap) {
         return this.#fetch((w, out) => w.bloodgres_engine_branch(engine, BigInt(snap), out));
     }
@@ -664,7 +668,11 @@ export class BloodgresSnapshot {
     }
     /** End the use of the snapshot. Branches made from it stay as they are. Can be called again. */
     free() {
+        const owner = this.#owner;
+        if (owner === undefined)
+            return;
         this.#owner = undefined;
+        owner.releaseSnapshot(this.id);
     }
     /** The same as {@link free}. */
     dispose() {
@@ -789,6 +797,11 @@ export class Bloodgres {
     snapshot() {
         this.#check();
         return new BloodgresSnapshot(this, this.#instance.snapshot(this.#engine));
+    }
+    /** @internal Release a snapshot's memory inside the engine. */
+    releaseSnapshot(id) {
+        if (!this.#closed)
+            this.#instance.freeSnapshot(this.#engine, id);
     }
     /**
      * An independent copy of the database as it was at a snapshot. It has to be closed on its own, and

@@ -64,6 +64,22 @@ impl Stream {
         self.0.send(&frame(b'd', &status));
     }
 
+    /// Report `lsn` as flushed and wait for the server's keepalive reply so it has processed it.
+    fn acknowledge_sync(&mut self, lsn: u64) {
+        let mut status = vec![b'r'];
+        for _ in 0..3 {
+            status.extend_from_slice(&lsn.to_be_bytes());
+        }
+        status.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        self.0.send(&frame(b'd', &status));
+        loop {
+            let (tag, body) = self.0.read().expect("keepalive reply");
+            if tag == b'd' && body.first() == Some(&b'k') {
+                return;
+            }
+        }
+    }
+
     /// Nothing but keepalives comes for a while.
     fn expect_quiet(&mut self) {
         let end = Instant::now() + Duration::from_millis(300);
@@ -89,7 +105,24 @@ fn setup(slot: &str) -> (Server, Local) {
     (server, db)
 }
 
+fn wait_inactive(db: &mut Local, slot: &str) {
+    wait_until("the slot to become inactive", Duration::from_secs(10), || {
+        db.one(&format!(
+            "SELECT active FROM pg_replication_slots WHERE slot_name = '{slot}'"
+        )) == "f"
+    });
+}
+
+fn confirmed_lsn(db: &mut Local, slot: &str) -> u64 {
+    let s = db.one(&format!(
+        "SELECT COALESCE(confirmed_flush_lsn, '0/0') FROM pg_replication_slots WHERE slot_name = '{slot}'"
+    ));
+    let (hi, lo) = s.split_once('/').unwrap();
+    (u64::from_str_radix(hi, 16).unwrap() << 32) | u64::from_str_radix(lo, 16).unwrap()
+}
+
 fn pending(db: &mut Local, slot: &str) -> usize {
+    wait_inactive(db, slot);
     db.one(&format!(
         "SELECT count(*) FROM pg_logical_slot_peek_changes('{slot}', NULL, NULL)"
     ))
@@ -127,25 +160,27 @@ fn a_large_transaction_arrives_whole_before_any_acknowledgement() {
     assert!(s.next().1.starts_with("COMMIT"));
     assert_ids(&s.transaction().1, 6001..=6001);
     wait_until("the slot to advance", Duration::from_secs(10), || {
-        pending(&mut db, "big") == 3
+        confirmed_lsn(&mut db, "big") >= lsn
     });
 
     // The stream goes on, also for the next large one.
     db.sql("INSERT INTO t SELECT g, 'more' FROM generate_series(6002, 12001) g");
-    let (lsn, changes) = s.transaction();
+    let (lsn2, changes) = s.transaction();
     assert_ids(&changes, 6002..=12001);
-    s.acknowledge(lsn);
+    s.acknowledge(lsn2);
     wait_until("the slot to advance", Duration::from_secs(10), || {
-        pending(&mut db, "big") == 0
+        confirmed_lsn(&mut db, "big") >= lsn2
     });
     s.expect_quiet();
+    drop(s);
+    assert_eq!(pending(&mut db, "big"), 0);
 }
 
 #[test]
 fn an_acknowledgement_ahead_of_the_stream_does_not_drop_what_follows() {
     let (server, mut db) = setup("ahead");
     let mut s = Stream::start(&server, "ahead", "0/0");
-    s.acknowledge(u64::MAX / 2);
+    s.acknowledge_sync(u64::MAX / 2);
     db.sql("INSERT INTO t VALUES (1, 'a')");
     assert_ids(&s.transaction().1, 1..=1);
     drop(s);
@@ -169,8 +204,10 @@ fn a_start_lsn_skips_any_number_of_changes() {
     // Acknowledging the first also lets go of what was skipped.
     s.acknowledge(lsn);
     wait_until("the slot to advance", Duration::from_secs(10), || {
-        pending(&mut db, "skip") == 3
+        confirmed_lsn(&mut db, "skip") >= lsn
     });
+    drop(s);
+    assert_eq!(pending(&mut db, "skip"), 3);
 }
 
 #[test]
@@ -185,6 +222,7 @@ fn many_unacknowledged_transactions_arrive_once_and_in_order() {
         assert_ids(&s.transaction().1, id..=id);
     }
     s.expect_quiet();
+    drop(s);
     assert_eq!(pending(&mut db, "many"), 6000);
 }
 
@@ -196,7 +234,15 @@ fn changes_consumed_by_somebody_else_do_not_make_the_stream_skip_later_ones() {
         db.sql(&format!("INSERT INTO t VALUES ({id}, 'x')"));
         assert_ids(&s.transaction().1, id..=id);
     }
+    // While streaming, the slot is active: another consumer gets SQLSTATE 55006.
+    let err = db
+        .try_sql("SELECT count(*) FROM pg_logical_slot_get_changes('shared', NULL, NULL)")
+        .unwrap_err();
+    assert!(err.starts_with("55006"), "want 55006, got: {err}");
+    drop(s);
+    wait_inactive(&mut db, "shared");
     db.sql("SELECT count(*) FROM pg_logical_slot_get_changes('shared', NULL, NULL)");
+    let mut s = Stream::start(&server, "shared", "0/0");
     for id in 3..=5 {
         db.sql(&format!("INSERT INTO t VALUES ({id}, 'x')"));
     }

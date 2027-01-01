@@ -92,6 +92,7 @@ interface Exports {
   bloodgres_engine_open(path: number, pathLen: number, out: number): number;
   bloodgres_engine_close(engine: bigint): number;
   bloodgres_engine_snapshot(engine: bigint, out: number): number;
+  bloodgres_engine_snapshot_free?(engine: bigint, snap: bigint): number;
   bloodgres_engine_branch(engine: bigint, snap: bigint, out: number): number;
   bloodgres_engine_wal_bytes(engine: bigint): bigint;
   bloodgres_engine_dump_image(engine: bigint, buf: number, len: number, needed: number): number;
@@ -259,6 +260,10 @@ class Instance {
 
   snapshot(engine: bigint): number {
     return Number(this.#fetch((w, out) => w.bloodgres_engine_snapshot(engine, out)));
+  }
+
+  freeSnapshot(engine: bigint, snap: number): void {
+    if (!this.#dead) this.#call((w) => w.bloodgres_engine_snapshot_free?.(engine, BigInt(snap)) ?? OK);
   }
 
   branch(engine: bigint, snap: number): bigint | undefined {
@@ -770,7 +775,10 @@ export class BloodgresSnapshot {
 
   /** End the use of the snapshot. Branches made from it stay as they are. Can be called again. */
   free(): void {
+    const owner = this.#owner;
+    if (owner === undefined) return;
     this.#owner = undefined;
+    owner.releaseSnapshot(this.id);
   }
 
   /** The same as {@link free}. */
@@ -920,6 +928,11 @@ export class Bloodgres {
   snapshot(): BloodgresSnapshot {
     this.#check();
     return new BloodgresSnapshot(this, this.#instance.snapshot(this.#engine));
+  }
+
+  /** @internal Release a snapshot's memory inside the engine. */
+  releaseSnapshot(id: number): void {
+    if (!this.#closed) this.#instance.freeSnapshot(this.#engine, id);
   }
 
   /**
