@@ -130,6 +130,52 @@ pub struct BufferPool {
     pub shared_buffers_bytes: u64 = 0u64       // engine-wide mirror of SET shared_buffers (0 = default)
     pub autovacuum_state: u8 = 0u8             // engine-wide mirror of SET autovacuum (0=default/on, 1=off, 2=on)
     pub db_writes: u64 = 0u64                  // incremented each time CKPT_FINALIZE commits db.bg
+    pub file: i32 = -1i32                      // pages.bg, kept open from its first use (see bp_file), or -1
+    pub reclaim: bool = false                  // what was dropped is worth a checkpoint that shrinks the files
+    pub last_tables: u64 = 0u64                // tables and databases there were after the last commit
+    pub last_dbs: u64 = 0u64
+    pub pack_parts: u64 = TOAST_PACK_PARTS     // toast.bg is packed once one part in this many is dead
+    pub freed: u64 = 0u64                      // bytes of rows and buffers freed since the heap was last trimmed
+}
+
+/// The heap is trimmed once this much was freed: it means walking all of it.
+const TRIM_FROM_BYTES: u64 = 16777216u64
+/// VACUUM packs toast.bg for less than a checkpoint does by itself.
+const VACUUM_PACK_PARTS: u64 = 10u64
+/// Files are not rewritten to get back less than this, nor less than an eighth of what a checkpoint writes.
+const RECLAIM_MIN_BYTES: u64 = 131072u64
+
+/// `bytes` of memory have been freed. Return them to the system if they are enough by now.
+@overflow(wrap)
+pub fn bp_note_freed(mut st: EngineState, bytes: u64) {
+    st.bufpool.freed = sat_add_u64(st.bufpool.freed, bytes)
+    if st.bufpool.freed < TRIM_FROM_BYTES { return }
+    st.bufpool.freed = 0u64
+    let _ = std.mem.trim_heap()
+}
+
+// --- The open pages.bg ---
+
+/// pages.bg, open for reading and writing. It stays open until bp_close_file: the next page is a read or a
+/// write away, not an open and a close as well.
+priv fn bp_file(mut st: EngineState) -> i32 needs { std.sys.Fs } fails { PgError } {
+    if st.bufpool.file < 0i32 {
+        let fd = open_file(pages_file(st.path), std.sys.OpenHow.ReadWrite) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is std.sys.IoKind.NotFound { fail corrupted("pages.bg is missing") }
+                fail io_error(kind, path)
+            },
+        }
+        st.bufpool.file = std.os.into_raw(move fd)
+    }
+    st.bufpool.file
+}
+
+/// Close pages.bg if it is open. Whoever needs it next opens it again.
+pub fn bp_close_file(mut st: EngineState) needs { std.sys.Fs } {
+    if !target_has_disk() { return }
+    let raw = std.mem.replace(mut st.bufpool.file, -1i32)
+    if raw >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(raw)) }
 }
 
 // --- Fast Table Queries ---
@@ -677,17 +723,25 @@ priv fn bp_close_opt_fd(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
     if move opt is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
-priv fn bp_read_page_disk_fd(path: str, page_id: u64, total_pages: u64, expected_oid: u32, mut open_fd: Option<std.os.Fd>) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+/// Page `page_id` of pages.bg, by way of the file that the pool has open, or else of `open_fd`, which is opened first.
+priv fn bp_read_page_disk_fd(st: EngineState, page_id: u64, expected_oid: u32, mut open_fd: Option<std.os.Fd>) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
     if page_id == 0u64 { fail corrupted("pages.bg cannot read page 0 as data page") }
     let raw: Vec<u8> = try {
-        if open_fd is .None {
-            let fd = open_file(pages_file(path), std.sys.OpenHow.Read)?
-            let prev = std.mem.replace(mut open_fd, .Some(move fd))
-            bp_close_opt_fd(move prev)
-        }
         let buf = std.bytes.Bytes.with_capacity(PAGE_SIZE)
-        if open_fd is .Some(fd) {
-            let _ = std.sys.Fs.read_at(fd, page_id * PAGE_SIZE, PAGE_SIZE, mut buf)?
+        if st.bufpool.file >= 0i32 {
+            let fd = std.os.from_raw(st.bufpool.file)
+            let got = try std.sys.Fs.read_at(fd, page_id * PAGE_SIZE, PAGE_SIZE, mut buf)
+            let _ = std.os.into_raw(move fd)
+            let _ = got?
+        } else {
+            if open_fd is .None {
+                let fd = open_file(pages_file(st.path), std.sys.OpenHow.Read)?
+                let prev = std.mem.replace(mut open_fd, .Some(move fd))
+                bp_close_opt_fd(move prev)
+            }
+            if open_fd is .Some(fd) {
+                let _ = std.sys.Fs.read_at(fd, page_id * PAGE_SIZE, PAGE_SIZE, mut buf)?
+            }
         }
         std.bytes.Bytes.into_vec(move buf)
     } catch {
@@ -696,25 +750,23 @@ priv fn bp_read_page_disk_fd(path: str, page_id: u64, total_pages: u64, expected
             fail io_error(kind, p)
         },
     }
-    bp_validate_page(raw.view_of(), page_id, total_pages, expected_oid)?
+    bp_validate_page(raw.view_of(), page_id, st.bufpool.total_pages, expected_oid)?
     move raw
 }
 
-priv fn bp_read_page_disk(path: str, page_id: u64, total_pages: u64, expected_oid: u32) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
+priv fn bp_read_page_disk(st: EngineState, page_id: u64, expected_oid: u32) -> Vec<u8> needs { std.sys.Fs } fails { PgError } {
     let open_fd: Option<std.os.Fd> = .None
     defer bp_close_opt_fd(move open_fd)
-    bp_read_page_disk_fd(path, page_id, total_pages, expected_oid, mut open_fd)?
+    bp_read_page_disk_fd(st, page_id, expected_oid, mut open_fd)?
 }
 
-priv fn bp_write_page_disk(path: str, page_id: u64, data: [u8]) needs { std.sys.Fs } fails { PgError } {
+/// Write a page to `file`, which bp_file returned.
+priv fn bp_write_page_disk(file: i32, page_id: u64, data: [u8]) needs { std.sys.Fs } fails { PgError } {
     if page_id == 0u64 || data.len() != PAGE_SIZE { fail pg_err(SqlState.InternalError, "invalid pages.bg write") }
-    try {
-        let fd = open_file(pages_file(path), std.sys.OpenHow.ReadWrite)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let _ = std.sys.Fs.write_at(fd, page_id * PAGE_SIZE, data)?
-    } catch {
-        std.sys.IoError { kind, path: p } => fail io_error(kind, p),
-    }
+    let fd = std.os.from_raw(file)
+    let wrote = try std.sys.Fs.write_at(fd, page_id * PAGE_SIZE, data)
+    let _ = std.os.into_raw(move fd)
+    if move wrote is .Err(std.sys.IoError { kind, path }) { fail io_error(kind, path) }
 }
 
 /// 2-pass CLOCK-sweep eviction: prefers evicting bulk/leaf frames before B-tree root/inner pages,
@@ -736,7 +788,7 @@ priv fn bp_evict_one(mut st: EngineState, allow_dirty: bool) -> Option<u64> need
                 } else {
                     if m.dirty {
                         bp_ensure_file(mut st)?
-                        bp_write_page_disk(st.path, m.page_id, st.bufpool.data[hand].view_of())?
+                        bp_write_page_disk(bp_file(mut st)?, m.page_id, st.bufpool.data[hand].view_of())?
                         st.bufpool.metas[hand].dirty = false
                         if st.bufpool.dirty_count > 0u64 { st.bufpool.dirty_count = st.bufpool.dirty_count - 1u64 }
                     }
@@ -766,7 +818,7 @@ priv fn bp_claim_slot(mut st: EngineState) -> u64 needs { std.sys.Fs } fails { P
             if m.pinned > 0u32 || (m.dirty && m.page_lsn_xid > st.wal_durable_lsn) { break }
             if m.dirty && m.page_id != 0u64 {
                 bp_ensure_file(mut st)?
-                bp_write_page_disk(st.path, m.page_id, st.bufpool.data[last].view_of())?
+                bp_write_page_disk(bp_file(mut st)?, m.page_id, st.bufpool.data[last].view_of())?
                 if st.bufpool.dirty_count > 0u64 { st.bufpool.dirty_count = st.bufpool.dirty_count - 1u64 }
             }
             if m.page_id != 0u64 { st.bufpool.evictions = st.bufpool.evictions + 1u64 }
@@ -811,6 +863,7 @@ priv fn bp_claim_slot(mut st: EngineState) -> u64 needs { std.sys.Fs } fails { P
 priv fn bp_alloc_page(mut st: EngineState, table_oid: u32, lsn_xid: u64, page_type: u8, flags: u8) -> (u64, u64) needs { std.sys.Fs } fails { PgError } {
     bp_ensure_file(mut st)?
     if st.bufpool.free_cache.len() == 0u64 && st.bufpool.free_list_head != 0u64 {
+        let _ = bp_file(mut st)?
         let cur = st.bufpool.free_list_head
         let loaded: Vec<u64> = []
         let steps: u64 = 0u64
@@ -818,7 +871,7 @@ priv fn bp_alloc_page(mut st: EngineState, table_oid: u32, lsn_xid: u64, page_ty
             if cur >= st.bufpool.total_pages || steps >= st.bufpool.total_pages || loaded.contains(cur) {
                 fail corrupted("pages.bg invalid free list")
             }
-            let page_res = try bp_read_page_disk(st.path, cur, st.bufpool.total_pages, 0u32)
+            let page_res = try bp_read_page_disk(st, cur, 0u32)
             let page = match move page_res {
                 .Ok(p) => move p,
                 .Err(PgError { state, message }) => {
@@ -884,7 +937,8 @@ pub fn bp_pin_page(mut st: EngineState, table_oid: u32, page_id: u64, is_idx: bo
         bp_record_io(mut st.bufpool.io_stats, table_oid, is_idx, true)
         return fi
     }
-    let raw = bp_read_page_disk(st.path, page_id, st.bufpool.total_pages, table_oid)?
+    let _ = bp_file(mut st)?
+    let raw = bp_read_page_disk(st, page_id, table_oid)?
     let lsn = std.bytes.load_u64_le(raw.view_of(), 8u64)
     let ptype = raw[28u64]
     let fi = bp_claim_slot(mut st)?
@@ -963,7 +1017,7 @@ priv fn bp_fetch_page_cx_ex(st: EngineState, mut cx: ExecCx, table_oid: u32, pag
         }
         i = i + 1u64
     }
-    let raw = bp_read_page_disk_fd(st.path, page_id, st.bufpool.total_pages, table_oid, mut open_fd)?
+    let raw = bp_read_page_disk_fd(st, page_id, table_oid, mut open_fd)?
     let lsn = std.bytes.load_u64_le(raw.view_of(), 8u64)
     let ptype = raw[28u64]
     bp_record_io(mut cx.bp_io, table_oid, is_idx, false)
@@ -1006,6 +1060,8 @@ pub fn bp_flush_cx(mut st: EngineState, mut cx: ExecCx) needs { std.sys.Fs } {
     let metas = if valid { std.mem.take(mut cx.bp_miss_meta) } else { [] }
     let datas = if valid { std.mem.take(mut cx.bp_miss_data) } else { [] }
     bp_flush_cx_ro(mut st, mut cx)
+    // Whoever had to read pages will again: keep the file open for the next one.
+    if metas.len() > 0u64 && st.bufpool.initialized && is_durable(st) { let _ = try bp_file(mut st) }
     let i: u64 = 0u64
     while i < metas.len() {
         let m = metas[i]
@@ -1061,7 +1117,7 @@ priv fn bp_read_page_ro(st: EngineState, page_id: u64, table_oid: u32) -> Vec<u8
         if table_oid != 0u32 && st.bufpool.metas[fi].table_oid != table_oid { fail corrupted("pages.bg table_oid mismatch") }
         return st.bufpool.data[fi].clone()
     }
-    bp_read_page_disk(st.path, page_id, st.bufpool.total_pages, table_oid)?
+    bp_read_page_disk(st, page_id, table_oid)?
 }
 
 // --- Clustered-PK B-Tree Operations ---
@@ -1192,7 +1248,7 @@ priv fn bp_btree_build_inner(mut st: EngineState, table_oid: u32, lsn_xid: u64, 
                 bp_init_page(mut page, ipid, lsn_xid, table_oid, 0u64, PAGE_BTREE_INNER, 0u8)
                 bp_inner_write_entries(mut page, chunk)
                 bp_seal_page(mut page)
-                bp_write_page_disk(st.path, ipid, page.view_of())?
+                bp_write_page_disk(bp_file(mut st)?, ipid, page.view_of())?
             }
             next_level.push((first_k, ipid))
             i = end
@@ -1362,7 +1418,7 @@ pub fn bp_table_get_row_ro(st: EngineState, ti: u64, row_id: i64) -> Option<RowR
             let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
             pid = child
         } else {
-            let page = bp_read_page_disk_fd(st.path, pid, st.bufpool.total_pages, meta.table_oid, mut open_fd)?
+            let page = bp_read_page_disk_fd(st, pid, meta.table_oid, mut open_fd)?
             if page[28u64] == PAGE_HEAP_LEAF { return bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)? }
             if page[28u64] != PAGE_BTREE_INNER { fail corrupted("pages.bg bad btree") }
             let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
@@ -1397,7 +1453,7 @@ pub fn bp_table_has_row_ro(st: EngineState, ti: u64, row_id: i64) -> bool needs 
             let (_, child) = bp_inner_entry(page.view_of(), bp_inner_find_slot(page.view_of(), row_id))
             pid = child
         } else {
-            let page = bp_read_page_disk_fd(st.path, pid, st.bufpool.total_pages, meta.table_oid, mut open_fd)?
+            let page = bp_read_page_disk_fd(st, pid, meta.table_oid, mut open_fd)?
             if page[28u64] == PAGE_HEAP_LEAF {
                 let slots = std.bytes.load_u16_le(page.view_of(), 30u64).to_u64()
                 let pos = bp_leaf_lower_bound(page.view_of(), row_id)
@@ -1532,11 +1588,155 @@ pub fn bp_drop_table_pages(mut st: EngineState, table_oid: u32) needs { std.sys.
     let visited: u64 = 0u64
     let _ = try bp_btree_collect_all_ro(st, meta.table_oid, meta.root_page, 0u8, mut visited, mut all, mut inners)
     for pid in inners { all.push(pid) }
+    let known = bp_page_set(st.bufpool.pending_free, st.bufpool.total_pages)
     for pid in all {
-        if !st.bufpool.pending_free.contains(pid) { st.bufpool.pending_free.push(pid) }
+        if pid < known.len() && !known[pid] { known[pid] = true; st.bufpool.pending_free.push(pid) }
         bp_drop_frame_of(mut st, pid)
     }
     st.bufpool.gen = st.bufpool.gen + 1u64
+    st.bufpool.last_tables = std.u64.MAX    // the next commit looks whether the file should shrink
+}
+
+/// By page, whether it is one of `pids`.
+priv fn bp_page_set(pids: Vec<u64>, total: u64) -> Vec<bool> {
+    let set: Vec<bool> = Vec.filled(total, false)
+    for pid in pids { if pid < total { set[pid] = true } }
+    move set
+}
+
+// --- Shrinking the files ---
+
+/// About how many pages of pages.bg are in use.
+@overflow(wrap)
+priv fn bp_used_pages(bp: BufferPool) -> u64 {
+    let n: u64 = 1u64
+    for m in bp.tables { if m.root_page != 0u64 { n = n + m.page_count + m.page_count / 128u64 + m.height.to_u64() } }
+    n
+}
+
+/// Is a quarter of pages.bg or of toast.bg empty, and enough to be worth a checkpoint of the whole database?
+@overflow(wrap)
+priv fn bp_reclaim_due(st: EngineState) -> bool {
+    let image: u64 = 0u64
+    for t in st.tables { image = sat_add_u64(image, t.est_bytes) }
+    let least = if image / 8u64 > RECLAIM_MIN_BYTES { image / 8u64 } else { RECLAIM_MIN_BYTES }
+    let dead = toast_dead_bytes(st)
+    (dead >= least && dead * TOAST_PACK_PARTS >= toast_used_bytes(st)) || bp_pages_bloated(st, least)
+}
+
+@overflow(wrap)
+priv fn bp_pages_bloated(st: EngineState, least: u64) -> bool {
+    let (total, used) = (st.bufpool.total_pages, bp_used_pages(st.bufpool))
+    st.bufpool.initialized && total > used && (total - used) * 4u64 >= total && (total - used) * PAGE_SIZE >= least
+}
+
+/// After a commit: if tables or a database have gone for good, see whether the files should follow. The
+/// checkpoint that does it then runs at once (see checkpoint_due), not after 4 MiB of other work.
+priv fn bp_note_drops(mut st: EngineState) needs { std.sys.Fs } {
+    let (tables, dbs) = (st.tables.len(), st.databases.len())
+    let db_gone = dbs < st.bufpool.last_dbs
+    let gone = tables < st.bufpool.last_tables || db_gone
+    st.bufpool.last_tables = tables
+    st.bufpool.last_dbs = dbs
+    if !gone { return }
+    // Nobody has looked yet for the values of a whole database.
+    if db_gone { let _ = try toast_prune(mut st) }
+    if bp_reclaim_due(st) { st.bufpool.reclaim = true }
+}
+
+/// Run the checkpoint that bp_note_drops asked for, and give back the space at the end of pages.bg, too.
+pub fn bp_reclaim(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
+    st.bufpool.reclaim = false
+    bp_checkpoint_step(mut st, true)?
+    if bp_pages_bloated(st, RECLAIM_MIN_BYTES) { bp_compact_pages(mut st)? }
+    bp_note_freed(mut st, TRIM_FROM_BYTES)
+}
+
+/// Move all pages in use to the front of pages.bg and cut off the rest. Right after a checkpoint. Done in two
+/// rounds, each ending in one: first to the end of the file and then to its front, so that no page that the
+/// db.bg on disk refers to is ever written over, whenever power is lost.
+@overflow(wrap)
+pub fn bp_compact_pages(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
+    if !is_durable(st) || !st.bufpool.initialized || st.bufpool.tables.len() == 0u64 { return }
+    for bounce in 0u64..2u64 {
+        if bounce == 0u64 {
+            let total_live: u64 = 0u64
+            for m in st.bufpool.tables {
+                if m.root_page == 0u64 { continue }
+                let ls: Vec<u64> = []; let ins: Vec<u64> = []; let visited: u64 = 0u64
+                bp_btree_collect_all_ro(st, m.table_oid, m.root_page, 0u8, mut visited, mut ls, mut ins)?
+                total_live = total_live + ls.len() + ins.len()
+            }
+            if st.bufpool.total_pages <= 1u64 + total_live {
+                bp_truncate_pages(st.path, st.bufpool.total_pages * PAGE_SIZE, true) catch { std.sys.IoError { kind, path } => fail io_error(kind, path) }
+                break
+            }
+        }
+        let lsn = st.wal_durable_lsn
+        let cur_pid = if bounce == 0u64 { st.bufpool.total_pages } else { 1u64 }
+        let _ = bp_flush_dirty_batch(mut st, 0u64)?
+        bp_clear_frames(mut st.bufpool)
+        let file = bp_file(mut st)?
+        let new_metas: Vec<PagedTableMeta> = Vec.with_capacity(st.bufpool.tables.len())
+        for meta in st.bufpool.tables {
+            if meta.root_page == 0u64 { continue }
+            let old_leaves: Vec<u64> = []; let _ins: Vec<u64> = []; let visited: u64 = 0u64
+            bp_btree_collect_all_ro(st, meta.table_oid, meta.root_page, 0u8, mut visited, mut old_leaves, mut _ins)?
+            if old_leaves.len() == 0u64 { new_metas.push(meta); continue }
+            let new_leaves: Vec<(i64, u64)> = []
+            for li in 0u64..old_leaves.len() {
+                let page = bp_read_page_disk(st, old_leaves[li], meta.table_oid)?
+                let new_pid = cur_pid; cur_pid = cur_pid + 1u64
+                let nxt = if li + 1u64 < old_leaves.len() { cur_pid } else { 0u64 }
+                store_u64_le(mut page, 0u64, new_pid)
+                store_u64_le(mut page, 8u64, lsn)
+                store_u64_le(mut page, 20u64, nxt)
+                bp_seal_page(mut page)
+                bp_write_page_disk(file, new_pid, page.view_of())?
+                new_leaves.push((bp_slot_row_id(page.view_of(), 0u64), new_pid))
+            }
+            let (root_pid, height) = bp_btree_build_inner(mut st, meta.table_oid, lsn, new_leaves, mut cur_pid)?
+            new_metas.push(PagedTableMeta {
+                table_oid: meta.table_oid, root_page: root_pid,
+                first_leaf: new_leaves[0u64].1, last_leaf: new_leaves[new_leaves.len() - 1u64].1,
+                page_count: new_leaves.len(), row_count: meta.row_count, max_row_id: meta.max_row_id, height,
+                has_ext_toast: meta.has_ext_toast,
+            })
+        }
+        // H3: Save buffer pool metadata so a failed bounce before db.bg commit restores cleanly.
+        let old_db_writes = st.bufpool.db_writes
+        let old_tables = st.bufpool.tables.clone()
+        let old_total = st.bufpool.total_pages
+        let old_pfree = st.bufpool.pending_free.clone()
+        let old_fhead = st.bufpool.free_list_head
+        let old_fcache = st.bufpool.free_cache.clone()
+        st.bufpool.tables = move new_metas
+        if bounce == 1u64 {
+            st.bufpool.total_pages = cur_pid
+            st.bufpool.pending_free.truncate(0u64)
+        } else if cur_pid > st.bufpool.total_pages {
+            st.bufpool.total_pages = cur_pid
+        }
+        st.bufpool.gen = st.bufpool.gen + 1u64
+        st.bufpool.free_list_head = 0u64
+        st.bufpool.free_cache.truncate(0u64)
+        let ck_res = try bp_checkpoint_step(mut st, true)
+        if move ck_res is .Err(PgError { state, message }) {
+            if st.bufpool.db_writes == old_db_writes {
+                bp_clear_frames(mut st.bufpool)
+                st.bufpool.tables = move old_tables
+                st.bufpool.total_pages = old_total
+                st.bufpool.pending_free = move old_pfree
+                st.bufpool.free_list_head = old_fhead
+                st.bufpool.free_cache = move old_fcache
+                st.bufpool.gen = st.bufpool.gen + 1u64
+            }
+            fail PgError { state, message: move message }
+        }
+        if bounce == 1u64 {
+            bp_truncate_pages(st.path, cur_pid * PAGE_SIZE, false) catch { std.sys.IoError { kind, path } => fail io_error(kind, path) }
+        }
+    }
 }
 
 priv fn bp_drop_frame_of(mut st: EngineState, page_id: u64) {
@@ -2681,7 +2881,9 @@ pub fn bp_spill_table(mut st: EngineState, ti: u64, max_rows: u64) -> u64 needs 
     }
     st.tables[ti].rows = move kept
     shrink_rows(mut st.tables[ti].rows)
+    let before = st.tables[ti].est_bytes
     st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti])
+    if before > st.tables[ti].est_bytes { bp_note_freed(mut st, before - st.tables[ti].est_bytes) }
     if move fail_err is .Some(PgError { state, message }) { fail PgError { state, message: move message } }
     spilled
 }
@@ -2689,7 +2891,9 @@ pub fn bp_spill_table(mut st: EngineState, ti: u64, max_rows: u64) -> u64 needs 
 /// O(tables) check using incremental `TableDef.est_bytes` (H4): skips unpaged hot commits in ~20 ns!
 @overflow(wrap)
 pub fn bp_maybe_spill(mut st: EngineState) needs { std.sys.Fs } {
-    if !is_durable(st) || checkpoint_blocker(st) != 0u64 { return }
+    if !is_durable(st) { return }
+    bp_note_drops(mut st)
+    if checkpoint_blocker(st) != 0u64 { return }
     let none: Vec<TxnGuc> = []
     let budget = active_shared_buffers(st, none)
     st.bufpool.max_frames = bp_target_frames(st)
@@ -2855,7 +3059,7 @@ pub fn bp_open_verify(mut st: EngineState) needs { std.sys.Fs } fails { PgError 
     for i in 0u64..st.bufpool.tables.len() {
         let m = st.bufpool.tables[i]
         if m.root_page != 0u64 {
-            let root = bp_read_page_disk(st.path, m.root_page, st.bufpool.total_pages, m.table_oid)?
+            let root = bp_read_page_disk(st, m.root_page, m.table_oid)?
             if (root[29u64] & PAGE_HAS_EXT_TOAST) != 0u8 { st.bufpool.tables[i].has_ext_toast = true }
         }
     }
@@ -2899,12 +3103,13 @@ pub fn bp_post_recovery_tidy(mut st: EngineState) needs { std.sys.Fs } fails { s
 priv fn bp_flush_dirty_batch(mut st: EngineState, max_pages: u64) -> bool needs { std.sys.Fs } fails { PgError } {
     if st.bufpool.dirty_count == 0u64 { return true }
     bp_ensure_file(mut st)?
+    let file = bp_file(mut st)?
     let flushed: u64 = 0u64
     let i = st.bufpool.ckpt.frame_idx
     while i < st.bufpool.metas.len() {
         let m = st.bufpool.metas[i]
         if m.page_id != 0u64 && m.dirty && m.page_lsn_xid <= st.wal_durable_lsn {
-            bp_write_page_disk(st.path, m.page_id, st.bufpool.data[i].view_of())?
+            bp_write_page_disk(file, m.page_id, st.bufpool.data[i].view_of())?
             st.bufpool.metas[i].dirty = false
             if st.bufpool.dirty_count > 0u64 { st.bufpool.dirty_count = st.bufpool.dirty_count - 1u64 }
             flushed = flushed + 1u64
@@ -3009,12 +3214,13 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
             // M1: Persist unreferenced free_cache pages onto free_list_head before syncing pages.bg.
             if st.bufpool.free_cache.len() > 0u64 && st.bufpool.initialized {
                 let flsn = st.wal_durable_lsn
+                let file = bp_file(mut st)?
                 let fhead = st.bufpool.free_list_head
                 for pid in move std.mem.take(mut st.bufpool.free_cache) {
                     if pid < 1u64 || pid >= st.bufpool.total_pages { continue }
                     let fpage = Vec.filled(PAGE_SIZE, 0u8)
                     bp_init_page(mut fpage, pid, flsn, 0u32, fhead, PAGE_FREE, 0u8)
-                    bp_write_page_disk(st.path, pid, fpage.view_of())?
+                    bp_write_page_disk(file, pid, fpage.view_of())?
                     bp_drop_frame_of(mut st, pid)
                     fhead = pid
                 }
@@ -3023,12 +3229,14 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
             try {
                 ensure_dir(st.path)?
                 if st.bufpool.initialized && std.sys.Fs.exists(pages_file(st.path))? {
-                    let pfd = open_file(pages_file(st.path), std.sys.OpenHow.ReadWrite)?
-                    defer std.sys.Fs.close_quiet(move pfd)
-                    std.sys.Fs.sync(pfd, std.os.SyncMode.Stable)?
+                    let pfd = std.os.from_raw(bp_file(mut st)?)
+                    let synced = try std.sys.Fs.sync(pfd, std.os.SyncMode.Stable)
+                    let _ = std.os.into_raw(move pfd)
+                    synced?
                 }
             } catch {
                 std.sys.IoError { kind, path } => fail io_error(kind, path),
+                _ => ?,
             }
             // 2. Archive sealed wal.bg atomically BEFORE db.bg & reset_wal (if archive_dir is set),
             //    so archived_through_lsn is reflected in db.bg's BGRP trailer and no frame is lost.
@@ -3047,15 +3255,17 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
             st.bufpool.checkpoint_xid = st.wal_last_xid
             let has_live_paged = bp_has_live_paged_tables(st)
             let image = encode_image(st, st.wal_last_xid, true)?
+            let image_bytes = image.len()
             try {
                 write_db_file(mut st, image.view_of())?
                 st.bufpool.db_writes = st.bufpool.db_writes + 1u64
                 st.bufpool.durable_pages = st.bufpool.total_pages
                 if st.bufpool.cycle_pages.cap() > 64u64 { st.bufpool.cycle_pages = Vec.new() } else { st.bufpool.cycle_pages.truncate(0u64) }
                 let freed = std.mem.take(mut st.bufpool.pending_free)
-                for pid in freed {
-                    if pid >= 1u64 && pid < st.bufpool.total_pages && !st.bufpool.free_cache.contains(pid) {
-                        st.bufpool.free_cache.push(pid)
+                if freed.len() > 0u64 {
+                    let known = bp_page_set(st.bufpool.free_cache, st.bufpool.total_pages)
+                    for pid in freed {
+                        if pid >= 1u64 && pid < known.len() && !known[pid] { known[pid] = true; st.bufpool.free_cache.push(pid) }
                     }
                 }
                 // 5. Empty the WAL atomically.
@@ -3074,12 +3284,15 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
                     st.bufpool.tables = move nt
                 }
                 if !has_live_paged && st.bufpool.tables.len() == 0u64 {
+                    bp_close_file(mut st)
                     let pfile = pages_file(st.path)
                     if std.sys.Fs.exists(pfile)? {
                         std.sys.Fs.remove(pfile)?
                         sync_dir(st.path)?
                     }
+                    bp_note_freed(mut st, st.bufpool.data.len() * PAGE_SIZE)
                     bp_clear_frames(mut st.bufpool)
+                    st.bufpool.data = Vec.new()
                     st.bufpool.initialized = false
                     st.bufpool.total_pages = 0u64
                     st.bufpool.durable_pages = 0u64
@@ -3091,7 +3304,9 @@ priv fn bp_checkpoint_inner(mut st: EngineState, drain_all: bool) needs { std.sy
                 _ => ?,
             }
             st.bufpool.ckpt = CheckpointJob {}
-            st.checkpoint_at = CHECKPOINT_WAL_BYTES
+            // The next one writes all of db.bg again: let there be as much in the log first, within limits.
+            st.checkpoint_at = checkpoint_after(image_bytes)
+            bp_note_freed(mut st, image_bytes)
             return
         }
     }
@@ -3205,13 +3420,22 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
     let oldest = db_oldest_active_xid(st, db_name)
     let touched_pages = false
     let pruned_rows: u64 = 0u64
+    let pruned_undo: u64 = 0u64
     for ti in ready_tis {
-        if vacuum_one_table(mut st, ti, opts, oldest, mut pruned_rows)? { touched_pages = true }
+        if vacuum_one_table(mut st, ti, opts, oldest, mut pruned_rows, mut pruned_undo)? { touched_pages = true }
     }
+    // Values that only the dead rows had leave toast.bg with the checkpoint, FULL or not.
+    let dead_toast = false
+    if is_durable(st) && st.toast_spots.len() + toast_dead_bytes(st) > 0u64 {
+        toast_prune(mut st)?
+        let dead = toast_dead_bytes(st)
+        dead_toast = dead > 0u64 && (opts.full || (dead >= RECLAIM_MIN_BYTES / 2u64 && dead * VACUUM_PACK_PARTS >= toast_used_bytes(st)))
+        st.bufpool.pack_parts = if opts.full { std.u64.MAX } else { VACUUM_PACK_PARTS }
+    }
+    defer st.bufpool.pack_parts = TOAST_PACK_PARTS
 
     // VACUUM FULL: rebuild secondary indexes densely + 2-step crash-safe pages.bg shrink/truncate!
     if opts.full {
-        if st.toast_spots.len() > 0u64 { toast_prune(mut st)? }
         index_vacuum_watched(mut st)
         if st.active_xids.len() <= st.committing.len() {
             let oids: Vec<u32> = []
@@ -3229,90 +3453,11 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
         if is_durable(st) && st.bufpool.initialized {
             st.bufpool.tables.retain { m => m.root_page != 0u64 }
             bp_checkpoint_step(mut st, true)?
-            if st.bufpool.tables.len() > 0u64 {
-                for bounce in 0u64..2u64 {
-                    if bounce == 0u64 {
-                        let total_live: u64 = 0u64
-                        for m in st.bufpool.tables {
-                            if m.root_page == 0u64 { continue }
-                            let ls: Vec<u64> = []; let ins: Vec<u64> = []; let visited: u64 = 0u64
-                            bp_btree_collect_all_ro(st, m.table_oid, m.root_page, 0u8, mut visited, mut ls, mut ins)?
-                            total_live = total_live + ls.len() + ins.len()
-                        }
-                        if st.bufpool.total_pages <= 1u64 + total_live {
-                            bp_truncate_pages(st.path, st.bufpool.total_pages * PAGE_SIZE, true) catch { std.sys.IoError { kind, path } => fail io_error(kind, path) }
-                            break
-                        }
-                    }
-                    let lsn = st.wal_durable_lsn
-                    let cur_pid = if bounce == 0u64 { st.bufpool.total_pages } else { 1u64 }
-                    let _ = bp_flush_dirty_batch(mut st, 0u64)?
-                    bp_clear_frames(mut st.bufpool)
-                    let new_metas: Vec<PagedTableMeta> = Vec.with_capacity(st.bufpool.tables.len())
-                    for meta in st.bufpool.tables {
-                        if meta.root_page == 0u64 { continue }
-                        let old_leaves: Vec<u64> = []; let _ins: Vec<u64> = []; let visited: u64 = 0u64
-                        bp_btree_collect_all_ro(st, meta.table_oid, meta.root_page, 0u8, mut visited, mut old_leaves, mut _ins)?
-                        if old_leaves.len() == 0u64 { new_metas.push(meta); continue }
-                        let new_leaves: Vec<(i64, u64)> = []
-                        for li in 0u64..old_leaves.len() {
-                            let page = bp_read_page_disk(st.path, old_leaves[li], st.bufpool.total_pages, meta.table_oid)?
-                            let new_pid = cur_pid; cur_pid = cur_pid + 1u64
-                            let nxt = if li + 1u64 < old_leaves.len() { cur_pid } else { 0u64 }
-                            store_u64_le(mut page, 0u64, new_pid)
-                            store_u64_le(mut page, 8u64, lsn)
-                            store_u64_le(mut page, 20u64, nxt)
-                            bp_seal_page(mut page)
-                            bp_write_page_disk(st.path, new_pid, page.view_of())?
-                            new_leaves.push((bp_slot_row_id(page.view_of(), 0u64), new_pid))
-                        }
-                        let (root_pid, height) = bp_btree_build_inner(mut st, meta.table_oid, lsn, new_leaves, mut cur_pid)?
-                        new_metas.push(PagedTableMeta {
-                            table_oid: meta.table_oid, root_page: root_pid,
-                            first_leaf: new_leaves[0u64].1, last_leaf: new_leaves[new_leaves.len() - 1u64].1,
-                            page_count: new_leaves.len(), row_count: meta.row_count, max_row_id: meta.max_row_id, height,
-                            has_ext_toast: meta.has_ext_toast,
-                        })
-                    }
-                    // H3: Save buffer pool metadata so a failed bounce before db.bg commit restores cleanly.
-                    let old_db_writes = st.bufpool.db_writes
-                    let old_tables = st.bufpool.tables.clone()
-                    let old_total = st.bufpool.total_pages
-                    let old_pfree = st.bufpool.pending_free.clone()
-                    let old_fhead = st.bufpool.free_list_head
-                    let old_fcache = st.bufpool.free_cache.clone()
-                    st.bufpool.tables = move new_metas
-                    if bounce == 1u64 {
-                        st.bufpool.total_pages = cur_pid
-                        st.bufpool.pending_free.truncate(0u64)
-                    } else if cur_pid > st.bufpool.total_pages {
-                        st.bufpool.total_pages = cur_pid
-                    }
-                    st.bufpool.gen = st.bufpool.gen + 1u64
-                    st.bufpool.free_list_head = 0u64
-                    st.bufpool.free_cache.truncate(0u64)
-                    let ck_res = try bp_checkpoint_step(mut st, true)
-                    if move ck_res is .Err(PgError { state, message }) {
-                        if st.bufpool.db_writes == old_db_writes {
-                            bp_clear_frames(mut st.bufpool)
-                            st.bufpool.tables = move old_tables
-                            st.bufpool.total_pages = old_total
-                            st.bufpool.pending_free = move old_pfree
-                            st.bufpool.free_list_head = old_fhead
-                            st.bufpool.free_cache = move old_fcache
-                            st.bufpool.gen = st.bufpool.gen + 1u64
-                        }
-                        fail PgError { state, message: move message }
-                    }
-                    if bounce == 1u64 {
-                        bp_truncate_pages(st.path, cur_pid * PAGE_SIZE, false) catch { std.sys.IoError { kind, path } => fail io_error(kind, path) }
-                    }
-                }
-            }
-        } else if is_durable(st) && touched_pages {
+            bp_compact_pages(mut st)?
+        } else if is_durable(st) && (touched_pages || dead_toast) {
             bp_checkpoint_step(mut st, true)?
         }
-    } else if is_durable(st) && touched_pages {
+    } else if is_durable(st) && (touched_pages || dead_toast) {
         bp_checkpoint_step(mut st, true)?
         if st.bufpool.free_cache.len() > 0u64 {
             bp_checkpoint_step(mut st, true)?
@@ -3346,7 +3491,7 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
             index_vacuum_db_watched(mut st, db_name, tgt_oids)
         }
     }
-    if pruned_rows >= 256u64 { let _ = std.mem.trim_heap() }
+    if pruned_rows + pruned_undo >= 256u64 || opts.full { st.bufpool.freed = 0u64; let _ = std.mem.trim_heap() }
 
     // Optional ANALYZE pass (H6: always end/rollback temp analyze XID on cancel or error!).
     if opts.analyze {
@@ -3399,7 +3544,7 @@ fn bp_prune_row(st: EngineState, mut r: RowRecord, oldest: u64) -> (bool, u64) {
 /// Vacuum a single table: cancel-safe overlay prune (C6), rollback-safe leaf compaction (C8),
 /// guaranteed unpin on EIO (M5), and accurate resident byte update (H4).
 @overflow(wrap)
-priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest: u64, mut pruned_rows: u64) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest: u64, mut pruned_rows: u64, mut pruned_undo: u64) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let is_paged = table_is_paged(st, ti)
     let lsn = st.wal_durable_lsn
     let rows = std.mem.take(mut st.tables[ti].rows)
@@ -3423,7 +3568,8 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
         }
         let dummy = RowRecord { row_id: 0i64, xmin: 0u64, xmax: 0u64, cols: [], undo: [] }
         let r = std.mem.replace(mut rows[i], move dummy)
-        let (dead, _) = bp_prune_row(st, mut r, oldest)
+        let (dead, undone) = bp_prune_row(st, mut r, oldest)
+        pruned_undo = pruned_undo + undone
         if dead {
             if is_paged {
                 // Always purge cold copy before dropping dead tombstone (protects against sibling uncommitted insert rolling back!).
