@@ -40,8 +40,8 @@ bloodgres serve --dir ./standby --replica-of "$TCP_URL" --ready-file ./standby.e
 use bloodgres::{Server, ServerConfig};
 
 let primary = Server::open("./primary")?;
-let config = ServerConfig::new().with_replica_of(primary.tcp_url());
-let standby = Server::builder().config(config).build()?;     // in memory
+let config = ServerConfig::new().with_replica_of(primary.tcp_url("postgres"));
+let standby = Server::in_memory_builder().config(config).build()?;
 assert!(standby.is_standby());
 standby.promote()?;                                          // now accepts writes
 ```
@@ -111,7 +111,7 @@ Promotion increases the timeline by one. Nothing stops the old primary: make sur
 
 | Function | Returns |
 | --- | --- |
-| `pg_current_wal_lsn()` | Last commit position, `X/Y` text. `0/0` in an in-memory engine without replication |
+| `pg_current_wal_lsn()` | Last commit position, `X/Y` text. It also counts in an in-memory engine: a new one starts near `0/6C` and moves with each commit |
 | `pg_last_wal_receive_lsn()`, `pg_last_wal_replay_lsn()` | Position of the standby; `NULL` on a server that never replayed |
 | `pg_is_in_recovery()` | `true` on a standby |
 | `pg_switch_wal()` | Checkpoint and archive; returns the position. Superuser |

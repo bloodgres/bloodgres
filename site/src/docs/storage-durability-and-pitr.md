@@ -215,10 +215,10 @@ VACUUM nosuch;                                             -- ERROR 42P01
 
 ```rust Test isolation: one migrated template, one branch for each test
 let template = bloodgres::Server::in_memory()?;
-// run migrations through template.url() ...
+// run migrations through template.url("app") ...
 let snap = template.snapshot()?;
 let test_db = template.branch_server(snap)?;
-let url = test_db.url();
+let url = test_db.url("app");
 ```
 
 ## Images {#images}
@@ -329,7 +329,7 @@ Start archiving before the first base image, or take a new base image after you 
 | Transaction not in the archive | Fails |
 | Gap, damage or conflict in the archive | Fails |
 | Any failure | The target directory is not touched. The CLI prints `Bloodgres ABI error (code -1)` without the reason |
-| Target directory | Must be missing or empty. `--force` does not apply |
+| Target directory | Must be missing or empty, or pass `--force` to the CLI: the recovered database then replaces it. `Engine::restore_pitr_to_dir` has no such option |
 | Success | A new timeline (old + 1), written as a fresh `db.bg` |
 | Segments used | Only those of the timeline of the base image |
 
@@ -355,4 +355,4 @@ let lsn = Engine::restore_pitr_to_dir(
 | `db.bg`, `wal.bg`, `pages.bg` or `toast.bg` damaged | `XX001` | Restore from an image or archive. Keep the damaged files |
 | File from a newer version | `0A000` | Use the newer Bloodgres |
 | Disk full or I/O error | `58030` | Free space; the failed commit was rolled back |
-| Restore into a directory with data | `is not empty` | Another directory, or `--force` for a plain image |
+| Restore into a directory with data | `is not empty` | Another directory, or `--force`, which replaces it. Works for an image, for SQL and with `--wal-archive` |

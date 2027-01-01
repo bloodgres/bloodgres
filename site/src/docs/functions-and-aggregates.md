@@ -29,6 +29,7 @@ sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/exp
 | --- | --- | --- |
 | `lower(text)`, `upper(text)` | `text` | Unicode aware. `ß` stays `ß` |
 | `length(text)`, `char_length(text)`, `character_length(text)` | `int8` | Characters. PostgreSQL returns `int4`. On `bytea` it wrongly counts the text form |
+| `octet_length(x)`, `bit_length(x)` | `int4` | Bytes and bits of text, `bytea` or a bit string |
 | `substring(text, start [, count])`, `substr(...)`, `substring(text FROM n FOR m)` | `text` | Negative count: `22023`. The pattern form `substring(x FROM 'regex')` is `22P02` |
 | `left(text, n)`, `right(text, n)` | `text` | Negative `n` drops from the other end |
 | `trim([BOTH\|LEADING\|TRAILING] [chars FROM] text)` | `text` | |
@@ -57,6 +58,7 @@ SELECT array_upper(ARRAY[4,5], 1), array_upper(ARRAY[4,5], 2);        -- => 2|NU
 SELECT format('INSERT INTO %I VALUES (%L)', 'my table', 'it''s');     -- => INSERT INTO "my table" VALUES ('it''s')
 SELECT unaccent('José Ação'), lower('ÁB'), length('é');               -- => Jose Acao|áb|1
 SELECT position('b' IN 'abc'), position('é' IN 'aéb');                -- => 2|2
+SELECT octet_length('é'), bit_length('é');                            -- => 2|16
 SELECT split_part('a,b', ',', 1);                                     -- ERROR 42883
 ```
 
@@ -151,6 +153,8 @@ SELECT to_char(1234.5, '9999.99');                                           -- 
 | `jsonb_typeof(jsonb)`, `json_typeof(json)` | `text` | |
 | `jsonb_array_length(jsonb)` | `int4` | Not an array: `22023` |
 | `jsonb_exists(jsonb, key)` | `boolean` | Same as `?`; useful when a driver takes `?` as a placeholder |
+| `jsonb_extract_path(doc, key, ...)`, `json_extract_path(...)` | `jsonb`, `json` | Same as `#>` |
+| `jsonb_extract_path_text(doc, key, ...)`, `json_extract_path_text(...)` | `text` | Same as `#>>` |
 | `jsonb_path_query_array(jsonb, path)` | `jsonb` | See below |
 | `(jsonb_populate_record(NULL::table, doc)).*`, `(json_populate_record(NULL::table, doc)).*` | Columns of the table | Only in this exact form, in the select list |
 | `jsonb_array_elements`, `json_array_elements`, `..._text` | Set | [Set-returning functions](#set-returning) |
@@ -163,6 +167,7 @@ SELECT jsonb_set('{"a":{"b":1}}', '{a,b}', '2');                            -- =
 SELECT jsonb_path_query_array('{"a":[{"b":1},{"b":2}]}', '$.a[*].b');       -- => [1, 2]
 SELECT row_to_json(t) FROM (SELECT 1 AS a, 'x' AS b) t;                     -- => {"a":1,"b":"x"}
 SELECT jsonb_path_query_array('[1,2]', '$[*] ? (@ > 1)');                   -- ERROR 0A000
+SELECT jsonb_extract_path('{"a":{"b":1}}'::jsonb, 'a', 'b');                -- => 1
 SELECT jsonb_strip_nulls('{"a":null}');                                     -- ERROR 42883
 ```
 
@@ -171,7 +176,7 @@ SELECT jsonb_strip_nulls('{"a":null}');                                     -- E
 | Signature | Returns | Notes |
 | --- | --- | --- |
 | `array_length(array, dimension)` | `int4` | Supports 1D and multidimensional arrays; `NULL` for empty or out-of-range dim |
-| `array_lower(array, dim)`, `array_upper(array, dim)`, `array_ndims(array)`, `array_dims(array)` | `int4` / `text` | Supports custom lower bounds and N-D arrays |
+| `array_lower(array, dim)`, `array_upper(array, dim)`, `array_ndims(array)`, `array_dims(array)` | `int4` / `text` | N-D arrays too. Lower bounds are always 1 |
 | `cardinality(array)` | `int4` | 0 for an empty array |
 | `array_remove(array, value)` | Array | |
 | `array_to_string(array, sep [, null_text])` | `text` | |
@@ -184,9 +189,19 @@ Use `a || x` for `array_append` and `x || a` for `array_prepend`.
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `int4range`, `int8range`, `numrange`, `daterange`, `tstzrange` `(lower, upper [, bounds])` | Range | Bounds `'[)'` by default. `NULL` means unbounded. Lower above upper: `22000`. Bad bounds text: `22023` |
-| `lower(range)`, `upper(range)` | Element | `NULL` when unbounded or empty |
-| `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `isempty` `(range)` | `boolean` | |
+| `int4range`, `int8range`, `numrange`, `daterange`, `tsrange`, `tstzrange` `(lower, upper [, bounds])` | Range | Bounds `'[)'` by default. `NULL` means unbounded. Lower above upper: `22000`. Bad bounds text: `22023` |
+| `int4multirange`, `int8multirange`, `nummultirange`, `datemultirange`, `tsmultirange`, `tstzmultirange` `(range, ...)` | Multirange | Ranges that touch or overlap are joined |
+| `range_merge(range, range)`, `range_merge(multirange)` | Range | The smallest range that holds them all |
+| `lower(x)`, `upper(x)` | Element | `x` is a range or a multirange. `NULL` when unbounded or empty |
+| `lower_inc`, `upper_inc`, `lower_inf`, `upper_inf`, `isempty` `(x)` | `boolean` | `x` is a range or a multirange |
+| `unnest(multirange)` | Set of ranges | |
+
+```sql
+SELECT range_merge('[1,2)'::int4range, '[5,6)'::int4range);              -- => [1,6)
+SELECT int4multirange(int4range(1, 3), int4range(5, 7));                  -- => {[1,3),[5,7)}
+SELECT range_agg(r) FROM (VALUES ('[1,2)'::int4range), ('[2,4)')) t(r);   -- => {[1,4)}
+SELECT lower('{[1,3),[5,7)}'::int4multirange), upper('{[1,3),[5,7)}'::int4multirange);  -- => 1|7
+```
 
 ## Network {#network}
 
@@ -207,8 +222,8 @@ Configurations: `simple`, `english`, `portuguese`, `spanish`, `french`, `german`
 | `to_tsvector([config,] text)` | `tsvector` | A word over 2,046 bytes is skipped |
 | `to_tsquery([config,] text)` | `tsquery` | Operators `&`, `\|`, `!`, `<->`, `:*`; missing operator: `42601` |
 | `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery` `([config,] text)` | `tsquery` | Safe for user input |
-| `ts_rank(tsvector, tsquery)` | `real` | No weights or normalization argument (`42883`) |
-| `ts_rank_cd(tsvector, tsquery [, normalization])` | `real` | |
+| `ts_rank([weights,] tsvector, tsquery [, normalization])` | `real` | `weights` is a `real[]` of four numbers for `D`, `C`, `B`, `A`. Same results as PostgreSQL |
+| `ts_rank_cd([weights,] tsvector, tsquery [, normalization])` | `real` | Cover density, same arguments |
 | `setweight(tsvector, 'A'\|'B'\|'C'\|'D')` | `tsvector` | Other letter: `22023` |
 
 ```sql
@@ -216,6 +231,7 @@ SELECT to_tsvector('english', 'The quick foxes jumped');               -- => 'fo
 SELECT websearch_to_tsquery('english', '"quick fox" -dog or cat');     -- => 'quick' <-> 'fox' & !'dog' | 'cat'
 SELECT to_tsvector('portuguese', 'Os gatos correram') @@ plainto_tsquery('portuguese', 'gato');  -- => t
 SELECT to_tsvector('german', 'Häuser laufen schnell') @@ plainto_tsquery('german', 'haus'); -- => t
+SELECT round(ts_rank('{0.1,0.2,0.4,1.0}', to_tsvector('fox'), to_tsquery('fox'), 1)::numeric, 6);  -- => 0.060793
 SELECT to_tsvector('klingon', 'x');                                    -- ERROR 0A000
 SELECT to_tsquery('quick fox');                                        -- ERROR 42601
 ```
@@ -251,7 +267,8 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `set_config(name, value, is_local)` | `text` | |
 | `pg_backend_pid()` | `int4` | |
 | `pg_blocking_pids(pid)` | `int4[]` | |
-| `pg_sleep(seconds)` | `void` | **Returns at once, without waiting** |
+| `pg_sleep(seconds)` | `void` | Waits, and stops with `57014` at `statement_timeout`. Called for several rows, it waits **once** for the statement |
+| `pg_typeof(any)` | `text` | The type name. `pg_typeof(1)` is `bigint` |
 | `pg_notify(channel, payload)` | `void` | See [LISTEN and NOTIFY](sql-syntax-and-dml.md#listen-notify) |
 | `pg_stat_reset()` | `void` | |
 | `txid_current()`, `pg_current_xact_id()` | `int8` | |
@@ -286,7 +303,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `pg_get_expr(expr, relation_oid [, pretty])` | A default, a policy or the bounds of a partition |
 | `pg_get_partkeydef(oid)` | The partition key, such as `RANGE (day)` |
 | `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)` | Arguments with defaults, arguments without them, result type |
-| `pg_get_serial_sequence(table, column)` | `public.<table>_<column>_seq`, or `NULL` |
+| `pg_get_serial_sequence(table, column)` | `<schema>.<table>_<column>_seq` with the real schema of the table, or `NULL` |
 | `pg_get_ruledef(oid [, pretty])` | The `CREATE RULE` definition |
 | `pg_get_statisticsobjdef`, `pg_get_function_sqlbody` | Always `NULL` |
 
@@ -313,7 +330,7 @@ SELECT pg_export_snapshot();                         -- ERROR 25P01
 
 ## Privilege functions {#privileges}
 
-`has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege`, `has_function_privilege` `([role,] object, privilege)` and `pg_has_role([user,] role, privilege)` return `boolean`. A list such as `'select, update'` is true when any item holds. Unknown object: `42P01`; role: `42704`; privilege name: `22023`. `has_column_privilege` and `has_database_privilege` do not exist.
+`has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege`, `has_function_privilege` `([role,] object, privilege)` and `pg_has_role([user,] role, privilege)` return `boolean`. A list such as `'select, update'` is true when any item holds. Unknown object: `42P01`; role: `42704`; privilege name: `22023`. `has_column_privilege([role,] table, column, privilege)` works too; `column` is a name or a number. `has_database_privilege` and `has_any_column_privilege` do not exist (`42883`).
 
 ## Advisory lock functions {#advisory}
 
@@ -357,12 +374,13 @@ All accept `DISTINCT`, `ORDER BY` inside the call and `FILTER (WHERE ...)`. With
 | Aggregate | Returns | Notes |
 | --- | --- | --- |
 | `count(*)`, `count(x)` | `int8` | |
-| `sum(x)` | `int8` for integers, `numeric`, `float8` | Integer overflow: `22003`. `sum(int8)` is `int8`; PostgreSQL gives `numeric` |
-| `avg(x)` | `float8` for integers and floats, `numeric` for `numeric` | PostgreSQL gives `numeric` for integers. Cast for exact results |
+| `sum(x)` | `int8` for `int2` and `int4`; `numeric` for `int8` and `numeric`; `float8` for floats; `money` | As PostgreSQL, except that `sum(real)` is `real` there. An integer literal is `int8`, so its sum is `numeric` |
+| `avg(x)` | `numeric` for integers and `numeric`, `float8` for floats | As PostgreSQL |
 | `min(x)`, `max(x)` | Type of `x` | Any comparable type |
 | `bool_and(x)`, `every(x)`, `bool_or(x)` | `boolean` | |
 | `string_agg(text, sep)` | `text` | |
 | `array_agg(x)` | Typed array of `x` (e.g. `int4[]`, `text[]`) | Reports the real array type OID |
+| `range_agg(range)` | Multirange | |
 | `jsonb_agg(x)` | `jsonb` | |
 | `json_agg(x)` | `json` | |
 | `percentile_cont(fraction \| float8[]) WITHIN GROUP (ORDER BY x)` | `float8` / `float8[]` | Ordered-set continuous percentile (supports `GROUP BY`, `FILTER`; out-of-range fraction: `22003`) |
@@ -376,6 +394,7 @@ SELECT count(*), sum(x), avg(x::numeric), string_agg(x::text, ',' ORDER BY x DES
   FROM generate_series(1, 3) x;                                   -- => 3|6|2.0000000000000000|3,2,1
 SELECT count(DISTINCT x), sum(x) FILTER (WHERE x > 1) FROM (VALUES (1), (2), (2)) v(x);  -- => 2|4
 SELECT array_agg(x)::int[] FROM generate_series(1, 2) x;          -- => {1,2}
+SELECT pg_typeof(sum(x)), pg_typeof(avg(x)), pg_typeof(sum(x::bigint)) FROM generate_series(1, 2) x;  -- => bigint|numeric|numeric
 SELECT stddev(x) FROM generate_series(1, 2) x;                    -- ERROR 42883
 ```
 
@@ -385,12 +404,12 @@ SELECT stddev(x) FROM generate_series(1, 2) x;                    -- ERROR 42883
 | --- | --- |
 | `row_number()`, `rank()`, `dense_rank()` | `int8` |
 | `lag(x [, n [, default]])`, `lead(x [, n [, default]])` | Type of `x` |
-| `first_value(x)`, `last_value(x)` | Type of `x` |
+| `first_value(x)`, `last_value(x)`, `nth_value(x, n)` | Type of `x` |
 | Every aggregate above, with `FILTER` | As the aggregate |
 
 | Not supported | SQLSTATE |
 | --- | --- |
-| `ntile`, `nth_value`, `percent_rank`, `cume_dist` | `0A000` |
+| `ntile`, `percent_rank`, `cume_dist` | `0A000` |
 | `DISTINCT` in a windowed aggregate | `0A000` |
 | A window function in `WHERE`, `GROUP BY` or `HAVING` | `42P20` |
 
@@ -412,7 +431,7 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `split_part(s, sep, n)` | `(string_to_array(s, sep))[n]` |
 | `overlay` | `left`, `right` and `\|\|` |
 | `initcap`, `reverse`, `translate`, `ascii`, `chr`, `starts_with` | `s LIKE 'x%'` for `starts_with`; the rest in the application |
-| `octet_length`, `bit_length`, `sha256` | Use `digest(x, 'sha256')` (`pgcrypto`) or `length(bytea)` |
+| `sha256`, `sha512` | `digest(x, 'sha256')` (`pgcrypto`) |
 | `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `substring(x FROM pattern)` | `regexp_replace(s, '^.*(pattern).*$', '\1')`, `string_to_array` |
 | `mod`, `div`, `sign`, `sqrt`, `ln`, `log`, `exp`, `pi`, `gcd`, `width_bucket` | `%`, `/`, `CASE`, `power(x, 0.5)` |
 | `random`, `setseed`, `uuidv7` | `hashtext(gen_random_uuid()::text)`; generate UUIDv7 in the client |
@@ -420,20 +439,19 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `to_json`, `array_to_json` | `to_jsonb` |
 | `jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`, `jsonb_to_record`, `jsonb_to_recordset` | `->`, `jsonb_array_elements`, `jsonb_populate_record` |
 | `jsonb_object_agg`, `json_object_agg` | Build the object in the application |
-| `jsonb_insert`, `jsonb_strip_nulls`, `jsonb_pretty`, `jsonb_extract_path` | `jsonb_set`, `-`, `->` |
+| `jsonb_insert`, `jsonb_strip_nulls`, `jsonb_pretty` | `jsonb_set`, `-` |
 | `jsonb_path_query`, `jsonb_path_query_first`, `jsonb_path_exists`, `jsonb_path_match` | `jsonb_path_query_array(...) -> 0` |
 | `json_array_length` | `jsonb_array_length(x::jsonb)` |
 | `array_append`, `array_prepend`, `array_cat` | `\|\|` |
 | `array_position`, `array_positions`, `array_replace`, `array_fill`, `trim_array`, `generate_subscripts` | `unnest(...) WITH ORDINALITY`, `cardinality` |
 | `string_to_table` | `unnest(string_to_array(...))` |
-| `range_merge`, `range_agg`, multirange functions | `min(lower(r))`, `max(upper(r))` |
+| `range_intersect_agg`, `multirange(range)` | `max(lower(r))`, `min(upper(r))`; the constructor of the type, such as `int4multirange(r)` |
 | `broadcast`, `netmask`, `hostmask`, `set_masklen` | None |
 | `ts_headline`, `strip`, `tsvector_to_array`, `numnode`, `querytree` | None |
 | `word_similarity`, `show_trgm`, `show_limit` | `similarity` |
 | `cosine_distance`, `l2_distance`, `inner_product`, `l1_distance`, `vector_dims`, `vector_norm`, `l2_normalize` | [Vector operators](types-and-operators.md#vector-operators) |
 | `stddev`, `variance`, `corr`, `covar_pop`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
 | `currval`, `lastval` | `INSERT ... RETURNING` |
-| `pg_typeof` | The type OID in the result description |
 | `pg_get_functiondef`, `pg_get_keywords` | `pg_proc.prosrc` |
 | `to_regtype`, `to_regproc` | `SELECT oid FROM pg_type WHERE typname = …`, `to_regprocedure` |
 | `pg_collation_is_visible`, `pg_opclass_is_visible`, `pg_operator_is_visible`, `pg_ts_config_is_visible`, `pg_tablespace_location`, `pg_partition_ancestors`, `getdatabaseencoding` | None |

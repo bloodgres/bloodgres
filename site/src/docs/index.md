@@ -107,8 +107,8 @@ db.close();
 | Snapshots | A branch is made in constant time and copies rows only when they change |
 | Crash in the engine | Contained: the host process goes on, the engine must be opened again |
 | Network | Loopback TCP on a free port, and a private Unix socket |
-| Text | UTF-8, ordered by bytes by default; `CREATE COLLATION` and `COLLATE` supported |
-| Time | Output always in UTC |
+| Text | UTF-8, ordered as in `en_US.UTF-8` by default (`a`, `A`, `b`, `Z`); `COLLATE "C"` orders by bytes, and `CREATE COLLATION` is supported |
+| Time | `timestamptz` output always in UTC; `SET timezone` changes only `age()` |
 | WASM | 1,587.1 KiB (1.55 MiB; 1,625,202 bytes) with gzip, 4 MiB stack, no imports |
 | Native library | `libbloodgres.a`, 6.24 MiB (6,542,746 bytes; `.text` 4,617,816 bytes / 4.40 MiB) on Linux x86-64 |
 
@@ -117,8 +117,8 @@ db.close();
 | Area | Supported | Not supported |
 | --- | --- | --- |
 | Queries | Joins, `NATURAL JOIN`, parenthesized joins, `LATERAL`, recursive `WITH`, set operations, window functions with `ROWS`/`RANGE`/`GROUPS` frames and named `WINDOW`, `MERGE` (including `BY SOURCE`), `ON CONFLICT`, multi-column `UPDATE SET (a, b)`, `BETWEEN SYMMETRIC` | `GROUPING SETS`, `ROLLUP`, `CUBE`, `FETCH FIRST`, `TABLESAMPLE`, `SIMILAR TO` |
-| Types | Numbers, `money`, `bit`/`varbit`, text, `citext`, date/time, `jsonb` (`#>`, `#>>`, `#-`), multidimensional arrays & slices, ranges & multiranges, network, `macaddr`/`macaddr8`, 2D geometry, `uuid`, enums, composite types, domains, custom ranges, `tsvector` (10 FTS languages), `vector`, `hstore`, `ltree`/`lquery` | `xml` column type, `pg_lsn` column type, `jsonpath` column type |
-| Schema | Multi-schema (`CREATE SCHEMA`, `search_path`), `LIKE`, `INHERITS`, `CREATE RULE`, `CREATE COLLATION`, constraints, foreign keys, exclusion, identity & generated columns, full sequences, partitions, materialized views, comments, 11 built-in extensions | `CREATE TABLE AS`, `REINDEX`, `CLUSTER`, `WITH CHECK OPTION`, third-party C extensions |
+| Types | Numbers, `money`, `bit`/`varbit`, text, `citext`, date/time, `jsonb` (`#>`, `#>>`, `#-`), multidimensional arrays & slices, ranges & multiranges, network, `macaddr`/`macaddr8`, 2D geometry, `uuid`, enums, composite types, domains, custom ranges, `tsvector` (10 FTS configurations: 9 languages and `simple`), `vector`, `hstore`, `ltree`/`lquery` | `xml` column type, `pg_lsn` column type, `jsonpath` column type |
+| Schema | Multi-schema (`CREATE SCHEMA`, `search_path`), `LIKE`, `INHERITS`, `CREATE RULE`, `CREATE COLLATION`, `CREATE TABLE AS`, constraints, foreign keys, exclusion, identity & generated columns, full sequences, partitions, materialized views, comments, 11 built-in extensions | `REINDEX`, `CLUSTER`, `WITH CHECK OPTION`, third-party C extensions |
 | Code | SQL & PL/pgSQL functions (including PL/pgSQL SRFs `RETURN NEXT`/`RETURN QUERY`), `PROCEDURE` & `CALL`, named & `VARIADIC` args, `DO`, row/statement/constraint/`INSTEAD OF`/transition-table/partitioned triggers | SQL-level `DECLARE`/`FETCH` cursors, `CREATE EVENT TRIGGER`, `CREATE LANGUAGE` |
 | Security | Roles, `ALTER ROLE`/`DATABASE ... SET`, table/schema/column privileges, row-level security, SCRAM-SHA-256(-PLUS), TLS 1.3 | `pg_hba.conf`, client certificates, `ALTER DEFAULT PRIVILEGES` |
 | Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `pg_dump`, `pg_restore`, `LOCK TABLE`, two-phase commit (`PREPARE TRANSACTION`), large objects (`lo_*`), FDWs (`file_fdw`, `memory_fdw`) | `lo_import`/`lo_export`, `pg_dumpall`, `pg_dump -j`, automatic failover |
@@ -130,7 +130,7 @@ Bloodgres is not a cluster manager, and has no automatic failover. A standby is 
 | Item | State |
 | --- | --- |
 | Release; manifests of crates, npm package and connectors | `0.6.2` |
-| Registries | **Released (`0.6.2`):** GitHub Releases, Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.6.2`); crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm (`@bloodgres/bloodgres`), JSR (`@bloodgres/bloodgres`), PyPI (`bloodgres`) manifests at `0.6.2`; Maven Central not published yet ([packaging details](c-abi-and-connectors.md#packaging)) |
+| Registries | **Released (`0.6.2`):** GitHub Releases and the Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.6.2`). **Not uploaded at `0.6.2`:** crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm and JSR (`@bloodgres/bloodgres`) and PyPI (`bloodgres`); their newest version is `0.5.0`. Maven Central has no package ([packaging details](c-abi-and-connectors.md#packaging)) |
 | Content | Phases 0 to 18 (all 19 roadmap phases shipped) plus v0.6.1–v0.6.2 ordered-set aggregates, size functions, PostgreSQL 18 schema/security/durability/wire/storage hardening, and PostgreSQL 18.7 verification |
 | Remaining limits | Exact non-goals and remaining PostgreSQL differences: [boundaries table](wire-protocol-and-troubleshooting.md#boundaries) |
 | Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.2)` (wire `server_version`; live differential oracles and `pg_dump`/`pg_restore` verified against PostgreSQL 18.7) |

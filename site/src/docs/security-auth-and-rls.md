@@ -132,7 +132,8 @@ RESET ROLE;
 | `has_sequence_privilege([role,] sequence, privs)` | `usage`, `select`, `update` |
 | `has_function_privilege([role,] function, privs)` | `execute` |
 | `pg_has_role([role,] role, mode)` | `member`, `usage`, `set` |
-| `has_database_privilege`, `has_column_privilege` | Do not exist: `42883` |
+| `has_column_privilege([role,] table, column, privs)` | `select`, `insert`, `update`, `references`; `column` is a name or a number |
+| `has_database_privilege`, `has_any_column_privilege` | Do not exist: `42883` |
 
 ```sql
 CREATE TABLE has_priv (id int);
@@ -140,6 +141,7 @@ CREATE ROLE checker;
 GRANT SELECT ON has_priv TO checker;
 SELECT has_table_privilege('checker', 'has_priv', 'select');          -- => t
 SELECT has_table_privilege('checker', 'has_priv', 'update');          -- => f
+SELECT has_column_privilege('checker', 'has_priv', 'id', 'select');   -- => t
 SELECT has_table_privilege('checker', 'has_priv', 'select, update');  -- => t
 ```
 
@@ -312,9 +314,9 @@ DO NOT print `TCP_URL`, `TLS_URL` or the ready file into logs: they contain the 
 | Action | Needs |
 | --- | --- |
 | `CREATE DATABASE` | superuser or `CREATEDB` |
-| `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` | superuser or owner of `public` (`42501` for plain login or `CREATEDB` roles); `AUTHORIZATION role` also requires membership in `role` (ability to `SET ROLE`) or superuser |
+| `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` | superuser, owner of the database, or a role with `CREATE ON DATABASE` (`42501` for plain login or `CREATEDB` roles); `AUTHORIZATION role` also requires membership in `role` (ability to `SET ROLE`) or superuser |
 | `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE` | superuser or `CREATEROLE` |
-| `CREATE EXTENSION`, `DROP EXTENSION` | superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`); matching PostgreSQL 18.7, `CREATE EXTENSION IF NOT EXISTS <already-installed>` skips with a notice and unknown extensions fail with `0A000` before the superuser check |
+| `CREATE EXTENSION`, `DROP EXTENSION` | superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`); matching PostgreSQL 18.7, `CREATE EXTENSION IF NOT EXISTS <already-installed>` skips and unknown extensions fail with `0A000` before the superuser check. Unlike PostgreSQL, the skip sends no notice |
 | `CREATE` / `ALTER` / `DROP FOREIGN DATA WRAPPER`, `CREATE SERVER` | superuser (`42501`) |
 | `ALTER` / `DROP SERVER`, `CREATE` / `ALTER` / `DROP USER MAPPING` | superuser or server owner (`42501`) |
 | `CREATE` / `ALTER` / `DROP FOREIGN TABLE` | `CREATE` privilege on target schema plus superuser or server owner (`CREATE`); superuser or table owner (`ALTER`/`DROP`, and new owner must have server access on `OWNER TO`) |

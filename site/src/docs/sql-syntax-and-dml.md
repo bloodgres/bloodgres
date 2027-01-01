@@ -105,7 +105,7 @@ SELECT [ ALL | DISTINCT [ ON ( expr, ... ) ] ] [ target [ [ AS ] alias ], ... ]
 | `WINDOW w AS (...)`, `OVER w` | Supported | Named windows and window chaining |
 | Window frame `ROWS/RANGE/GROUPS ...` | Supported | `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`, `EXCLUDE CURRENT ROW \| GROUP \| TIES \| NO OTHERS` |
 | `TABLESAMPLE` | Rejected `42601` | |
-| `SELECT ... INTO table` | Rejected `42601` | `CREATE TABLE`, then `INSERT ... SELECT` |
+| `SELECT ... INTO table` | Rejected `42601` | `CREATE TABLE name AS SELECT ...` |
 | `TABLE name` | Rejected `0A000` | `SELECT * FROM name` |
 
 ### FROM items {#from-items}
@@ -146,7 +146,7 @@ WITH RECURSIVE up(id, boss) AS (
 ) SELECT id FROM up;  -- => 4 / 3 / 1
 SELECT 1 UNION ALL SELECT 1 EXCEPT SELECT 2 ORDER BY 1;  -- => 1
 SELECT * FROM emp FETCH FIRST 1 ROWS ONLY;  -- ERROR 42601
-SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 1 / 2
+SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 2 / 3
 ```
 
 ### Row locking clauses {#row-locking}
@@ -170,7 +170,7 @@ SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 1 / 2
 | `ARRAY[1, 2]`, `ARRAY[[1],[2]]`, `arr[1]`, `arr[1:2]`, `jsonb['key']` | Supported (including multidimensional arrays and slices) |
 | `ARRAY(query)` | Supported; more than one column fails with `42601`, no rows give `{}` |
 | `x::type`, `CAST(x AS type)` | Supported; a length such as `::varchar(3)` is **not** applied, see [types](types-and-operators.md#typmod) |
-| `expr COLLATE "name"` | Supported for built-in (`default`, `C`, `POSIX`, `ucs_basic`) and `CREATE COLLATION` collations (deterministic and nondeterministic) |
+| `expr COLLATE "name"` | Supported for the built-in `default`, `C`, `POSIX`, `ucs_basic` and `und-x-icu`, and for `CREATE COLLATION` collations (deterministic and nondeterministic). Any other name is `42704`, also `C.UTF-8`, which `pg_collation` lists |
 | `x OPERATOR(pg_catalog.=) y` | Supported for comparison and regular expression operators (`~`, `~*`, `!~`, `!~*`), otherwise `0A000` |
 | `f(name => value)`, `f(name := value)` | Supported for `make_interval`, user functions, and procedures |
 | `ts AT TIME ZONE 'America/Sao_Paulo'` | Supported for [the listed zones](types-and-operators.md#time-zones) |
@@ -184,6 +184,7 @@ SELECT ARRAY(SELECT id FROM emp WHERE dept = 'a' ORDER BY id);            -- => 
 SELECT ARRAY[[1,2],[3,4]], (ARRAY[10,20,30])[1:2];                        -- => {{1,2},{3,4}}|{10,20}
 SELECT position('b' IN 'abc'), position('é' IN 'aéb');                    -- => 2|2
 SELECT 'a' SIMILAR TO 'a';     -- ERROR 42601
+SELECT 'Z' < 'a', 'Z' < 'a' COLLATE "C";                                  -- => f|t
 ```
 
 ## INSERT {#insert}
@@ -203,11 +204,13 @@ SELECT 'a' SIMILAR TO 'a';     -- ERROR 42601
 | Target matches no unique index | `42P10` |
 | Target is a `DEFERRABLE` constraint | `0A000` |
 | One statement updates the same row twice | `21000` |
-| Write to a `GENERATED ... STORED` column | `42601` |
-| Insert into a view or materialized view | Views with an `INSTEAD OF` trigger or `DO INSTEAD` rule work; plain views and materialized views fail with `42809` |
+| Write to a `GENERATED ... STORED` column | `428C9`; `DEFAULT` is allowed |
+| Insert into a view | Works with an `INSTEAD OF` trigger or a `DO INSTEAD` rule, otherwise `55000`. PostgreSQL writes through a simple view |
+| Insert into a materialized view | `42809` |
 | No partition accepts the row | `23514` |
-| `OVERRIDING ... VALUE` | Ignored |
-| Explicit value for a `serial` or identity column | Accepted, even for `GENERATED ALWAYS`; the sequence also moves on. PostgreSQL rejects or leaves the sequence alone |
+| Explicit value for a `GENERATED ALWAYS AS IDENTITY` column | `428C9`; `OVERRIDING SYSTEM VALUE` allows it |
+| `OVERRIDING USER VALUE` | **Has no effect.** With `GENERATED ALWAYS` an explicit value is still `428C9`; with `BY DEFAULT` it is stored. PostgreSQL generates a value in both cases |
+| Explicit value for a `serial` or `BY DEFAULT` identity column | Accepted; the sequence also moves on. PostgreSQL leaves the sequence alone |
 
 `EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden column `xmin` (as `int8`), but not `tableoid`.
 
@@ -231,6 +234,10 @@ INSERT INTO kv (k) VALUES ('a');  -- ERROR 23505
 SELECT DISTINCT tableoid::regclass FROM kv;  -- => kv
 INSERT INTO kv (k) VALUES ('z') RETURNING tableoid;  -- ERROR 42703
 INSERT INTO kv (k) VALUES ('a') ON CONFLICT (v) DO NOTHING;  -- ERROR 42P10
+CREATE TABLE gen (id int GENERATED ALWAYS AS IDENTITY, a int, b int GENERATED ALWAYS AS (a * 2) STORED);
+INSERT INTO gen (id, a) VALUES (10, 1);  -- ERROR 428C9
+INSERT INTO gen (id, a) OVERRIDING SYSTEM VALUE VALUES (10, 1) RETURNING id, b;  -- => 10|2
+INSERT INTO gen (a, b) VALUES (1, 2);    -- ERROR 428C9
 ```
 
 ## UPDATE {#update}
@@ -365,8 +372,8 @@ EXPLAIN ANALYZE DELETE FROM kv;  -- ERROR 0A000
 | `SET LOCAL name = value` | Until the end of the transaction; does nothing outside one |
 | `SET name TO DEFAULT`, `RESET name`, `RESET ALL` | Back to the default |
 | `SHOW name` | Unknown name: `42704`. `SHOW ALL` also fails with `42704` |
-| `SET unknown_name = x` | **Accepted without an error**; `SHOW` then returns it. A typo in a setting name is not reported |
-| `SET TIME ZONE 'x'` | Stored, but output stays in UTC; see [types](types-and-operators.md#time-zones) |
+| `SET unknown_name = x` | `42704`, as in PostgreSQL. A name with a dot, such as `app.tenant`, is a custom setting and is accepted |
+| `SET TIME ZONE 'x'` | Stored, and used by `age()`; output stays in UTC. See [types](types-and-operators.md#time-zones) |
 | `SET NAMES`, `SET SCHEMA` | Ignored |
 
 Every recognized setting with its range: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md#gucs).
@@ -412,7 +419,7 @@ DEALLOCATE [ PREPARE ] { name | ALL }
 | Arguments of `EXECUTE` | **Constants only**: strings, numbers, `true`, `false`, `NULL`, each with an optional `::type`. An expression, a function call or `ARRAY[...]` fails with `42601` |
 | Wrong number of arguments | `42601` |
 | `EXPLAIN EXECUTE` | `42601` |
-| `CREATE TABLE ... AS EXECUTE` | `0A000` |
+| `CREATE TABLE ... AS EXECUTE` | `42601` |
 
 A driver should use the Parse, Bind and Execute messages of the [wire protocol](wire-protocol-and-troubleshooting.md), which take any value. In the JavaScript package, send a `PREPARE` that has parameters with `db.exec`, not `db.query`.
 
@@ -432,7 +439,8 @@ EXECUTE by_key('a');              -- ERROR 26000
 | --- | --- |
 | `DISCARD ALL` | Resets settings, ends `LISTEN`, removes all prepared statements |
 | `DISCARD PLANS` | Removes all prepared statements, those of the wire protocol too. Settings stay |
-| `DISCARD SEQUENCES`, `DISCARD TEMP`, `DISCARD TEMPORARY` | Accepted, no effect |
+| `DISCARD TEMP`, `DISCARD TEMPORARY` | Drops the temporary tables of the session |
+| `DISCARD SEQUENCES` | Accepted, no effect |
 | `DEALLOCATE ALL` | Removes all prepared statements |
 
 `DISCARD` fails with `25001` in a transaction block. Each form returns its own command tag, such as `DISCARD PLANS`.

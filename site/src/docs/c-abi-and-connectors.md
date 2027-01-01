@@ -57,7 +57,7 @@ For every driver:
 
 - Turn TLS off with `sslmode=disable`, unless the server has TLS.
 - Prefer `text` casts for values of type `vector` when the driver has no codec for OID 16385.
-- DO NOT depend on read-only transactions: `READ ONLY` is accepted and not enforced.
+- Read-only transactions work: a write in one fails with `25006`. That covers `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` too, which drivers send for read-only connections.
 
 ### psql commands {#psql}
 
@@ -173,28 +173,36 @@ int32_t     bloodgres_test_trap(int32_t trigger);
 
 ## Packaging {#packaging}
 
-`0.6.2` is released on GitHub Releases and the Go module proxy (with crates.io, npm, JSR, and PyPI package manifests at `0.6.2`; Maven Central for Java/Kotlin is not published yet):
+Version `0.6.2` is on GitHub Releases and the Go module proxy only. The manifests in the repository say `0.6.2` for every package, but the other registries still serve `0.5.0`:
 
-| Registry | Package(s) | Install |
+| Registry | Newest version | Install |
 | --- | --- | --- |
-| crates.io | `bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-<target>` crates (`0.6.2`) | `cargo add bloodgres` / `cargo install bloodgres --locked` |
-| npm | `@bloodgres/bloodgres@0.6.2` | `npm install @bloodgres/bloodgres` |
-| JSR | `@bloodgres/bloodgres@0.6.2` | `deno add jsr:@bloodgres/bloodgres` |
-| PyPI | `bloodgres==0.6.2` | `pip install bloodgres` |
-| Go proxy | `github.com/bloodgres/bloodgres/connectors/go@v0.6.2` | `go get github.com/bloodgres/bloodgres/connectors/go@v0.6.2` |
-| GitHub Releases | `v0.6.2` (prebuilt target `.tar.gz`/`.crate` pairs, `bloodgres.oz.wasm`, `SHA256SUMS.txt`) | Download & set `BLOODGRES_PREBUILT_DIR` |
+| GitHub Releases | **`0.6.2`** | Libraries for [these targets](#platforms), the `bloodgres` command for Linux (x86-64 and arm64, glibc), `bloodgres.oz.wasm`, `SHA256SUMS.txt` |
+| Go proxy | **`0.6.2`** | `go get github.com/bloodgres/bloodgres/connectors/go@v0.6.2` |
+| crates.io | `0.5.0`: `bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-<target>` | `cargo add bloodgres` gives `0.5.0`; `bloodgres = "0.6.2"` does not resolve |
+| npm, JSR | `0.5.0`: `@bloodgres/bloodgres` | `npm install @bloodgres/bloodgres`, `deno add jsr:@bloodgres/bloodgres` give `0.5.0` |
+| PyPI | `0.5.0`: `bloodgres` | `pip install bloodgres` gives `0.5.0`. The connector starts whatever `bloodgres` command it finds, so it also runs a `0.6.2` server |
+| Maven Central | None | Install `connectors/java` in your local repository |
 
-On `bloodgres-sys 0.6.2` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
+To use `0.6.2` from Rust without a Blood compiler, take the crate from the Git tag and the library from the release:
+
+```sh
+curl -LO https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres-lib-x86_64-unknown-linux-gnu-0.6.2.tar.gz
+tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.6.2.tar.gz
+export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
+cargo add bloodgres --git https://github.com/bloodgres/bloodgres --tag v0.6.2
+```
 
 ### How the Rust build finds the library {#library-lookup}
 
 | Order | Source | Notes |
 | --- | --- | --- |
-| 1 | `BLOODGRES_LIB_DIR` | Absolute path. Missing library: error, no further search |
-| 2 | `BLOODGRES_PREBUILT_DIR` | Unpacked prebuilt release package |
-| 3 | `blood/target` in the repository | After `scripts/build-native.sh` (only inside a git checkout) |
-| 4 | Feature `from-source` | Needs Blood `0.0.23` and Clang 16; Linux and Apple arm64; only for git and path dependencies |
-| 5 | `bloodgres-lib-<target>` crate | Automatic default when installing `bloodgres` from crates.io |
+| 1 | `DOCS_RS` is set | Links nothing; for building the documentation |
+| 2 | `BLOODGRES_LIB_DIR` | Absolute path. Missing library: error, no further search |
+| 3 | `BLOODGRES_PREBUILT_DIR` | Unpacked prebuilt release package. Missing library: error |
+| 4 | `blood/target` in the repository | After `scripts/build-native.sh` (only inside a git checkout) |
+| 5 | Feature `from-source` | Needs Blood `0.0.23` and Clang 16; Linux and Apple arm64; only for git and path dependencies |
+| 6 | `bloodgres-lib-<target>` crate | Only when `bloodgres-sys` depends on it. Version `0.5.0` on crates.io does so for 3 targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`. In the `0.6.2` source those dependencies are commented out |
 
 ```sh
 ./scripts/build-native.sh                       # writes blood/target/libbloodgres.a and include/bloodgres.h
@@ -206,16 +214,18 @@ cargo build --release -p bloodgres --bin bloodgres
 
 | Target | Library | State |
 | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | Static | Verified; prebuilt on crates.io & GitHub Releases. glibc 2.27 or later, CPU with x86-64-v3 |
-| `aarch64-unknown-linux-gnu` | Static | Built in release CI; prebuilt on crates.io & GitHub Releases. Armv8.2 with dot product |
-| `x86_64-unknown-linux-musl` | Static | Verified on Alpine; experimental release job |
-| `aarch64-unknown-linux-musl` | Static | Built in release CI; prebuilt on crates.io & GitHub Releases |
-| `aarch64-apple-darwin` | Static | Verified in CI; prebuilt on crates.io & GitHub Releases. macOS 15; set `MACOSX_DEPLOYMENT_TARGET=15.0` |
-| `x86_64-apple-darwin` | Dynamic | Experimental |
-| `x86_64-pc-windows-msvc` | Dynamic | Built in release CI; prebuilt on crates.io & GitHub Releases (experimental) |
-| `wasm32` | `bloodgres.oz.wasm` | Verified; on npm, JSR & GitHub Releases; see [WASM](wasm-js-and-opfs.md) |
+| `x86_64-unknown-linux-gnu` | Static | Verified; in the `0.6.2` release. CPU with x86-64-v3; glibc as below |
+| `aarch64-unknown-linux-gnu` | Static | Built in release CI; in the `0.6.2` release. Armv8.2 with dot product; glibc as below |
+| `x86_64-unknown-linux-musl` | Static | Verified on Alpine; in the `0.6.2` release (experimental) |
+| `aarch64-unknown-linux-musl` | Static | Built in release CI; in the `0.6.2` release (experimental) |
+| `aarch64-apple-darwin` | Static | Verified in CI. **Not in the `0.6.2` release**: build from source, or use `0.5.0` from crates.io. macOS 15; set `MACOSX_DEPLOYMENT_TARGET=15.0` |
+| `x86_64-apple-darwin` | Dynamic | Experimental; not in the `0.6.2` release |
+| `x86_64-pc-windows-msvc` | Dynamic | Built in release CI; in the `0.6.2` release (experimental) |
+| `wasm32` | `bloodgres.oz.wasm` | Verified; in the `0.6.2` release; `0.5.0` on npm and JSR; see [WASM](wasm-js-and-opfs.md) |
 
 On Linux, link `pthread`, `dl` and `m`. An older x86-64 CPU stops with an illegal instruction.
+
+glibc: the static library works with 2.27 or later when you link your program on that system. The `bloodgres` command of the `0.6.2` release was linked on a newer one and needs **glibc 2.34 or later** (Debian 12, Ubuntu 22.04, RHEL 9). On an older system, build the command there.
 
 ## C11 connector {#c-connector}
 
@@ -323,11 +333,11 @@ The Python, Go, Java, Kotlin and JavaScript connectors run `bloodgres serve` as 
 | Built-in client | For tests and scripts: text values, no parameters, no TLS, no SCRAM. For applications, give the URL to a real driver |
 | Data directory | The child takes the [lock](rust-api-and-cli.md#shared). A second start on the directory fails |
 | End | Closing stops the child with a checkpoint |
-| Examples below | The Python and Java programs were run. The Go, Kotlin and TypeScript ones follow the source and were not compiled |
+| Examples below | The Python, Java and Go programs were run. The Kotlin and TypeScript ones follow the source and were not compiled |
 
 ### Python {#python}
 
-Python 3.10 or later; package `bloodgres` on PyPI (`pip install bloodgres`, source in `connectors/python`); standard library only.
+Python 3.10 or later; package `bloodgres` on PyPI (`pip install bloodgres` gives `0.5.0`; source of `0.6.2` in `connectors/python`); standard library only.
 
 ```python
 from bloodgres import Bloodgres, BloodgresError
@@ -392,7 +402,7 @@ func TestInsert(t *testing.T) {
 	if _, err := conn.Exec("CREATE TABLE t (id INT PRIMARY KEY)"); err != nil {
 		t.Fatal(err)
 	}
-	// Application code: pgxpool.New(ctx, srv.PgxDSN)
+	// Application code: pgxpool.New(ctx, srv.PgxDSN())
 }
 ```
 
@@ -400,8 +410,8 @@ func TestInsert(t *testing.T) {
 | --- | --- |
 | `Options` | `DataDir`, `Database`, `Databases`, `BinaryPath`, `StartupTimeout` (default 15 s) |
 | Start | `Start(ctx, opts)`, `NewTestServer(t, opts...)` |
-| `Server` | `TCPURL`, `UDSURL`, `DatabaseURL`, `PgxDSN` (the TCP URL), `UDSDSN`, `Host`, `Port`, `Username`, `Password`, `Database`, `SocketDir`, `Connect(ctx)`, `Close()` |
-| `Conn` | `DialPG(ctx, host, port, user, password, database)`; `Query`, `Exec`, `CancelQuery(ctx)`, `BackendPID`, `TxStatus`, `Close` |
+| `Server` (all methods) | `TCPURL()`, `UDSURL()`, `DatabaseURL()`, `PgxDSN()` (the TCP URL), `UDSDSN()`, `Host()`, `Port()`, `Username()`, `Password()`, `Database()`, `SocketDir()`, `Connect(ctx)`, `Close()` |
+| `Conn` | `DialPG(ctx, host, port, user, password, database)`; `Query(sql)`, `Exec(sql)`, `CancelQuery(ctx)`, `BackendPID()`, `TxStatus()`, `Close()` |
 | `QueryResult` | `Columns`, `TypeOIDs`, `Rows` (`[][]*string`, `nil` = `NULL`), `CommandTag`, `Scalar()` |
 | `PGError` | `Code`, `Message`, `Detail`, `Hint`, `Severity` |
 

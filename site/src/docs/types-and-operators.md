@@ -19,14 +19,14 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 | --- | --- | --- | --- | --- |
 | `boolean` | `bool` | 16 | 1000 | 1 byte, 0 or 1 |
 | `bytea` | | 17 | 1001 | Raw bytes |
-| `"char"`, `char(n)` | `character(n)` | 18 | 1015 | UTF-8 text |
+| `"char"`, `char(n)` | `character(n)` | 18 | None | UTF-8 text |
 | `name` | | 19 | 1003 | UTF-8 text |
 | `bigint` | `int8`, `bigserial` | 20 | 1016 | int64 big-endian |
 | `smallint` | `int2`, `smallserial` | 21 | 1005 | int16 big-endian |
 | `integer` | `int`, `int4`, `serial` | 23 | 1007 | int32 big-endian |
 | `text` | `bpchar`, `regconfig`, `regdictionary` | 25 | 1009 | UTF-8 text |
 | `oid` | `regclass`, `regtype`, `regproc` | 26 | 1028 | uint32 big-endian |
-| `tid` | `ctid` hidden column | 27 | None | 6 bytes `(block, offset)` |
+| `tid` | `ctid` hidden column | 27 | 1010 | 6 bytes `(block, offset)` |
 | `json` | | 114 | 199 | UTF-8 text |
 | `point` | | 600 | 1017 | Two float8 `(x, y)` |
 | `lseg` | | 601 | 1018 | Four float8 |
@@ -47,7 +47,7 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 | `time` | `time with/without time zone` | 1083 | 1183 | int64 microseconds since midnight |
 | `timestamp` | `timestamp without time zone` | 1114 | 1115 | int64 microseconds since 2000-01-01 |
 | `timestamptz` | `timestamp with time zone` | 1184 | 1185 | int64 microseconds since 2000-01-01 UTC |
-| `interval` | | 1186 | None | int64 microseconds, int32 days, int32 months |
+| `interval` | | 1186 | 1187 | int64 microseconds, int32 days, int32 months |
 | `bit(n)` | | 1560 | 1561 | int32 bit length + packed bytes |
 | `varbit(n)` | `bit varying` | 1562 | 1563 | int32 bit length + packed bytes |
 | `numeric` | `decimal` | 1700 | 1231 | PostgreSQL base-10000 digits; `NaN` and infinities cannot be sent in binary |
@@ -67,11 +67,12 @@ sources: blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/expr.blood
 | `hstore` | Key-value store (`CREATE EXTENSION hstore`) | 16400 | 16401 | PostgreSQL hstore binary layout |
 | `ltree` | Label tree (`CREATE EXTENSION ltree`) | 16402 | 16403 | Version byte 1 + UTF-8 path |
 | `lquery` | Label query (`CREATE EXTENSION ltree`) | 16404 | 16405 | Version byte 1 + UTF-8 query |
+| `ltxtquery` | Label full-text query (`CREATE EXTENSION ltree`); the `@` operator does not exist | 16406 | 16407 | Version byte 1 + UTF-8 query |
 | Enum, composite, domain & custom range types | | Assigned at creation, 20000 and up | Supported | Text / PostgreSQL wire layout |
 
 Result columns that hold text types report format 1 but carry the same bytes as format 0. `query_to_xml` returns OID 142; `xml` cannot be declared as a type.
 
-`pg_type` lists the array types and `typarray` points to them, so a driver can look them up. Types with "None" in the array column have `typarray` 0. **`vector` appears in `pg_type` only after `CREATE EXTENSION vector`**, although the type works before that: run it when a driver looks up types, such as `asyncpg` or `sqlx`.
+`pg_type` lists the array types and `typarray` points to them, so a driver can look them up. Types with "None" in the array column have `typarray` 0: `type[]` fails with `0A000`, and `ARRAY[...]` of such values is a `text[]` (OID 1009). **`vector` appears in `pg_type` only after `CREATE EXTENSION vector`**, although the type works before that: run it when a driver looks up types, such as `asyncpg` or `sqlx`.
 
 ### Types that do not exist {#missing-types}
 
@@ -83,7 +84,8 @@ Using one fails with `42704`.
 | `timetz` | `timestamptz`. The long form `time with time zone` is accepted but **drops the zone** |
 | `pg_lsn` | `text`, as returned by the WAL functions |
 | `jsonpath` | Text argument to `jsonb_path_query_array` |
-| `regrole`, `regnamespace` as a column type | `oid`. `'public'::regnamespace` works in a cast; for roles join `pg_roles` |
+| `regnamespace` as a column type | `oid`. `'public'::regnamespace` works in a cast and gives the OID number |
+| `regrole` | Works as a column type, but holds the OID number only: a role name fails with `22P02`. Join `pg_roles` |
 | `float`, `float(n)`, `dec`, `national character` in a column | `float8`, `real`, `numeric`, `varchar`. `::float` works in a cast |
 
 ## Limits and lengths {#typmod}
@@ -119,26 +121,27 @@ Where a length is enforced:
 | `boolean` | `t`, `true`, `1`, `f`, `false`, `0` in any case | `t`, `f`; as text `true`, `false` | `yes`, `no`, `on`, `off`, `y`, `n`: `22P02` |
 | Integers | Digits, sign, spaces around | Digits | `1e3`, `1_000` as strings, empty: `22P02` |
 | `numeric` | Digits, exponent, `NaN`, `Infinity` | Keeps the scale: `1.50` | `22P02` |
-| Floats | As `numeric`, plus `inf` | Shortest form, always with a point or exponent: `1.0`, `1e20`, `1e-7` | `22P02` |
+| `real` | As `numeric`, plus `inf` | As PostgreSQL: `1`, `1.5`, `1e+20`, `1e-07` | `22P02` |
+| `double precision` | As `numeric`, plus `inf` | Shortest form, always with a point or exponent: `1.0`, `1e20`, `1e-7` | `22P02` |
 | `bytea` | `\xDEADBEEF`, or text with `\001` octal escapes | `\xdeadbeef` | Bad hex: `22P02` |
-| `uuid` | `8-4-4-4-12` hex, any case | Lower case | Braces, no hyphens: `22P02` |
+| `uuid` | 32 hex digits in any case, with a hyphen allowed after each group of four | Lower case, `8-4-4-4-12` | Braces: `22P02` |
 | `json` | Any valid JSON | Exactly as given | `22P02` |
 | `jsonb` | Any valid JSON | Sorted keys, last duplicate wins, `{"a": 1}` | `22P02` |
 | `date` | `YYYY-MM-DD`, `infinity`, `-infinity` | `2026-01-31` | `today`, `01/31/2026`, `20260131`, `2026-1-5`, `BC`: `22P02` |
 | `time` | `HH:MM[:SS[.ffffff]]` up to `24:00` | `03:04:05.678` | Bad syntax: `22007`; hour above 24: `22008` |
 | `timestamp`, `timestamptz` | `YYYY-MM-DD[ or T]HH:MM[:SS[.ffffff]]` with `Z` or `+HH[:MM]` | `2026-01-02 03:04:00`, `... 01:04:00+00` | Zone names, `now`, `epoch`: `22P02` |
 | `interval` | `1 day 2 hours`, `01:02:03`, `P1Y2M3DT4H`, `1.5 months`, `... ago`; a bare number is seconds | `1 year 2 mons 3 days 04:05:06` | `22P02` |
-| Arrays | `{1,2,NULL}`, `{"a b",c}`, `{{1,2},{3,4}}`, `[2:4]={a,b,c}`, `ARRAY[1,2]` | `{1,2,NULL}`, `{{1,2},{3,4}}` | Jagged dimensions: `22P02` |
+| Arrays | `{1,2,NULL}`, `{"a b",c}`, `{{1,2},{3,4}}`, `ARRAY[1,2]` | `{1,2,NULL}`, `{{1,2},{3,4}}` | Jagged dimensions: `22P02`. Explicit bounds, `[2:4]={a,b,c}`: `0A000` |
 | Ranges | `[1,5)`, `(1,5]`, `[,5)`, `empty` | Discrete ranges become `[a,b)` | Lower above upper: `22000` |
 | `inet` | `10.0.0.1`, `10.0.0.1/8`, `::1` | Same | `22P02` |
 | `cidr` | `10.0.0.0/8` | Same | Host bits set: `22P02` |
-| `vector` | `[1,2,3]` | `[1.0,2.0,3.0]` | `[]`, `NaN`, infinity, wrong dimension: `22P02` |
+| `vector` | `[1,2,3]` | As pgvector: `[1,2,3]`, `[1.5,1e+20,1e-07]` | `[]`, `NaN`, infinity, wrong dimension: `22P02` |
 | `tsvector`, `tsquery` | `a:1 b:2`, `a & (b \| !c) <-> d:*` | `'a':1 'b':2` | Malformed text is **not** reported: `'a &'::tsquery` is accepted. Use `to_tsquery`, `websearch_to_tsquery` |
 | `regclass` | Table name | `'t'::regclass` shows **the OID number**; `tableoid::regclass`, `oid::regclass` and `'t'::regclass::text` show the name | Unknown table: `42P01` |
 | `regtype` | A number only | Number | `'int4'::regtype`: `22P02` |
 | `regproc`, `regprocedure` | Any text, **not checked** | The same text; `oid::regproc` shows the function name | Use `to_regprocedure` to check |
 
-**DO NOT** parse floats or vectors by comparing strings with PostgreSQL output: Bloodgres writes `1.0` where PostgreSQL writes `1`, and `1e20` where it writes `1e+20`.
+**DO NOT** compare the text of a `double precision` with PostgreSQL output: Bloodgres writes `1.0` where PostgreSQL writes `1`, and `1e20` where it writes `1e+20`. `real` and `vector` have the same text in both.
 
 ```sql
 SELECT '1_0'::int;                       -- ERROR 22P02
@@ -148,7 +151,9 @@ SELECT '2026-01-02 03:04+02'::timestamptz;  -- => 2026-01-02 01:04:00+00
 SELECT 'abcdef'::varchar(3);             -- => abcdef
 SELECT 1.239::numeric(5,2);              -- => 1.24
 SELECT '[1,5]'::int4range;               -- => [1,6)
-SELECT '[1,2,3]'::vector;                -- => [1.0,2.0,3.0]
+SELECT '[1,2,3]'::vector;                -- => [1,2,3]
+SELECT 1::float8, 1::float4;             -- => 1.0|1
+CREATE EXTENSION citext;
 SELECT 'A'::citext = 'a'::citext;        -- => t
 SELECT '$12.34'::money + '$0.66'::money; -- => $13.00
 ```
@@ -166,7 +171,7 @@ SELECT '$12.34'::money + '$0.66'::money; -- => $13.00
 | Integer with `numeric` / with a float | `numeric` / `float8` |
 | `float4 + float4` | `float8` |
 | Integer to boolean | `1::bool` works; `1.0::bool` is `22P02` |
-| Boolean with a number | `1 = true` is `false`, without an error |
+| Boolean with a number | `1 = true` fails with `42883`, as in PostgreSQL |
 | Impossible cast, such as `vector` to `float4[]` | `22P02`; PostgreSQL uses `42846` |
 
 `SELECT` results of unnamed expressions are called `?column?`, except function calls and casts, which take a name from the function.
@@ -179,14 +184,18 @@ SELECT '$12.34'::money + '$0.66'::money; -- => $13.00
 | `/` | Integers truncate toward zero. Zero divisor: `22012`, floats included |
 | `%` | Sign of the dividend; zero divisor `22012` |
 | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=` | All numeric types mix |
-| `^`, `&`, `\|`, `#`, `~x`, `\|/`, `@` | Rejected `42601`. Use `power(a, b)`, `abs(x)` |
-| `<<`, `>>` on integers | Rejected `42883` |
+| `^`, `\|/`, `@` | Rejected `42601`. Use `power(a, b)`, `power(x, 0.5)`, `abs(x)` |
+| `&`, `\|`, `#`, `<<`, `>>` on integers | Rejected `42883`. They work on `bit` and `varbit` |
+| `~x` on integers | Bitwise NOT: `~1` is `-2` |
 
 ```sql
 SELECT 7 / 2, -7 / 2, -7 % 3;   -- => 3|-3|-1
 SELECT 1.0 / 3;                 -- => 0.33333333333333333333
 SELECT 1 / 0;                   -- ERROR 22012
 SELECT 2 ^ 3;                   -- ERROR 42601
+SELECT 6 & 3;                   -- ERROR 42883
+SELECT ~1;                      -- => -2
+SELECT 1 = true;                -- ERROR 42883
 SELECT 2.5::float8::int;        -- => 3
 ```
 
@@ -195,12 +204,21 @@ SELECT 2.5::float8::int;        -- => 3
 | Operator | Meaning |
 | --- | --- |
 | `\|\|` | Concatenation; `NULL` makes the result `NULL`. Other types are converted to text |
-| `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE` | With optional `ESCAPE 'c'`. The operator spellings `~~` and `~~*` are `42601` |
+| `LIKE`, `NOT LIKE`, `ILIKE`, `NOT ILIKE` | With optional `ESCAPE 'c'`. The operator spellings `~~` and `!~~` are `42883`, `~~*` is `42601` |
 | `~`, `~*`, `!~`, `!~*` | Regular expressions; see [regex support](functions-and-aggregates.md#regex) |
 | `%` | Trigram similarity of at least 0.3 |
-| Comparison | By UTF-8 bytes: `'Z' < 'a'` is true, as with the `C` collation |
+| Comparison, `ORDER BY` | In the order of `en_US.UTF-8`, as PostgreSQL with that locale: `'Z' < 'a'` is false, and `a`, `A`, `b`, `Z` is the order. `COLLATE "C"` or `"POSIX"` compares by UTF-8 bytes: `'Z' < 'a' COLLATE "C"` is true |
+
+A column declared `COLLATE "C"` keeps that order in comparisons, indexes and `ORDER BY`. **One exception:** in `SELECT * FROM t ORDER BY col` the column's own collation is ignored. Write `ORDER BY t.col`, name the columns, or repeat `COLLATE "C"`.
 
 `bytea` supports comparison only. **`bytea || bytea` gives the text `\x01\x02`, not joined bytes.** Join in the client.
+
+```sql
+SELECT 'Z' < 'a', 'Z' < 'a' COLLATE "C";   -- => f|t
+SELECT v FROM (VALUES ('Z'), ('a'), ('A'), ('b')) t(v) ORDER BY v;  -- => a / A / b / Z
+SELECT v FROM (VALUES ('Z'), ('a'), ('A'), ('b')) t(v) ORDER BY v COLLATE "C";  -- => A / Z / a / b
+SELECT 'a' ~~ 'a';                         -- ERROR 42883
+```
 
 ## Date and time operators {#datetime-operators}
 
@@ -210,9 +228,9 @@ SELECT 2.5::float8::int;        -- => 3
 | `date - date` | `int4` days |
 | `date + interval`, `date + time` | `timestamp` |
 | `timestamp - timestamp` | `interval` of days and time |
-| `timestamp + int` | **Wrong result, no error**: the internal microsecond number as `bigint`. Write `+ interval '1 day'` |
+| `timestamp + int` | Rejected `42883`. Write `+ interval '1 day'` |
 | `timestamp`, `timestamptz`, `time` `+` or `-` `interval` | Same type; a month step stops at the last day of the month |
-| `time - time` | `time`; PostgreSQL gives `interval` |
+| `time - time` | Rejected `42883`; PostgreSQL gives `interval`. Write `('2000-01-01'::date + a) - ('2000-01-01'::date + b)` |
 | `interval + interval`, `interval * n`, `interval / n`, `-interval` | `interval` |
 | `interval` comparison | 1 month = 30 days, 1 day = 24 hours |
 | `x AT TIME ZONE zone` | `timestamptz` to `timestamp` and back; on `time` it is `0A000` |
@@ -224,11 +242,13 @@ SELECT timestamptz '2026-01-01 00:00Z' - timestamptz '2025-12-30 12:00Z';  -- =>
 SELECT interval '1 day' * 1.5;                           -- => 1 day 12:00:00
 SELECT interval '1 month' = interval '30 days';          -- => t
 SELECT 'today'::date;                                    -- ERROR 22P02
+SELECT timestamp '2026-01-01' + 1;                       -- ERROR 42883
+SELECT time '10:00' - time '09:00';                     -- ERROR 42883
 ```
 
 ## Time zones {#time-zones}
 
-**The session time zone is always UTC.** `SET TIME ZONE` stores the name and changes nothing: `timestamptz` output always ends in `+00`, and a literal without an offset is UTC. Convert with `AT TIME ZONE`.
+**Output is always in UTC.** `SET TIME ZONE` stores the name, but `timestamptz` output still ends in `+00`, and a literal without an offset is UTC. Only `age(timestamptz, timestamptz)` uses the session zone, so it counts days across a daylight saving change as PostgreSQL does. An unknown zone name is accepted without an error. Convert with `AT TIME ZONE`.
 
 | Zone argument | Meaning |
 | --- | --- |
@@ -292,7 +312,7 @@ SELECT '{"a":1}'::jsonb ?| ARRAY['x', 'a'];              -- => t
 
 ## Array operators {#array-operators}
 
-Arrays support 1D and multidimensional rectangular layouts, slicing (`a[1:2]`), and custom lower bounds (`[2:4]={a,b,c}`).
+Arrays support 1D and multidimensional rectangular layouts and slicing (`a[1:2]`). Every dimension starts at 1: a literal with its own bounds, such as `[2:4]={a,b,c}`, fails with `0A000`.
 
 | Operator | Meaning |
 | --- | --- |
@@ -318,7 +338,12 @@ SELECT (ARRAY[1,2,3])[1:2], ARRAY[[1,2],[3,4]][2][1];                 -- => {1,2
 | `-\|-` | Adjacent |
 | `+`, `*`, `-` | Union, intersection, difference. A result in two pieces: `22000` |
 | Comparison | By lower, then upper bound |
-| `&<`, `&>` | Rejected `42601` |
+| `&<`, `&>` | Does not extend to the right, does not extend to the left |
+
+```sql
+SELECT '[1,5)'::int4range &< '[2,9)'::int4range;      -- => t
+SELECT '[1,3)'::int4range + '[2,6)'::int4range;       -- => [1,6)
+```
 
 ## Network operators {#network-operators}
 
@@ -328,7 +353,7 @@ SELECT (ARRAY[1,2,3])[1:2], ARRAY[[1,2],[3,4]][2][1];                 -- => {1,2
 | `>>`, `>>=` | Contains; contains or equal |
 | `&&` | One contains the other |
 | Comparison | By family, network, then prefix length |
-| `inet + n`, `inet - n` | **Wrong result, no error.** Do not use |
+| `inet + n`, `inet - n` | Rejected `42883` |
 
 ## Full-text operators {#fts-operators}
 
