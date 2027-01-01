@@ -11,6 +11,8 @@ struct ExplainOptions {
     costs: bool = true
     timing: bool = true
     summary: bool = true
+    memory: bool = false
+    serialize: str = ""         // the format in which ANALYZE writes the rows nobody gets: "text" or "binary"
 }
 
 const ACTUAL_NONE: i64 = -1i64          // not known
@@ -88,13 +90,38 @@ fn parse_explain_options(mut p: Parser) -> ExplainOptions fails { PgError } {
             o.summary = explain_bool(mut p)
         } else if text_is(name, "verbose") || text_is(name, "buffers") || text_is(name, "settings") || text_is(name, "wal") {
             let _ = explain_bool(mut p)
+        } else if text_is(name, "memory") {
+            o.memory = explain_bool(mut p)
+        } else if text_is(name, "serialize") {
+            let how = if p_is_sym(p, ",") || p_is_sym(p, ")") { "text" } else { p_peek(p).text.clone() }
+            if !p_is_sym(p, ",") && !p_is_sym(p, ")") { p.pos = p.pos + 1u64 }
+            if text_is(how, "none") || text_is(how, "off") { how = "" }
+            else if !text_is(how, "text") && !text_is(how, "binary") { fail pg_err_of(SqlState.InvalidArgument, "unrecognized value for EXPLAIN option \"serialize\": \"%\"", how) }
+            o.serialize = move how
         } else {
             fail pg_err_of(SqlState.SyntaxError, "unrecognized EXPLAIN option '%'", name)
         }
         if !p_eat_sym(mut p, ",") { break }
     }
     p_require_sym(mut p, ")")?
+    // 22023 and not 42601: so does PostgreSQL.
+    if o.serialize.len() > 0u64 && !o.analyze { fail pg_err(SqlState.InvalidArgument, "EXPLAIN option SERIALIZE requires ANALYZE") }
     move o
+}
+
+/// About how much memory planning took, in kB: what the tokens and the nodes of the plan hold. The planner does
+/// not count its allocations.
+@overflow(wrap)
+fn planning_kb(toks: Vec<Token>, root: PlanNode) -> u64 {
+    let bytes: u64 = 1024u64
+    for t in toks { bytes = bytes + 40u64 + t.text.len() }
+    (bytes + 512u64 * count_nodes(root) + 1023u64) / 1024u64
+}
+
+fn count_nodes(n: PlanNode) -> u64 {
+    let c: u64 = 1u64
+    for k in n.kids { c += count_nodes(k) }
+    c
 }
 
 /// The statement an EXPLAIN is about.
@@ -847,6 +874,8 @@ fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params:
     let head = main_head(explained_tokens(toks)?)
     let planned = began
     let ended = began
+    let written: u64 = 0u64         // when SERIALIZE was done, and how many bytes it wrote
+    let wrote: u64 = 0u64
     if is_dml_head(head) {
         if options.analyze { fail pg_err(SqlState.FeatureNotSupported, "EXPLAIN ANALYZE of a data-modifying statement is not supported") }
         let _ = parse_with_list(mut p, mut pl, st)?
@@ -872,9 +901,21 @@ fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params:
                 fail pg_err(SqlState.FeatureNotSupported, "EXPLAIN ANALYZE of a statement that locks or changes rows is not supported")
             }
             cx.tracing = true
-            rows = run_query(plan, st, pl.env, mut cx, 0u64)?.len().to_i64()
+            let found = run_query(plan, st, pl.env, mut cx, 0u64)?
+            rows = found.len().to_i64()
+            ended = QueryWatch.now_ns()
+            if options.serialize.len() > 0u64 {
+                let fmt: u16 = if text_is(options.serialize, "binary") { 1u16 } else { 0u16 }
+                for r in found {
+                    tick_cx(mut cx)?
+                    let cells = std.bytes.Bytes.new()
+                    for i in 0u64..plan.cols.len() { encode_pg_cell(r[i], plan.cols[i].type_oid, fmt, mut cells) }
+                    wrote = wrote + 7u64 + cells.len()
+                }
+                written = QueryWatch.now_ns()
+            }
         }
-        ended = QueryWatch.now_ns()
+        if !options.analyze { ended = QueryWatch.now_ns() }
         root = query_node(st, pl.env, mut cx, plan, options.analyze)?
         root.actual = rows
         root.began_ns = planned
@@ -889,22 +930,49 @@ fn exec_explain(mut st: EngineState, mut tx: TxnState, toks: Vec<Token>, params:
         let b = std.bytes.Bytes.with_capacity(256u64)
         b.push_str("[{\"Plan\": ")
         node_json_into(mut b, root, options)
+        if options.memory {
+            let kb = planning_kb(toks, root)
+            json_key(mut b, "Planning")
+            b.push_str("{\"Memory Used\": ${kb}, \"Memory Allocated\": ${(kb + 7u64) / 8u64 * 8u64}}")
+        }
         if options.summary {
             json_key(mut b, "Planning Time")
             push_time(mut b, began, planned)
+        }
+        if options.serialize.len() > 0u64 {
+            json_key(mut b, "Serialization")
+            b.push_byte(123u8)
+            if options.timing { b.push_str("\"Time\": "); push_time(mut b, ended, written); b.push_str(", ") }
+            b.push_str("\"Output Volume\": ${(wrote + 1023u64) / 1024u64}, \"Format\": \"${options.serialize}\"}")
+        }
+        if options.summary {
             json_key(mut b, "Execution Time")
-            push_time(mut b, planned, ended)
+            push_time(mut b, planned, if options.serialize.len() > 0u64 { written } else { ended })
         }
         b.push_str("}]")
         lines.push([Val.Text(bytes_to_str(move b))])
     } else {
         node_text(root, options, 0u64, mut lines)
+        if options.memory {
+            let kb = planning_kb(toks, root)
+            lines.push([Val.Text("Planning:")])
+            lines.push([Val.Text("  Memory: used=${kb}kB  allocated=${(kb + 7u64) / 8u64 * 8u64}kB")])
+        }
+        let sb = std.bytes.Bytes.new()
+        if options.serialize.len() > 0u64 {
+            sb.push_str("Serialization: ")
+            if options.timing { sb.push_str("time="); push_time(mut sb, ended, written); sb.push_str(" ms  ") }
+            sb.push_str("output=${(wrote + 1023u64) / 1024u64}kB  format=${options.serialize}")
+            ended = written
+        }
+        if options.serialize.len() > 0u64 && !options.summary { lines.push([Val.Text(bytes_to_str(sb.clone()))]) }
         if options.summary {
             let pb = std.bytes.Bytes.new()
             pb.push_str("Planning Time: ")
             push_time(mut pb, began, planned)
             pb.push_str(" ms")
             lines.push([Val.Text(bytes_to_str(move pb))])
+            if options.serialize.len() > 0u64 { lines.push([Val.Text(bytes_to_str(move sb))]) }
             let eb = std.bytes.Bytes.new()
             eb.push_str("Execution Time: ")
             push_time(mut eb, planned, ended)
