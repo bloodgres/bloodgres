@@ -1,0 +1,245 @@
+namespace bloodgres
+
+// SQL cursors: DECLARE, FETCH, MOVE, CLOSE and what pg_cursors shows. A cursor's rows are found when it is
+// declared, so it needs no snapshot afterwards and WITH HOLD has nothing left to do at COMMIT. An error that
+// one of the rows raises, which PostgreSQL keeps for the FETCH that gets there, comes at once.
+
+pub struct SqlCursor {
+    pub name: str
+    pub session_id: u32
+    pub xid: u64                // the transaction that declared it, or 0 once WITH HOLD has outlived that
+    pub seq: u64                // EngineState.lock_seq then, for ROLLBACK TO
+    pub statement: str
+    pub hold: bool = false
+    pub binary: bool = false
+    pub scroll: bool = true
+    pub created_us: i64
+    pub cols: Vec<ColDesc>
+    pub rows: Vec<Vec<Val>>
+    pub at: u64 = 0u64          // 0: before the first row, n: on row n, rows.len() + 1: after the last
+    pub failed: bool = false    // an error ended a FETCH: it cannot be run any more
+}
+
+/// Transaction `xid` ends: its cursors go, but for those WITH HOLD if it `committed`.
+pub fn end_cursors(mut st: EngineState, xid: u64, committed: bool) {
+    if st.cursors.len() == 0u64 { return }
+    st.cursors.retain { c => c.xid != xid || (committed && c.hold) }
+    for c in mut st.cursors { if c.xid == xid { c.xid = 0u64 } }
+}
+
+fn find_cursor(st: EngineState, session_id: u32, name: str) -> Option<u64> {
+    for i in 0u64..st.cursors.len() { if st.cursors[i].session_id == session_id && st.cursors[i].name == name { return .Some(i) } }
+    .None
+}
+
+fn need_cursor(st: EngineState, session_id: u32, name: str) -> u64 fails { PgError } {
+    let .Some(at) = find_cursor(st, session_id, name) else { fail pg_err_of(custom_state("34000"), "cursor \"%\" does not exist", name) }
+    at
+}
+
+const CUR_BINARY: u8 = 1u8
+const CUR_SCROLL: u8 = 2u8
+const CUR_NO_SCROLL: u8 = 4u8
+const CUR_INSENSITIVE: u8 = 8u8
+const CUR_ASENSITIVE: u8 = 16u8
+const CUR_HOLD: u8 = 32u8
+
+/// `DECLARE name options CURSOR [WITH | WITHOUT HOLD] FOR`, up to the query: the name and CUR_*.
+@overflow(wrap)
+fn parse_declare(mut p: Parser) -> (str, u8) fails { PgError } {
+    p.pos = 1u64
+    let name = p_expect_ident(mut p)?
+    let flags: u8 = 0u8
+    while !p_eat_kw(mut p, "cursor") {
+        if p_eat_kw(mut p, "no") { p_require_kw(mut p, "scroll")?; flags = flags | CUR_NO_SCROLL; continue }
+        let word = ascii_lower(p_expect_ident(mut p)?)
+        let bit: u8 = if text_is(word, "binary") { CUR_BINARY } else if text_is(word, "scroll") { CUR_SCROLL } else if text_is(word, "insensitive") { CUR_INSENSITIVE } else if text_is(word, "asensitive") { CUR_ASENSITIVE } else { 0u8 }
+        if bit == 0u8 { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", word) }
+        flags = flags | bit
+    }
+    if p_eat_kw(mut p, "without") { p_require_kw(mut p, "hold")? }
+    else if p_eat_kw(mut p, "with") { p_require_kw(mut p, "hold")?; flags = flags | CUR_HOLD }
+    p_require_kw(mut p, "for")?
+    if !p_at_query(p) { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text) }
+    for clash in [(CUR_SCROLL | CUR_NO_SCROLL, "SCROLL and NO SCROLL"), (CUR_ASENSITIVE | CUR_INSENSITIVE, "ASENSITIVE and INSENSITIVE")] {
+        if (flags & clash.0) == clash.0 { fail pg_err_of(custom_state("42P11"), "cannot specify both %", clash.1) }
+    }
+    (move name, flags)
+}
+
+/// The tokens of a statement from the parser's place on.
+fn rest_tokens(p: Parser) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for i in p.pos..p.toks.len() { out.push(p.toks[i].clone()) }
+    move out
+}
+
+pub fn exec_declare(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>, params: Vec<Val>, implicit_tx: bool, session_id: u32, stmt_clock: i64) -> ExecOutput needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let statement = tokens_text(toks, true)
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let (name, flags) = parse_declare(mut p)?
+    let hold = (flags & CUR_HOLD) != 0u8
+    if implicit_tx && !hold { fail pg_err(SqlState.NoActiveSqlTransaction, "DECLARE CURSOR can only be used in transaction blocks") }
+    if name.len() == 0u64 { fail pg_err(custom_state("34000"), "invalid cursor name: must not be empty") }
+    let body = rest_tokens(p)
+    let locking = has_for_update(body, 0u64, body.len())
+    if locking {
+        for bad in [(CUR_HOLD, "DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported", "Holdable cursors must be READ ONLY."), (CUR_SCROLL, "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", "Scrollable cursors must be READ ONLY."), (CUR_INSENSITIVE, "DECLARE INSENSITIVE CURSOR ... FOR UPDATE is not valid", "Insensitive cursors must be READ ONLY.")] {
+            if (flags & bad.0) != 0u8 { fail pg_err_detail(if bad.0 == CUR_INSENSITIVE { custom_state("42P11") } else { SqlState.FeatureNotSupported }, bad.1.clone(), bad.2) }
+        }
+    }
+    if toks_has_dml_cte(body) { fail pg_err(SqlState.FeatureNotSupported, "DECLARE CURSOR must not contain data-modifying statements in WITH") }
+    if find_cursor(st, session_id, name) is .Some(_) { fail pg_err_of(custom_state("42P03"), "cursor \"%\" already exists", name) }
+    let found = dispatch_statement_at(mut st, mut tx, mut body, params, implicit_tx, session_id, stmt_clock)?
+    if found.would_block { return move found }
+    // They outlive the rows they came from.
+    for row in mut found.rows { detoast_row(st, mut row)? }
+    st.lock_seq = st.lock_seq + 1u64
+    st.cursors.push(SqlCursor {
+        name: move name, session_id, xid: tx.xid, seq: st.lock_seq, statement: move statement, hold, binary: (flags & CUR_BINARY) != 0u8,
+        scroll: !locking && (flags & CUR_NO_SCROLL) == 0u8, created_us: stmt_clock, cols: move found.cols, rows: move found.rows,
+    })
+    exec_tag_only("DECLARE CURSOR")
+}
+
+const GO_ALL: i64 = 9223372036854775807i64
+const GO_FORWARD: u8 = 0u8
+const GO_ABSOLUTE: u8 = 1u8
+const GO_RELATIVE: u8 = 2u8
+
+/// `[direction] [FROM | IN] name` of FETCH and MOVE: GO_*, how far, negative for backwards, and the cursor.
+@overflow(wrap)
+fn parse_fetch(mut p: Parser) -> (u8, i64, str) fails { PgError } {
+    p.pos = 1u64
+    let how = GO_FORWARD
+    let count: i64 = 1i64
+    // A word of these may as well be the name of the cursor.
+    if !p_at_end_after(p, 1u64) {
+        let word = if p_peek(p).kind == TOK_IDENT && p_peek(p).num == 0i64 { ascii_lower(p_peek(p).text) } else { "" }
+        let known = true
+        if text_is(word, "next") {}
+        else if text_is(word, "prior") { count = -1i64 }
+        else if text_is(word, "first") { how = GO_ABSOLUTE }
+        else if text_is(word, "last") { how = GO_ABSOLUTE; count = -1i64 }
+        else if text_is(word, "all") { count = GO_ALL }
+        else if text_is(word, "absolute") || text_is(word, "relative") {
+            how = if text_is(word, "absolute") { GO_ABSOLUTE } else { GO_RELATIVE }
+            p.pos = p.pos + 1u64
+            count = parse_fetch_count(mut p)?
+            known = false
+        } else if text_is(word, "forward") || text_is(word, "backward") {
+            p.pos = p.pos + 1u64
+            known = false
+            if p_eat_kw(mut p, "all") { count = GO_ALL } else if p_peek(p).kind == TOK_INT || p_is_sym(p, "-") || p_is_sym(p, "+") { count = parse_fetch_count(mut p)? }
+            if text_is(word, "backward") { count = 0i64 - count }
+        } else {
+            known = false
+            if p_peek(p).kind != TOK_IDENT { count = parse_fetch_count(mut p)? }
+        }
+        if known { p.pos = p.pos + 1u64 }
+    }
+    let _ = p_eat_kw(mut p, "from") || p_eat_kw(mut p, "in")
+    let name = p_expect_ident(mut p)?
+    expect_statement_end(p)?
+    (how, count, move name)
+}
+
+/// Does the statement end `n` tokens from here?
+@overflow(wrap)
+fn p_at_end_after(p: Parser, n: u64) -> bool { p_at_end(Parser { toks: p.toks.clone(), pos: p.pos + n }) || p_sym_at(p, p.pos + n, ";") }
+
+/// A signed count of 32 bits.
+fn parse_fetch_count(mut p: Parser) -> i64 fails { PgError } {
+    let _ = p_eat_sym(mut p, "+")
+    let n = parse_signed_int(mut p)?
+    if n < -2147483648i64 || n > 2147483647i64 { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", "${n}") }
+    n
+}
+
+/// Move by `count` rows, as one run of a portal does: the first of the rows that passes and their number.
+@overflow(wrap)
+fn cursor_run(mut c: SqlCursor, count: i64) -> (u64, u64) fails { PgError } {
+    let past = c.rows.len() + 1u64
+    if count >= 0i64 {
+        if c.at == past || count == 0i64 { return (0u64, 0u64) }
+        let (from, left) = (c.at + 1u64, past - 1u64 - c.at)
+        let n = if count.to_u64() > left { left } else { count.to_u64() }
+        c.at = if count.to_u64() > left { past } else { c.at + n }
+        return (from, n)
+    }
+    if !c.scroll { fail pg_err(custom_state("55000"), with_field("cursor can only scan forward", F_HINT, "Declare it with SCROLL option to enable backward scan.")) }
+    if c.at == 0u64 { return (0u64, 0u64) }
+    let (from, back) = (c.at - 1u64, (0i64 - count).to_u64())
+    let n = if back > from { from } else { back }
+    c.at = if back > from { 0u64 } else { c.at - n }
+    (from, n)
+}
+
+/// Move the cursor as FETCH and MOVE ask; what the last run of it passes.
+@overflow(wrap)
+fn cursor_go(mut c: SqlCursor, how: u8, count: i64, moving: bool) -> (u64, u64) fails { PgError } {
+    if how == GO_ABSOLUTE && count >= 0i64 {
+        // Rewinding is going backwards, too.
+        if c.at > 0u64 && count.to_u64() <= c.at { let _ = cursor_run(mut c, 0i64 - GO_ALL)? }
+        if count == 0i64 { return (0u64, 0u64) }
+        if count - 1i64 > c.at.to_i64() { let _ = cursor_run(mut c, count - 1i64 - c.at.to_i64())? }
+        return cursor_run(mut c, 1i64)?
+    }
+    if how == GO_ABSOLUTE { let _ = cursor_run(mut c, GO_ALL)? }
+    if count == 0i64 {
+        // The row it is on once more.
+        if c.at == 0u64 || c.at > c.rows.len() { return (0u64, 0u64) }
+        if moving { return (c.at, 1u64) }
+        let _ = cursor_run(mut c, -1i64)?
+        return cursor_run(mut c, 1i64)?
+    }
+    if how == GO_FORWARD { return cursor_run(mut c, count)? }
+    let step: i64 = if count < 0i64 { -1i64 } else { 1i64 }
+    if count != step { let _ = cursor_run(mut c, count - step)? }
+    cursor_run(mut c, step)?
+}
+
+/// FETCH and MOVE.
+@overflow(wrap)
+pub fn exec_fetch(mut st: EngineState, move toks: Vec<Token>, session_id: u32, moving: bool) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: move toks, pos: 1u64 }
+    let (how, count, name) = parse_fetch(mut p)?
+    let at = need_cursor(st, session_id, name)?
+    if st.cursors[at].failed { fail pg_err_of(custom_state("55000"), "portal \"%\" cannot be run", name) }
+    // Until all of it has gone well.
+    st.cursors[at].failed = true
+    let (from, n) = cursor_go(mut st.cursors[at], how, count, moving)?
+    st.cursors[at].failed = false
+    if moving { return exec_tag_only("MOVE ${n}") }
+    let c: view SqlCursor = st.cursors[at]
+    let rows: Vec<Vec<Val>> = []
+    for k in 0u64..n { rows.push(c.rows[if how == GO_FORWARD && count < 0i64 { from - k } else { from + k } - 1u64].clone()) }
+    let out = select_output(c.cols.clone(), move rows)
+    out.tag = "FETCH ${n}"
+    move out
+}
+
+/// `CLOSE { name | ALL }`.
+pub fn exec_close(mut st: EngineState, move toks: Vec<Token>, session_id: u32) -> ExecOutput fails { PgError } {
+    let p = Parser { toks: move toks, pos: 1u64 }
+    if p_is_kw(p, "all") {
+        p.pos = 2u64
+        expect_statement_end(p)?
+        st.cursors.retain { c => c.session_id != session_id }
+        return exec_tag_only("CLOSE CURSOR ALL")
+    }
+    let name = p_expect_ident(mut p)?
+    expect_statement_end(p)?
+    let _ = need_cursor(st, session_id, name)?
+    st.cursors.retain { c => c.session_id != session_id || c.name != name }
+    exec_tag_only("CLOSE CURSOR")
+}
+
+/// pg_cursors of session `sid`: name, statement, is_holdable, is_binary, is_scrollable, creation_time.
+pub fn pg_cursors_rows(st: EngineState, sid: u64) -> Vec<Vec<Val>> {
+    let out: Vec<Vec<Val>> = []
+    for c in st.cursors {
+        if c.session_id.to_u64() == sid { out.push([Val.Text(c.name.clone()), Val.Text(c.statement.clone()), Val.Bool(c.hold), Val.Bool(c.binary), Val.Bool(c.scroll), Val.Timestamp(c.created_us)]) }
+    }
+    move out
+}
