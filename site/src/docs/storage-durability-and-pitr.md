@@ -3,7 +3,7 @@ title: Storage, durability, backup and point-in-time recovery
 description: Files of a Bloodgres database directory, WAL and page formats, checkpoints, group commit, TOAST, VACUUM, snapshots, images, WAL archiving and point-in-time recovery, with exact limits.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/storage-durability-and-pitr.md
 order: 8
-applies_to: Bloodgres engine 0.6.0 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
+applies_to: Bloodgres engine 0.6.1 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
 scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, pg_dump and pg_restore, archive, PITR
 related: [replication-and-cdc.md](replication-and-cdc.md), [rust-api-and-cli.md](rust-api-and-cli.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/persist.blood, blood/pkg/bloodgres/src/pitr13.blood, blood/pkg/bloodgres/src/bufpool12.blood, blood/pkg/bloodgres/src/toast12.blood, blood/pkg/bloodgres/src/spill12.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/bin/bloodgres.rs
@@ -237,7 +237,7 @@ Images are portable between the native engine and WASM.
 | --- | --- |
 | Copy of a stopped database | `bloodgres snapshot` |
 | Copy of a running database | [`pg_dump`](#pg-dump), or `Engine::dump_image()` in the owner process |
-| Readable SQL, or a move to PostgreSQL | `pg_dump` with the server running, `bloodgres dump` with the server stopped |
+| Readable SQL, or a move to PostgreSQL | `pg_dump` with the server running, `bloodgres dump` (all user schemas) with the server stopped |
 | Some tables only | `pg_dump -t name` |
 | Go back to any commit or time | Base image and [WAL archive](#archive) |
 | A second live copy | [Streaming replication](replication-and-cdc.md#standby) |
@@ -245,7 +245,7 @@ Images are portable between the native engine and WASM.
 
 ## pg_dump and pg_restore {#pg-dump}
 
-The PostgreSQL 16 programs work against a running server. Tested with version 16.16, over the Unix socket and TCP.
+PostgreSQL 16 and 18 `pg_dump` and `pg_restore` work against a running server. Verified live against **PostgreSQL 18.7** (and previously 16.16), over both Unix sockets and TCP.
 
 ```sh Back up a running database, then restore it into a new one
 URL="$(sed -n 's/^TCP_URL=//p' ./bloodgres.env)"          # postgres://postgres:TOKEN@127.0.0.1:PORT/app?sslmode=disable
@@ -257,7 +257,7 @@ pg_restore --exit-on-error --no-owner --dbname="$COPY_URL" app.dump
 | `pg_dump` option | Result |
 | --- | --- |
 | Plain SQL, `-Fc`, `-Ft`, `-Fd` | Works |
-| `-s`, `-a`, `--section`, `-t`, `-T`, `-n public` | Works |
+| `-s`, `-a`, `--section`, `-t`, `-T`, `-n <schema>` | Works (all user schemas supported) |
 | `--no-owner`, `-x`, `--no-comments`, `--disable-triggers`, `--quote-all-identifiers`, `-Z` | Works |
 | `-c --if-exists`, `-C` | Works |
 | `--enable-row-security` | Works; without it a role that a policy limits gets `42501` instead of a partial dump |
@@ -271,12 +271,12 @@ pg_restore --exit-on-error --no-owner --dbname="$COPY_URL" app.dump
 | `pg_restore -c --if-exists` | Works, but not over an existing **partitioned** table (`DROP CONSTRAINT` is `0A000`). Restore into a new database |
 | `pg_restore -C` | Fails with `42P04` when the database exists |
 | `pg_restore -j N` | DO NOT use: foreign keys and partition indexes can run in the wrong order and fail |
-| `bloodgres restore --sql` | Reads a plain dump only after you remove the lines that begin with `\restrict` and `\unrestrict` |
+| `bloodgres dump` & `bloodgres restore --sql` | Offline multi-schema dump/restore covering **all user schemas** (`CREATE SCHEMA`, schema-qualified collations, enums/composites/ranges/domains, FDWs/servers/foreign tables, sequences + `OWNED BY` + `setval`, tables/partitions/inheritance, `COPY` data, cross-schema FKs, indexes, dependency-ordered views & materialized views, functions & procedures, rules, triggers, RLS policies, owners, grants/revokes, comments). Plain `pg_dump` SQL files also load via `restore --sql` after removing `\restrict` and `\unrestrict` lines |
 
-- **Roles are not in the dump**, and `pg_dumpall` fails. Create the roles first, or use `--no-owner` and `-x`. `bloodgres snapshot` keeps roles.
-- The dump holds tables, constraints, indexes, partitions, sequences, views, functions, triggers, policies, grants, enums, extensions and [comments](ddl-and-schema.md#comments).
+- **Roles are not in the dump**, and `pg_dumpall` fails. Create the roles first, or use `--no-owner` and `-x`. `bloodgres snapshot` keeps roles (and `bloodgres dump` emits role/grant statements for objects in the dumped database).
+- The dump holds schemas, collations, domains, composites, custom ranges, tables, constraints, indexes, partitions, inheritance, sequences, views, materialized views, functions, procedures, rules, triggers, policies, grants, enums, extensions, FDWs and [comments](ddl-and-schema.md#comments).
 - An identity column is written as a sequence with a default.
-- **To PostgreSQL:** a dump loads into PostgreSQL 16. `CREATE EXTENSION vector` needs pgvector there.
+- **To PostgreSQL:** a dump loads into PostgreSQL 16 and 18 (verified live against PostgreSQL 18.7). `CREATE EXTENSION vector` needs pgvector there.
 - **From PostgreSQL:** a `pg_dump` loads when it uses only [supported DDL](ddl-and-schema.md#migration-checklist). Identity columns (`ADD GENERATED`) fail with `0A000`.
 - `createdb`, `dropdb` and `pg_isready` work. `vacuumdb`, `reindexdb` and `clusterdb` fail.
 

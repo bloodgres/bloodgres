@@ -2473,30 +2473,200 @@ async fn audit_m3_m4_m5_l1_l2_ffi_and_cli_hygiene() {
 }
 
 #[cfg(unix)]
-fn find_pg_tool(name: &str) -> Option<PathBuf> {
-    for dir in [
-        "/usr/lib/postgresql/16/bin",
-        "/usr/lib/postgresql/17/bin",
-        "/usr/bin",
-        "/usr/local/bin",
-    ] {
-        let p = Path::new(dir).join(name);
-        if p.is_file() {
-            return Some(p);
+const PG18_DOCKER_IMAGE: &str = "pgvector/pgvector:pg18";
+
+#[cfg(unix)]
+#[derive(Clone)]
+enum Pg18Tools {
+    Native {
+        pg_dump: PathBuf,
+        pg_restore: PathBuf,
+        psql: PathBuf,
+    },
+    Docker,
+}
+
+#[cfg(unix)]
+fn is_pg18_binary(path: &Path) -> bool {
+    path.is_file()
+        && Command::new(path)
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("(PostgreSQL) 18."))
+            .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn find_pg18_native(name: &str) -> Option<PathBuf> {
+    let pg18_bin = Path::new("/usr/lib/postgresql/18/bin").join(name);
+    if is_pg18_binary(&pg18_bin) {
+        return Some(pg18_bin);
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if is_pg18_binary(&candidate) {
+                return Some(candidate);
+            }
         }
     }
     None
 }
 
 #[cfg(unix)]
+impl Pg18Tools {
+    fn detect() -> Option<Self> {
+        if let (Some(pg_dump), Some(pg_restore), Some(psql)) = (
+            find_pg18_native("pg_dump"),
+            find_pg18_native("pg_restore"),
+            find_pg18_native("psql"),
+        ) {
+            return Some(Self::Native {
+                pg_dump,
+                pg_restore,
+                psql,
+            });
+        }
+        let has_image = Command::new("docker")
+            .args(["image", "inspect", PG18_DOCKER_IMAGE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has_image {
+            return Some(Self::Docker);
+        }
+        None
+    }
+
+    fn run_blocking(
+        &self,
+        tool: &str,
+        args: &[String],
+        stdin_bytes: Option<Vec<u8>>,
+    ) -> std::process::Output {
+        let mut cmd = match self {
+            Self::Native {
+                pg_dump,
+                pg_restore,
+                psql,
+            } => {
+                let bin = match tool {
+                    "pg_dump" => pg_dump,
+                    "pg_restore" => pg_restore,
+                    "psql" => psql,
+                    other => panic!("unexpected PG18 tool: {other}"),
+                };
+                let mut c = Command::new(bin);
+                c.args(args);
+                c
+            }
+            Self::Docker => {
+                let mut c = Command::new("docker");
+                c.arg("run").arg("--rm");
+                if stdin_bytes.is_some() {
+                    c.arg("-i");
+                }
+                c.args(["--network", "host", PG18_DOCKER_IMAGE, tool]);
+                c.args(args);
+                c
+            }
+        };
+        if let Some(payload) = stdin_bytes {
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("spawn PG 18 {tool}: {e}"));
+            let mut stdin = child.stdin.take().expect("child stdin pipe");
+            let writer = std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+                drop(stdin);
+            });
+            let out = child
+                .wait_with_output()
+                .unwrap_or_else(|e| panic!("wait PG 18 {tool}: {e}"));
+            let _ = writer.join();
+            out
+        } else {
+            cmd.output()
+                .unwrap_or_else(|e| panic!("run PG 18 {tool}: {e}"))
+        }
+    }
+
+    async fn run(
+        &self,
+        tool: &'static str,
+        args: Vec<String>,
+        stdin_bytes: Option<Vec<u8>>,
+    ) -> std::process::Output {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || me.run_blocking(tool, &args, stdin_bytes))
+            .await
+            .expect("join PG 18 tool task")
+    }
+
+    async fn roundtrip_dir_format(
+        &self,
+        src_tcp_url: String,
+        dst_tcp_url: String,
+        host_dir: PathBuf,
+    ) -> std::process::Output {
+        let me = self.clone();
+        tokio::task::spawn_blocking(move || match me {
+            Self::Native {
+                pg_dump,
+                pg_restore,
+                ..
+            } => {
+                let dump_out = Command::new(&pg_dump)
+                    .args(["-Fd", "-d", &src_tcp_url, "-f"])
+                    .arg(&host_dir)
+                    .output()
+                    .expect("run native PG 18 pg_dump -Fd");
+                if !dump_out.status.success() {
+                    return dump_out;
+                }
+                Command::new(&pg_restore)
+                    .args(["-d", &dst_tcp_url, "--exit-on-error"])
+                    .arg(&host_dir)
+                    .output()
+                    .expect("run native PG 18 pg_restore -Fd")
+            }
+            Self::Docker => Command::new("docker")
+                .args([
+                    "run",
+                    "--rm",
+                    "--network",
+                    "host",
+                    PG18_DOCKER_IMAGE,
+                    "sh",
+                    "-eu",
+                    "-c",
+                    r#"pg_dump -Fd -d "$1" -f /tmp/bgdump && pg_restore -d "$2" --exit-on-error /tmp/bgdump"#,
+                    "_",
+                    &src_tcp_url,
+                    &dst_tcp_url,
+                ])
+                .output()
+                .expect("run docker PG 18 pg_dump -Fd / pg_restore"),
+        })
+        .await
+        .expect("join PG 18 -Fd task")
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn live_pg_dump_and_pg_restore_roundtrip() {
-    let (Some(pg_dump), Some(pg_restore), Some(psql)) = (
-        find_pg_tool("pg_dump"),
-        find_pg_tool("pg_restore"),
-        find_pg_tool("psql"),
-    ) else {
-        eprintln!("skipping live_pg_dump_and_pg_restore_roundtrip: pg_dump/pg_restore/psql not found");
+    let Some(pg18) = Pg18Tools::detect() else {
+        eprintln!(
+            "skipping live_pg_dump_and_pg_restore_roundtrip: PostgreSQL 18 tools not found (install PG 18 or pull {PG18_DOCKER_IMAGE})"
+        );
         return;
     };
 
@@ -2508,12 +2678,27 @@ async fn live_pg_dump_and_pg_restore_roundtrip() {
     src.batch_execute(
         r#"
         CREATE ROLE "a=b/c" LOGIN;
+        CREATE ROLE reader LOGIN;
+        CREATE SCHEMA app;
+        CREATE EXTENSION IF NOT EXISTS vector;
+        CREATE EXTENSION IF NOT EXISTS citext;
+        CREATE EXTENSION IF NOT EXISTS hstore;
+        CREATE EXTENSION IF NOT EXISTS ltree;
+        CREATE EXTENSION IF NOT EXISTS pg_trgm;
         CREATE TYPE "über" AS ENUM ('draft', 'paid');
+        CREATE DOMAIN email_dom AS text NOT NULL DEFAULT 'a@b' CHECK (VALUE LIKE '%@%');
+        CREATE TYPE addr_t AS (city text, zip int);
+        CREATE TYPE float8_rng AS RANGE (SUBTYPE = float8);
         CREATE SEQUENCE seq_owned START WITH 50;
         CREATE TABLE plain_parent (
             id SERIAL PRIMARY KEY,
             label TEXT NOT NULL,
-            state "über" NOT NULL DEFAULT 'draft'
+            state "über" NOT NULL DEFAULT 'draft',
+            email email_dom,
+            ci citext,
+            hs hstore,
+            lt ltree,
+            rng float8_rng
         );
         CREATE TABLE plain_child (
             id BIGSERIAL PRIMARY KEY,
@@ -2526,124 +2711,183 @@ async fn live_pg_dump_and_pg_restore_roundtrip() {
         );
         ALTER SEQUENCE seq_owned OWNED BY t_seq_own.id;
         CREATE TABLE "a.b" (id SERIAL PRIMARY KEY, v TEXT NOT NULL);
+        CREATE TABLE inh_parent (id INT, name TEXT);
+        CREATE TABLE inh_child (extra INT) INHERITS (inh_parent);
+        CREATE TABLE zzz_part (id INT NOT NULL, y INT NOT NULL) PARTITION BY RANGE (y);
+        CREATE TABLE aaa_part_2025 PARTITION OF zzz_part FOR VALUES FROM (2025) TO (2026);
+        CREATE TABLE aaa_part_def PARTITION OF zzz_part DEFAULT;
+        CREATE INDEX zzz_part_y_idx ON zzz_part (y);
+        CREATE TABLE app.rls_tbl (id INT PRIMARY KEY, owner TEXT NOT NULL);
+        ALTER TABLE app.rls_tbl ENABLE ROW LEVEL SECURITY;
+        CREATE POLICY pol_pub ON app.rls_tbl FOR SELECT USING (owner = current_user);
+        CREATE TABLE app.jobs (id SERIAL PRIMARY KEY, st "über" NOT NULL DEFAULT 'draft');
+        CREATE TABLE rule_src (id INT PRIMARY KEY, v TEXT);
+        CREATE RULE r_no_del AS ON DELETE TO rule_src DO INSTEAD NOTHING;
         CREATE INDEX idx_parent_label ON plain_parent (label);
         CREATE VIEW paid_parents AS SELECT id, label FROM plain_parent WHERE state = 'paid';
+        CREATE MATERIALIZED VIEW mv_parents AS SELECT state, count(*) AS cnt FROM plain_parent GROUP BY state;
+        CREATE FUNCTION app.fn_double(x INT) RETURNS INT LANGUAGE sql IMMUTABLE STRICT AS $$SELECT x * 2$$;
+        CREATE FUNCTION app.trg_noop() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NEW; END;$$;
+        CREATE TRIGGER trg_parent_upd BEFORE UPDATE OF label ON plain_parent FOR EACH ROW EXECUTE FUNCTION app.trg_noop();
         COMMENT ON TABLE plain_parent IS 'parent table comment';
         COMMENT ON COLUMN plain_parent.label IS 'label column comment';
+        GRANT USAGE ON SCHEMA app TO reader;
         GRANT SELECT ON plain_parent TO "a=b/c";
-        INSERT INTO plain_parent (label, state) VALUES ('one', 'paid'), ('two', 'draft');
+        INSERT INTO plain_parent (label, state, email, ci, hs, lt, rng) VALUES
+            ('one', 'paid', 'one@example.com', 'AbC', 'a=>1', 'top.a', '[1.5,2.5)'),
+            ('two', 'draft', DEFAULT, 'dEf', 'b=>2', 'top.b', '[3.0,4.0]');
         INSERT INTO plain_child (parent_id, note) VALUES (1, 'child-1');
         INSERT INTO t_seq_own (val) VALUES ('first'), ('second');
         INSERT INTO "a.b" (v) VALUES ('dot-1'), ('dot-2');
+        INSERT INTO inh_parent VALUES (1, 'p');
+        INSERT INTO inh_child VALUES (2, 'c', 99);
+        INSERT INTO zzz_part VALUES (1, 2025), (2, 2030);
+        INSERT INTO app.rls_tbl VALUES (1, 'postgres');
+        INSERT INTO app.jobs DEFAULT VALUES;
+        INSERT INTO rule_src VALUES (1, 'r1');
+        REFRESH MATERIALIZED VIEW mv_parents;
         CHECKPOINT;
         "#,
     )
     .await
     .expect("seed pg_dump schema");
 
-    let plain_sql = scratch.path("dump.sql");
-    let custom_fc = scratch.path("dump.fc");
-    let filtered_sql = scratch.path("dump_filtered.sql");
+    let src_url = src_srv.tcp_url("postgres");
 
-    // 1. Plain SQL pg_dump
-    let out = Command::new(&pg_dump)
-        .arg("-h")
-        .arg(src_srv.socket_dir())
-        .arg("-p")
-        .arg(src_srv.port().to_string())
-        .args(["-U", "postgres", "-d", "postgres", "-f"])
-        .arg(&plain_sql)
-        .output()
-        .expect("run pg_dump plain");
+    // 1. Plain SQL pg_dump (PG 18)
+    let out = pg18
+        .run("pg_dump", vec!["-d".into(), src_url.clone()], None)
+        .await;
     assert!(
         out.status.success(),
-        "pg_dump plain failed: {}",
+        "PG 18 pg_dump plain failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let dumped_sql = fs::read_to_string(&plain_sql).unwrap();
+    let dumped_sql = String::from_utf8(out.stdout.clone()).expect("utf8 plain dump");
+    assert!(
+        dumped_sql.contains("Dumped by pg_dump version 18."),
+        "expected PG 18 pg_dump banner:\n{dumped_sql}"
+    );
     assert!(dumped_sql.contains("FOREIGN KEY"), "plain FK missing:\n{dumped_sql}");
     assert!(dumped_sql.contains("COMMENT ON TABLE"), "table comment missing:\n{dumped_sql}");
     assert!(dumped_sql.contains("OWNED BY"), "sequence ownership missing:\n{dumped_sql}");
-
-    // 2. Filtered pg_dump -t '"a.b"' (tests OPERATOR(pg_catalog.~) and dotted SERIAL)
-    let out_t = Command::new(&pg_dump)
-        .arg("-h")
-        .arg(src_srv.socket_dir())
-        .arg("-p")
-        .arg(src_srv.port().to_string())
-        .args(["-U", "postgres", "-d", "postgres", "-t", "\"a.b\"", "-f"])
-        .arg(&filtered_sql)
-        .output()
-        .expect("run pg_dump -t");
     assert!(
-        out_t.status.success(),
-        "pg_dump -t failed: {}",
-        String::from_utf8_lossy(&out_t.stderr)
+        !dumped_sql.contains("CREATE TYPE public.citext"),
+        "extension type citext must not be dumped as user base type:\n{dumped_sql}"
     );
 
-    // 3. Custom-format pg_dump -Fc
-    let out_fc = Command::new(&pg_dump)
-        .arg("-h")
-        .arg(src_srv.socket_dir())
-        .arg("-p")
-        .arg(src_srv.port().to_string())
-        .args(["-U", "postgres", "-d", "postgres", "-Fc", "-f"])
-        .arg(&custom_fc)
-        .output()
-        .expect("run pg_dump -Fc");
+    // 2. Schema-only (-s), data-only (-a), --no-owner, and filtered -t '"a.b"'
+    for (label, extra_args) in [
+        ("-s", vec!["-s", "-d", &src_url]),
+        ("-a", vec!["-a", "-d", &src_url]),
+        ("--no-owner", vec!["--no-owner", "--no-privileges", "-d", &src_url]),
+        ("-t \"a.b\"", vec!["-t", "\"a.b\"", "-d", &src_url]),
+    ] {
+        let res = pg18
+            .run(
+                "pg_dump",
+                extra_args.into_iter().map(str::to_owned).collect(),
+                None,
+            )
+            .await;
+        assert!(
+            res.status.success(),
+            "PG 18 pg_dump {label} failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 3. Custom-format pg_dump -Fc (PG 18)
+    let out_fc = pg18
+        .run("pg_dump", vec!["-Fc".into(), "-d".into(), src_url.clone()], None)
+        .await;
     assert!(
         out_fc.status.success(),
-        "pg_dump -Fc failed: {}",
+        "PG 18 pg_dump -Fc failed: {}",
         String::from_utf8_lossy(&out_fc.stderr)
     );
+    let custom_fc_bytes = out_fc.stdout;
+    assert!(
+        custom_fc_bytes.starts_with(b"PGDMP"),
+        "expected PGDMP custom archive header"
+    );
 
-    // 4. Restore plain SQL via psql -v ON_ERROR_STOP=1 into a fresh Bloodgres server
+    // 4. Restore plain SQL via PG 18 psql -v ON_ERROR_STOP=1 into a fresh Bloodgres server
     let dst_plain_srv = Server::in_memory().expect("dst plain server");
     let dst_plain_admin = connect(&dst_plain_srv.url("postgres")).await;
     dst_plain_admin
-        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN;"#)
+        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN; CREATE ROLE reader LOGIN;"#)
         .await
-        .expect("precreate role for plain restore");
-    let psql_out = Command::new(&psql)
-        .arg("-h")
-        .arg(dst_plain_srv.socket_dir())
-        .arg("-p")
-        .arg(dst_plain_srv.port().to_string())
-        .args(["-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-f"])
-        .arg(&plain_sql)
-        .output()
-        .expect("run psql restore");
+        .expect("precreate roles for plain restore");
+    let psql_out = pg18
+        .run(
+            "psql",
+            vec![
+                "-d".into(),
+                dst_plain_srv.tcp_url("postgres"),
+                "-v".into(),
+                "ON_ERROR_STOP=1".into(),
+            ],
+            Some(dumped_sql.into_bytes()),
+        )
+        .await;
     assert!(
         psql_out.status.success(),
-        "psql restore failed:\nstderr: {}\nstdout: {}",
+        "PG 18 psql restore failed:\nstderr: {}\nstdout: {}",
         String::from_utf8_lossy(&psql_out.stderr),
         String::from_utf8_lossy(&psql_out.stdout)
     );
 
-    // 5. Restore custom-format -Fc via pg_restore --exit-on-error into a second fresh Bloodgres server
+    // 5. Restore custom-format -Fc via PG 18 pg_restore --exit-on-error into a second fresh Bloodgres server
     let dst_fc_srv = Server::in_memory().expect("dst fc server");
     let dst_fc_admin = connect(&dst_fc_srv.url("postgres")).await;
     dst_fc_admin
-        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN;"#)
+        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN; CREATE ROLE reader LOGIN;"#)
         .await
-        .expect("precreate role for fc restore");
-    let rest_out = Command::new(&pg_restore)
-        .arg("-h")
-        .arg(dst_fc_srv.socket_dir())
-        .arg("-p")
-        .arg(dst_fc_srv.port().to_string())
-        .args(["-U", "postgres", "-d", "postgres", "--exit-on-error"])
-        .arg(&custom_fc)
-        .output()
-        .expect("run pg_restore");
+        .expect("precreate roles for fc restore");
+    let rest_out = pg18
+        .run(
+            "pg_restore",
+            vec![
+                "-d".into(),
+                dst_fc_srv.tcp_url("postgres"),
+                "--exit-on-error".into(),
+            ],
+            Some(custom_fc_bytes),
+        )
+        .await;
     assert!(
         rest_out.status.success(),
-        "pg_restore -Fc failed:\nstderr: {}",
+        "PG 18 pg_restore -Fc failed:\nstderr: {}",
         String::from_utf8_lossy(&rest_out.stderr)
     );
 
-    // 6. Verify 100% parity on BOTH restored servers (rows, views, comments, FKs, SERIAL & OWNED BY sequences)
-    for (label, client) in [("psql-plain", &dst_plain_admin), ("pg_restore-Fc", &dst_fc_admin)] {
+    // 6. Directory-format -Fd roundtrip via PG 18 pg_dump -Fd + pg_restore --exit-on-error
+    let dst_fd_srv = Server::in_memory().expect("dst fd server");
+    let dst_fd_admin = connect(&dst_fd_srv.url("postgres")).await;
+    dst_fd_admin
+        .batch_execute(r#"CREATE ROLE "a=b/c" LOGIN; CREATE ROLE reader LOGIN;"#)
+        .await
+        .expect("precreate roles for fd restore");
+    let fd_out = pg18
+        .roundtrip_dir_format(
+            src_url,
+            dst_fd_srv.tcp_url("postgres"),
+            scratch.path("dump_fd"),
+        )
+        .await;
+    assert!(
+        fd_out.status.success(),
+        "PG 18 pg_dump -Fd / pg_restore failed:\nstderr: {}",
+        String::from_utf8_lossy(&fd_out.stderr)
+    );
+
+    // 7. Verify 100% parity on ALL THREE restored servers (plain, -Fc, -Fd)
+    for (label, client) in [
+        ("psql-plain", &dst_plain_admin),
+        ("pg_restore-Fc", &dst_fc_admin),
+        ("pg_restore-Fd", &dst_fd_admin),
+    ] {
         let paid: Vec<(i32, String)> = client
             .query("SELECT id, label FROM paid_parents ORDER BY id", &[])
             .await
@@ -2652,6 +2896,49 @@ async fn live_pg_dump_and_pg_restore_roundtrip() {
             .map(|r| (r.get(0), r.get(1)))
             .collect();
         assert_eq!(paid, vec![(1, "one".to_owned())], "{label}: view mismatch");
+
+        let mv_cnt: i64 = client
+            .query_one("SELECT count(*) FROM mv_parents", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(mv_cnt, 2, "{label}: matview rows");
+
+        let inh_all: i64 = client
+            .query_one("SELECT count(*) FROM inh_parent", &[])
+            .await
+            .expect(label)
+            .get(0);
+        let inh_only: i64 = client
+            .query_one("SELECT count(*) FROM ONLY inh_parent", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!((inh_all, inh_only), (2, 1), "{label}: inheritance rows");
+
+        let part_cnt: i64 = client
+            .query_one("SELECT count(*) FROM zzz_part", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(part_cnt, 2, "{label}: partition rows");
+
+        let fn_res: i32 = client
+            .query_one("SELECT app.fn_double(21)", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(fn_res, 42, "{label}: function result");
+
+        let def_email: String = client
+            .query_one(
+                "SELECT email::text FROM plain_parent WHERE label = 'two'",
+                &[],
+            )
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(def_email, "a@b", "{label}: domain default preserved");
 
         let tbl_cmt: Option<String> = client
             .query_one("SELECT obj_description('public.plain_parent'::regclass, 'pg_class')", &[])
@@ -2680,6 +2967,13 @@ async fn live_pg_dump_and_pg_restore_roundtrip() {
             .expect(label)
             .get(0);
         assert_eq!(next_dot, 3, "{label}: dotted serial sequence position");
+
+        let app_job_id: i32 = client
+            .query_one("INSERT INTO app.jobs DEFAULT VALUES RETURNING id", &[])
+            .await
+            .expect(label)
+            .get(0);
+        assert_eq!(app_job_id, 2, "{label}: non-public schema SERIAL + ENUM default");
 
         let fk_err = client
             .execute("INSERT INTO plain_child (parent_id, note) VALUES (999, 'orphan')", &[])

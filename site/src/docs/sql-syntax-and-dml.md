@@ -3,7 +3,7 @@ title: SQL syntax and DML
 description: Every SQL statement, clause and expression form the Bloodgres parser accepts, what it accepts but ignores, and the SQLSTATE of everything it rejects.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/sql-syntax-and-dml.md
 order: 1
-applies_to: Bloodgres engine 0.6.0 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.1 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Lexical rules, SELECT, INSERT, UPDATE, DELETE, MERGE, COPY, EXPLAIN, PREPARE and EXECUTE, utility statements, hard limits, unsupported grammar
 related: [ddl-and-schema.md](ddl-and-schema.md), [types-and-operators.md](types-and-operators.md), [functions-and-aggregates.md](functions-and-aggregates.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/query.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/dml6b.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/explain6b.blood, blood/pkg/bloodgres/src/join9.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/session_state.blood
@@ -163,6 +163,7 @@ SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 1 / 2
 | `IS [NOT] NULL`, `ISNULL`, `NOTNULL`, `IS [NOT] TRUE/FALSE`, `IS [NOT] DISTINCT FROM` | Supported |
 | `IS UNKNOWN` | Rejected `42601`; write `IS NULL` |
 | `LIKE`, `ILIKE` with `ESCAPE`; `~`, `~*`, `!~`, `!~*` | Supported |
+| `POSITION(substring IN string)` | Supported; returns `int4` 1-based Unicode character position (0 when absent) for text-family types, `citext`, and `bit`/`varbit`, including `\|\|`, arithmetic, casts, `CASE`, and subqueries. `pg_catalog.position(string, substring)` also works |
 | `SIMILAR TO` | Rejected `42601`; use `~` |
 | Row comparison `(a, b) = (1, 2)`, `(a, b) < (...)`, `(a, b) IN (...)` | Supported |
 | `ROW(1, 2)` as a composite value | Supported; cast to a `CREATE TYPE ... AS (...)` composite or access fields `(r).f`. `(a, b) OVERLAPS (c, d)` is `0A000` |
@@ -181,6 +182,7 @@ SELECT id FROM emp WHERE (dept, id) IN (('a', 1), ('b', 4)) ORDER BY id;  -- => 
 SELECT id FROM emp WHERE id = ANY ('{2,3}'::int[]) ORDER BY id;           -- => 2 / 3
 SELECT ARRAY(SELECT id FROM emp WHERE dept = 'a' ORDER BY id);            -- => {1,2}
 SELECT ARRAY[[1,2],[3,4]], (ARRAY[10,20,30])[1:2];                        -- => {{1,2},{3,4}}|{10,20}
+SELECT position('b' IN 'abc'), position('é' IN 'aéb');                    -- => 2|2
 SELECT 'a' SIMILAR TO 'a';     -- ERROR 42601
 ```
 

@@ -2,17 +2,18 @@
 //! 1. Jepsen-style Bank-Transfer conservation under `SERIALIZABLE` (SSI)
 //! 2. Jepsen Elle List-Append Adya DSG cycle detector under `SERIALIZABLE` (0 G0/G1/G2 cycles)
 //! 3. `REPEATABLE READ` snapshot consistency + `FOR UPDATE SKIP LOCKED` queue linearizability
-//! 4. Live PostgreSQL 16.16 Differential Oracle (75+ queries & SQLSTATE checks across 18 domains)
-//! 5. Pure-`std` `bloodgres dump` & `bloodgres restore --sql` CLI round-trip + live PG 16 `psql` load
+//! 4. Live PostgreSQL 18 Differential Oracle (75+ queries & SQLSTATE checks across 18 domains)
+//! 5. Pure-`std` `bloodgres dump` & `bloodgres restore --sql` CLI round-trip + live PG 18 `psql` load
 //! 6. v1.0 ABI freeze (`bloodgres_abi_version() == 1`), multi-restart durability & zero leaked tmp files
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bloodgres::Server;
 use tokio_postgres::{Client, IsolationLevel, NoTls, SimpleQueryMessage};
@@ -113,18 +114,21 @@ async fn simple_rows(
 }
 
 // -------------------------------------------------------------------------------------------------
-// Disposable Ephemeral PostgreSQL 16.16 Cluster Helper (auto-skips if PG 16 not installed)
+// Disposable Ephemeral PostgreSQL 18 Cluster Helper (native PG18 -> Docker pgvector/pgvector:pg18)
+// Never falls back to PG16; skips cleanly if neither PG18 source is available.
 // -------------------------------------------------------------------------------------------------
 
-struct Pg16Bin {
+const PG18_DOCKER_IMAGE: &str = "pgvector/pgvector:pg18";
+
+struct Pg18Bin {
     initdb: PathBuf,
     pg_ctl: PathBuf,
     psql: PathBuf,
 }
 
-impl Pg16Bin {
+impl Pg18Bin {
     fn locate() -> Option<Self> {
-        let dir = PathBuf::from("/usr/lib/postgresql/16/bin");
+        let dir = PathBuf::from("/usr/lib/postgresql/18/bin");
         let initdb = dir.join("initdb");
         let pg_ctl = dir.join("pg_ctl");
         let postgres = dir.join("postgres");
@@ -141,26 +145,44 @@ impl Pg16Bin {
     }
 }
 
-struct EphemeralPg16 {
-    bin: Pg16Bin,
-    data_dir: PathBuf,
-    sock_dir: PathBuf,
-    port: u16,
-    _scratch: Scratch,
+enum EphemeralPg18Backend {
+    Native {
+        bin: Pg18Bin,
+        data_dir: PathBuf,
+        sock_dir: PathBuf,
+        port: u16,
+        _scratch: Scratch,
+    },
+    Docker {
+        container_id: String,
+        port: u16,
+    },
 }
 
-impl EphemeralPg16 {
+struct EphemeralPg18 {
+    backend: EphemeralPg18Backend,
+    version: String,
+}
+
+impl EphemeralPg18 {
     async fn start(label: &str) -> Option<Self> {
-        let bin = Pg16Bin::locate()?;
+        if let Some(inst) = Self::try_start_native(label).await {
+            return Some(inst);
+        }
+        Self::try_start_docker().await
+    }
+
+    async fn try_start_native(label: &str) -> Option<Self> {
+        let bin = Pg18Bin::locate()?;
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let scratch = Scratch::new(&format!("pg16-{label}"));
+        let scratch = Scratch::new(&format!("pg18-{label}"));
         let data_dir = scratch.path("data");
         // Keep Unix domain socket dir under `/tmp` so `sun_path` stays well below 107 bytes
         // even when `TMPDIR` points to a deep workspace path.
-        let sock_dir = PathBuf::from(format!("/tmp/bg-pg16-{pid}-{seq}"));
+        let sock_dir = PathBuf::from(format!("/tmp/bg-pg18-{pid}-{seq}"));
         let _ = fs::remove_dir_all(&sock_dir);
-        fs::create_dir_all(&sock_dir).expect("create pg16 sock dir");
+        fs::create_dir_all(&sock_dir).expect("create pg18 sock dir");
         // Ephemeral port unique enough per test run; we only listen on Unix socket anyway.
         let port = 55000 + ((pid as u16 + seq as u16) % 5000);
 
@@ -173,6 +195,7 @@ impl EphemeralPg16 {
                 "-E",
                 "UTF8",
                 "--locale=en_US.UTF-8",
+                "--no-sync",
                 "-D",
             ])
             .arg(&data_dir)
@@ -180,10 +203,10 @@ impl EphemeralPg16 {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .expect("spawn initdb");
+            .expect("spawn PG18 initdb");
         assert!(
             init.status.success(),
-            "initdb failed: {}",
+            "PG18 initdb failed: {}",
             String::from_utf8_lossy(&init.stderr)
         );
 
@@ -197,7 +220,7 @@ impl EphemeralPg16 {
         ));
         fs::write(&conf, conf_text).expect("write postgresql.conf");
 
-        let log_file = scratch.path("pg16.log");
+        let log_file = scratch.path("pg18.log");
         let start = Command::new(&bin.pg_ctl)
             .arg("-D")
             .arg(&data_dir)
@@ -208,50 +231,261 @@ impl EphemeralPg16 {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()
-            .expect("spawn pg_ctl start");
+            .expect("spawn PG18 pg_ctl start");
         assert!(
             start.status.success(),
-            "pg_ctl start failed: {}\nlog: {}",
+            "PG18 pg_ctl start failed: {}\nlog: {}",
             String::from_utf8_lossy(&start.stderr),
             fs::read_to_string(&log_file).unwrap_or_default()
         );
 
-        let inst = Self {
-            bin,
-            data_dir,
-            sock_dir,
-            port,
-            _scratch: scratch,
+        let mut inst = Self {
+            backend: EphemeralPg18Backend::Native {
+                bin,
+                data_dir,
+                sock_dir,
+                port,
+                _scratch: scratch,
+            },
+            version: String::new(),
         };
-        // Verify readiness over tokio-postgres.
-        let c = connect(&inst.url("postgres")).await;
-        let one: i32 = c.query_one("SELECT 1", &[]).await.expect("pg16 ping").get(0);
-        assert_eq!(one, 1);
+        inst.version = inst.wait_ready().await;
         Some(inst)
     }
 
+    async fn try_start_docker() -> Option<Self> {
+        let image_ok = Command::new("docker")
+            .args(["image", "inspect", PG18_DOCKER_IMAGE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !image_ok {
+            return None;
+        }
+
+        let run = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--tmpfs",
+                "/var/lib/postgresql:rw,size=256m",
+                "-e",
+                "POSTGRES_USER=postgres",
+                "-e",
+                "POSTGRES_HOST_AUTH_METHOD=trust",
+                "-e",
+                "POSTGRES_INITDB_ARGS=--no-sync --locale=en_US.utf8 -E UTF8",
+                "-p",
+                "127.0.0.1:0:5432",
+                PG18_DOCKER_IMAGE,
+                "postgres",
+                "-c",
+                "fsync=off",
+                "-c",
+                "synchronous_commit=off",
+                "-c",
+                "full_page_writes=off",
+                "-c",
+                "shared_buffers=32MB",
+                "-c",
+                "max_connections=32",
+                "-c",
+                "TimeZone=UTC",
+            ])
+            .output()
+            .expect("spawn docker run for PG18");
+        assert!(
+            run.status.success(),
+            "docker run {PG18_DOCKER_IMAGE} failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let container_id = String::from_utf8_lossy(&run.stdout).trim().to_owned();
+        assert!(!container_id.is_empty(), "docker run returned empty container id");
+
+        // Construct self immediately so Drop always cleans up the container on any error below.
+        let mut inst = Self {
+            backend: EphemeralPg18Backend::Docker {
+                container_id: container_id.clone(),
+                port: 0,
+            },
+            version: String::new(),
+        };
+
+        let port_out = Command::new("docker")
+            .args(["port", &container_id, "5432"])
+            .output()
+            .expect("run docker port");
+        assert!(
+            port_out.status.success(),
+            "docker port failed: {}",
+            String::from_utf8_lossy(&port_out.stderr)
+        );
+        let port_text = String::from_utf8_lossy(&port_out.stdout);
+        let port: u16 = port_text
+            .lines()
+            .find_map(|line| line.trim().rsplit_once(':').and_then(|(_, p)| p.parse().ok()))
+            .unwrap_or_else(|| panic!("failed to parse docker port output: {port_text:?}"));
+        if let EphemeralPg18Backend::Docker { port: p, .. } = &mut inst.backend {
+            *p = port;
+        }
+        inst.version = inst.wait_ready().await;
+        Some(inst)
+    }
+
+    async fn wait_ready(&self) -> String {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let url = self.url("postgres");
+        loop {
+            let last_err = match tokio_postgres::connect(&url, NoTls).await {
+                Ok((client, conn)) => {
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    match client
+                        .query_one(
+                            "SELECT 1, current_setting('server_version_num')::int, version()",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(row) => {
+                            let one: i32 = row.get(0);
+                            let ver_num: i32 = row.get(1);
+                            let ver_str: String = row.get(2);
+                            assert_eq!(one, 1);
+                            assert!(
+                                ver_num >= 180_000,
+                                "expected PostgreSQL 18+, got server_version_num={ver_num} ({ver_str})"
+                            );
+                            return ver_str;
+                        }
+                        Err(e) => format!("readiness query failed: {e}"),
+                    }
+                }
+                Err(e) => format!("connect failed: {e}"),
+            };
+            if Instant::now() >= deadline {
+                let diag = match &self.backend {
+                    EphemeralPg18Backend::Native { .. } => String::new(),
+                    EphemeralPg18Backend::Docker { container_id, .. } => Command::new("docker")
+                        .args(["logs", container_id])
+                        .output()
+                        .ok()
+                        .map(|o| {
+                            format!(
+                                "\nstdout:\n{}\nstderr:\n{}",
+                                String::from_utf8_lossy(&o.stdout),
+                                String::from_utf8_lossy(&o.stderr)
+                            )
+                        })
+                        .unwrap_or_default(),
+                };
+                panic!("PostgreSQL 18 did not become ready within 60s: {last_err}{diag}");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn version(&self) -> &str {
+        &self.version
+    }
+
     fn url(&self, db: &str) -> String {
-        format!(
-            "postgres://postgres@localhost:{}/{db}?host={}&sslmode=disable",
-            self.port,
-            self.sock_dir.display()
-        )
+        match &self.backend {
+            EphemeralPg18Backend::Native { sock_dir, port, .. } => format!(
+                "postgres://postgres@localhost:{port}/{db}?host={}&sslmode=disable",
+                sock_dir.display()
+            ),
+            EphemeralPg18Backend::Docker { port, .. } => {
+                format!("postgres://postgres@127.0.0.1:{port}/{db}?sslmode=disable")
+            }
+        }
+    }
+
+    fn run_psql_sql(&self, db: &str, sql_bytes: &[u8]) -> Output {
+        let mut cmd = match &self.backend {
+            EphemeralPg18Backend::Native {
+                bin,
+                sock_dir,
+                port,
+                ..
+            } => {
+                let mut c = Command::new(&bin.psql);
+                c.arg("-h")
+                    .arg(sock_dir)
+                    .arg("-p")
+                    .arg(port.to_string())
+                    .args(["-U", "postgres", "-d", db, "-v", "ON_ERROR_STOP=1"]);
+                c
+            }
+            EphemeralPg18Backend::Docker { container_id, .. } => {
+                let mut c = Command::new("docker");
+                c.args([
+                    "exec",
+                    "-i",
+                    container_id,
+                    "psql",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-U",
+                    "postgres",
+                    "-d",
+                    db,
+                ]);
+                c
+            }
+        };
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn PG18 psql");
+        let mut stdin = child.stdin.take().expect("psql stdin");
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || {
+                let _ = stdin.write_all(sql_bytes);
+                let _ = stdin.flush();
+            });
+            let out = child.wait_with_output().expect("wait for PG18 psql");
+            writer.join().expect("stdin writer thread");
+            out
+        })
     }
 }
 
-impl Drop for EphemeralPg16 {
+impl Drop for EphemeralPg18 {
     fn drop(&mut self) {
-        if self.data_dir.join("postmaster.pid").exists() {
-            let _ = Command::new(&self.bin.pg_ctl)
-                .arg("-D")
-                .arg(&self.data_dir)
-                .args(["-m", "immediate", "-w", "stop"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        match &self.backend {
+            EphemeralPg18Backend::Native {
+                bin,
+                data_dir,
+                sock_dir,
+                ..
+            } => {
+                if data_dir.join("postmaster.pid").exists() {
+                    let _ = Command::new(&bin.pg_ctl)
+                        .arg("-D")
+                        .arg(data_dir)
+                        .args(["-m", "immediate", "-w", "stop"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+                let _ = fs::remove_dir_all(sock_dir);
+            }
+            EphemeralPg18Backend::Docker { container_id, .. } => {
+                let _ = Command::new("docker")
+                    .args(["rm", "-f", container_id])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
         }
-        let _ = fs::remove_dir_all(&self.sock_dir);
     }
 }
 
@@ -980,14 +1214,14 @@ async fn jepsen_repeatable_read_and_skip_locked_queue_linearizability() {
 }
 
 // =================================================================================================
-// 4. Live PostgreSQL 16.16 Differential Oracle (75+ Queries & SQLSTATE Parity across 18 Domains)
+// 4. Live PostgreSQL 18 Differential Oracle (75+ Queries & SQLSTATE Parity across 18 Domains)
 // =================================================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pg16_differential_oracle_60_plus_queries() {
-    let Some(pg) = EphemeralPg16::start("diff").await else {
+async fn pg18_differential_oracle_60_plus_queries() {
+    let Some(pg) = EphemeralPg18::start("diff").await else {
         eprintln!(
-            "SKIP pg16_differential_oracle_60_plus_queries: /usr/lib/postgresql/16/bin/postgres not found"
+            "SKIP pg18_differential_oracle_60_plus_queries: neither /usr/lib/postgresql/18/bin/postgres nor Docker image {PG18_DOCKER_IMAGE} is available"
         );
         return;
     };
@@ -1155,7 +1389,7 @@ async fn pg16_differential_oracle_60_plus_queries() {
         CREATE TABLE spill_right (id INT PRIMARY KEY, grp INT NOT NULL, pad TEXT NOT NULL);
     "#;
 
-    for (label, c) in [("pg16", &pg_c), ("bg-mem", &mem_c), ("bg-dur", &dur_c)] {
+    for (label, c) in [("pg18", &pg_c), ("bg-mem", &mem_c), ("bg-dur", &dur_c)] {
         c.batch_execute(setup_sql)
             .await
             .unwrap_or_else(|e| panic!("{label} setup failed: {e:?}"));
@@ -1188,13 +1422,13 @@ async fn pg16_differential_oracle_60_plus_queries() {
         ));
     }
     big_sql.push_str("COMMIT;");
-    for (label, c) in [("pg16", &pg_c), ("bg-mem", &mem_c), ("bg-dur", &dur_c)] {
+    for (label, c) in [("pg18", &pg_c), ("bg-mem", &mem_c), ("bg-dur", &dur_c)] {
         c.batch_execute(&big_sql)
             .await
             .unwrap_or_else(|e| panic!("{label} seed big_docs failed: {e:?}"));
     }
 
-    // Helper: execute query on PG 16, Bloodgres in-memory, and Bloodgres durable; assert exact match!
+    // Helper: execute query on PG 18, Bloodgres in-memory, and Bloodgres durable; assert exact match!
     let mut query_count = 0usize;
 
     macro_rules! diff_query {
@@ -1202,7 +1436,7 @@ async fn pg16_differential_oracle_60_plus_queries() {
             query_count += 1;
             let r_pg = simple_rows(&pg_c, $sql)
                 .await
-                .unwrap_or_else(|e| panic!("[{}] pg16 failed on `{}`: {e:?}", $tag, $sql));
+                .unwrap_or_else(|e| panic!("[{}] pg18 failed on `{}`: {e:?}", $tag, $sql));
             let r_mem = simple_rows(&mem_c, $sql)
                 .await
                 .unwrap_or_else(|e| panic!("[{}] bg-mem failed on `{}`: {e:?}", $tag, $sql));
@@ -1211,12 +1445,12 @@ async fn pg16_differential_oracle_60_plus_queries() {
                 .unwrap_or_else(|e| panic!("[{}] bg-dur failed on `{}`: {e:?}", $tag, $sql));
             assert_eq!(
                 r_mem, r_pg,
-                "[{}] bg-mem != pg16 for SQL:\n{}",
+                "[{}] bg-mem != pg18 for SQL:\n{}",
                 $tag, $sql
             );
             assert_eq!(
                 r_dur, r_pg,
-                "[{}] bg-dur != pg16 for SQL:\n{}",
+                "[{}] bg-dur != pg18 for SQL:\n{}",
                 $tag, $sql
             );
         }};
@@ -1228,7 +1462,7 @@ async fn pg16_differential_oracle_60_plus_queries() {
             let e_pg = pg_c
                 .simple_query($sql)
                 .await
-                .expect_err(&format!("[{}] pg16 expected error for `{}`", $tag, $sql));
+                .expect_err(&format!("[{}] pg18 expected error for `{}`", $tag, $sql));
             let e_mem = mem_c
                 .simple_query($sql)
                 .await
@@ -1237,7 +1471,7 @@ async fn pg16_differential_oracle_60_plus_queries() {
                 .simple_query($sql)
                 .await
                 .expect_err(&format!("[{}] bg-dur expected error for `{}`", $tag, $sql));
-            assert_eq!(sqlstate(&e_pg), $expected_code, "[{}] pg16 SQLSTATE", $tag);
+            assert_eq!(sqlstate(&e_pg), $expected_code, "[{}] pg18 SQLSTATE", $tag);
             assert_eq!(sqlstate(&e_mem), $expected_code, "[{}] bg-mem SQLSTATE", $tag);
             assert_eq!(sqlstate(&e_dur), $expected_code, "[{}] bg-dur SQLSTATE", $tag);
         }};
@@ -1698,17 +1932,20 @@ async fn pg16_differential_oracle_60_plus_queries() {
         query_count >= 65,
         "expected 60+ differential oracle checks, ran {query_count}"
     );
-    eprintln!("PG 16.16 differential oracle passed: {query_count} exact query & SQLSTATE checks!");
+    eprintln!(
+        "PostgreSQL 18 differential oracle passed ({}): {query_count} exact query & SQLSTATE checks!",
+        pg.version()
+    );
     assert!(!bg_mem.engine().is_poisoned());
     assert!(!bg_dur.engine().is_poisoned());
 }
 
 // =================================================================================================
-// 5. Pure-Std `bloodgres dump` -> `bloodgres restore --sql` Round-Trip & Live PG 16 `psql` Load
+// 5. Pure-Std `bloodgres dump` -> `bloodgres restore --sql` Round-Trip & Live PG 18 `psql` Load
 // =================================================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
+async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg18_psql() {
     let bin = env!("CARGO_BIN_EXE_bloodgres");
     let scratch = Scratch::new("cli-dump-restore");
     let src_dir = scratch.path("src");
@@ -2236,8 +2473,8 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
         c.batch_execute("RESET ROLE").await.expect("reset role");
     }
 
-    // 7. Load the EXACT `bloodgres dump` output into live PostgreSQL 16.16 via `psql`!
-    if let Some(pg) = EphemeralPg16::start("psql-load").await {
+    // 7. Load the EXACT `bloodgres dump` output into live PostgreSQL 18 via `psql`!
+    if let Some(pg) = EphemeralPg18::start("psql-load").await {
         let admin = connect(&pg.url("postgres")).await;
         let has_vector: bool = admin
             .query_one(
@@ -2250,15 +2487,13 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
         admin
             .batch_execute("CREATE DATABASE app")
             .await
-            .expect("create app db on pg16");
+            .expect("create app db on pg18");
         drop(admin);
 
-        let pg16_load_file = if has_vector {
-            dump_file.clone()
+        let pg18_load_sql = if has_vector {
+            sql1.clone()
         } else {
-            let novec_path = scratch.path("dump_pg16_novec.sql");
-            let filtered: String = sql1
-                .lines()
+            sql1.lines()
                 .filter(|line| {
                     let trimmed = line.trim();
                     !trimmed.eq_ignore_ascii_case("CREATE EXTENSION IF NOT EXISTS \"vector\";")
@@ -2268,23 +2503,14 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
                 .map(|line| line.replace("\"emb\" vector(3)", "\"emb\" text"))
                 .collect::<Vec<_>>()
                 .join("\n")
-                + "\n";
-            fs::write(&novec_path, filtered).expect("write dump_pg16_novec.sql");
-            novec_path
+                + "\n"
         };
 
-        let psql_out = Command::new(&pg.bin.psql)
-            .arg("-h")
-            .arg(&pg.sock_dir)
-            .arg("-p")
-            .arg(pg.port.to_string())
-            .args(["-U", "postgres", "-d", "app", "-v", "ON_ERROR_STOP=1", "-f"])
-            .arg(&pg16_load_file)
-            .output()
-            .expect("run psql on bloodgres dump");
+        let psql_out = pg.run_psql_sql("app", pg18_load_sql.as_bytes());
         assert!(
             psql_out.status.success(),
-            "psql failed loading bloodgres dump into PostgreSQL 16.16 (has_vector={has_vector})!\nstderr:\n{}\nSQL:\n{sql1}",
+            "psql failed loading bloodgres dump into PostgreSQL 18 ({}, has_vector={has_vector})!\nstderr:\n{}\nSQL:\n{sql1}",
+            pg.version(),
             String::from_utf8_lossy(&psql_out.stderr)
         );
 
@@ -2292,25 +2518,36 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
         let pg_note: String = pg_app
             .query_one("SELECT note FROM customers WHERE id = 1", &[])
             .await
-            .expect("pg16 row 1")
+            .expect("pg18 row 1")
             .get(0);
         assert_eq!(pg_note, tricky_str);
         let pg_toast: String = pg_app
             .query_one("SELECT note FROM customers WHERE id = 2", &[])
             .await
-            .expect("pg16 toast row")
+            .expect("pg18 toast row")
             .get(0);
         assert_eq!(pg_toast, toast_str);
+        if has_vector {
+            let pg_nearest: i64 = pg_app
+                .query_one(
+                    "SELECT id FROM customers WHERE emb IS NOT NULL ORDER BY emb <=> '[0.99,0.01,0]'::vector ASC LIMIT 1",
+                    &[],
+                )
+                .await
+                .expect("pg18 hnsw vector query")
+                .get(0);
+            assert_eq!(pg_nearest, 3);
+        }
         let pg_inv_next: i64 = pg_app
             .query_one("SELECT nextval('invoice_seq')", &[])
             .await
-            .expect("pg16 invoice_seq")
+            .expect("pg18 invoice_seq")
             .get(0);
         assert_eq!(pg_inv_next, 105);
         let pg_view: Vec<(i64, i32)> = pg_app
             .query("SELECT id, boosted FROM customer_summary ORDER BY id", &[])
             .await
-            .expect("pg16 view")
+            .expect("pg18 view")
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
@@ -2321,7 +2558,7 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
                 &[],
             )
             .await
-            .expect("pg16 mv")
+            .expect("pg18 mv")
             .iter()
             .map(|r| (r.get(0), r.get(1)))
             .collect();
@@ -2329,25 +2566,32 @@ async fn bloodgres_cli_dump_restore_sql_roundtrip_and_pg16_psql() {
         let pg_ev24: i64 = pg_app
             .query_one("SELECT count(*) FROM events_2024", &[])
             .await
-            .expect("pg16 partition")
+            .expect("pg18 partition")
             .get(0);
         assert_eq!(pg_ev24, 1);
 
-        // Verify RLS on PostgreSQL 16.16 too!
+        // Verify RLS on PostgreSQL 18 too!
         pg_app
             .batch_execute("SET ROLE app_user")
             .await
-            .expect("pg16 set role");
+            .expect("pg18 set role");
         let pg_rls: Vec<String> = pg_app
             .query("SELECT val FROM tenant_items ORDER BY id", &[])
             .await
-            .expect("pg16 rls")
+            .expect("pg18 rls")
             .iter()
             .map(|r| r.get(0))
             .collect();
         assert_eq!(pg_rls, vec!["mine"]);
         pg_app.batch_execute("RESET ROLE").await.expect("reset role");
-        eprintln!("PostgreSQL 16.16 psql loaded bloodgres dump cleanly with 0 errors and 100% parity!");
+        eprintln!(
+            "PostgreSQL 18 ({}, has_vector={has_vector}) psql loaded bloodgres dump cleanly with 0 errors and 100% parity!",
+            pg.version()
+        );
+    } else {
+        eprintln!(
+            "SKIP PostgreSQL 18 psql load: neither /usr/lib/postgresql/18/bin/postgres nor Docker image {PG18_DOCKER_IMAGE} is available"
+        );
     }
 }
 

@@ -1,4 +1,4 @@
-# Online: PostgreSQL 16's own pg_dump and pg_restore work against a running server.
+# Online: PostgreSQL 16 and 18 pg_dump and pg_restore (verified live against 18.7) work against a running server.
 DATABASE_URL="$(sed -n 's/^DATABASE_URL=//p' /tmp/bg.env)"
 pg_dump --format=custom --file=app.dump "$DATABASE_URL"
 pg_restore --exit-on-error --no-owner --dbname="${DATABASE_URL/\/app?//app_copy?}" app.dump
