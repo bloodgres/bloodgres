@@ -219,26 +219,52 @@ with open(out_path, "wb") as f:
 PYEOF
 
         cat >"$tmp_dir/compact_elf.py" <<'PYEOF'
-# Make a relocatable x86-64 object smaller without changing what it links to. By now `ld -r` has put
-# all code in one .text and all constants in one .rodata, so much of what is left for the next linker
-# is already known:
+# Make a relocatable x86-64 or AArch64 object smaller without changing what it links to. By now
+# `ld -r` has put all code in one .text and all constants in one .rodata, so much of what is left
+# for the next linker is already known:
 #
 #   - Strings go into .rodata, each one once, and only if something refers to them. `ld -r` neither
 #     merges equal strings nor drops unused ones; most of .blood_blame is unused.
 #   - Distances within a section are final. Those relocations are applied and dropped.
 #   - Other relocations against a local symbol refer to its section instead, and the symbol goes.
 #
-# Exports, undefined symbols, and relocations that need their symbol (TLS, GOT) stay as they are.
-# Exits with 3 and a reason if the object holds anything not expected here.
+# Exports, undefined symbols, AArch64 mapping symbols ($x/$d), and relocations that need their symbol
+# (TLS, GOT) stay as they are. Exits with 3 and a reason if the object holds anything unexpected.
 import struct
 import sys
 
+EM_X86_64, EM_AARCH64 = 62, 183
 SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS = 1, 2, 3, 4, 8
+SHT_LLVM_ADDRSIG = 0x6fff4c03
 SHT_OTHER_KNOWN = {0, 7, 14, 15, 16}  # null, note, init/fini/preinit arrays
 SHF_WRITE, SHF_EXEC, SHF_MERGE, SHF_STRINGS = 1, 4, 16, 32
 STT_SECTION, STT_TLS, STT_GNU_IFUNC = 3, 6, 10
-R_64, R_PC32, R_PLT32 = 1, 2, 4
-KEEPS_SYMBOL = {9, 19, 20, 21, 22, 23, 41, 42}  # GOTPCREL(X), TLSGD, TLSLD, DTPOFF32, GOTTPOFF, TPOFF32
+
+# x86-64 relocations
+R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32 = 1, 2, 4
+X86_KEEPS_SYMBOL = {9, 19, 20, 21, 22, 23, 41, 42}  # GOTPCREL(X), TLSGD, TLSLD, DTPOFF32, GOTTPOFF, TPOFF32
+
+# AArch64 relocations
+R_AARCH64_ABS64, R_AARCH64_PREL32 = 257, 261
+R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_ADR_PREL_PG_HI21_NC = 275, 276
+R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC = 277, 278
+R_AARCH64_JUMP26, R_AARCH64_CALL26 = 282, 283
+R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC = 284, 285
+R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC = 286, 299
+AARCH64_REWRITABLE = {
+    R_AARCH64_ABS64, R_AARCH64_PREL32,
+    R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_ADR_PREL_PG_HI21_NC,
+    R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC,
+    R_AARCH64_JUMP26, R_AARCH64_CALL26,
+    R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC,
+    R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
+}
+AARCH64_ALIGNED_LDST = {
+    R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC,
+    R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
+}
+AARCH64_KEEPS_SYMBOL = {311, 312} | set(range(512, 574))  # GOT and TLS relocations
+
 NAME, TYPE, FLAGS, ADDR, OFFSET, SIZE, LINK, INFO, ALIGN, ENTSIZE = range(10)
 
 
@@ -251,21 +277,22 @@ def read_object(path):
     data = open(path, "rb").read()
     if len(data) < 64 or data[:6] != b"\x7fELF\x02\x01":
         unsupported("not a little-endian ELF64 object")
-    if struct.unpack_from("<HH", data, 16) != (1, 62):
-        unsupported("not a relocatable x86-64 object")
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type != 1 or e_machine not in (EM_X86_64, EM_AARCH64):
+        unsupported("not a relocatable x86-64 or AArch64 object")
     shoff = struct.unpack_from("<Q", data, 40)[0]
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 58)
     if shentsize != 64 or shnum == 0:
         unsupported("unusual section header table")
     secs = [list(struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * 64)) for i in range(shnum)]
     body = [bytearray() if s[TYPE] == SHT_NOBITS else bytearray(data[s[OFFSET]:s[OFFSET] + s[SIZE]]) for s in secs]
-    return data[:64], secs, body, shstrndx
+    return data[:64], e_machine, secs, body, shstrndx
 
 
 def main(path, out_path):
-    header, secs, body, shstrndx = read_object(path)
+    header, machine, secs, body, shstrndx = read_object(path)
     for s in secs:
-        if s[TYPE] not in SHT_OTHER_KNOWN | {SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS}:
+        if s[TYPE] not in SHT_OTHER_KNOWN | {SHT_PROGBITS, SHT_SYMTAB, SHT_STRTAB, SHT_RELA, SHT_NOBITS, SHT_LLVM_ADDRSIG}:
             unsupported("section of type %#x" % s[TYPE])
     symtabs = [i for i, s in enumerate(secs) if s[TYPE] == SHT_SYMTAB]
     if len(symtabs) != 1:
@@ -286,6 +313,7 @@ def main(path, out_path):
         return s[TYPE] == SHT_PROGBITS and s[FLAGS] & (SHF_MERGE | SHF_STRINGS | SHF_WRITE) == SHF_MERGE | SHF_STRINGS and s[ENTSIZE] == 1
 
     string_secs = [i for i, s in enumerate(secs) if is_strings(s)]
+    addrsig_secs = {i for i, s in enumerate(secs) if s[TYPE] == SHT_LLVM_ADDRSIG}
     relas = [[i, s[INFO], [struct.unpack_from("<QQq", body[i], at) for at in range(0, s[SIZE], 24)]]
              for i, s in enumerate(secs) if s[TYPE] == SHT_RELA]
 
@@ -299,19 +327,23 @@ def main(path, out_path):
             starts.extend([at] * (len(text) + 1))
             at += len(text) + 1
         piece_of[i] = starts
-    for _, info, _, shndx, value, size in syms:
+    for nm_off, info, _, shndx, value, size in syms:
         if shndx in piece_of and info & 15 != STT_SECTION:
+            # AArch64 emits zero-size $d mapping symbols in string sections; they go with the section.
+            if machine == EM_AARCH64 and info >> 4 == 0 and cstr(body[strtab], nm_off).startswith(b"$"):
+                continue
             if info >> 4 != 0 or size == 0:
                 unsupported("unexpected symbol for a string")
             if piece_of[shndx][value] != value or piece_of[shndx][value + size - 1] != value:
                 unsupported("symbol for something other than one string")
 
     def string_target(sec, sym, addend, from_sec):
-        """The start of the string referred to. A section symbol has the offset in the addend; with
-        others it is a distance to the place relocated, and says nothing about the string."""
+        """The start of the string referred to. A section symbol has the offset in the addend; on
+        x86-64 code references carry a RIP displacement in the addend, whereas AArch64 ADRP/LO12
+        carry the direct offset in the addend."""
         value = syms[sym][4]
         if syms[sym][1] & 15 == STT_SECTION:
-            if secs[from_sec][FLAGS] & SHF_EXEC:
+            if machine == EM_X86_64 and (secs[from_sec][FLAGS] & SHF_EXEC):
                 unsupported("code refers to a string through its section")
             value = addend
         if not 0 <= value < len(piece_of[sec]):
@@ -337,7 +369,14 @@ def main(path, out_path):
         moved[sec, start] = places[text]
 
     # Rewrite the relocations. Symbols are old indices here, and sections as (section,).
+    keeps_symbol = X86_KEEPS_SYMBOL if machine == EM_X86_64 else AARCH64_KEEPS_SYMBOL
     kept_syms = {k for k, y in enumerate(syms) if k > 0 and (y[1] >> 4 != 0 or y[3] >= 0xff00)}
+    mapping_syms = set()
+    if machine == EM_AARCH64:
+        for k, y in enumerate(syms):
+            if k > 0 and y[1] >> 4 == 0 and y[3] < 0xff00 and y[3] not in piece_of and y[3] not in addrsig_secs:
+                if cstr(body[strtab], y[0]).startswith(b"$"):
+                    mapping_syms.add(k)
     used_secs = set()
     for rela in relas:
         _, target, entries = rela
@@ -345,35 +384,64 @@ def main(path, out_path):
         for offset, info, addend in entries:
             kind, sym = info & 0xffffffff, info >> 32
             _, sym_info, _, sec, value, _ = syms[sym]
-            if sym in kept_syms or sec == 0 or kind in KEEPS_SYMBOL:
+            if sym in kept_syms or sec == 0 or kind in keeps_symbol:
                 if sec in piece_of:
                     unsupported("relocation of type %d for a string" % kind)
                 kept_syms.add(sym)
                 left.append((offset, kind, sym, addend))
                 continue
-            if sym_info & 15 in (STT_TLS, STT_GNU_IFUNC) or kind not in (R_64, R_PC32, R_PLT32):
+            if sym_info & 15 in (STT_TLS, STT_GNU_IFUNC):
                 unsupported("relocation of type %d" % kind)
+            if machine == EM_X86_64:
+                if kind not in (R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32):
+                    unsupported("relocation of type %d" % kind)
+            else:
+                if kind not in AARCH64_REWRITABLE:
+                    unsupported("relocation of type %d" % kind)
+                if sec in piece_of and kind in AARCH64_ALIGNED_LDST:
+                    unsupported("aligned load/store relocation %d for a string" % kind)
             if sec in piece_of:
                 start = string_target(sec, sym, addend, target)
                 addend += value - start + moved[sec, start]
                 sec = rodata
             else:
                 addend += value
-            if sec == target and kind != R_64:
-                struct.pack_into("<i", body[target], offset, addend - offset)
+            if machine == EM_X86_64 and sec == target and kind != R_X86_64_64:
+                disp = addend - offset
+                if not -0x80000000 <= disp < 0x80000000:
+                    unsupported("x86-64 pc32 displacement out of range")
+                struct.pack_into("<i", body[target], offset, disp)
+            elif machine == EM_AARCH64 and sec == target and kind == R_AARCH64_PREL32:
+                disp = addend - offset
+                if not -0x80000000 <= disp < 0x80000000:
+                    unsupported("aarch64 prel32 displacement out of range")
+                struct.pack_into("<i", body[target], offset, disp)
+            elif machine == EM_AARCH64 and sec == target and kind in (R_AARCH64_JUMP26, R_AARCH64_CALL26):
+                delta = addend - offset
+                if offset & 3 or delta & 3:
+                    unsupported("unaligned aarch64 branch relocation")
+                disp = delta >> 2
+                if not -(1 << 25) <= disp < (1 << 25):
+                    unsupported("aarch64 branch displacement out of range")
+                insn = struct.unpack_from("<I", body[target], offset)[0]
+                expected_op = 0x94000000 if kind == R_AARCH64_CALL26 else 0x14000000
+                if (insn & 0xfc000000) != expected_op or (insn & 0x03ffffff) != 0:
+                    unsupported("unexpected instruction %#x for aarch64 branch" % insn)
+                struct.pack_into("<I", body[target], offset, expected_op | (disp & 0x03ffffff))
             else:
                 used_secs.add(sec)
                 left.append((offset, kind, (sec,), addend))
         rela[2] = left
 
-    dropped = set(string_secs) | {r for r, _, left in relas if not left}
+    kept_syms |= mapping_syms
+    dropped = set(string_secs) | addrsig_secs | {r for r, _, left in relas if not left}
     new_sec, count = {}, 0
     for i in range(len(secs)):
         if i not in dropped:
             new_sec[i] = count
             count += 1
 
-    # The new symbol table: sections, other local symbols without their names, then the rest.
+    # The new symbol table: sections, other local symbols without their names (except AArch64 $x/$d), then globals.
     new_strings, string_at = bytearray(b"\0"), {b"": 0}
     new_sym, new_syms = {0: 0}, [bytes(24)]
     for sec in sorted(used_secs):
@@ -388,6 +456,8 @@ def main(path, out_path):
         text = b""
         if info >> 4 != 0:
             first_global = first_global or len(new_syms)
+            text = cstr(body[strtab], name)
+        elif k in mapping_syms:
             text = cstr(body[strtab], name)
         if text not in string_at:
             string_at[text] = len(new_strings)
@@ -475,7 +545,7 @@ PYEOF
 
             command -v python3 >/dev/null 2>&1 || continue
             machine=$(od -An -tx1 -j18 -N2 "$dst" | tr -d ' \t\r\n')
-            if [ "$machine" = 3e00 ]; then
+            if [ "$machine" = 3e00 ] || [ "$machine" = b700 ]; then
                 status=0
                 reason=$(python3 -I "$tmp_dir/compact_elf.py" "$dst" "$tmp_dir/compact.o") || status=$?
                 case $status in

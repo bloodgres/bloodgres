@@ -12,7 +12,8 @@ use tokio_postgres::{Client, NoTls};
 
 const ACCOUNTS: i64 = 20;
 const TOTAL: i64 = ACCOUNTS * 100;
-const SLOW: &str = "SELECT count(*) FROM generate_series(1, 100000) a, generate_series(1, 100000) b";
+// Non-equi nested-loop join producing 0 rows so fast CPUs never trip MAX_JOIN_ROWS (54000) before cancel/timeout (57014).
+const SLOW: &str = "SELECT count(*) FROM generate_series(1, 100000) a JOIN generate_series(1, 100000) b ON a + b < 0";
 
 async fn connect(url: &str) -> Client {
     let (client, connection) = tokio_postgres::connect(url, NoTls).await.expect("connect");
