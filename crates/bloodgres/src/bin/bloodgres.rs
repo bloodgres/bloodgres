@@ -611,6 +611,33 @@ fn pg_simple_query(sql: &str) -> Vec<u8> {
     frame
 }
 
+/// Extended-query sequence (`Parse ""` + `Bind ""` + `Execute ""` + `Sync`) with zero parameters,
+/// used for single statements containing inner semicolons inside parentheses (e.g. multi-action
+/// `CREATE RULE ... DO (stmt1; stmt2)`).
+fn pg_extended_query(sql: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(sql.len() + 48);
+    // Parse: 'P' len ""\0 sql\0 num_params(i16=0)
+    let p_len = (4 + 1 + sql.len() + 1 + 2) as u32;
+    out.push(b'P');
+    out.extend_from_slice(&p_len.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(sql.as_bytes());
+    out.push(0);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // Bind: 'B' len ""\0 ""\0 0 0 0
+    out.push(b'B');
+    out.extend_from_slice(&12u32.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    // Execute: 'E' len ""\0 max_rows(i32=0)
+    out.push(b'E');
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0]);
+    // Sync: 'S' len=4
+    out.push(b'S');
+    out.extend_from_slice(&4u32.to_be_bytes());
+    out
+}
+
 fn exchange_pg_message(
     session: &mut Session,
     message: &[u8],
@@ -1988,8 +2015,13 @@ impl LocalSession {
     fn start_query_or_copy_in(
         &mut self,
         sql: &str,
+        use_extended: bool,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        let frame = pg_simple_query(sql);
+        let frame = if use_extended {
+            pg_extended_query(sql)
+        } else {
+            pg_simple_query(sql)
+        };
         let mut input: &[u8] = &frame;
         let mut scratch = vec![0u8; 8192];
         let mut reply = Vec::new();
@@ -2178,18 +2210,31 @@ fn exec_sql_script(
         let stmt_start = i;
         let stmt_line = line;
 
-        // Scan to top-level `;` or EOF.
+        // Scan to top-level `;` or EOF (tracking parenthesis depth for multi-action CREATE RULE).
+        let mut paren_depth: usize = 0;
+        let mut has_inner_semicolon = false;
         let stmt_end = loop {
             if i >= n {
                 break n;
             }
             let b = bytes[i];
             if b == b';' {
-                let end = i;
+                if paren_depth == 0 {
+                    let end = i;
+                    i += 1;
+                    break end;
+                }
+                has_inner_semicolon = true;
                 i += 1;
-                break end;
+                continue;
             }
-            if b == b'\n' {
+            if b == b'(' {
+                paren_depth += 1;
+                i += 1;
+            } else if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            } else if b == b'\n' {
                 line += 1;
                 i += 1;
             } else if b == b'\'' {
@@ -2223,7 +2268,7 @@ fn exec_sql_script(
         }
 
         let need_copy = session
-            .start_query_or_copy_in(stmt)
+            .start_query_or_copy_in(stmt, has_inner_semicolon)
             .map_err(|e| format!("line {stmt_line}: {e}"))?;
         if need_copy {
             // Advance past optional horizontal spaces / comment up to the newline after `;`.
@@ -2465,6 +2510,7 @@ const TOK_STRING: u8 = 2;
 const TOK_SYM: u8 = 6;
 
 const ROLE_POSTGRES_OID: u32 = 10;
+const NS_PUBLIC_OID: u32 = 2200;
 
 const SEC_RELATION: u8 = 0;
 const SEC_FUNCTION: u8 = 1;
@@ -2482,6 +2528,7 @@ const PRIV_USAGE: u32 = 128;
 const PRIV_CREATE: u32 = 256;
 const PRIV_EXECUTE: u32 = 512;
 const PRIVS_TABLE: u32 = 127;
+const PRIVS_COLUMN: u32 = PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_REFERENCES;
 const PRIVS_SEQUENCE: u32 = 133;
 const PRIVS_SCHEMA: u32 = 384;
 
@@ -2494,6 +2541,7 @@ const BOUND_LIST: u8 = 2;
 const BOUND_HASH: u8 = 3;
 const BOUND_DEFAULT: u8 = 4;
 const PART_IDX_LINK: u8 = 5;
+const PART_INHERIT: u8 = 6;
 
 const RB_MINVALUE: u8 = 0;
 const RB_VALUE: u8 = 1;
@@ -2546,14 +2594,23 @@ enum MetaVal {
 struct MetaCol {
     name: String,
     auto_inc: bool,
+    default_seq: u32,
 }
 
 struct MetaTable {
+    schema: String,
     name: String,
     next_seq: i64,
     seq_start: i64,
     cols: Vec<MetaCol>,
     view_deps: Vec<u32>,
+}
+
+struct MetaType {
+    schema: String,
+    name: String,
+    typtype: String,
+    typelem: u32,
 }
 
 struct MetaIndex {
@@ -2622,6 +2679,7 @@ struct MetaAcl {
     grantee: u32,
     privs: u32,
     grantable: u32,
+    attnum: u32,
 }
 
 struct MetaObjSec {
@@ -2660,7 +2718,9 @@ struct ImageMeta {
     part_specs: HashMap<u32, MetaPartSpec>,
     part_links: HashMap<u32, MetaPartLink>,
     propagated_child_indexes: HashSet<u32>,
-    user_types: HashMap<u32, String>,
+    part_index_links: Vec<(u32, u32)>,
+    inherits: HashMap<u32, Vec<(i64, u32)>>,
+    user_types: HashMap<u32, MetaType>,
 }
 
 struct BinReader<'a> {
@@ -2931,15 +2991,28 @@ fn parse_image_meta(
     for _ in 0..ntypes {
         let oid = r.u32_le()?;
         let typname = r.str()?;
-        let _typtype = r.str()?;
-        let _typelem = r.u32_le()?;
+        let typtype = r.str()?;
+        let typelem = r.u32_le()?;
         let _typbasetype = r.u32_le()?;
-        let _nspname = r.str()?;
+        let raw_nspname = r.str()?;
+        let schema = if raw_nspname.is_empty() {
+            String::from("public")
+        } else {
+            raw_nspname
+        };
         let _typrelid = r.u32_le()?;
         let db_name = r.str()?;
         let _labels = r.strs()?;
         if db_name == target_db {
-            user_types.insert(oid, typname);
+            user_types.insert(
+                oid,
+                MetaType {
+                    schema,
+                    name: typname,
+                    typtype,
+                    typelem,
+                },
+            );
         }
     }
 
@@ -2952,7 +3025,12 @@ fn parse_image_meta(
     let ntables = usize::try_from(r.uv()?)?;
     for _ in 0..ntables {
         let oid = r.u32_le()?;
-        let _schema = r.str()?;
+        let raw_schema = r.str()?;
+        let schema = if raw_schema.is_empty() {
+            String::from("public")
+        } else {
+            raw_schema
+        };
         let name = r.str()?;
         let db_name = r.str()?;
         let _relkind = r.u8()?;
@@ -2963,11 +3041,11 @@ fn parse_image_meta(
         let mut cols = Vec::with_capacity(ncols);
         for _ in 0..ncols {
             let cname = r.str()?;
-            let _coid = r.u32_le()?;
+            let coid = r.u32_le()?;
             let _typmod = r.iv()?;
             let cflags = r.u8()?;
             r.skip_val(0)?;
-            let _default_seq = r.uv()?;
+            let default_seq = u32::try_from(r.uv()?).unwrap_or(0);
             if (cflags & 16) != 0 {
                 let _ = r.tokens()?;
             }
@@ -2976,7 +3054,8 @@ fn parse_image_meta(
             }
             cols.push(MetaCol {
                 name: cname,
-                auto_inc: (cflags & 4) != 0,
+                auto_inc: coid != 0 && (cflags & 4) != 0,
+                default_seq: if coid != 0 { default_seq } else { 0 },
             });
         }
         let _view_toks = r.tokens()?;
@@ -3037,6 +3116,7 @@ fn parse_image_meta(
             tables.insert(
                 oid,
                 MetaTable {
+                    schema,
                     name,
                     next_seq,
                     seq_start,
@@ -3242,6 +3322,8 @@ fn parse_image_meta(
     let mut part_specs = HashMap::new();
     let mut part_links = HashMap::new();
     let mut propagated_child_indexes = HashSet::new();
+    let mut part_index_links = Vec::new();
+    let mut inherits: HashMap<u32, Vec<(i64, u32)>> = HashMap::new();
 
     while r.remaining() >= 4 {
         let tag = r.take(4)?;
@@ -3322,13 +3404,12 @@ fn parse_image_meta(
                         let grantable = r.u32_le()?;
                         let _grantor = r.u32_le()?;
                         let attnum = if ver == 2 { r.u32_le()? } else { 0u32 };
-                        if attnum == 0 {
-                            acl.push(MetaAcl {
-                                grantee,
-                                privs,
-                                grantable,
-                            });
-                        }
+                        acl.push(MetaAcl {
+                            grantee,
+                            privs,
+                            grantable,
+                            attnum,
+                        });
                     }
                     let npol = usize::try_from(r.uv()?)?;
                     for _ in 0..npol {
@@ -3426,13 +3507,20 @@ fn parse_image_meta(
                     } else if kind == BOUND_HASH {
                         modulus = r.iv()?;
                         remainder = r.iv()?;
-                    } else if kind == 6 {
-                        let _inhseqno = r.iv()?;
+                    } else if kind == PART_INHERIT {
+                        let inhseqno = r.iv()?;
+                        if db_name == target_db {
+                            inherits
+                                .entry(child_oid)
+                                .or_default()
+                                .push((inhseqno, parent_oid));
+                        }
                         continue;
                     }
                     if db_name == target_db {
                         if kind == PART_IDX_LINK {
                             propagated_child_indexes.insert(child_oid);
+                            part_index_links.push((parent_oid, child_oid));
                         } else {
                             part_links.insert(
                                 child_oid,
@@ -3456,6 +3544,10 @@ fn parse_image_meta(
         }
     }
 
+    for parents in inherits.values_mut() {
+        parents.sort_by_key(|&(seq, poid)| (seq, poid));
+    }
+
     Ok(ImageMeta {
         tables,
         indexes,
@@ -3466,6 +3558,8 @@ fn parse_image_meta(
         part_specs,
         part_links,
         propagated_child_indexes,
+        part_index_links,
+        inherits,
         user_types,
     })
 }
@@ -3537,19 +3631,230 @@ fn pick_dollar_tag(body: &str) -> String {
     String::from("$bloodgres_body$")
 }
 
-/// Format an identifier cleanly for `regclass` string literals (unquoted when simple lowercase
-/// ASCII identifier so Bloodgres's `strip_schema` matches serial sequences cleanly, quoted
-/// otherwise).
-fn format_regclass_name(name: &str) -> String {
+/// PostgreSQL reserved and type/function-name keywords (strictly ASCII-sorted) that must be
+/// double-quoted when used as SQL identifiers.
+const SQL_KEYWORDS: &[&str] = &[
+    "all",
+    "analyse",
+    "analyze",
+    "and",
+    "any",
+    "array",
+    "as",
+    "asc",
+    "asymmetric",
+    "authorization",
+    "between",
+    "bigint",
+    "binary",
+    "bit",
+    "boolean",
+    "both",
+    "case",
+    "cast",
+    "char",
+    "character",
+    "check",
+    "coalesce",
+    "collate",
+    "collation",
+    "column",
+    "concurrently",
+    "constraint",
+    "create",
+    "cross",
+    "current_catalog",
+    "current_date",
+    "current_role",
+    "current_schema",
+    "current_time",
+    "current_timestamp",
+    "current_user",
+    "dec",
+    "decimal",
+    "default",
+    "deferrable",
+    "desc",
+    "distinct",
+    "do",
+    "else",
+    "end",
+    "except",
+    "exists",
+    "extract",
+    "false",
+    "fetch",
+    "float",
+    "for",
+    "foreign",
+    "freeze",
+    "from",
+    "full",
+    "grant",
+    "greatest",
+    "group",
+    "grouping",
+    "having",
+    "ilike",
+    "in",
+    "initially",
+    "inner",
+    "inout",
+    "int",
+    "integer",
+    "intersect",
+    "interval",
+    "into",
+    "is",
+    "isnull",
+    "join",
+    "lateral",
+    "leading",
+    "least",
+    "left",
+    "like",
+    "limit",
+    "localtime",
+    "localtimestamp",
+    "national",
+    "natural",
+    "nchar",
+    "none",
+    "normalize",
+    "not",
+    "notnull",
+    "null",
+    "nullif",
+    "numeric",
+    "offset",
+    "on",
+    "only",
+    "or",
+    "order",
+    "out",
+    "outer",
+    "overlaps",
+    "overlay",
+    "placing",
+    "position",
+    "precision",
+    "primary",
+    "real",
+    "references",
+    "returning",
+    "right",
+    "row",
+    "select",
+    "session_user",
+    "setof",
+    "similar",
+    "smallint",
+    "some",
+    "substring",
+    "symmetric",
+    "system_user",
+    "table",
+    "tablesample",
+    "then",
+    "time",
+    "timestamp",
+    "to",
+    "trailing",
+    "treat",
+    "trim",
+    "true",
+    "union",
+    "unique",
+    "user",
+    "using",
+    "values",
+    "varchar",
+    "variadic",
+    "verbose",
+    "when",
+    "where",
+    "window",
+    "with",
+];
+
+fn is_sql_keyword(name: &str) -> bool {
+    SQL_KEYWORDS.binary_search(&name).is_ok()
+}
+
+/// Format an SQL identifier: unquoted when simple lowercase ASCII and non-reserved, double-quoted
+/// otherwise (matching PostgreSQL `pg_dump`'s `fmtId`).
+fn fmt_ident(name: &str) -> String {
     let simple = !name.is_empty()
         && name.bytes().enumerate().all(|(idx, b)| {
             b == b'_' || b.is_ascii_lowercase() || (idx > 0 && b.is_ascii_digit())
-        });
+        })
+        && !is_sql_keyword(name);
     if simple {
-        format!("public.{name}")
+        name.to_owned()
     } else {
-        format!("public.{}", quote_ident(name))
+        quote_ident(name)
     }
+}
+
+/// Format a schema-qualified object name `<schema>.<name>`, preserving quoting for spaces,
+/// uppercase letters, dots, and SQL keywords.
+fn qualify_ident(schema: &str, name: &str) -> String {
+    let sc = if schema.is_empty() { "public" } else { schema };
+    format!("{}.{}", fmt_ident(sc), fmt_ident(name))
+}
+
+/// Format a schema-qualified identifier cleanly for `regclass` string literals.
+fn format_regclass_name(schema: &str, name: &str) -> String {
+    qualify_ident(schema, name)
+}
+
+/// Resolve a user-defined type OID (enum, composite, range, multirange, domain, or array thereof)
+/// to its true schema-qualified SQL name, returning `None` for built-in or extension base types.
+fn resolve_user_type_sql(oid: u32, meta: &ImageMeta) -> Option<String> {
+    let ut = meta.user_types.get(&oid)?;
+    if matches!(ut.typtype.as_str(), "e" | "c" | "r" | "d" | "m") {
+        return Some(qualify_ident(&ut.schema, &ut.name));
+    }
+    if ut.typtype == "b" && ut.typelem != 0 {
+        let elem = resolve_user_type_sql(ut.typelem, meta)?;
+        return Some(format!("{elem}[]"));
+    }
+    None
+}
+
+fn format_type_with_schema(oid: u32, fallback: &str, meta: &ImageMeta) -> String {
+    resolve_user_type_sql(oid, meta).unwrap_or_else(|| fallback.to_owned())
+}
+
+/// Rewrite Bloodgres's `pg_attrdef.adbin` default text when a column uses a user-defined type in
+/// any schema (`::-`, `::public.<type>`, or bare enum literal).
+fn fix_default_expr(expr: &str, col_type_oid: u32, meta: &ImageMeta) -> String {
+    let Some(ut_sql) = resolve_user_type_sql(col_type_oid, meta) else {
+        return expr.to_owned();
+    };
+    if let Some(prefix) = expr.strip_suffix("::-") {
+        return format!("{prefix}::{ut_sql}");
+    }
+    if let Some(ut) = meta.user_types.get(&col_type_oid)
+        && ut.schema != "public"
+    {
+        for suffix in [
+            format!("::public.{}", ut.name),
+            format!("::public.{}", quote_ident(&ut.name)),
+        ] {
+            if let Some(prefix) = expr.strip_suffix(&suffix) {
+                return format!("{prefix}::{ut_sql}");
+            }
+        }
+    }
+    if !expr.starts_with('\'')
+        && !expr.contains('(')
+        && !expr.contains("::")
+        && !expr.eq_ignore_ascii_case("null")
+    {
+        return format!("{}::{ut_sql}", quote_sql_literal(expr));
+    }
+    expr.to_owned()
 }
 
 /// Convert PG epoch days (since 2000-01-01) to civil `(year, month, day)`.
@@ -3672,8 +3977,8 @@ fn format_meta_val_sql(v: &MetaVal) -> String {
 }
 
 fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
-    if let Some(name) = meta.user_types.get(&oid) {
-        return format!("public.{}", quote_ident(name));
+    if let Some(ut_sql) = resolve_user_type_sql(oid, meta) {
+        return ut_sql;
     }
     match oid {
         16 => String::from("boolean"),
@@ -3808,7 +4113,11 @@ fn pg_builtin_type_name(oid: u32, typmod: i32, meta: &ImageMeta) -> String {
         16405 => String::from("lquery[]"),
         16406 => String::from("ltxtquery"),
         16407 => String::from("ltxtquery[]"),
-        _ => String::from("text"),
+        other => meta
+            .tables
+            .get(&other)
+            .map(|t| qualify_ident(&t.schema, &t.name))
+            .unwrap_or_else(|| String::from("text")),
     }
 }
 
@@ -3890,11 +4199,146 @@ fn emit_grant_lines(
     }
 }
 
+fn emit_column_grant_lines(
+    out: &mut String,
+    table_target: &str,
+    col_name: &str,
+    grantee: &str,
+    privs: u32,
+    grantable: u32,
+) {
+    let qcol = quote_ident(col_name);
+    let plain = (privs & !grantable) & PRIVS_COLUMN;
+    if plain != 0 {
+        let clauses: Vec<String> = priv_mask_to_words(plain)
+            .into_iter()
+            .map(|w| format!("{w} ({qcol})"))
+            .collect();
+        if !clauses.is_empty() {
+            let _ = writeln!(
+                out,
+                "GRANT {} ON {table_target} TO {grantee};",
+                clauses.join(", ")
+            );
+        }
+    }
+    let with_opt = grantable & PRIVS_COLUMN;
+    if with_opt != 0 {
+        let clauses: Vec<String> = priv_mask_to_words(with_opt)
+            .into_iter()
+            .map(|w| format!("{w} ({qcol})"))
+            .collect();
+        if !clauses.is_empty() {
+            let _ = writeln!(
+                out,
+                "GRANT {} ON {table_target} TO {grantee} WITH GRANT OPTION;",
+                clauses.join(", ")
+            );
+        }
+    }
+}
+
+fn format_fdw_options(raw_arr: Option<&str>) -> String {
+    let Some(raw) = raw_arr else {
+        return String::new();
+    };
+    let items = parse_pg_text_array(raw);
+    let mut parts = Vec::new();
+    for item in items {
+        if let Some((k, v)) = item.split_once('=') {
+            parts.push(format!("{} {}", fmt_ident(k), quote_sql_literal(v)));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" OPTIONS ({})", parts.join(", "))
+    }
+}
+
+fn seq_type_bounds(typid: u32) -> (i64, i64) {
+    match typid {
+        21 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+        23 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+        _ => (i64::MIN, i64::MAX),
+    }
+}
+
+fn format_seq_options(seq: &SeqMeta, include_as: bool) -> String {
+    let mut opts = String::new();
+    if include_as {
+        match seq.typid {
+            21 => opts.push_str(" AS smallint"),
+            23 => opts.push_str(" AS integer"),
+            _ => {}
+        }
+    }
+    let (tmin, tmax) = seq_type_bounds(seq.typid);
+    let def_min = if seq.increment > 0 { 1 } else { tmin };
+    let def_max = if seq.increment > 0 { tmax } else { -1 };
+    let def_start = if seq.increment > 0 { seq.min_val } else { seq.max_val };
+    if seq.increment != 1 {
+        let _ = write!(opts, " INCREMENT BY {}", seq.increment);
+    }
+    if seq.min_val != def_min {
+        let _ = write!(opts, " MINVALUE {}", seq.min_val);
+    }
+    if seq.max_val != def_max {
+        let _ = write!(opts, " MAXVALUE {}", seq.max_val);
+    }
+    if seq.start != def_start {
+        let _ = write!(opts, " START WITH {}", seq.start);
+    }
+    if seq.cache != 1 {
+        let _ = write!(opts, " CACHE {}", seq.cache);
+    }
+    if seq.cycle {
+        opts.push_str(" CYCLE");
+    }
+    opts
+}
+
+fn format_function_identity_args(f: &MetaFunc, meta: &ImageMeta) -> String {
+    let mut parts = Vec::with_capacity(f.arg_oids.len());
+    for i in 0..f.arg_oids.len() {
+        let mode = f.arg_modes.get(i).copied().unwrap_or(0);
+        if !f.is_proc && mode == ARG_OUT {
+            continue;
+        }
+        let mut p = String::new();
+        match mode {
+            ARG_OUT => p.push_str("OUT "),
+            ARG_INOUT => p.push_str("INOUT "),
+            ARG_VARIADIC => p.push_str("VARIADIC "),
+            _ => {}
+        }
+        let is_row = f.arg_is_row.get(i).copied().unwrap_or(false);
+        let ty = if is_row {
+            meta.tables
+                .get(&f.arg_oids[i])
+                .map(|t| qualify_ident(&t.schema, &t.name))
+                .unwrap_or_else(|| String::from("record"))
+        } else {
+            pg_builtin_type_name(f.arg_oids[i], -1, meta)
+        };
+        p.push_str(&ty);
+        parts.push(p);
+    }
+    parts.join(", ")
+}
+
 fn dump_database_sql(
     engine: &Engine,
     db_name: &str,
     mode: DumpMode,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    const NS_USER_FILTER: &str = "n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+         AND n.nspname NOT LIKE 'pg_temp%' \
+         AND n.nspname NOT LIKE 'pg_toast_temp%'";
+    const SCHEMA_VIEW_FILTER: &str = "schemaname NOT IN ('pg_catalog', 'information_schema', 'pg_toast') \
+         AND schemaname NOT LIKE 'pg_temp%' \
+         AND schemaname NOT LIKE 'pg_toast_temp%'";
+
     // 1. Verify target database exists via `pg_database` before connecting to it.
     let mut admin = LocalSession::connect(engine, "postgres", "postgres")?;
     let dbs = admin.query("SELECT datname FROM pg_database ORDER BY datname")?;
@@ -3913,47 +4357,69 @@ fn dump_database_sql(
 
     let mut sess = LocalSession::connect(engine, "postgres", db_name)?;
 
-    // Query catalog metadata over the in-process Session.
-    let ext_rows = sess.query("SELECT extname FROM pg_extension ORDER BY extname")?;
-    let enum_rows = sess.query(
-        "SELECT t.oid, t.typname, e.enumlabel \
-         FROM pg_type t JOIN pg_enum e ON e.enumtypid = t.oid \
-         WHERE t.typtype = 'e' ORDER BY t.typname, e.enumsortorder",
-    )?;
-    let class_rows = sess.query(
-        "SELECT c.oid, c.relname, c.relkind, c.relispartition, c.relowner, \
-                c.relrowsecurity, c.relforcerowsecurity \
+    // Query catalog metadata over the in-process Session across ALL user schemas.
+    let schema_rows = sess.query(&format!(
+        "SELECT n.oid, n.nspname, n.nspowner \
+         FROM pg_namespace n \
+         WHERE {NS_USER_FILTER} \
+         ORDER BY n.nspname"
+    ))?;
+    let ext_rows = sess.query("SELECT oid, extname FROM pg_extension ORDER BY extname")?;
+    let enum_rows = sess.query(&format!(
+        "SELECT t.oid, n.nspname, t.typname, e.enumlabel \
+         FROM pg_type t \
+         JOIN pg_namespace n ON n.oid = t.typnamespace \
+         JOIN pg_enum e ON e.enumtypid = t.oid \
+         WHERE {NS_USER_FILTER} AND t.typtype = 'e' \
+         ORDER BY n.nspname, t.typname, e.enumsortorder"
+    ))?;
+    let class_rows = sess.query(&format!(
+        "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relispartition, c.relowner, \
+                c.relrowsecurity, c.relforcerowsecurity, c.relispopulated \
          FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-         WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'S', 'v', 'm') \
-         ORDER BY c.oid",
-    )?;
+         WHERE {NS_USER_FILTER} AND c.relkind IN ('r', 'p', 'S', 'v', 'm', 'f') \
+         ORDER BY c.oid"
+    ))?;
     let attr_rows = sess.query(
         "SELECT a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod, \
-                format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attgenerated, d.adbin \
+                format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attgenerated, \
+                d.adbin, a.attidentity, a.attcollation, a.attislocal \
          FROM pg_attribute a \
          LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
          WHERE a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY a.attrelid, a.attnum",
     )?;
-    let con_rows = sess.query(
-        "SELECT oid, conname, contype, conrelid, confrelid, pg_get_constraintdef(oid) \
-         FROM pg_constraint ORDER BY conrelid, contype, conname",
+    let seq_rows = sess.query(
+        "SELECT seqrelid, seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle \
+         FROM pg_sequence ORDER BY seqrelid",
+    )?;
+    let seq_state_rows = sess.query(
+        "SELECT schemaname, sequencename, last_value FROM pg_sequences",
+    )?;
+    let seq_dep_rows = sess.query(
+        "SELECT objid, refobjid, refobjsubid \
+         FROM pg_depend \
+         WHERE classid = 1259 AND refclassid = 1259 AND deptype = 'a' AND refobjsubid > 0 \
+         ORDER BY objid",
     )?;
     let idx_rows = sess.query(
         "SELECT c.oid, c.relname, i.indrelid, i.indisunique, i.indisprimary \
          FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
          ORDER BY i.indrelid, c.relname",
     )?;
-    let view_rows = sess.query(
-        "SELECT viewname, definition FROM pg_views ORDER BY viewname",
-    )?;
-    let matview_rows = sess.query(
-        "SELECT matviewname, ispopulated, definition FROM pg_matviews ORDER BY matviewname",
-    )?;
-    let policy_rows = sess.query(
-        "SELECT tablename, policyname, permissive, roles, cmd, qual, with_check \
-         FROM pg_policies ORDER BY tablename, policyname",
-    )?;
+    let policy_rows = sess.query(&format!(
+        "SELECT schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check \
+         FROM pg_policies \
+         WHERE {SCHEMA_VIEW_FILTER} \
+         ORDER BY schemaname, tablename, policyname"
+    ))?;
+    let rule_rows = sess.query(&format!(
+        "SELECT schemaname, tablename, rulename, definition \
+         FROM pg_rules \
+         WHERE {SCHEMA_VIEW_FILTER} \
+         ORDER BY schemaname, tablename, rulename"
+    ))?;
+    let trig_oid_rows = sess.query("SELECT oid, tgrelid, tgname FROM pg_trigger ORDER BY oid")?;
     let role_rows = sess.query(
         "SELECT oid, rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, \
                 rolcanlogin, rolbypassrls, rolconnlimit \
@@ -3967,7 +4433,7 @@ fn dump_database_sql(
          ORDER BY r1.rolname, r2.rolname",
     )?;
     let proc_rows = sess.query(
-        "SELECT p.oid, pg_get_function_identity_arguments(p.oid), p.proowner, p.prosecdef \
+        "SELECT p.oid, p.proowner, p.prosecdef \
          FROM pg_proc p \
          WHERE NOT EXISTS ( \
              SELECT 1 FROM pg_depend d \
@@ -3975,6 +4441,67 @@ fn dump_database_sql(
          ) \
          ORDER BY p.oid",
     )?;
+    let all_coll_rows = sess.query(
+        "SELECT c.oid, n.nspname, c.collname, c.collprovider, c.collisdeterministic, \
+                c.collcollate, c.colliculocale \
+         FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace \
+         ORDER BY n.nspname, c.collname",
+    )?;
+    let desc_rows = sess.query(
+        "SELECT classoid, objoid, objsubid, description \
+         FROM pg_description ORDER BY classoid, objoid, objsubid",
+    )?;
+    let fdw_rows = sess.query(
+        "SELECT oid, fdwname, fdwowner, fdwoptions FROM pg_foreign_data_wrapper ORDER BY fdwname",
+    )?;
+    let srv_rows = sess.query(
+        "SELECT s.oid, s.srvname, s.srvowner, s.srvfdw, s.srvtype, s.srvversion, s.srvoptions \
+         FROM pg_foreign_server s ORDER BY s.srvname",
+    )?;
+    let um_rows = sess.query(
+        "SELECT srvname, umuser, usename, umoptions \
+         FROM pg_user_mappings ORDER BY srvname, usename",
+    )?;
+    let ft_rows = sess.query(
+        "SELECT ftrelid, ftserver, ftoptions FROM pg_foreign_table ORDER BY ftrelid",
+    )?;
+
+    // Query constraint and view definitions with empty `search_path` so cross-schema FK targets
+    // and unqualified table references inside views/matviews are schema-qualified by the engine.
+    sess.query("SET search_path = ''")?;
+    let con_rows = sess.query(
+        "SELECT oid, conname, contype, conrelid, confrelid, contypid, \
+                pg_catalog.pg_get_constraintdef(oid) \
+         FROM pg_catalog.pg_constraint \
+         ORDER BY conrelid, contype, conname",
+    )?;
+    let viewdef_rows = sess.query(&format!(
+        "SELECT c.oid, pg_catalog.pg_get_viewdef(c.oid) \
+         FROM pg_catalog.pg_class c \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE {NS_USER_FILTER} AND c.relkind IN ('v', 'm') \
+         ORDER BY c.oid"
+    ))?;
+    sess.query("RESET search_path")?;
+
+    let mut schemas: Vec<SchemaInfo> = Vec::with_capacity(schema_rows.len());
+    let mut schema_by_oid: HashMap<u32, String> = HashMap::new();
+    for r in &schema_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        let name = cell_req(r, 1)?.to_owned();
+        let owner: u32 = cell_req(r, 2)?.parse()?;
+        schema_by_oid.insert(oid, name.clone());
+        schemas.push(SchemaInfo { name, owner });
+    }
+
+    let mut ext_by_oid: HashMap<u32, String> = HashMap::new();
+    let mut ext_names_set: HashSet<String> = HashSet::new();
+    for r in &ext_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        let name = cell_req(r, 1)?.to_owned();
+        ext_names_set.insert(name.clone());
+        ext_by_oid.insert(oid, name);
+    }
 
     let mut rels_by_oid: HashMap<u32, RelInfo> = HashMap::new();
     for r in &class_rows {
@@ -3983,12 +4510,14 @@ fn dump_database_sql(
             oid,
             RelInfo {
                 oid,
-                name: cell_req(r, 1)?.to_owned(),
-                kind: cell_req(r, 2)?.to_owned(),
-                is_partition: cell_req(r, 3)? == "t",
-                owner: cell_req(r, 4)?.parse()?,
-                rls: cell_req(r, 5)? == "t",
-                force_rls: cell_req(r, 6)? == "t",
+                schema: cell_req(r, 1)?.to_owned(),
+                name: cell_req(r, 2)?.to_owned(),
+                kind: cell_req(r, 3)?.to_owned(),
+                is_partition: cell_req(r, 4)? == "t",
+                owner: cell_req(r, 5)?.parse()?,
+                rls: cell_req(r, 6)? == "t",
+                force_rls: cell_req(r, 7)? == "t",
+                is_populated: cell_req(r, 8)? == "t",
             },
         );
     }
@@ -3997,29 +4526,136 @@ fn dump_database_sql(
     for r in &attr_rows {
         let relid: u32 = cell_req(r, 0)?.parse()?;
         attrs_by_rel.entry(relid).or_default().push(AttrInfo {
+            attnum: cell_req(r, 1)?.parse()?,
             name: cell_req(r, 2)?.to_owned(),
             type_oid: cell_req(r, 3)?.parse()?,
             type_text: cell_req(r, 5)?.to_owned(),
             not_null: cell_req(r, 6)? == "t",
             generated: cell_req(r, 7)? == "s",
             default_expr: r.get(8).and_then(|v| v.clone()),
+            identity: cell_req(r, 9)?.to_owned(),
+            collation_oid: cell_req(r, 10)?.parse().unwrap_or(0),
+            is_local: cell_req(r, 11)? == "t",
         });
     }
 
+    let mut seq_metas: HashMap<u32, SeqMeta> = HashMap::new();
+    for r in &seq_rows {
+        let relid: u32 = cell_req(r, 0)?.parse()?;
+        seq_metas.insert(
+            relid,
+            SeqMeta {
+                typid: cell_req(r, 1)?.parse()?,
+                start: cell_req(r, 2)?.parse()?,
+                increment: cell_req(r, 3)?.parse()?,
+                max_val: cell_req(r, 4)?.parse()?,
+                min_val: cell_req(r, 5)?.parse()?,
+                cache: cell_req(r, 6)?.parse()?,
+                cycle: cell_req(r, 7)? == "t",
+            },
+        );
+    }
+    let mut seq_last_vals: HashMap<(String, String), Option<i64>> = HashMap::new();
+    for r in &seq_state_rows {
+        let sc = cell_req(r, 0)?.to_owned();
+        let sn = cell_req(r, 1)?.to_owned();
+        let lv = r
+            .get(2)
+            .and_then(|v| v.as_deref())
+            .and_then(|s| s.parse::<i64>().ok());
+        seq_last_vals.insert((sc, sn), lv);
+    }
+    let mut seq_owned_by: HashMap<u32, (u32, i32)> = HashMap::new();
+    for r in &seq_dep_rows {
+        let soid: u32 = cell_req(r, 0)?.parse()?;
+        let toid: u32 = cell_req(r, 1)?.parse()?;
+        let attnum: i32 = cell_req(r, 2)?.parse()?;
+        seq_owned_by.insert(soid, (toid, attnum));
+    }
+
+    // Sequences automatically created for `GENERATED ... AS IDENTITY` columns.
+    let mut identity_seq_oids: HashSet<u32> = HashSet::new();
+    for (&toid, cols) in &attrs_by_rel {
+        if let Some(mt) = meta.tables.get(&toid) {
+            for col in cols {
+                if (col.identity == "a" || col.identity == "d") && col.attnum > 0
+                    && let Some(mcol) = mt.cols.get((col.attnum - 1) as usize)
+                    && mcol.default_seq != 0
+                {
+                    identity_seq_oids.insert(mcol.default_seq);
+                }
+            }
+        }
+    }
+
+    let mut collations_by_oid: HashMap<u32, (String, String)> = HashMap::new();
+    let mut user_colls: Vec<(String, String, String, bool, String)> = Vec::new();
+    for r in &all_coll_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        let ns = cell_req(r, 1)?.to_owned();
+        let cname = cell_req(r, 2)?.to_owned();
+        collations_by_oid.insert(oid, (ns.clone(), cname.clone()));
+        if ns != "pg_catalog"
+            && ns != "information_schema"
+            && ns != "pg_toast"
+            && !ns.starts_with("pg_temp")
+            && !ns.starts_with("pg_toast_temp")
+        {
+            let prov = if cell_req(r, 3)? == "i" { "icu" } else { "libc" };
+            let det = cell_req(r, 4)? == "t";
+            let loc = r
+                .get(6)
+                .and_then(|v| v.as_deref())
+                .or_else(|| r.get(5).and_then(|v| v.as_deref()))
+                .unwrap_or("und")
+                .to_owned();
+            user_colls.push((ns, cname, prov.to_owned(), det, loc));
+        }
+    }
+
     let mut cons_by_rel: HashMap<u32, Vec<ConInfo>> = HashMap::new();
+    let mut cons_by_oid: HashMap<u32, (u32, String)> = HashMap::new();
+    let mut dom_cons: HashMap<u32, Vec<(String, String)>> = HashMap::new();
     let mut fk_cons: Vec<ConInfo> = Vec::new();
     for r in &con_rows {
-        let con = ConInfo {
-            name: cell_req(r, 1)?.to_owned(),
-            contype: cell_req(r, 2)?.to_owned(),
-            relid: cell_req(r, 3)?.parse()?,
-            def: cell_req(r, 5)?.to_owned(),
-        };
-        if con.contype == "f" {
-            fk_cons.push(con);
-        } else {
-            cons_by_rel.entry(con.relid).or_default().push(con);
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        let name = cell_req(r, 1)?.to_owned();
+        let contype = cell_req(r, 2)?.to_owned();
+        let relid: u32 = cell_req(r, 3)?.parse()?;
+        let typid: u32 = cell_req(r, 5)?.parse().unwrap_or(0);
+        let def = cell_req(r, 6)?.to_owned();
+        if relid != 0 {
+            cons_by_oid.insert(oid, (relid, name.clone()));
+            let con = ConInfo {
+                name,
+                contype,
+                relid,
+                def,
+            };
+            if con.contype == "f" {
+                fk_cons.push(con);
+            } else {
+                cons_by_rel.entry(con.relid).or_default().push(con);
+            }
+        } else if typid != 0 && !def.is_empty() {
+            dom_cons.entry(typid).or_default().push((name, def));
         }
+    }
+
+    let mut view_defs_by_oid: HashMap<u32, String> = HashMap::new();
+    for r in &viewdef_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        let raw = cell_req(r, 1)?;
+        let cleaned = raw.trim().trim_end_matches(';').trim().to_owned();
+        view_defs_by_oid.insert(oid, cleaned);
+    }
+
+    let mut trigs_by_oid: HashMap<u32, (u32, String)> = HashMap::new();
+    for r in &trig_oid_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        let relid: u32 = cell_req(r, 1)?.parse()?;
+        let tgname = cell_req(r, 2)?.to_owned();
+        trigs_by_oid.insert(oid, (relid, tgname));
     }
 
     let mut role_names: HashMap<u32, String> = HashMap::new();
@@ -4033,13 +4669,31 @@ fn dump_database_sql(
         .map(|r| (r.oid, r.password.as_str()))
         .collect();
 
-    let mut proc_identity_args: HashMap<u32, (String, u32, bool)> = HashMap::new();
+    let mut proc_meta: HashMap<u32, (u32, bool)> = HashMap::new();
     for r in &proc_rows {
         let oid: u32 = cell_req(r, 0)?.parse()?;
-        let args = cell_req(r, 1)?.to_owned();
-        let owner: u32 = cell_req(r, 2)?.parse()?;
-        let secdef = cell_req(r, 3)? == "t";
-        proc_identity_args.insert(oid, (args, owner, secdef));
+        let owner: u32 = cell_req(r, 1)?.parse()?;
+        let secdef = cell_req(r, 2)? == "t";
+        proc_meta.insert(oid, (owner, secdef));
+    }
+
+    let mut fdw_name_by_oid: HashMap<u32, String> = HashMap::new();
+    for r in &fdw_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        fdw_name_by_oid.insert(oid, cell_req(r, 1)?.to_owned());
+    }
+    let mut srv_name_by_oid: HashMap<u32, String> = HashMap::new();
+    for r in &srv_rows {
+        let oid: u32 = cell_req(r, 0)?.parse()?;
+        srv_name_by_oid.insert(oid, cell_req(r, 1)?.to_owned());
+    }
+    let mut ft_by_relid: HashMap<u32, (String, Option<String>)> = HashMap::new();
+    for r in &ft_rows {
+        let relid: u32 = cell_req(r, 0)?.parse()?;
+        let srvid: u32 = cell_req(r, 1)?.parse()?;
+        if let Some(sname) = srv_name_by_oid.get(&srvid) {
+            ft_by_relid.insert(relid, (sname.clone(), r.get(2).and_then(|v| v.clone())));
+        }
     }
 
     let mut out = String::new();
@@ -4053,7 +4707,7 @@ fn dump_database_sql(
     if mode != DumpMode::DataOnly {
         // 1. Extensions
         for r in &ext_rows {
-            let ext = cell_req(r, 0)?;
+            let ext = cell_req(r, 1)?;
             // Earlier versions recorded extensions they did not have. Restoring one would fail.
             if check_extensions(&[ext.to_owned()]).is_err() {
                 eprintln!("bloodgres: warning: extension {ext:?} is not available and was left out");
@@ -4125,139 +4779,376 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
-        // 2b. User-defined Collations, Composite Types, Custom Ranges & Domains
-        let user_colls = sess.query(
-            "SELECT c.collname, c.collprovider, c.collisdeterministic, c.collcollate, c.colliculocale \
-             FROM pg_collation c JOIN pg_namespace n ON n.oid = c.collnamespace \
-             WHERE n.nspname = 'public' ORDER BY c.collname",
-        )?;
-        for r in &user_colls {
-            let cname = cell_req(r, 0)?;
-            let prov = if cell_req(r, 1)? == "i" { "icu" } else { "libc" };
-            let det = if cell_req(r, 2)? == "t" { "true" } else { "false" };
-            let loc = r.get(4).and_then(|v| v.as_deref()).or_else(|| r.get(3).and_then(|v| v.as_deref())).unwrap_or("und");
+        // 2a. User Schemas (all non-system schemas other than `public`, plus non-default owners)
+        let mut emitted_schema = false;
+        for sc in &schemas {
+            if sc.name != "public" {
+                writeln!(out, "CREATE SCHEMA {};", fmt_ident(&sc.name))?;
+                emitted_schema = true;
+            }
+            if sc.owner != ROLE_POSTGRES_OID
+                && let Some(owner_name) = role_names.get(&sc.owner)
+            {
+                writeln!(
+                    out,
+                    "ALTER SCHEMA {} OWNER TO {};",
+                    fmt_ident(&sc.name),
+                    quote_ident(owner_name)
+                )?;
+                emitted_schema = true;
+            }
+        }
+        if emitted_schema {
+            writeln!(out)?;
+        }
+
+        // 2b. User-defined Collations across all user schemas
+        for (ns, cname, prov, det, loc) in &user_colls {
             writeln!(
                 out,
-                "CREATE COLLATION public.{} (provider = {}, locale = {}, deterministic = {});",
-                quote_ident(cname),
+                "CREATE COLLATION {} (provider = {}, locale = {}, deterministic = {});",
+                qualify_ident(ns, cname),
                 prov,
                 quote_sql_literal(loc),
-                det
+                if *det { "true" } else { "false" }
             )?;
         }
         if !user_colls.is_empty() {
             writeln!(out)?;
         }
 
-        // 3. Custom Enum Types
-        let mut enums: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // 3. Custom Enum Types across all user schemas
+        let mut enums: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         for r in &enum_rows {
-            let tname = cell_req(r, 1)?.to_owned();
-            let label = cell_req(r, 2)?.to_owned();
-            enums.entry(tname).or_default().push(label);
+            let ns = cell_req(r, 1)?.to_owned();
+            let tname = cell_req(r, 2)?.to_owned();
+            let label = cell_req(r, 3)?.to_owned();
+            enums.entry((ns, tname)).or_default().push(label);
         }
-        for (tname, labels) in &enums {
+        for ((ns, tname), labels) in &enums {
             let vals: Vec<String> = labels.iter().map(|l| quote_sql_literal(l)).collect();
             writeln!(
                 out,
-                "CREATE TYPE public.{} AS ENUM ({});",
-                quote_ident(tname),
+                "CREATE TYPE {} AS ENUM ({});",
+                qualify_ident(ns, tname),
                 vals.join(", ")
             )?;
-        }
-        let comp_rows = sess.query(
-            "SELECT t.oid, t.typname, a.attname, format_type(a.atttypid, a.atttypmod) \
-             FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
-             JOIN pg_attribute a ON a.attrelid = t.typrelid \
-             WHERE n.nspname = 'public' AND t.typtype = 'c' AND a.attnum > 0 AND NOT a.attisdropped \
-             ORDER BY t.oid, a.attnum",
-        )?;
-        let mut comps: BTreeMap<(u32, String), Vec<(String, String)>> = BTreeMap::new();
-        for r in &comp_rows {
-            let oid: u32 = cell_req(r, 0)?.parse()?;
-            comps
-                .entry((oid, cell_req(r, 1)?.to_owned()))
-                .or_default()
-                .push((cell_req(r, 2)?.to_owned(), cell_req(r, 3)?.to_owned()));
-        }
-        for ((_, tname), fields) in &comps {
-            let defs: Vec<String> = fields.iter().map(|(f, ty)| format!("{} {ty}", quote_ident(f))).collect();
-            writeln!(out, "CREATE TYPE public.{} AS ({});", quote_ident(tname), defs.join(", "))?;
-        }
-        let rng_rows = sess.query(
-            "SELECT t.typname, format_type(r.rngsubtype, -1) \
-             FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
-             JOIN pg_range r ON r.rngtypid = t.oid \
-             WHERE n.nspname = 'public' AND t.typtype = 'r' ORDER BY t.oid",
-        )?;
-        for r in &rng_rows {
-            writeln!(out, "CREATE TYPE public.{} AS RANGE (SUBTYPE = {});", quote_ident(cell_req(r, 0)?), cell_req(r, 1)?)?;
-        }
-        let dom_rows = sess.query(
-            "SELECT t.oid, t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typdefault \
-             FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
-             WHERE n.nspname = 'public' AND t.typtype = 'd' ORDER BY t.oid",
-        )?;
-        for r in &dom_rows {
-            let doid: u32 = cell_req(r, 0)?.parse()?;
-            let dname = cell_req(r, 1)?;
-            let bty = cell_req(r, 2)?;
-            let nn = if cell_req(r, 3)? == "t" { " NOT NULL" } else { "" };
-            let def = r.get(4).and_then(|v| v.as_deref()).map(|s| format!(" DEFAULT {s}")).unwrap_or_default();
-            let mut chks = String::new();
-            for cr in &con_rows {
-                let crel: u32 = cell_req(cr, 3)?.parse().unwrap_or(0);
-                if crel == 0 {
-                    let cdef = cell_req(cr, 5).unwrap_or("");
-                    if !cdef.is_empty() {
-                        let cid: u32 = cell_req(cr, 0)?.parse().unwrap_or(0);
-                        let cname = cell_req(cr, 1)?;
-                        let hit = sess.query(&format!("SELECT contypid FROM pg_constraint WHERE oid = {cid}"))?;
-                        if hit.first().and_then(|hr| hr.first()).and_then(|v| v.as_deref()) == Some(&doid.to_string()) {
-                            let _ = write!(chks, " CONSTRAINT {} {cdef}", quote_ident(cname));
-                        }
-                    }
-                }
-            }
-            writeln!(out, "CREATE DOMAIN public.{} AS {bty}{def}{nn}{chks};", quote_ident(dname))?;
-        }
-        if !comps.is_empty() || !rng_rows.is_empty() || !dom_rows.is_empty() {
-            writeln!(out)?;
         }
         if !enums.is_empty() {
             writeln!(out)?;
         }
 
-        // 4. Standalone Sequences
+        // 3b. Composite Types, Custom Ranges & Domains across all user schemas (dependency-ordered)
+        let comp_rows = sess.query(&format!(
+            "SELECT t.oid, n.nspname, t.typname, a.attname, a.atttypid, \
+                    format_type(a.atttypid, a.atttypmod) \
+             FROM pg_type t \
+             JOIN pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_class c ON c.oid = t.typrelid \
+             JOIN pg_attribute a ON a.attrelid = t.typrelid \
+             WHERE {NS_USER_FILTER} AND t.typtype = 'c' AND c.relkind = 'c' \
+               AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY n.nspname, t.typname, t.oid, a.attnum"
+        ))?;
+        let rng_rows = sess.query(&format!(
+            "SELECT t.oid, n.nspname, t.typname, r.rngsubtype, format_type(r.rngsubtype, -1), \
+                    r.rngcollation, r.rngcanonical, r.rngsubdiff \
+             FROM pg_type t \
+             JOIN pg_namespace n ON n.oid = t.typnamespace \
+             JOIN pg_range r ON r.rngtypid = t.oid \
+             WHERE {NS_USER_FILTER} AND t.typtype = 'r' \
+             ORDER BY n.nspname, t.typname, t.oid"
+        ))?;
+        let dom_rows = sess.query(&format!(
+            "SELECT t.oid, n.nspname, t.typname, t.typbasetype, \
+                    format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typdefault \
+             FROM pg_type t \
+             JOIN pg_namespace n ON n.oid = t.typnamespace \
+             WHERE {NS_USER_FILTER} AND t.typtype = 'd' \
+             ORDER BY n.nspname, t.typname, t.oid"
+        ))?;
+
+        let unwrap_type_dep = |oid: u32| -> u32 {
+            if let Some(ut) = meta.user_types.get(&oid)
+                && ut.typtype == "b"
+                && ut.typelem != 0
+            {
+                ut.typelem
+            } else {
+                oid
+            }
+        };
+
+        struct TypeDdlEntry {
+            oid: u32,
+            schema: String,
+            name: String,
+            deps: Vec<u32>,
+            ddl: String,
+        }
+        struct CompField {
+            name: String,
+            dep_oid: u32,
+            type_sql: String,
+        }
+
+        // Collect all non-enum user types for dependency-ordered emission.
+        let mut typed_ddls: Vec<TypeDdlEntry> = Vec::new();
+
+        let mut comps: BTreeMap<(String, String, u32), Vec<CompField>> = BTreeMap::new();
+        for r in &comp_rows {
+            let oid: u32 = cell_req(r, 0)?.parse()?;
+            let ns = cell_req(r, 1)?.to_owned();
+            let tname = cell_req(r, 2)?.to_owned();
+            let fname = cell_req(r, 3)?.to_owned();
+            let foid: u32 = cell_req(r, 4)?.parse()?;
+            let fty = format_type_with_schema(foid, cell_req(r, 5)?, &meta);
+            comps.entry((ns, tname, oid)).or_default().push(CompField {
+                name: fname,
+                dep_oid: unwrap_type_dep(foid),
+                type_sql: fty,
+            });
+        }
+        for ((ns, tname, oid), fields) in &comps {
+            let deps: Vec<u32> = fields.iter().map(|f| f.dep_oid).collect();
+            let defs: Vec<String> = fields
+                .iter()
+                .map(|f| format!("{} {}", quote_ident(&f.name), f.type_sql))
+                .collect();
+            let ddl = format!(
+                "CREATE TYPE {} AS ({});",
+                qualify_ident(ns, tname),
+                defs.join(", ")
+            );
+            typed_ddls.push(TypeDdlEntry {
+                oid: *oid,
+                schema: ns.clone(),
+                name: tname.clone(),
+                deps,
+                ddl,
+            });
+        }
+
+        for r in &rng_rows {
+            let oid: u32 = cell_req(r, 0)?.parse()?;
+            let ns = cell_req(r, 1)?.to_owned();
+            let tname = cell_req(r, 2)?.to_owned();
+            let sub_oid: u32 = cell_req(r, 3)?.parse()?;
+            let sub_ty = format_type_with_schema(sub_oid, cell_req(r, 4)?, &meta);
+            let coll_oid: u32 = cell_req(r, 5)?.parse().unwrap_or(0);
+            let canon = cell_req(r, 6)?;
+            let subdiff = cell_req(r, 7)?;
+            let mut extra = String::new();
+            if coll_oid != 0
+                && coll_oid != 100
+                && let Some((csc, cname)) = collations_by_oid.get(&coll_oid)
+            {
+                let c_sql = if csc == "pg_catalog" {
+                    quote_ident(cname)
+                } else {
+                    qualify_ident(csc, cname)
+                };
+                let _ = write!(extra, ", COLLATION = {c_sql}");
+            }
+            if !canon.is_empty() && canon != "-" {
+                let _ = write!(extra, ", CANONICAL = {canon}");
+            }
+            if !subdiff.is_empty() && subdiff != "-" {
+                let _ = write!(extra, ", SUBTYPE_DIFF = {subdiff}");
+            }
+            let ddl = format!(
+                "CREATE TYPE {} AS RANGE (SUBTYPE = {sub_ty}{extra});",
+                qualify_ident(&ns, &tname)
+            );
+            typed_ddls.push(TypeDdlEntry {
+                oid,
+                schema: ns,
+                name: tname,
+                deps: vec![unwrap_type_dep(sub_oid)],
+                ddl,
+            });
+        }
+
+        for r in &dom_rows {
+            let doid: u32 = cell_req(r, 0)?.parse()?;
+            let ns = cell_req(r, 1)?.to_owned();
+            let dname = cell_req(r, 2)?.to_owned();
+            let base_oid: u32 = cell_req(r, 3)?.parse()?;
+            let bty = format_type_with_schema(base_oid, cell_req(r, 4)?, &meta);
+            let nn = if cell_req(r, 5)? == "t" { " NOT NULL" } else { "" };
+            let def = r
+                .get(6)
+                .and_then(|v| v.as_deref())
+                .map(|s| format!(" DEFAULT {s}"))
+                .unwrap_or_default();
+            let mut chks = String::new();
+            if let Some(dcs) = dom_cons.get(&doid) {
+                for (cname, cdef) in dcs {
+                    let _ = write!(chks, " CONSTRAINT {} {cdef}", quote_ident(cname));
+                }
+            }
+            let ddl = format!(
+                "CREATE DOMAIN {} AS {bty}{def}{nn}{chks};",
+                qualify_ident(&ns, &dname)
+            );
+            typed_ddls.push(TypeDdlEntry {
+                oid: doid,
+                schema: ns,
+                name: dname,
+                deps: vec![unwrap_type_dep(base_oid)],
+                ddl,
+            });
+        }
+
+        typed_ddls.sort_by(|a, b| {
+            a.schema
+                .cmp(&b.schema)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.oid.cmp(&b.oid))
+        });
+        let type_id_set: HashSet<u32> = typed_ddls.iter().map(|t| t.oid).collect();
+        let mut placed_types: HashSet<u32> = HashSet::new();
+        let mut emitted_types = false;
+        while placed_types.len() < typed_ddls.len() {
+            let mut progressed = false;
+            for entry in &typed_ddls {
+                if placed_types.contains(&entry.oid) {
+                    continue;
+                }
+                if entry
+                    .deps
+                    .iter()
+                    .all(|d| !type_id_set.contains(d) || placed_types.contains(d))
+                {
+                    writeln!(out, "{}", entry.ddl)?;
+                    placed_types.insert(entry.oid);
+                    emitted_types = true;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                for entry in &typed_ddls {
+                    if placed_types.insert(entry.oid) {
+                        writeln!(out, "{}", entry.ddl)?;
+                        emitted_types = true;
+                    }
+                }
+            }
+        }
+        if emitted_types {
+            writeln!(out)?;
+        }
+
+        // 3c. Foreign Data Wrappers, Foreign Servers & User Mappings
+        let mut emitted_fdw = false;
+        for r in &fdw_rows {
+            let fdwname = cell_req(r, 1)?;
+            // Built-in extension wrappers are created automatically by CREATE EXTENSION.
+            if ext_names_set.contains(fdwname) {
+                continue;
+            }
+            let opts = format_fdw_options(r.get(3).and_then(|v| v.as_deref()));
+            writeln!(
+                out,
+                "CREATE FOREIGN DATA WRAPPER {}{opts};",
+                fmt_ident(fdwname)
+            )?;
+            emitted_fdw = true;
+        }
+        for r in &srv_rows {
+            let srvname = cell_req(r, 1)?;
+            let fdw_oid: u32 = cell_req(r, 3)?.parse()?;
+            let Some(fdwname) = fdw_name_by_oid.get(&fdw_oid) else {
+                continue;
+            };
+            let stype = r
+                .get(4)
+                .and_then(|v| v.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" TYPE {}", quote_sql_literal(s)))
+                .unwrap_or_default();
+            let sver = r
+                .get(5)
+                .and_then(|v| v.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" VERSION {}", quote_sql_literal(s)))
+                .unwrap_or_default();
+            let opts = format_fdw_options(r.get(6).and_then(|v| v.as_deref()));
+            writeln!(
+                out,
+                "CREATE SERVER {}{stype}{sver} FOREIGN DATA WRAPPER {}{opts};",
+                fmt_ident(srvname),
+                fmt_ident(fdwname)
+            )?;
+            emitted_fdw = true;
+        }
+        for r in &um_rows {
+            let srvname = cell_req(r, 0)?;
+            let umuser: u32 = cell_req(r, 1)?.parse()?;
+            let usename = cell_req(r, 2)?;
+            let user_sql = if umuser == 0 || usename.eq_ignore_ascii_case("public") {
+                String::from("PUBLIC")
+            } else {
+                quote_ident(usename)
+            };
+            let opts = format_fdw_options(r.get(3).and_then(|v| v.as_deref()));
+            writeln!(
+                out,
+                "CREATE USER MAPPING FOR {user_sql} SERVER {}{opts};",
+                fmt_ident(srvname)
+            )?;
+            emitted_fdw = true;
+        }
+        if emitted_fdw {
+            writeln!(out)?;
+        }
+
+        // 4. Standalone Sequences across all user schemas (skip synthetic serial & identity seqs)
         let mut seqs: Vec<&RelInfo> = rels_by_oid
             .values()
-            .filter(|r| r.kind == "S")
+            .filter(|r| {
+                r.kind == "S"
+                    && meta.tables.contains_key(&r.oid)
+                    && !identity_seq_oids.contains(&r.oid)
+            })
             .collect();
-        seqs.sort_by(|a, b| a.name.cmp(&b.name));
+        seqs.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
         for s in &seqs {
-            let start = meta.tables.get(&s.oid).map(|t| t.seq_start).unwrap_or(1);
-            if start != 1 {
-                writeln!(
-                    out,
-                    "CREATE SEQUENCE public.{} START WITH {start};",
-                    quote_ident(&s.name)
-                )?;
+            let opts = if let Some(sm) = seq_metas.get(&s.oid) {
+                format_seq_options(sm, true)
             } else {
-                writeln!(out, "CREATE SEQUENCE public.{};", quote_ident(&s.name))?;
-            }
+                let start = meta.tables.get(&s.oid).map(|t| t.seq_start).unwrap_or(1);
+                if start != 1 {
+                    format!(" START WITH {start}")
+                } else {
+                    String::new()
+                }
+            };
+            writeln!(
+                out,
+                "CREATE SEQUENCE {}{opts};",
+                qualify_ident(&s.schema, &s.name)
+            )?;
         }
         if !seqs.is_empty() {
             writeln!(out)?;
         }
 
-        // 5. Tables & Partitions in topological parent-before-child order
+        // 5. Tables, Partitions, Inherited Tables & Foreign Tables in topological parent-before-child order
         let mut table_oids: Vec<u32> = rels_by_oid
             .values()
-            .filter(|r| r.kind == "r" || r.kind == "p")
+            .filter(|r| r.kind == "r" || r.kind == "p" || r.kind == "f")
             .map(|r| r.oid)
             .collect();
-        table_oids.sort_by(|a, b| rels_by_oid[a].name.cmp(&rels_by_oid[b].name));
+        table_oids.sort_by(|a, b| {
+            let ra = &rels_by_oid[a];
+            let rb = &rels_by_oid[b];
+            ra.schema
+                .cmp(&rb.schema)
+                .then_with(|| ra.name.cmp(&rb.name))
+        });
 
+        let table_oid_set: HashSet<u32> = table_oids.iter().copied().collect();
         let mut ordered_tables: Vec<u32> = Vec::with_capacity(table_oids.len());
         let mut placed: HashSet<u32> = HashSet::new();
         while ordered_tables.len() < table_oids.len() {
@@ -4266,11 +5157,20 @@ fn dump_database_sql(
                 if placed.contains(&oid) {
                     continue;
                 }
-                let parent_ready = match meta.part_links.get(&oid) {
-                    Some(link) => placed.contains(&link.parent_oid),
+                let part_parent_ready = match meta.part_links.get(&oid) {
+                    Some(link) => {
+                        !table_oid_set.contains(&link.parent_oid)
+                            || placed.contains(&link.parent_oid)
+                    }
                     None => true,
                 };
-                if parent_ready {
+                let inh_parents_ready = match meta.inherits.get(&oid) {
+                    Some(parents) => parents
+                        .iter()
+                        .all(|&(_, poid)| !table_oid_set.contains(&poid) || placed.contains(&poid)),
+                    None => true,
+                };
+                if part_parent_ready && inh_parents_ready {
                     placed.insert(oid);
                     ordered_tables.push(oid);
                     progressed = true;
@@ -4287,17 +5187,37 @@ fn dump_database_sql(
 
         for &toid in &ordered_tables {
             let rel = &rels_by_oid[&toid];
+            let qrel = qualify_ident(&rel.schema, &rel.name);
+
+            // Foreign table (`relkind = 'f'`).
+            if rel.kind == "f" {
+                if let Some((srvname, ft_opts_raw)) = ft_by_relid.get(&toid) {
+                    let cols = attrs_by_rel.get(&toid).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut items: Vec<String> = Vec::with_capacity(cols.len());
+                    for col in cols {
+                        let ty = format_type_with_schema(col.type_oid, &col.type_text, &meta);
+                        let nn = if col.not_null { " NOT NULL" } else { "" };
+                        items.push(format!("    {} {ty}{nn}", quote_ident(&col.name)));
+                    }
+                    let opts = format_fdw_options(ft_opts_raw.as_deref());
+                    writeln!(out, "CREATE FOREIGN TABLE {qrel} (")?;
+                    writeln!(out, "{}", items.join(",\n"))?;
+                    writeln!(out, ") SERVER {}{opts};", fmt_ident(srvname))?;
+                    writeln!(out)?;
+                }
+                continue;
+            }
+
             let part_clause = format_partition_by_clause(toid, &meta, &attrs_by_rel);
             if rel.is_partition
                 && let Some(link) = meta.part_links.get(&toid)
                 && let Some(parent) = rels_by_oid.get(&link.parent_oid)
             {
                 let bound = format_partition_bound(link);
+                let qparent = qualify_ident(&parent.schema, &parent.name);
                 writeln!(
                     out,
-                    "CREATE TABLE public.{} PARTITION OF public.{} {bound}{part_clause};",
-                    quote_ident(&rel.name),
-                    quote_ident(&parent.name),
+                    "CREATE TABLE {qrel} PARTITION OF {qparent} {bound}{part_clause};",
                 )?;
                 // Emit any child-local constraints not already inherited from parent.
                 let parent_defs: HashSet<(&str, &str)> = cons_by_rel
@@ -4313,8 +5233,7 @@ fn dump_database_sql(
                         if !parent_defs.contains(&(c.contype.as_str(), c.def.as_str())) {
                             writeln!(
                                 out,
-                                "ALTER TABLE public.{} ADD CONSTRAINT {} {};",
-                                quote_ident(&rel.name),
+                                "ALTER TABLE {qrel} ADD CONSTRAINT {} {};",
                                 quote_ident(&c.name),
                                 c.def
                             )?;
@@ -4325,28 +5244,75 @@ fn dump_database_sql(
                 continue;
             }
 
-            // Regular or root partitioned table.
+            // Regular, inherited, or root partitioned table.
+            let inh_parents = meta.inherits.get(&toid);
+            let mut inherited_checks: HashSet<&str> = HashSet::new();
+            if let Some(parents) = inh_parents {
+                for &(_, poid) in parents {
+                    if let Some(pcs) = cons_by_rel.get(&poid) {
+                        for c in pcs {
+                            if c.contype == "c" {
+                                inherited_checks.insert(c.def.as_str());
+                            }
+                        }
+                    }
+                }
+            }
+
             let cols = attrs_by_rel.get(&toid).map(Vec::as_slice).unwrap_or(&[]);
             let meta_table = meta.tables.get(&toid);
             let mut items: Vec<String> = Vec::new();
-            for (ci, col) in cols.iter().enumerate() {
-                let mcol = meta_table.and_then(|mt| mt.cols.get(ci));
+            for col in cols {
+                // For INHERITS child tables, omit purely inherited columns so parent definitions
+                // are inherited cleanly without duplicate declarations.
+                if inh_parents.is_some() && !col.is_local {
+                    continue;
+                }
+                let mcol = if col.attnum > 0 {
+                    meta_table.and_then(|mt| mt.cols.get((col.attnum - 1) as usize))
+                } else {
+                    None
+                };
                 let is_auto_inc = mcol.is_some_and(|mc| mc.auto_inc);
                 let mut def = String::new();
                 write!(def, "    {} ", quote_ident(&col.name))?;
-                if is_auto_inc {
+                if col.identity == "a" || col.identity == "d" {
+                    let ty = format_type_with_schema(col.type_oid, &col.type_text, &meta);
+                    let how = if col.identity == "a" {
+                        "ALWAYS"
+                    } else {
+                        "BY DEFAULT"
+                    };
+                    write!(def, "{ty} GENERATED {how} AS IDENTITY")?;
+                    if let Some(mc) = mcol
+                        && mc.default_seq != 0
+                        && let Some(sm) = seq_metas.get(&mc.default_seq)
+                    {
+                        let sopts = format_seq_options(sm, false);
+                        if !sopts.is_empty() {
+                            write!(def, " ({})", sopts.trim())?;
+                        }
+                    }
+                } else if is_auto_inc {
                     match col.type_oid {
                         20 => def.push_str("bigserial"),
                         21 => def.push_str("smallserial"),
                         _ => def.push_str("serial"),
                     }
                 } else {
-                    let ty = if meta.user_types.contains_key(&col.type_oid) {
-                        format!("public.{}", quote_ident(&meta.user_types[&col.type_oid]))
-                    } else {
-                        col.type_text.clone()
-                    };
+                    let ty = format_type_with_schema(col.type_oid, &col.type_text, &meta);
                     def.push_str(&ty);
+                    if col.collation_oid != 0
+                        && col.collation_oid != 100
+                        && let Some((csc, cname)) = collations_by_oid.get(&col.collation_oid)
+                    {
+                        let c_sql = if csc == "pg_catalog" {
+                            quote_ident(cname)
+                        } else {
+                            qualify_ident(csc, cname)
+                        };
+                        write!(def, " COLLATE {c_sql}")?;
+                    }
                     if col.not_null {
                         def.push_str(" NOT NULL");
                     }
@@ -4354,18 +5320,17 @@ fn dump_database_sql(
                         if let Some(expr) = &col.default_expr {
                             write!(def, " GENERATED ALWAYS AS ({expr}) STORED")?;
                         }
+                    } else if let Some(mc) = mcol
+                        && mc.default_seq != 0
+                        && let Some(seq_rel) = rels_by_oid.get(&mc.default_seq)
+                    {
+                        let seq_lit = quote_sql_literal(&format_regclass_name(
+                            &seq_rel.schema,
+                            &seq_rel.name,
+                        ));
+                        write!(def, " DEFAULT nextval({seq_lit}::regclass)")?;
                     } else if let Some(expr) = &col.default_expr {
-                        let fixed = if let Some(prefix) = expr.strip_suffix("::-") {
-                            format!("{prefix}::{ty}")
-                        } else if meta.user_types.contains_key(&col.type_oid)
-                            && !expr.starts_with('\'')
-                            && !expr.contains('(')
-                            && !expr.eq_ignore_ascii_case("null")
-                        {
-                            format!("{}::{ty}", quote_sql_literal(expr))
-                        } else {
-                            expr.clone()
-                        };
+                        let fixed = fix_default_expr(expr, col.type_oid, &meta);
                         write!(def, " DEFAULT {fixed}")?;
                     }
                 }
@@ -4374,13 +5339,60 @@ fn dump_database_sql(
 
             if let Some(cons) = cons_by_rel.get(&toid) {
                 for c in cons {
+                    if c.contype == "c" && inherited_checks.contains(c.def.as_str()) {
+                        continue;
+                    }
                     items.push(format!("    CONSTRAINT {} {}", quote_ident(&c.name), c.def));
                 }
             }
 
-            writeln!(out, "CREATE TABLE public.{} (", quote_ident(&rel.name))?;
-            writeln!(out, "{}", items.join(",\n"))?;
-            writeln!(out, "){part_clause};")?;
+            let inherits_clause = if let Some(parents) = inh_parents {
+                let pnames: Vec<String> = parents
+                    .iter()
+                    .filter_map(|&(_, poid)| {
+                        rels_by_oid
+                            .get(&poid)
+                            .map(|pr| qualify_ident(&pr.schema, &pr.name))
+                    })
+                    .collect();
+                if pnames.is_empty() {
+                    String::new()
+                } else {
+                    format!(" INHERITS ({})", pnames.join(", "))
+                }
+            } else {
+                String::new()
+            };
+
+            if items.is_empty() {
+                writeln!(out, "CREATE TABLE {qrel} (){inherits_clause}{part_clause};")?;
+            } else {
+                writeln!(out, "CREATE TABLE {qrel} (")?;
+                writeln!(out, "{}", items.join(",\n"))?;
+                writeln!(out, "){inherits_clause}{part_clause};")?;
+            }
+            writeln!(out)?;
+        }
+
+        // 5b. Sequence `OWNED BY` links for standalone sequences
+        let mut emitted_owned_by = false;
+        for s in &seqs {
+            if let Some(&(toid, attnum)) = seq_owned_by.get(&s.oid)
+                && let Some(tbl) = rels_by_oid.get(&toid)
+                && let Some(cols) = attrs_by_rel.get(&toid)
+                && let Some(col) = cols.iter().find(|c| c.attnum == attnum)
+            {
+                writeln!(
+                    out,
+                    "ALTER SEQUENCE {} OWNED BY {}.{};",
+                    qualify_ident(&s.schema, &s.name),
+                    qualify_ident(&tbl.schema, &tbl.name),
+                    quote_ident(&col.name)
+                )?;
+                emitted_owned_by = true;
+            }
+        }
+        if emitted_owned_by {
             writeln!(out)?;
         }
     }
@@ -4391,7 +5403,7 @@ fn dump_database_sql(
             .values()
             .filter(|r| r.kind == "r")
             .collect();
-        leaf_tables.sort_by(|a, b| a.name.cmp(&b.name));
+        leaf_tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
 
         for rel in &leaf_tables {
             let cols = attrs_by_rel
@@ -4408,6 +5420,7 @@ fn dump_database_sql(
             }
             let col_list: Vec<String> = non_gen.iter().map(|c| quote_ident(c)).collect();
             let cols_joined = col_list.join(", ");
+            let qrel = qualify_ident(&rel.schema, &rel.name);
 
             // Deterministic row ordering: order by primary key columns when present.
             let pk_order = meta
@@ -4424,29 +5437,22 @@ fn dump_database_sql(
                         .collect::<Vec<_>>()
                         .join(", ")
                 });
+            // Use `FROM ONLY` so parent tables with INHERITS children dump only their own rows.
             let select_sql = if let Some(order_cols) = pk_order
                 && !order_cols.is_empty()
             {
                 format!(
-                    "COPY (SELECT {cols_joined} FROM public.{} ORDER BY {order_cols}) TO STDOUT",
-                    quote_ident(&rel.name)
+                    "COPY (SELECT {cols_joined} FROM ONLY {qrel} ORDER BY {order_cols}) TO STDOUT"
                 )
             } else {
-                format!(
-                    "COPY (SELECT {cols_joined} FROM public.{}) TO STDOUT",
-                    quote_ident(&rel.name)
-                )
+                format!("COPY (SELECT {cols_joined} FROM ONLY {qrel}) TO STDOUT")
             };
 
             let copy_bytes = sess.copy_out(&select_sql)?;
             if !copy_bytes.is_empty() {
                 let copy_str = std::str::from_utf8(&copy_bytes)
                     .map_err(|_| "non-UTF-8 COPY output from engine")?;
-                writeln!(
-                    out,
-                    "COPY public.{} ({cols_joined}) FROM stdin;",
-                    quote_ident(&rel.name)
-                )?;
+                writeln!(out, "COPY {qrel} ({cols_joined}) FROM stdin;")?;
                 out.push_str(copy_str);
                 if !copy_str.ends_with('\n') {
                     out.push('\n');
@@ -4456,32 +5462,53 @@ fn dump_database_sql(
             }
         }
 
-        // Restore sequence values accurately (both standalone sequences and serial/bigserial).
-        let mut seq_sets: Vec<(String, i64)> = Vec::new();
+        // Restore sequence values accurately (standalone, identity, and serial/bigserial).
+        let mut seq_sets: Vec<(String, String, i64, bool)> = Vec::new();
         for rel in rels_by_oid.values() {
-            if rel.kind == "S" {
+            if rel.kind == "S" && meta.tables.contains_key(&rel.oid) {
                 if let Some(mt) = meta.tables.get(&rel.oid) {
-                    seq_sets.push((rel.name.clone(), mt.next_seq.max(1)));
+                    if let Some(Some(lv)) =
+                        seq_last_vals.get(&(rel.schema.clone(), rel.name.clone()))
+                    {
+                        seq_sets.push((rel.schema.clone(), rel.name.clone(), *lv, true));
+                    } else {
+                        let val = if let Some(sm) = seq_metas.get(&rel.oid) {
+                            mt.next_seq.clamp(sm.min_val, sm.max_val)
+                        } else {
+                            mt.next_seq.max(1)
+                        };
+                        seq_sets.push((rel.schema.clone(), rel.name.clone(), val, false));
+                    }
                 }
             } else if (rel.kind == "r" || rel.kind == "p")
                 && let Some(mt) = meta.tables.get(&rel.oid)
             {
                 for col in &mt.cols {
-                    if col.auto_inc {
-                        seq_sets.push((
-                            format!("{}_{}_seq", rel.name, col.name),
-                            mt.next_seq.max(1),
-                        ));
+                    if col.auto_inc && col.default_seq == 0 {
+                        let seq_name = format!("{}_{}_seq", rel.name, col.name);
+                        if let Some(Some(lv)) =
+                            seq_last_vals.get(&(rel.schema.clone(), seq_name.clone()))
+                        {
+                            seq_sets.push((rel.schema.clone(), seq_name, *lv, true));
+                        } else {
+                            seq_sets.push((
+                                rel.schema.clone(),
+                                seq_name,
+                                mt.next_seq.max(1),
+                                false,
+                            ));
+                        }
                     }
                 }
             }
         }
-        seq_sets.sort_by(|a, b| a.0.cmp(&b.0));
-        for (seq_name, next_val) in &seq_sets {
+        seq_sets.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (seq_schema, seq_name, val, is_called) in &seq_sets {
             writeln!(
                 out,
-                "SELECT pg_catalog.setval({}, {next_val}, false);",
-                quote_sql_literal(&format_regclass_name(seq_name))
+                "SELECT pg_catalog.setval({}, {val}, {});",
+                quote_sql_literal(&format_regclass_name(seq_schema, seq_name)),
+                if *is_called { "true" } else { "false" }
             )?;
         }
         if !seq_sets.is_empty() {
@@ -4491,13 +5518,13 @@ fn dump_database_sql(
 
     // --- SCHEMA POST-DATA ---
     if mode != DumpMode::DataOnly {
-        // 6. Secondary Indexes on tables (skip PK/UNIQUE constraint indexes & auto-propagated child indexes)
-        let mut table_indexes: Vec<&MetaIndex> = Vec::new();
-        let mut matview_indexes: Vec<&MetaIndex> = Vec::new();
+        // 6. Secondary Indexes on tables (skip PK/UNIQUE constraint indexes; preserve partitioned
+        //    index links with `ON ONLY` + `ALTER INDEX ... ATTACH PARTITION`).
+        let mut eligible_idx_oids: HashSet<u32> = HashSet::new();
         for r in &idx_rows {
             let idx_oid: u32 = cell_req(r, 0)?.parse()?;
             let is_primary = cell_req(r, 4)? == "t";
-            if is_primary || meta.propagated_child_indexes.contains(&idx_oid) {
+            if is_primary {
                 continue;
             }
             let Some(ix) = meta.indexes.get(&idx_oid) else {
@@ -4506,38 +5533,102 @@ fn dump_database_sql(
             if ix.is_constraint || (ix.unique && ix.name.ends_with("_key")) {
                 continue;
             }
+            if rels_by_oid.contains_key(&ix.table_oid) {
+                eligible_idx_oids.insert(idx_oid);
+            }
+        }
+        let mut part_idx_attachments: Vec<(u32, u32)> = meta
+            .part_index_links
+            .iter()
+            .copied()
+            .filter(|(p, c)| eligible_idx_oids.contains(p) && eligible_idx_oids.contains(c))
+            .collect();
+        let parent_idx_with_children: HashSet<u32> =
+            part_idx_attachments.iter().map(|&(p, _)| p).collect();
+
+        let mut table_indexes: Vec<(u32, &MetaIndex, bool)> = Vec::new();
+        let mut matview_indexes: Vec<&MetaIndex> = Vec::new();
+        for r in &idx_rows {
+            let idx_oid: u32 = cell_req(r, 0)?.parse()?;
+            if !eligible_idx_oids.contains(&idx_oid) {
+                continue;
+            }
+            let Some(ix) = meta.indexes.get(&idx_oid) else {
+                continue;
+            };
+            // Skip auto-propagated child indexes only when their parent index wasn't tracked via
+            // `part_idx_attachments`.
+            let is_attached_child = part_idx_attachments.iter().any(|&(_, c)| c == idx_oid);
+            if meta.propagated_child_indexes.contains(&idx_oid) && !is_attached_child {
+                continue;
+            }
             if let Some(rel) = rels_by_oid.get(&ix.table_oid) {
                 if rel.kind == "m" {
                     matview_indexes.push(ix);
                 } else {
-                    table_indexes.push(ix);
+                    let only_parent =
+                        rel.kind == "p" && parent_idx_with_children.contains(&idx_oid);
+                    table_indexes.push((idx_oid, ix, only_parent));
                 }
             }
         }
         table_indexes.sort_by(|a, b| {
-            rels_by_oid[&a.table_oid]
-                .name
-                .cmp(&rels_by_oid[&b.table_oid].name)
-                .then_with(|| a.name.cmp(&b.name))
+            let ra = &rels_by_oid[&a.1.table_oid];
+            let rb = &rels_by_oid[&b.1.table_oid];
+            // Emit parent partitioned indexes before child indexes.
+            (rb.kind == "p")
+                .cmp(&(ra.kind == "p"))
+                .then_with(|| ra.schema.cmp(&rb.schema))
+                .then_with(|| ra.name.cmp(&rb.name))
+                .then_with(|| a.1.name.cmp(&b.1.name))
         });
-        for ix in &table_indexes {
-            emit_create_index(&mut out, ix, &rels_by_oid[&ix.table_oid].name)?;
+        for &(_, ix, only_parent) in &table_indexes {
+            let rel = &rels_by_oid[&ix.table_oid];
+            emit_create_index(&mut out, ix, &rel.schema, &rel.name, only_parent)?;
         }
-        if !table_indexes.is_empty() {
+        part_idx_attachments.sort_by(|a, b| {
+            let pa = &meta.indexes[&a.0];
+            let pb = &meta.indexes[&b.0];
+            let ca = &meta.indexes[&a.1];
+            let cb = &meta.indexes[&b.1];
+            rels_by_oid[&pa.table_oid]
+                .schema
+                .cmp(&rels_by_oid[&pb.table_oid].schema)
+                .then_with(|| pa.name.cmp(&pb.name))
+                .then_with(|| {
+                    rels_by_oid[&ca.table_oid]
+                        .schema
+                        .cmp(&rels_by_oid[&cb.table_oid].schema)
+                })
+                .then_with(|| ca.name.cmp(&cb.name))
+        });
+        for (poid, coid) in &part_idx_attachments {
+            let pix = &meta.indexes[poid];
+            let cix = &meta.indexes[coid];
+            let prel = &rels_by_oid[&pix.table_oid];
+            let crel = &rels_by_oid[&cix.table_oid];
+            writeln!(
+                out,
+                "ALTER INDEX {} ATTACH PARTITION {};",
+                qualify_ident(&prel.schema, &pix.name),
+                qualify_ident(&crel.schema, &cix.name)
+            )?;
+        }
+        if !table_indexes.is_empty() || !part_idx_attachments.is_empty() {
             writeln!(out)?;
         }
 
         // 7. Foreign Key Constraints (skip duplicate child FKs inherited from parent)
         fk_cons.sort_by(|a, b| {
-            let an = rels_by_oid
+            let as_ = rels_by_oid
                 .get(&a.relid)
-                .map(|r| r.name.as_str())
-                .unwrap_or("");
-            let bn = rels_by_oid
+                .map(|r| (r.schema.as_str(), r.name.as_str()))
+                .unwrap_or(("", ""));
+            let bs_ = rels_by_oid
                 .get(&b.relid)
-                .map(|r| r.name.as_str())
-                .unwrap_or("");
-            an.cmp(bn).then_with(|| a.name.cmp(&b.name))
+                .map(|r| (r.schema.as_str(), r.name.as_str()))
+                .unwrap_or(("", ""));
+            as_.cmp(&bs_).then_with(|| a.name.cmp(&b.name))
         });
         let parent_fks: HashSet<(u32, String)> = fk_cons
             .iter()
@@ -4556,8 +5647,8 @@ fn dump_database_sql(
             }
             writeln!(
                 out,
-                "ALTER TABLE public.{} ADD CONSTRAINT {} {};",
-                quote_ident(&rel.name),
+                "ALTER TABLE {} ADD CONSTRAINT {} {};",
+                qualify_ident(&rel.schema, &rel.name),
                 quote_ident(&fk.name),
                 fk.def
             )?;
@@ -4567,29 +5658,28 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
-        // 8. Functions (emitted before views & triggers so both can reference them)
+        // 8. Functions & Procedures (emitted before views & triggers so both can reference them)
         let mut funcs: Vec<&MetaFunc> = meta.functions.iter().collect();
-        funcs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.oid.cmp(&b.oid)));
+        funcs.sort_by(|a, b| {
+            a.schema
+                .cmp(&b.schema)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.oid.cmp(&b.oid))
+        });
         for f in &funcs {
-            let secdef = proc_identity_args
-                .get(&f.oid)
-                .map(|t| t.2)
-                .unwrap_or(false);
+            let secdef = proc_meta.get(&f.oid).map(|t| t.1).unwrap_or(false);
             emit_create_function(&mut out, f, secdef, &meta)?;
         }
         if !funcs.is_empty() {
             writeln!(out)?;
         }
 
-        // 9. Views (topological order via `view_deps`)
-        let view_defs: HashMap<&str, &str> = view_rows
-            .iter()
-            .filter_map(|r| Some((cell_req(r, 0).ok()?, cell_req(r, 1).ok()?)))
-            .collect();
+        // 9. Views across all user schemas (topological order via `view_deps`)
         let ordered_views = topo_sort_views(&rels_by_oid, &meta, "v");
         for void in &ordered_views {
             let rel = &rels_by_oid[void];
-            if let Some(def) = view_defs.get(rel.name.as_str()) {
+            if let Some(def) = view_defs_by_oid.get(void) {
+                let qrel = qualify_ident(&rel.schema, &rel.name);
                 let cols = attrs_by_rel
                     .get(void)
                     .map(|cs| {
@@ -4600,13 +5690,9 @@ fn dump_database_sql(
                     })
                     .unwrap_or_default();
                 if cols.is_empty() {
-                    writeln!(out, "CREATE VIEW public.{} AS {def};", quote_ident(&rel.name))?;
+                    writeln!(out, "CREATE VIEW {qrel} AS {def};")?;
                 } else {
-                    writeln!(
-                        out,
-                        "CREATE VIEW public.{} ({cols}) AS {def};",
-                        quote_ident(&rel.name)
-                    )?;
+                    writeln!(out, "CREATE VIEW {qrel} ({cols}) AS {def};")?;
                 }
             }
         }
@@ -4614,63 +5700,81 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
-        // 10. Materialized Views + their Indexes
-        let matview_defs: HashMap<&str, (bool, &str)> = matview_rows
-            .iter()
-            .filter_map(|r| {
-                Some((
-                    cell_req(r, 0).ok()?,
-                    (cell_req(r, 1).ok()? == "t", cell_req(r, 2).ok()?),
-                ))
-            })
-            .collect();
+        // 10. Materialized Views + their Indexes across all user schemas
         let ordered_matviews = topo_sort_views(&rels_by_oid, &meta, "m");
         for mvoid in &ordered_matviews {
             let rel = &rels_by_oid[mvoid];
-            if let Some((populated, def)) = matview_defs.get(rel.name.as_str()) {
-                let with_data = if mode == DumpMode::SchemaOnly || !*populated {
+            if let Some(def) = view_defs_by_oid.get(mvoid) {
+                let with_data = if mode == DumpMode::SchemaOnly || !rel.is_populated {
                     "WITH NO DATA"
                 } else {
                     "WITH DATA"
                 };
                 writeln!(
                     out,
-                    "CREATE MATERIALIZED VIEW public.{} AS {def} {with_data};",
-                    quote_ident(&rel.name)
+                    "CREATE MATERIALIZED VIEW {} AS {def} {with_data};",
+                    qualify_ident(&rel.schema, &rel.name)
                 )?;
             }
         }
         matview_indexes.sort_by(|a, b| {
-            rels_by_oid[&a.table_oid]
-                .name
-                .cmp(&rels_by_oid[&b.table_oid].name)
+            let ra = &rels_by_oid[&a.table_oid];
+            let rb = &rels_by_oid[&b.table_oid];
+            ra.schema
+                .cmp(&rb.schema)
+                .then_with(|| ra.name.cmp(&rb.name))
                 .then_with(|| a.name.cmp(&b.name))
         });
         for ix in &matview_indexes {
-            emit_create_index(&mut out, ix, &rels_by_oid[&ix.table_oid].name)?;
+            let rel = &rels_by_oid[&ix.table_oid];
+            emit_create_index(&mut out, ix, &rel.schema, &rel.name, false)?;
         }
         if !ordered_matviews.is_empty() || !matview_indexes.is_empty() {
             writeln!(out)?;
         }
 
-        // 11. Triggers
-        let func_names: HashMap<u32, &str> = meta
+        // 10b. Rules across all user schemas
+        for r in &rule_rows {
+            let def = cell_req(r, 3)?.trim();
+            if def.is_empty() {
+                continue;
+            }
+            if def.ends_with(';') {
+                writeln!(out, "{def}")?;
+            } else {
+                writeln!(out, "{def};")?;
+            }
+        }
+        if !rule_rows.is_empty() {
+            writeln!(out)?;
+        }
+
+        // 11. Triggers across all user schemas
+        let func_info: HashMap<u32, (&str, &str)> = meta
             .functions
             .iter()
-            .map(|f| (f.oid, f.name.as_str()))
+            .map(|f| {
+                let sc = if f.schema.is_empty() {
+                    "public"
+                } else {
+                    f.schema.as_str()
+                };
+                (f.oid, (sc, f.name.as_str()))
+            })
             .collect();
         let mut triggers: Vec<&MetaTrigger> = meta.triggers.iter().collect();
         triggers.sort_by(|a, b| {
-            let an = rels_by_oid
+            let as_ = rels_by_oid
                 .get(&a.table_oid)
-                .map(|r| r.name.as_str())
-                .unwrap_or("");
-            let bn = rels_by_oid
+                .map(|r| (r.schema.as_str(), r.name.as_str()))
+                .unwrap_or(("", ""));
+            let bs_ = rels_by_oid
                 .get(&b.table_oid)
-                .map(|r| r.name.as_str())
-                .unwrap_or("");
-            an.cmp(bn).then_with(|| a.name.cmp(&b.name))
+                .map(|r| (r.schema.as_str(), r.name.as_str()))
+                .unwrap_or(("", ""));
+            as_.cmp(&bs_).then_with(|| a.name.cmp(&b.name))
         });
+        let mut emitted_triggers = false;
         for tg in &triggers {
             if tg.parent_oid != 0 {
                 continue;
@@ -4678,7 +5782,7 @@ fn dump_database_sql(
             let Some(rel) = rels_by_oid.get(&tg.table_oid) else {
                 continue;
             };
-            let Some(&fname) = func_names.get(&tg.function_oid) else {
+            let Some(&(fschema, fname)) = func_info.get(&tg.function_oid) else {
                 continue;
             };
             let mut events = Vec::new();
@@ -4730,59 +5834,53 @@ fn dump_database_sql(
                 String::new()
             };
             let args_clause: Vec<String> = tg.args.iter().map(|a| quote_sql_literal(a)).collect();
+            let qrel = qualify_ident(&rel.schema, &rel.name);
+            let qfn = qualify_ident(fschema, fname);
             writeln!(
                 out,
-                "CREATE {}TRIGGER {} {timing} {} ON public.{}{deferral}{ref_clause} FOR EACH {level}{when_clause} EXECUTE FUNCTION public.{}({});",
+                "CREATE {}TRIGGER {} {timing} {} ON {qrel}{deferral}{ref_clause} FOR EACH {level}{when_clause} EXECUTE FUNCTION {qfn}({});",
                 if tg.constraint { "CONSTRAINT " } else { "" },
                 quote_ident(&tg.name),
                 events.join(" OR "),
-                quote_ident(&rel.name),
-                quote_ident(fname),
                 args_clause.join(", ")
             )?;
             if !tg.enabled {
                 writeln!(
                     out,
-                    "ALTER TABLE public.{} DISABLE TRIGGER {};",
-                    quote_ident(&rel.name),
+                    "ALTER TABLE {qrel} DISABLE TRIGGER {};",
                     quote_ident(&tg.name)
                 )?;
             }
+            emitted_triggers = true;
         }
-        if !triggers.is_empty() {
+        if emitted_triggers {
             writeln!(out)?;
         }
 
-        // 12. Row-Level Security & Policies
+        // 12. Row-Level Security & Policies across all user schemas
         let mut rls_tables: Vec<&RelInfo> = rels_by_oid
             .values()
             .filter(|r| (r.kind == "r" || r.kind == "p") && (r.rls || r.force_rls))
             .collect();
-        rls_tables.sort_by(|a, b| a.name.cmp(&b.name));
+        rls_tables.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
         for rel in &rls_tables {
+            let qrel = qualify_ident(&rel.schema, &rel.name);
             if rel.rls {
-                writeln!(
-                    out,
-                    "ALTER TABLE public.{} ENABLE ROW LEVEL SECURITY;",
-                    quote_ident(&rel.name)
-                )?;
+                writeln!(out, "ALTER TABLE {qrel} ENABLE ROW LEVEL SECURITY;")?;
             }
             if rel.force_rls {
-                writeln!(
-                    out,
-                    "ALTER TABLE public.{} FORCE ROW LEVEL SECURITY;",
-                    quote_ident(&rel.name)
-                )?;
+                writeln!(out, "ALTER TABLE {qrel} FORCE ROW LEVEL SECURITY;")?;
             }
         }
         for r in &policy_rows {
-            let tname = cell_req(r, 0)?;
-            let pname = cell_req(r, 1)?;
-            let permissive = cell_req(r, 2)?;
-            let roles_raw = cell_req(r, 3)?;
-            let cmd = cell_req(r, 4)?;
-            let qual = r.get(5).and_then(|v| v.as_deref());
-            let with_check = r.get(6).and_then(|v| v.as_deref());
+            let sname = cell_req(r, 0)?;
+            let tname = cell_req(r, 1)?;
+            let pname = cell_req(r, 2)?;
+            let permissive = cell_req(r, 3)?;
+            let roles_raw = cell_req(r, 4)?;
+            let cmd = cell_req(r, 5)?;
+            let qual = r.get(6).and_then(|v| v.as_deref());
+            let with_check = r.get(7).and_then(|v| v.as_deref());
             let parsed_roles = parse_pg_text_array(roles_raw);
             let roles_sql = if parsed_roles.is_empty()
                 || (parsed_roles.len() == 1 && parsed_roles[0].eq_ignore_ascii_case("public"))
@@ -4803,9 +5901,9 @@ fn dump_database_sql(
             };
             write!(
                 out,
-                "CREATE POLICY {} ON public.{} AS {permissive} FOR {cmd} TO {roles_sql}",
+                "CREATE POLICY {} ON {} AS {permissive} FOR {cmd} TO {roles_sql}",
                 quote_ident(pname),
-                quote_ident(tname)
+                qualify_ident(sname, tname)
             )?;
             if let Some(q) = qual {
                 write!(out, " USING {q}")?;
@@ -4819,85 +5917,118 @@ fn dump_database_sql(
             writeln!(out)?;
         }
 
-        // 13. Non-default Ownership & Grants / Revokes
+        // 13. Non-default Ownership & Grants / Revokes across all user schemas
         let mut owners_emitted = false;
         let mut owned_rels: Vec<&RelInfo> = rels_by_oid
             .values()
-            .filter(|r| r.owner != ROLE_POSTGRES_OID)
+            .filter(|r| {
+                r.owner != ROLE_POSTGRES_OID
+                    && !(r.kind == "S"
+                        && (!meta.tables.contains_key(&r.oid)
+                            || identity_seq_oids.contains(&r.oid)
+                            || seq_owned_by.contains_key(&r.oid)))
+            })
             .collect();
-        owned_rels.sort_by(|a, b| a.name.cmp(&b.name));
+        owned_rels.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.name.cmp(&b.name)));
         for rel in &owned_rels {
             if let Some(owner_name) = role_names.get(&rel.owner) {
                 let kind_kw = match rel.kind.as_str() {
                     "v" => "VIEW",
                     "m" => "MATERIALIZED VIEW",
                     "S" => "SEQUENCE",
+                    "f" => "FOREIGN TABLE",
                     _ => "TABLE",
                 };
                 writeln!(
                     out,
-                    "ALTER {kind_kw} public.{} OWNER TO {};",
-                    quote_ident(&rel.name),
+                    "ALTER {kind_kw} {} OWNER TO {};",
+                    qualify_ident(&rel.schema, &rel.name),
                     quote_ident(owner_name)
                 )?;
                 owners_emitted = true;
             }
         }
         for f in &funcs {
-            if let Some((id_args, owner, _)) = proc_identity_args.get(&f.oid)
-                && *owner != ROLE_POSTGRES_OID
-                && let Some(owner_name) = role_names.get(owner)
+            if let Some(&(owner, _)) = proc_meta.get(&f.oid)
+                && owner != ROLE_POSTGRES_OID
+                && let Some(owner_name) = role_names.get(&owner)
             {
+                let kw = if f.is_proc { "ROUTINE" } else { "FUNCTION" };
+                let id_args = format_function_identity_args(f, &meta);
                 writeln!(
                     out,
-                    "ALTER FUNCTION public.{}({id_args}) OWNER TO {};",
-                    quote_ident(&f.name),
+                    "ALTER {kw} {}({id_args}) OWNER TO {};",
+                    qualify_ident(&f.schema, &f.name),
                     quote_ident(owner_name)
                 )?;
                 owners_emitted = true;
             }
         }
+        let mut owned_types: Vec<(&MetaType, &str)> = Vec::new();
         for sec in &meta.secs {
             if sec.kind == SEC_TYPE
                 && sec.owner != ROLE_POSTGRES_OID
-                && let Some(tname) = meta.user_types.get(&sec.oid)
+                && let Some(ut) = meta.user_types.get(&sec.oid)
+                && matches!(ut.typtype.as_str(), "e" | "c" | "r" | "d")
                 && let Some(owner_name) = role_names.get(&sec.owner)
             {
-                writeln!(
-                    out,
-                    "ALTER TYPE public.{} OWNER TO {};",
-                    quote_ident(tname),
-                    quote_ident(owner_name)
-                )?;
-                owners_emitted = true;
+                owned_types.push((ut, owner_name.as_str()));
             }
+        }
+        owned_types.sort_by(|a, b| {
+            a.0.schema
+                .cmp(&b.0.schema)
+                .then_with(|| a.0.name.cmp(&b.0.name))
+        });
+        for (ut, owner_name) in owned_types {
+            let kw = if ut.typtype == "d" { "DOMAIN" } else { "TYPE" };
+            writeln!(
+                out,
+                "ALTER {kw} {} OWNER TO {};",
+                qualify_ident(&ut.schema, &ut.name),
+                quote_ident(owner_name)
+            )?;
+            owners_emitted = true;
         }
         if owners_emitted {
             writeln!(out)?;
         }
 
-        // ACL grants & revokes (deterministic ordering by object type, name, grantee)
+        // ACL grants & revokes (deterministic ordering by object type, schema, name, grantee)
         let mut acl_stmts: BTreeSet<String> = BTreeSet::new();
         let mut revoke_stmts: BTreeSet<String> = BTreeSet::new();
         for sec in &meta.secs {
             match sec.kind {
                 SEC_SCHEMA if sec.db == db_name => {
-                    let pub_privs = sec
-                        .acl
-                        .iter()
-                        .filter(|a| a.grantee == 0)
-                        .fold(0u32, |acc, a| acc | a.privs);
-                    let missing = PRIVS_SCHEMA & !pub_privs;
-                    if missing != 0 {
-                        let words = priv_mask_to_words(missing);
-                        revoke_stmts.insert(format!(
-                            "REVOKE {} ON SCHEMA public FROM PUBLIC;\n",
-                            words.join(", ")
-                        ));
+                    let Some(sname) = schema_by_oid.get(&sec.oid) else {
+                        continue;
+                    };
+                    let target = format!("SCHEMA {}", fmt_ident(sname));
+                    let is_public = sec.oid == NS_PUBLIC_OID || sname == "public";
+                    if is_public {
+                        let pub_privs = sec
+                            .acl
+                            .iter()
+                            .filter(|a| a.grantee == 0 && a.attnum == 0)
+                            .fold(0u32, |acc, a| acc | a.privs);
+                        let missing = PRIVS_SCHEMA & !pub_privs;
+                        if missing != 0 {
+                            let words = priv_mask_to_words(missing);
+                            revoke_stmts.insert(format!(
+                                "REVOKE {} ON {target} FROM PUBLIC;\n",
+                                words.join(", ")
+                            ));
+                        }
                     }
                     for a in &sec.acl {
+                        if a.attnum != 0 {
+                            continue;
+                        }
                         let grantee = if a.grantee == 0 {
-                            if (a.privs & PRIVS_SCHEMA) == PRIVS_SCHEMA && a.grantable == 0 {
+                            if is_public
+                                && (a.privs & PRIVS_SCHEMA) == PRIVS_SCHEMA
+                                && a.grantable == 0
+                            {
                                 continue;
                             }
                             String::from("PUBLIC")
@@ -4909,7 +6040,7 @@ fn dump_database_sql(
                         let mut buf = String::new();
                         emit_grant_lines(
                             &mut buf,
-                            "SCHEMA public",
+                            &target,
                             &grantee,
                             a.privs & PRIVS_SCHEMA,
                             a.grantable & PRIVS_SCHEMA,
@@ -4924,10 +6055,11 @@ fn dump_database_sql(
                         continue;
                     };
                     let is_seq = rel.kind == "S";
+                    let qrel = qualify_ident(&rel.schema, &rel.name);
                     let target = if is_seq {
-                        format!("SEQUENCE public.{}", quote_ident(&rel.name))
+                        format!("SEQUENCE {qrel}")
                     } else {
-                        format!("TABLE public.{}", quote_ident(&rel.name))
+                        format!("TABLE {qrel}")
                     };
                     let mask = if is_seq { PRIVS_SEQUENCE } else { PRIVS_TABLE };
                     for a in &sec.acl {
@@ -4938,6 +6070,27 @@ fn dump_database_sql(
                         } else {
                             continue;
                         };
+                        if a.attnum > 0 {
+                            if !is_seq
+                                && let Some(cols) = attrs_by_rel.get(&rel.oid)
+                                && let Some(col) =
+                                    cols.iter().find(|c| c.attnum == a.attnum as i32)
+                            {
+                                let mut cbuf = String::new();
+                                emit_column_grant_lines(
+                                    &mut cbuf,
+                                    &target,
+                                    &col.name,
+                                    &grantee,
+                                    a.privs,
+                                    a.grantable,
+                                );
+                                if !cbuf.is_empty() {
+                                    acl_stmts.insert(cbuf);
+                                }
+                            }
+                            continue;
+                        }
                         let mut buf = String::new();
                         emit_grant_lines(
                             &mut buf,
@@ -4957,10 +6110,13 @@ fn dump_database_sql(
                             && let Some(mt) = meta.tables.get(&rel.oid)
                         {
                             for col in &mt.cols {
-                                if col.auto_inc {
+                                if col.auto_inc && col.default_seq == 0 {
                                     let seq_target = format!(
-                                        "SEQUENCE public.{}",
-                                        quote_ident(&format!("{}_{}_seq", rel.name, col.name))
+                                        "SEQUENCE {}",
+                                        qualify_ident(
+                                            &rel.schema,
+                                            &format!("{}_{}_seq", rel.name, col.name)
+                                        )
                                     );
                                     let mut sbuf = String::new();
                                     emit_grant_lines(
@@ -4982,20 +6138,18 @@ fn dump_database_sql(
                     let Some(f) = meta.functions.iter().find(|f| f.oid == sec.oid) else {
                         continue;
                     };
-                    let id_args = proc_identity_args
-                        .get(&f.oid)
-                        .map(|t| t.0.as_str())
-                        .unwrap_or("");
-                    let target = format!("FUNCTION public.{}({id_args})", quote_ident(&f.name));
+                    let id_args = format_function_identity_args(f, &meta);
+                    let kw = if f.is_proc { "ROUTINE" } else { "FUNCTION" };
+                    let target = format!("{kw} {}({id_args})", qualify_ident(&f.schema, &f.name));
                     let pub_exec = sec
                         .acl
                         .iter()
-                        .any(|a| a.grantee == 0 && (a.privs & PRIV_EXECUTE) != 0);
+                        .any(|a| a.grantee == 0 && a.attnum == 0 && (a.privs & PRIV_EXECUTE) != 0);
                     if !pub_exec {
                         revoke_stmts.insert(format!("REVOKE ALL ON {target} FROM PUBLIC;\n"));
                     }
                     for a in &sec.acl {
-                        if a.grantee == 0 && a.grantable == 0 {
+                        if a.attnum != 0 || (a.grantee == 0 && a.grantable == 0) {
                             continue;
                         }
                         let grantee = if a.grantee == 0 {
@@ -5025,6 +6179,105 @@ fn dump_database_sql(
             out.push_str(stmt);
         }
         for stmt in &acl_stmts {
+            out.push_str(stmt);
+        }
+        if !revoke_stmts.is_empty() || !acl_stmts.is_empty() {
+            writeln!(out)?;
+        }
+
+        // 14. Comments across all user schemas and object kinds
+        let mut comment_stmts: BTreeSet<String> = BTreeSet::new();
+        for r in &desc_rows {
+            let classoid: u32 = cell_req(r, 0)?.parse()?;
+            let objoid: u32 = cell_req(r, 1)?.parse()?;
+            let objsubid: i32 = cell_req(r, 2)?.parse()?;
+            let desc = quote_sql_literal(cell_req(r, 3)?);
+            let stmt = match classoid {
+                2615 => schema_by_oid
+                    .get(&objoid)
+                    .map(|sn| format!("COMMENT ON SCHEMA {} IS {desc};\n", fmt_ident(sn))),
+                1259 => {
+                    if objsubid > 0 {
+                        rels_by_oid.get(&objoid).and_then(|rel| {
+                            attrs_by_rel.get(&objoid).and_then(|cols| {
+                                cols.iter().find(|c| c.attnum == objsubid).map(|col| {
+                                    format!(
+                                        "COMMENT ON COLUMN {}.{} IS {desc};\n",
+                                        qualify_ident(&rel.schema, &rel.name),
+                                        quote_ident(&col.name)
+                                    )
+                                })
+                            })
+                        })
+                    } else if let Some(rel) = rels_by_oid.get(&objoid) {
+                        let kw = match rel.kind.as_str() {
+                            "v" => "VIEW",
+                            "m" => "MATERIALIZED VIEW",
+                            "S" => "SEQUENCE",
+                            _ => "TABLE",
+                        };
+                        Some(format!(
+                            "COMMENT ON {kw} {} IS {desc};\n",
+                            qualify_ident(&rel.schema, &rel.name)
+                        ))
+                    } else {
+                        meta.indexes.get(&objoid).and_then(|ix| {
+                            rels_by_oid.get(&ix.table_oid).map(|rel| {
+                                format!(
+                                    "COMMENT ON INDEX {} IS {desc};\n",
+                                    qualify_ident(&rel.schema, &ix.name)
+                                )
+                            })
+                        })
+                    }
+                }
+                1255 => meta.functions.iter().find(|f| f.oid == objoid).map(|f| {
+                    let kw = if f.is_proc { "PROCEDURE" } else { "FUNCTION" };
+                    let id_args = format_function_identity_args(f, &meta);
+                    format!(
+                        "COMMENT ON {kw} {}({id_args}) IS {desc};\n",
+                        qualify_ident(&f.schema, &f.name)
+                    )
+                }),
+                1247 => meta.user_types.get(&objoid).and_then(|ut| {
+                    if matches!(ut.typtype.as_str(), "e" | "c" | "r" | "d") {
+                        let kw = if ut.typtype == "d" { "DOMAIN" } else { "TYPE" };
+                        Some(format!(
+                            "COMMENT ON {kw} {} IS {desc};\n",
+                            qualify_ident(&ut.schema, &ut.name)
+                        ))
+                    } else {
+                        None
+                    }
+                }),
+                2606 => cons_by_oid.get(&objoid).and_then(|(relid, cname)| {
+                    rels_by_oid.get(relid).map(|rel| {
+                        format!(
+                            "COMMENT ON CONSTRAINT {} ON {} IS {desc};\n",
+                            quote_ident(cname),
+                            qualify_ident(&rel.schema, &rel.name)
+                        )
+                    })
+                }),
+                2620 => trigs_by_oid.get(&objoid).and_then(|(relid, tgname)| {
+                    rels_by_oid.get(relid).map(|rel| {
+                        format!(
+                            "COMMENT ON TRIGGER {} ON {} IS {desc};\n",
+                            quote_ident(tgname),
+                            qualify_ident(&rel.schema, &rel.name)
+                        )
+                    })
+                }),
+                3079 => ext_by_oid
+                    .get(&objoid)
+                    .map(|ename| format!("COMMENT ON EXTENSION {} IS {desc};\n", quote_ident(ename))),
+                _ => None,
+            };
+            if let Some(s) = stmt {
+                comment_stmts.insert(s);
+            }
+        }
+        for stmt in &comment_stmts {
             out.push_str(stmt);
         }
     }
@@ -5116,9 +6369,12 @@ fn format_partition_bound(link: &MetaPartLink) -> String {
 fn emit_create_index(
     out: &mut String,
     ix: &MetaIndex,
+    schema: &str,
     table_name: &str,
+    only_parent: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let unique = if ix.unique { "UNIQUE " } else { "" };
+    let only = if only_parent { "ONLY " } else { "" };
     let using = if ix.method.is_empty() || ix.method.eq_ignore_ascii_case("btree") {
         String::new()
     } else {
@@ -5200,9 +6456,9 @@ fn emit_create_index(
     };
     writeln!(
         out,
-        "CREATE {unique}INDEX {} ON public.{}{using} ({}){inc}{nnd}{with_clause}{pred};",
-        quote_ident(&ix.name),
-        quote_ident(table_name),
+        "CREATE {unique}INDEX {} ON {only}{}{using} ({}){inc}{nnd}{with_clause}{pred};",
+        fmt_ident(&ix.name),
+        qualify_ident(schema, table_name),
         keys.join(", ")
     )?;
     Ok(())
@@ -5238,7 +6494,7 @@ fn emit_create_function(
         let ty = if is_row {
             meta.tables
                 .get(&f.arg_oids[i])
-                .map(|t| format!("public.{}", quote_ident(&t.name)))
+                .map(|t| qualify_ident(&t.schema, &t.name))
                 .unwrap_or_else(|| String::from("record"))
         } else {
             pg_builtin_type_name(f.arg_oids[i], -1, meta)
@@ -5310,25 +6566,17 @@ fn emit_create_function(
     } else {
         String::new()
     };
-    let schema = if f.schema.is_empty() {
-        "public"
-    } else {
-        f.schema.as_str()
-    };
+    let qfn = qualify_ident(&f.schema, &f.name);
     if f.is_proc {
         writeln!(
             out,
-            "CREATE OR REPLACE PROCEDURE {}.{}({}) LANGUAGE {lang}{definer}{sp}{body};",
-            quote_ident(schema),
-            quote_ident(&f.name),
+            "CREATE OR REPLACE PROCEDURE {qfn}({}) LANGUAGE {lang}{definer}{sp}{body};",
             params.join(", ")
         )?;
     } else {
         writeln!(
             out,
-            "CREATE OR REPLACE FUNCTION {}.{}({}){returns_clause} LANGUAGE {lang}{vol}{strict}{definer}{sp}{body};",
-            quote_ident(schema),
-            quote_ident(&f.name),
+            "CREATE OR REPLACE FUNCTION {qfn}({}){returns_clause} LANGUAGE {lang}{vol}{strict}{definer}{sp}{body};",
             params.join(", ")
         )?;
     }
@@ -5348,7 +6596,12 @@ where
         .filter(|(_, r)| r.rel_kind() == _kind)
         .map(|(&oid, _)| oid)
         .collect();
-    ids.sort_by(|a, b| rels_by_oid[a].rel_name().cmp(rels_by_oid[b].rel_name()));
+    ids.sort_by(|a, b| {
+        rels_by_oid[a]
+            .rel_schema()
+            .cmp(rels_by_oid[b].rel_schema())
+            .then_with(|| rels_by_oid[a].rel_name().cmp(rels_by_oid[b].rel_name()))
+    });
     let id_set: HashSet<u32> = ids.iter().copied().collect();
     let mut placed: HashSet<u32> = HashSet::new();
     let mut out = Vec::with_capacity(ids.len());
@@ -5384,23 +6637,44 @@ where
     out
 }
 
+struct SchemaInfo {
+    name: String,
+    owner: u32,
+}
+
+struct SeqMeta {
+    typid: u32,
+    start: i64,
+    increment: i64,
+    max_val: i64,
+    min_val: i64,
+    cache: i64,
+    cycle: bool,
+}
+
 struct RelInfo {
     oid: u32,
+    schema: String,
     name: String,
     kind: String,
     is_partition: bool,
     owner: u32,
     rls: bool,
     force_rls: bool,
+    is_populated: bool,
 }
 
 struct AttrInfo {
+    attnum: i32,
     name: String,
     type_oid: u32,
     type_text: String,
     not_null: bool,
     generated: bool,
     default_expr: Option<String>,
+    identity: String,
+    collation_oid: u32,
+    is_local: bool,
 }
 
 struct ConInfo {
@@ -5415,6 +6689,10 @@ impl ViewSortable for RelInfo {
         &self.kind
     }
 
+    fn rel_schema(&self) -> &str {
+        &self.schema
+    }
+
     fn rel_name(&self) -> &str {
         &self.name
     }
@@ -5422,6 +6700,7 @@ impl ViewSortable for RelInfo {
 
 trait ViewSortable {
     fn rel_kind(&self) -> &str;
+    fn rel_schema(&self) -> &str;
     fn rel_name(&self) -> &str;
 }
 
@@ -5540,5 +6819,28 @@ mod tests {
                 "must reject invalid RFC-3339 {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn sql_keywords_sorted_and_ident_quoting() {
+        for pair in SQL_KEYWORDS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "SQL_KEYWORDS must be strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        assert_eq!(fmt_ident("public"), "public");
+        assert_eq!(fmt_ident("other"), "other");
+        assert_eq!(fmt_ident("App Data"), "\"App Data\"");
+        assert_eq!(fmt_ident("select"), "\"select\"");
+        assert_eq!(fmt_ident("user"), "\"user\"");
+        assert_eq!(qualify_ident("other", "b"), "other.b");
+        assert_eq!(
+            qualify_ident("App Data", "My Table"),
+            "\"App Data\".\"My Table\""
+        );
+        assert_eq!(qualify_ident("", "a"), "public.a");
     }
 }
