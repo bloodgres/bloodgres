@@ -389,6 +389,8 @@ pub struct PgTypeEntry {
     pub db_name: str = ""           // owning database; "" for built-ins, which every one shares
     pub labels: Vec<str> = []       // enum labels in sort order
     pub label_ords: Vec<u32> = []   // spaced sort keys parallel to `labels` (empty => 0, 1, 2, ...)
+    pub created_seq: u64 = 0u64     // EngineState.lock_seq then, for ROLLBACK TO (foreign objects only)
+    pub dropped_seq: u64 = 0u64
 }
 
 pub fn enum_ord_at(ty: PgTypeEntry, i: u64) -> u32 {
@@ -574,6 +576,14 @@ pub fn tx_display_xmin(tx: TxnState) -> u64 {
     if tx.sub_xid != 0u64 { tx.sub_xid } else { tx.xid }
 }
 
+@derive(Copy)
+pub struct MovedSeq {
+    pub oid: u32
+    pub owner: u64      // the XID that moved it
+    pub stamp: u64      // EngineState.next_xid then
+    pub can_wait: bool  // for the next frame: only rows of the table got its numbers
+}
+
 /// A transaction that has done everything but log what it did.
 pub struct StagedCommit {
     pub tx: TxnState                // to roll it back if that fails
@@ -677,6 +687,8 @@ pub struct DbSnapshot {
     pub fdw_meta: Vec<PgTypeEntry> = []
     pub schemas: Vec<SchemaDef> = []
     pub db_gucs: Vec<(str, str, str)> = []
+    pub prepared_xacts: Vec<PgTypeEntry> = []
+    pub prepared_payloads: Vec<Val> = []
 }
 
 /// A transaction that rolled back, for as long as somebody may come across its XID.
@@ -711,7 +723,10 @@ pub struct EngineState {
     pub now_pg_us: i64
     pub index_builds: u64           // number of index fills so far, the source of build ids
     pub wait_edges: Vec<(u64, u64)> = []        // waiter -> holder, for deadlock detection (begin_wait)
+    pub woken: Vec<(u64, u64)> = []             // waiter -> holder that has ended, until the waiter runs again
+    pub woken_by: u64 = 0u64                    // the holder that the running statement had waited for, or 0
     pub running_xid: u64 = 0u64                 // transaction of the statement being executed
+    pub moved_seqs: Vec<MovedSeq> = []          // sequences moved since the log last had them (note_moved_sequences)
     pub seq_marks: Vec<SeqMove> = []            // sequences the running statement moved, as they were
     pub seq_restarts: Vec<u32> = []             // those it moved back (setval)
     pub session_iso: Vec<(u32, IsolationLevel)> = []    // SET default_transaction_isolation
@@ -1101,18 +1116,25 @@ pub fn begin_wait(mut st: EngineState, xid: u64, session_id: u32, holder: u64) -
 
 /// The transaction and session run again: forget what they waited for.
 pub fn end_wait(mut st: EngineState, xid: u64, session_id: u32) {
-    if st.wait_edges.len() == 0u64 { return }
+    st.woken_by = 0u64
+    if st.wait_edges.len() == 0u64 && st.woken.len() == 0u64 { return }
     let node = session_node(session_id)
     let kept: Vec<(u64, u64)> = []
     for e in st.wait_edges { if (xid == 0u64 || e.0 != xid) && (node == 0u64 || e.0 != node) { kept.push(e) } }
     st.wait_edges = move kept
+    let asleep: Vec<(u64, u64)> = []
+    for e in st.woken { if (xid == 0u64 || e.0 != xid) && (node == 0u64 || e.0 != node) { asleep.push(e) } else { st.woken_by = e.1 } }
+    st.woken = move asleep
 }
 
 /// Node `node` ended or gave up its locks: nobody waits for it, nor it for anybody.
 pub fn forget_waits(mut st: EngineState, node: u64) {
+    if st.woken.len() > 0u64 { st.woken.retain { e => e.0 != node } }
     if st.wait_edges.len() == 0u64 { return }
     let kept: Vec<(u64, u64)> = []
-    for e in st.wait_edges { if e.0 != node && e.1 != node { kept.push(e) } }
+    for e in st.wait_edges {
+        if e.0 != node && e.1 != node { kept.push(e) } else if e.0 != node { st.woken.push(e) }
+    }
     st.wait_edges = move kept
 }
 
@@ -1483,6 +1505,7 @@ pub fn engine_commit_txn_watched(mut st: EngineState, pending_wal: Vec<PendingWa
 
 pub fn engine_commit_txn_watched_dead(mut st: EngineState, pending_wal: Vec<PendingWalOp>, xid: u64, extra_dead: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     log_commit(mut st, pending_wal, xid)?
+    repl_commit_logged(mut st, pending_wal, xid)
     ssi_commit(mut st, xid)
     if extra_dead > 0u64 { st.i8_commit_dead = sat_add_u64(st.i8_commit_dead, extra_dead) }
     if pending_wal.len() >= AUTOVAC_MAX_ROWS {
@@ -1605,6 +1628,7 @@ pub fn engine_rollback_txn_watched(mut st: EngineState, move txn: TxnState) need
     if had_ddl || touched_tables.len() > 0u64 { note_aborted(mut st, xid) }
     release_xid_locks(mut st, xid)
     release_xact_advisory(mut st, xid)
+    log_moved_sequences(mut st, xid, snapshot.db_name)
     give_back_memory(wrote)
 }
 
@@ -1810,6 +1834,7 @@ pub fn restore_savepoint(mut st: EngineState, mut tx: TxnState, idx: u64) needs 
     let sp_index_undo_len = tx.savepoints[idx].index_undo_len
     let sp_index_overflow = tx.savepoints[idx].index_undo_overflow
     toast_undo_ops(mut st, tx.pending_wal, sp_wal_len)
+    fdw_rollback_to(mut st, tx.xid, tx.savepoints[idx].lock_mark)
     if tx.ddl_backup is .Some(_) || sp_has_cat {
         let sp: view SavepointState = tx.savepoints[idx]
         restore_db_catalog_watched(mut st, tx.snapshot.db_name, tx.xid, tx.touched_tables, sp.tables_snap, sp.types_snap, sp.indexes_snap, sp.exts_snap)
@@ -2453,6 +2478,8 @@ pub fn committed_copy(st: EngineState) -> DbSnapshot needs { std.sys.Fs } fails 
         fdw_meta: move fdw_snap,
         schemas: move scs,
         db_gucs: st.db_gucs.clone(),
+        prepared_xacts: st.prepared_xacts.clone(),
+        prepared_payloads: p2pc_whole_all(st)?,
     }
 }
 
@@ -2539,6 +2566,8 @@ pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Opti
             index_refill_watched(mut out, idx)
         }
     }
+    // What prepared transactions did is not among the committed rows.
+    if (try p2pc_recover_prepared(mut out)).is_err() { return .None }
     .Some(move out)
 }
 
@@ -2546,7 +2575,7 @@ pub fn engine_state_from_snapshot_watched(st: EngineState, snap_id: u64) -> Opti
 pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
     let aborted: Vec<AbortedXid> = []
     for xid in copy.unfinished { aborted.push(AbortedXid { xid, horizon: std.u64.MAX }) }
-    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, partitions, repl_slots, wal_lsn, timeline, archived_through_lsn, last_replay_lsn, comments, rules, collations, fdw_meta, schemas, db_gucs, .. } = move copy
+    let DbSnapshot { next_oid, catalog_epoch, tables, types, indexes, extensions, functions, triggers, databases, stats, roles, secs, partitions, repl_slots, wal_lsn, timeline, archived_through_lsn, last_replay_lsn, comments, rules, collations, fdw_meta, schemas, db_gucs, prepared_xacts, prepared_payloads, .. } = move copy
     EngineState {
         path: ":memory:",
         next_xid: st.next_xid,
@@ -2585,6 +2614,8 @@ pub fn state_of_copy(st: EngineState, move copy: DbSnapshot) -> EngineState {
         rules: move rules,
         collations: move collations,
         fdw_meta: move fdw_meta,
+        prepared_xacts: move prepared_xacts,
+        prepared_payloads: move prepared_payloads,
     }
 }
 

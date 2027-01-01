@@ -284,7 +284,7 @@ pub fn toast_well_formed(flags: u8, data: Vec<u8>) -> bool {
 
 priv fn toast_word(data: Vec<u8>, at: u64) -> u64 { std.bytes.load_u32_le(data.view_of(), at).to_u64() }
 
-priv fn toast_id_of(data: Vec<u8>) -> u64 { std.bytes.load_u64_le(data.view_of(), 0u64) }
+fn toast_id_of(data: Vec<u8>) -> u64 { std.bytes.load_u64_le(data.view_of(), 0u64) }
 
 /// What `v` takes in a row, or, if it is external, in toast.bg. Values of a fixed size count 8 bytes.
 @overflow(wrap)
@@ -828,24 +828,52 @@ priv fn toast_place(mut st: EngineState, spot: ToastSpot) fails { PgError } {
 
 // --- In the log and in db.bg ---
 
-/// The log operations for the values that `pending` stored. They come before all others. Returns how many.
-pub fn put_toast_ops(st: EngineState, pending: Vec<PendingWalOp>, mut out: std.bytes.Bytes) -> u32 {
+/// A value from before that the frame refers to: `[22][id:u64][at:u64][stored:u32]`, like OP_TOAST_PUT. With
+/// these in front nobody has to look for pointers in a frame to send the values along.
+pub const OP_TOAST_REF: u8 = 22u8
+/// In `stored` of an OP_TOAST_REF that was not in the frame when it was first written: LSNs do not count it.
+pub const TOAST_REF_ADDED: u32 = 0x80000000u32
+
+/// Does `tag` begin one of the 21 bytes that say where a value is?
+pub fn is_toast_place(tag: u8) -> bool { tag == OP_TOAST_PUT || tag == OP_TOAST_REF }
+
+/// The log operations for the values that `pending` stored, then for those from before that it or the tables
+/// `xid` rewrote refer to. They come before all others. Returns how many.
+pub fn put_toast_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out: std.bytes.Bytes) -> u32 fails { PgError } {
     let n: u32 = 0u32
     if st.toast_spots.len() == 0u64 { return n }
+    let stored: Vec<u64> = []
+    let used: Vec<u64> = []
     for op in pending {
-        if op.op_tag != OP_TOAST_PUT { continue }
-        let .Some(s) = toast_find(st.toast_spots, std.bytes.load_u64_le(op.body.view_of(), 0u64)) else { continue }
-        if s.at == 0u64 { continue }
-        out.push_byte(OP_TOAST_PUT)
-        out.push_u64_le(s.id)
-        out.push_u64_le(s.at)
-        out.push_u32_le(s.stored)
-        n = n + 1u32
+        if op.op_tag == OP_TOAST_PUT { stored.push(std.bytes.load_u64_le(op.body.view_of(), 0u64)) }
+        else if is_row_op(op.op_tag) { note_op_toasts(op.op_tag, op.body.view_of(), mut used)? }
+        else if op.op_tag == OP_PREPARED_TX { p2pc_note_toasts(op.body.view_of(), mut used)? }
+    }
+    if has_catalog_change(pending) {
+        for t in st.tables { if rewritten_by(t, xid) { for row in t.rows { if row.xmax == 0u64 { toast_note_ids(row.cols, mut used) } } } }
+    }
+    used = toast_sorted(move used)
+    stored = toast_sorted(move stored)
+    for round in 0u64..2u64 {
+        let i: u64 = 0u64
+        for id in (if round == 0u64 { stored } else { used }) {
+            if round == 1u64 {
+                while i < stored.len() && stored[i] < id { i = i + 1u64 }
+                if i < stored.len() && stored[i] == id { continue }
+            }
+            let .Some(s) = toast_find(st.toast_spots, id) else { continue }
+            if s.at == 0u64 { continue }
+            out.push_byte(if round == 0u64 { OP_TOAST_PUT } else { OP_TOAST_REF })
+            out.push_u64_le(s.id)
+            out.push_u64_le(s.at)
+            out.push_u32_le(s.stored)
+            n = n + 1u32
+        }
     }
     n
 }
 
-/// Replay OP_TOAST_PUT or OP_TOAST_DROP. The latter is not written by this version, which finds out what
+/// Replay OP_TOAST_PUT, OP_TOAST_REF or OP_TOAST_DROP. The latter is not written by this version, which finds out what
 /// is dead when it packs toast.bg.
 pub fn apply_toast_op(mut st: EngineState, tag: u8, mut r: std.bytes.Reader) fails { PgError } {
     let id = get_u64(mut r)?
@@ -855,7 +883,10 @@ pub fn apply_toast_op(mut st: EngineState, tag: u8, mut r: std.bytes.Reader) fai
         return
     }
     let at = get_u64(mut r)?
-    toast_place(mut st, ToastSpot { id, at, stored: get_u32(mut r)?, xid: 0u64 })?
+    let stored = get_u32(mut r)?
+    // One that is known already may have moved since.
+    if tag == OP_TOAST_REF && toast_find(st.toast_spots, id) is .Some(_) { return }
+    toast_place(mut st, ToastSpot { id, at, stored: if tag == OP_TOAST_REF { stored & (TOAST_REF_ADDED - 1u32) } else { stored }, xid: 0u64 })?
 }
 
 /// Read raw stored bytes of a single external TOAST value from `<path>/toast.bg` (for PITR/streaming).
@@ -877,7 +908,7 @@ pub fn toast_apply_inline(
     stage_only: bool,
 ) needs { std.sys.Fs } fails { PgError } {
     let flags = get_u8(mut r)?
-    if flags > 1u8 { fail corrupted("invalid OP_TOAST_INLINE flags") }
+    if flags > 2u8 { fail corrupted("invalid OP_TOAST_INLINE flags") }
     let id = get_u64(mut r)?
     let stored = get_u32(mut r)?
     if id == 0u64 || id >= XID_LIMIT || stored == 0u32 || stored.to_u64() > MAX_DECOMPRESSED_BYTES {
@@ -974,12 +1005,14 @@ pub fn toast_resolve_inline_vals(mut vals: Vec<Val>, inline_ids: Vec<u64>, inlin
     }
 }
 
+priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> needs { std.sys.Fs } fails { PgError } { toast_ids_held(st, committed, false)? }
+
 const TOAST_PLACES: u8 = 1u8        // the section says where in toast.bg the values are
 const TOAST_VALUES: u8 = 2u8        // it has them itself, as no toast.bg goes with the image
 
 /// Ids of the external values in the rows (RAM overlay + cold pages.bg), ascending. With `committed`,
-/// only those in the live committed versions that an image holds.
-priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> needs { std.sys.Fs } fails { PgError } {
+/// only those in the live committed versions that an image holds, and with `prepared` those of prepared transactions.
+priv fn toast_ids_held(st: EngineState, committed: bool, prepared: bool) -> Vec<u64> needs { std.sys.Fs } fails { PgError } {
     let ids: Vec<u64> = []
     for ti in 0u64..st.tables.len() {
         let t: view TableDef = st.tables[ti]
@@ -1013,6 +1046,7 @@ priv fn toast_ids_in_use(st: EngineState, committed: bool) -> Vec<u64> needs { s
             }
         }
     }
+    if prepared { for p in st.prepared_payloads { if p is Val.Bytes(b) { p2pc_note_payload_toasts(b.view_of(), mut ids)? } } }
     toast_sorted(move ids)
 }
 
@@ -1040,7 +1074,7 @@ pub fn put_toast_section(st: EngineState, places: bool, mut out: std.bytes.Bytes
     let count_at = out.len()
     out.push_u64_le(0u64)
     let n: u64 = 0u64
-    for id in toast_ids_in_use(st, true)? {
+    for id in toast_ids_held(st, true, places)? {
         let .Some(s) = toast_find(st.toast_spots, id) else { fail toast_missing() }
         if places {
             if s.at == 0u64 { fail toast_missing() }
@@ -1187,9 +1221,10 @@ priv fn toast_scan(st: EngineState) -> Vec<ToastSpot> needs { std.sys.Fs } fails
 }
 
 /// Before a checkpoint / VACUUM FULL / DROP TABLE prune: forget committed TOAST values that no
-/// version visible to any active snapshot (RAM or pages.bg) can ever read again.
+/// version visible to any active snapshot (RAM or pages.bg) can ever read again. Not while the log has yet to
+/// be archived: the archive holds the values themselves, and the log may speak of some that are dead by now.
 pub fn toast_prune(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
-    if st.toast_spots.len() == 0u64 { return }
+    if st.toast_spots.len() == 0u64 || (st.archive_dir.len() > 0u64 && is_durable(st) && st.wal_file_bytes > WAL_HEADER_BYTES && st.archived_through_lsn < st.wal_lsn) { return }
     let oldest = bp_oldest_active_xid(st)
     for ti in 0u64..st.tables.len() {
         for ri in 0u64..st.tables[ti].rows.len() {
@@ -1203,7 +1238,7 @@ pub fn toast_prune(mut st: EngineState) needs { std.sys.Fs } fails { PgError } {
             }
         }
     }
-    let used = toast_ids_in_use(st, false)?
+    let used = toast_ids_held(st, false, true)?
     let kept: Vec<ToastSpot> = []
     let i: u64 = 0u64
     for s in st.toast_spots {
@@ -1276,6 +1311,13 @@ pub fn toast_bring_home(st: EngineState, mut tables: Vec<TableDef>) needs { std.
             for u in mut row.undo { toast_bring_vals(st, mut u.cols)? }
         }
     }
+}
+
+/// The external value `v` whole: out of toast.bg, or, without one, out of the `values` of `ids`.
+pub fn toast_whole(st: EngineState, v: Val, ids: Vec<u64>, values: Vec<Val>) -> Val needs { std.sys.Fs } fails { PgError } {
+    let Val.Toast(flags, data) = v else { return v.clone() }
+    if (flags & TOAST_EXTERNAL) == 0u8 { return v.clone() }
+    if is_durable(st) { toast_fetch(st, v)? } else { toast_from_list(flags, data, ids, values)? }
 }
 
 priv fn toast_bring_vals(st: EngineState, mut vals: Vec<Val>) needs { std.sys.Fs } fails { PgError } {

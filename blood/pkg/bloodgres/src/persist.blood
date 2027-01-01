@@ -68,7 +68,7 @@ pub const OP_SECURITY: u8 = 7u8     // roles and privileges, after those (securi
 pub const OP_TOAST_PUT: u8 = 9u8        // external TOAST chunk put (Phase 12A)
 pub const OP_TOAST_DROP: u8 = 10u8      // external TOAST chunk drop (Phase 12A)
 pub const OP_VACUUM_COMPACT: u8 = 11u8  // slotted-page vacuum/compaction (Phase 12B)
-// OP_REPL_SLOT = 12u8, OP_TOAST_INLINE = 13u8 (pitr13.blood)
+// OP_REPL_SLOT = 12u8, OP_TOAST_INLINE = 13u8 (pitr13.blood), OP_TOAST_REF = 22u8 (toast12.blood)
 pub const OP_UPDATE32: u8 = 14u8        // compact 32-bit column-mask UPDATE (WAL v3, <= 32 cols)
 pub const OP_SCHEMAS: u8 = 17u8         // user schemas and ALTER DATABASE SET GUCs (BGNS)
 const NS_MAGIC: str = "BGNS"
@@ -238,12 +238,21 @@ fn get_iv(mut r: std.bytes.Reader) -> i64 fails { PgError } {
     (if (z & 1u64) == 1u64 { half ^ std.u64.MAX } else { half }).to_i64()
 }
 
-priv fn get_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { PgError } {
+fn get_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { PgError } {
     let n = get_uv(mut r)?
     let .Some(part) = r.take(n) else { fail cut_short() }
     let out = std.bytes.Bytes.with_capacity(n)
     out.push_bytes(part)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// How many items of at least `least` bytes each follow. One that cannot all be there is damage, and must not
+/// get to say how much memory to ask for.
+@overflow(wrap)
+fn get_count(mut r: std.bytes.Reader, least: u64) -> u64 fails { PgError } {
+    let n = get_uv(mut r)?
+    if n > r.remaining() / least { fail cut_short() }
+    n
 }
 
 fn get_str(mut r: std.bytes.Reader) -> str fails { PgError } {
@@ -400,6 +409,112 @@ pub fn skip_val(mut r: std.bytes.Reader, depth: u64) fails { PgError } {
     fail corrupted("unknown kind of value")
 }
 
+// --- Toasted values that the log refers to ---
+
+pub fn is_row_op(tag: u8) -> bool { tag == OP_INSERT || tag == OP_UPDATE || tag == OP_UPDATE32 || tag == OP_DELETE }
+
+/// Add to `ids` the external values that row operation `tag` refers to, whose `body` begins with the row id.
+pub fn note_op_toasts(tag: u8, body: [u8], mut ids: Vec<u64>) fails { PgError } {
+    if tag == OP_DELETE { return }
+    let r = std.bytes.Reader.new(body)
+    note_row_op(mut r, body, tag, mut ids)?
+}
+
+fn note_row_op(mut r: std.bytes.Reader, src: [u8], tag: u8, mut ids: Vec<u64>) fails { PgError } {
+    let _ = get_u64(mut r)?
+    let (n, listed) = get_op_width(mut r, tag)?
+    for _ in 0u64..n {
+        if listed && r.u16_le() is .None { fail cut_short() }
+        note_val(mut r, src, mut ids)?
+    }
+}
+
+/// How many values a row operation has, and whether the number of its column comes before each.
+@overflow(wrap)
+priv fn get_op_width(mut r: std.bytes.Reader, tag: u8) -> (u64, bool) fails { PgError } {
+    if tag == OP_DELETE { return (0u64, false) }
+    if tag == OP_INSERT {
+        let .Some(n) = r.u16_le() else { fail cut_short() }
+        return (n.to_u64(), false)
+    }
+    let mask = if tag == OP_UPDATE32 { get_u32(mut r)?.to_u64() } else { get_u64(mut r)? }
+    if mask == 0u64 { return (get_count(mut r, 3u64)?, true) }
+    let n: u64 = 0u64
+    while mask != 0u64 { mask = mask & (mask - 1u64); n = n + 1u64 }
+    (n, false)
+}
+
+priv fn note_val(mut r: std.bytes.Reader, src: [u8], mut ids: Vec<u64>) fails { PgError } {
+    let at = src.len() - r.remaining()
+    if at < src.len() && src[at] == TAG_TOAST_PTR {
+        if decode_val(mut r)? is Val.Toast(_, data) { ids.push(toast_id_of(data)) }
+    } else { skip_val(mut r, 0u64)? }
+}
+
+/// Row operation `tag` with the external values in it whole (see toast_whole).
+pub fn whole_row_op(st: EngineState, tag: u8, body: [u8], ids: Vec<u64>, values: Vec<Val>) -> std.bytes.Bytes needs { std.sys.Fs } fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let _ = get_u64(mut r)?
+    let (n, listed) = get_op_width(mut r, tag)?
+    out.push_bytes(body[0u64..body.len() - r.remaining()])
+    for _ in 0u64..n {
+        if listed { let .Some(c) = r.u16_le() else { fail cut_short() }; out.push_u16_le(c) }
+        encode_val(mut out, toast_whole(st, decode_val(mut r)?, ids, values)?)
+    }
+    if !r.is_empty() { fail corrupted("a row operation has bytes left over") }
+    move out
+}
+
+/// Add to `ids` the external values that the operations of a frame refer to. Operations that describe the
+/// catalog hold none, except for the rows of OP_CATALOG_SYNC, and frames with others have OP_TOAST_REF for
+/// whatever comes after those: this is for frames from before, and to be sure.
+pub fn note_frame_toasts(body: [u8], op_count: u32, mut ids: Vec<u64>) fails { PgError } {
+    let r = std.bytes.Reader.new(body)
+    for _ in 0u32..op_count {
+        let tag = get_u8(mut r)?
+        if tag == OP_CATALOG_SYNC { note_catalog_rows(mut r, body, mut ids)?; return }
+        if tag == OP_PREPARED_TX {
+            let act = get_u8(mut r)?
+            let what = get_bytes(mut r)?
+            if act == 1u8 { p2pc_note_payload_toasts(what.view_of(), mut ids)? }
+            continue
+        }
+        if tag == OP_LOGICAL {
+            let _ = get_u64(mut r)?
+            let _ = get_str(mut r)?
+            let _ = get_change(mut r)?
+            continue
+        }
+        if is_row_op(tag) { let _ = get_u32(mut r)?; note_row_op(mut r, body, tag, mut ids)?; continue }
+        let len: u64 = if tag == OP_TX_MARKER { 16u64 } else if tag == OP_SEQ_ADVANCE || tag == OP_VACUUM_COMPACT { 13u64 } else { return }
+        if r.take(len) is .None { fail cut_short() }
+    }
+}
+
+/// The same for a catalog record, up to the last of its rows.
+priv fn note_catalog_rows(mut r: std.bytes.Reader, src: [u8], mut ids: Vec<u64>) fails { PgError } {
+    if r.take(12u64) is .None { fail cut_short() }
+    let _ = get_strs(mut r)?
+    for _ in 0u64..get_uv(mut r)? { let _ = get_str(mut r)?; let _ = get_str(mut r)? }
+    for _ in 0u64..get_uv(mut r)? {
+        let _ = get_u32(mut r)?; let _ = get_str(mut r)?; let _ = get_str(mut r)?; let _ = get_u64(mut r)?
+        let _ = get_str(mut r)?; let _ = get_u32(mut r)?; let _ = get_str(mut r)?; let _ = get_strs(mut r)?
+    }
+    for _ in 0u64..get_uv(mut r)? { let _ = get_u32(mut r)? }
+    for _ in 0u64..get_uv(mut r)? {
+        let t = get_table(mut r)?
+        let flags = get_u8(mut r)?
+        if (flags & DEF_CONSTRAINTS) != 0u8 { get_constraints(mut r, mut t)? }
+        if (flags & DEF_EXCLUDES) != 0u8 { get_excludes(mut r, mut t)? }
+        if (flags & DEF_WITH_ROWS) == 0u8 { continue }
+        for _ in 0u64..get_u64(mut r)? {
+            let _ = get_iv(mut r)?
+            for _ in 0u64..t.cols.len() { note_val(mut r, src, mut ids)? }
+        }
+    }
+}
+
 // --- What is committed ---
 
 /// Is `xid` finished, or the transaction `self_xid` that is committing now? Rollback leaves no
@@ -440,7 +555,7 @@ fn live_table(st: EngineState, oid: u32, self_xid: u64) -> i64 {
 priv fn defined_by(t: TableDef, xid: u64) -> bool { t.created_xid == xid || t.altered_xid == xid }
 
 /// Did `xid` create the table or rewrite all of it? Its catalog record then holds every row.
-priv fn rewritten_by(t: TableDef, xid: u64) -> bool { t.created_xid == xid || t.rewrite_xid == xid }
+fn rewritten_by(t: TableDef, xid: u64) -> bool { t.created_xid == xid || t.rewrite_xid == xid }
 
 // --- Catalog records ---
 
@@ -975,7 +1090,7 @@ priv fn apply_catalog(mut st: EngineState, mut r: std.bytes.Reader) fails { PgEr
             else if st.bufpool.tables.len() > 0u64 { st.bufpool.tables.retain { m => m.table_oid != t.oid } }
         } else {
             if is_paged { fail corrupted("DEF_PAGED table missing row section") }
-            if at < 0i64 || !same_column_types(st.tables[at.to_u64()].cols, t.cols) { fail corrupted("rows of table \"${t.name}\" are missing") }
+            if at < 0i64 || (t.relkind != REL_COMPOSITE_TYPE && !same_column_types(st.tables[at.to_u64()].cols, t.cols)) { fail corrupted("rows of table \"${t.name}\" are missing") }
             t.rows = std.mem.take(mut st.tables[at.to_u64()].rows)
         }
         if at >= 0i64 {
@@ -1282,7 +1397,7 @@ const SEQ_IS_CALLED: u8 = 4u8       // seq_called == true
 const SEQ_IS_EXHAUSTED: u8 = 8u8    // SEQ_FLAG_EXHAUSTED == true
 
 /// An operation's bytes after its tag and table OID, fixed when the statement ran.
-priv fn push_wal_op(mut tx: TxnState, op_tag: u8, table_oid: u32, move body: std.bytes.Bytes) {
+fn push_wal_op(mut tx: TxnState, op_tag: u8, table_oid: u32, move body: std.bytes.Bytes) {
     if op_tag == OP_INSERT || op_tag == OP_UPDATE || op_tag == OP_UPDATE32 || op_tag == OP_DELETE { touch_table(mut tx, table_oid) }
     tx.pending_wal.push(PendingWalOp { op_tag, table_oid, body: move body })
 }
@@ -1349,6 +1464,62 @@ pub fn wal_sequences(st: EngineState, mut tx: TxnState) {
     }
 }
 
+/// A statement of `xid` is over, which added `ops` to the log or `failed`: until some frame has them, remember the
+/// sequences it moved and did not move back. The next frame is soon enough for the numbers of a table itself that
+/// only its rows got, as those go if the transaction does.
+pub fn note_moved_sequences(mut st: EngineState, xid: u64, ops: [PendingWalOp], failed: bool) {
+    for m in std.mem.take(mut st.seq_marks) {
+        let moved = false
+        let can_wait = failed
+        for t in st.tables {
+            if t.oid != m.oid { continue }
+            moved = is_handed_out(t) && (t.next_seq != m.next || t.seq_called != m.called || t.seq_gen != m.gen)
+            if t.relkind == REL_SEQUENCE { can_wait = false; break }
+            for op in ops { if op.table_oid == m.oid && is_row_op(op.op_tag) { can_wait = true; break } }
+            break
+        }
+        if !moved { continue }
+        for e in st.moved_seqs { if e.oid == m.oid && !e.can_wait { can_wait = false } }
+        let open = st.active_xids.clone()
+        st.moved_seqs.retain { e => e.oid != m.oid || (e.owner != xid && open.contains(e.owner)) }
+        st.moved_seqs.push(MovedSeq { oid: m.oid, owner: xid, stamp: st.next_xid, can_wait })
+    }
+}
+
+/// Does a statement get to see the numbers of this counter? Otherwise they are only row IDs, and any will do.
+fn is_handed_out(t: TableDef) -> bool {
+    if t.relkind == REL_SEQUENCE { return true }
+    for c in t.cols { if c.auto_inc && c.default_seq == 0u32 { return true } }
+    false
+}
+
+/// The frame of `xid` is in the log. It had the sequences that were noted before `xid` began, and its own.
+pub fn forget_moved_sequences(mut st: EngineState, xid: u64) {
+    if st.moved_seqs.len() > 0u64 { st.moved_seqs.retain { e => e.owner != xid && e.stamp > xid } }
+}
+
+/// `xid` was rolled back, but not the sequences it moved: log those. In a group this is a commit like others, if
+/// the caller is a session, which will wait for it. Otherwise, or if the log cannot be written, the next has them.
+pub fn log_moved_sequences(mut st: EngineState, xid: u64, db: str) needs { std.sys.Fs, QueryWatch } {
+    note_moved_sequences(mut st, xid, [], true)
+    let any = false
+    for e in st.moved_seqs { if e.owner == xid && !e.can_wait { any = true } }
+    if !any || !is_durable(st) || st.standby || st.staged is .Some(_) || (st.group_commit && !QueryWatch.has_clock()) { return }
+    let note = PendingWalOp { op_tag: OP_SEQ_ADVANCE, table_oid: 0u32, body: std.bytes.Bytes.new() }
+    let own = st.next_xid
+    st.next_xid = own + 1u64
+    if !st.group_commit { let _ = try log_commit(mut st, [move note], own); return }
+    let frame = std.bytes.Bytes.new()
+    let ops = encode_ops(st, [move note], own, mut frame) catch { PgError { .. } => 0u32 }
+    if ops == 0u32 { return }
+    let tx = TxnState {
+        xid: own, iso: .ReadCommitted, aborted: false, snapshot: engine_take_snapshot_in(st, own, db),
+        ddl_backup: .None, ddl_types_backup: .None, ddl_indexes_backup: .None, ddl_ext_backup: .None,
+        pending_wal: [], savepoints: [], touched_tables: [], retired_rows: [],
+    }
+    st.staged = .Some(StagedCommit { tx: move tx, frame: move frame, ops, commit_ts_pg_us: st.now_pg_us })
+}
+
 /// The statement set the sequence of relation `oid` to a value of its choice, maybe a lower one. Only
 /// a transaction that did this may move it back in the log: the others record the value they see,
 /// which can be that of a restart that is rolled back later.
@@ -1400,7 +1571,7 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
     out.resize(FRAME_HEADER_BYTES, 0u8)
     let restarts: Vec<u32> = []
     for op in pending { if op.op_tag == OP_SEQ_ADVANCE && op.body.len() > 0u64 && !restarts.contains(op.table_oid) { restarts.push(op.table_oid) } }
-    let ops = put_toast_ops(st, pending, mut out)
+    let ops = put_toast_ops(st, pending, xid, mut out)?
     let ddl = has_catalog_change(pending)
     if ddl {
         out.push_byte(OP_CATALOG_SYNC)
@@ -1456,8 +1627,8 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
     let at_oid: u32 = 0u32
     for op in pending {
         if op.op_tag == OP_CATALOG_SYNC || op.op_tag == OP_TOAST_PUT || op.op_tag == OP_REPL_SLOT { continue }
-        if op.op_tag == OP_PREPARED_TX {
-            out.push_byte(OP_PREPARED_TX)
+        if op.op_tag == OP_PREPARED_TX || op.op_tag == OP_LOGICAL {
+            out.push_byte(op.op_tag)
             out.push_bytes(op.body.view_of())
             ops = ops + 1u32
             continue
@@ -1478,10 +1649,16 @@ pub fn encode_ops(st: EngineState, pending: Vec<PendingWalOp>, xid: u64, mut out
         out.push_bytes(op.body.view_of())
         ops = ops + 1u32
     }
+    // Whatever becomes of the transactions that took them, values that were handed out must not be again.
+    for m in st.moved_seqs {
+        let at = live_table(st, m.oid, xid)
+        if at >= 0i64 && !(ddl && (defined_by(st.tables[at.to_u64()], xid) || rewritten_by(st.tables[at.to_u64()], xid))) && !sequences.contains(at.to_u64()) { sequences.push(at.to_u64()) }
+    }
     for ti in sequences {
+        let desc = st.tables[ti].seq_opts.increment < 0i64 || (st.tables[ti].seq_opts.flags & SEQ_FLAG_CYCLE) != 0u8
         out.push_byte(OP_SEQ_ADVANCE)
         out.push_u32_le(st.tables[ti].oid)
-        out.push_byte(flag(is_table_rel(st.tables[ti].relkind) || st.tables[ti].relkind == REL_MATVIEW || st.tables[ti].relkind == REL_FOREIGN_TABLE || is_internal_lo_rel(st.tables[ti].relkind), SEQ_OF_TABLE) | flag(restarts.contains(st.tables[ti].oid), SEQ_IS_RESTART) | flag(st.tables[ti].seq_called, SEQ_IS_CALLED) | flag((st.tables[ti].seq_opts.flags & SEQ_FLAG_EXHAUSTED) != 0u8, SEQ_IS_EXHAUSTED))
+        out.push_byte(flag(is_table_rel(st.tables[ti].relkind) || st.tables[ti].relkind == REL_MATVIEW || st.tables[ti].relkind == REL_FOREIGN_TABLE || is_internal_lo_rel(st.tables[ti].relkind), SEQ_OF_TABLE) | flag(desc || restarts.contains(st.tables[ti].oid), SEQ_IS_RESTART) | flag(st.tables[ti].seq_called, SEQ_IS_CALLED) | flag((st.tables[ti].seq_opts.flags & SEQ_FLAG_EXHAUSTED) != 0u8, SEQ_IS_EXHAUSTED))
         out.push_u64_le(st.tables[ti].next_seq.to_u64())
         ops = ops + 1u32
     }
@@ -1582,7 +1759,7 @@ pub fn apply_frame_inner(
             ddl = true
             continue
         }
-        if tag == OP_TOAST_PUT || tag == OP_TOAST_DROP { apply_toast_op(mut st, tag, mut r)?; continue }
+        if tag == OP_TOAST_PUT || tag == OP_TOAST_REF || tag == OP_TOAST_DROP { apply_toast_op(mut st, tag, mut r)?; continue }
         if tag == OP_TOAST_INLINE { toast_apply_inline(mut st, mut r, mut inline_ids, mut inline_vals, mut staged_toasts, stage_toast)?; continue }
         if tag == OP_REPL_SLOT {
             if !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
@@ -1627,9 +1804,11 @@ pub fn apply_frame_inner(
             continue
         }
         if tag == OP_PREPARED_TX {
-            p2pc_apply_wal_op(mut st, mut r)?
+            if live_xid != 0u64 && !allow_ddl { fail pg_err(SqlState.WouldBlock(EXCLUSIVE_WAIT_XID), "") }
+            p2pc_apply_wal_op(mut st, mut r, live_xid != 0u64, inline_ids, inline_vals)?
             continue
         }
+        if tag == OP_LOGICAL { repl_replay_change(mut st, mut r)?; continue }
         let oid = get_u32(mut r)?
         if ti >= st.tables.len() || st.tables[ti].oid != oid {
             let at = live_table(st, oid, 0u64)
@@ -1992,6 +2171,7 @@ pub fn log_commit(mut st: EngineState, pending: Vec<PendingWalOp>, xid: u64) nee
         st.wal_last_xid = xid
         st.wal_durable_lsn = st.wal_durable_lsn + 1u64
     }
+    forget_moved_sequences(mut st, xid)
     st.wal_lsn = lsn
     st.wal_bytes_written = st.wal_bytes_written + len
     st.wal_commits = st.wal_commits + 1u64
@@ -2266,7 +2446,7 @@ priv fn put_ns_payload(st: EngineState, mut out: std.bytes.Bytes, self_xid: u64)
 priv fn apply_ns_payload(mut st: EngineState, mut r: std.bytes.Reader) fails { PgError } {
     let ver = get_u8(mut r)?
     if ver != NS_SECTION_VER { fail pg_err(SqlState.FeatureNotSupported, "unsupported schema section version") }
-    let sc_count = get_uv(mut r)?
+    let sc_count = get_count(mut r, 6u64)?
     if sc_count > 65536u64 { fail corrupted("too many schemas in BGNS section") }
     let scs: Vec<SchemaDef> = Vec.with_capacity(sc_count)
     for _ in 0u64..sc_count {
@@ -2277,7 +2457,7 @@ priv fn apply_ns_payload(mut st: EngineState, mut r: std.bytes.Reader) fails { P
         scs.push(SchemaDef { oid, name: move name, db_name: move db_name, created_xid: 1u64 })
     }
     st.schemas = move scs
-    let g_count = get_uv(mut r)?
+    let g_count = get_count(mut r, 3u64)?
     if g_count > 65536u64 { fail corrupted("too many db GUCs in BGNS section") }
     let dgs: Vec<(str, str, str)> = Vec.with_capacity(g_count)
     for _ in 0u64..g_count {
@@ -2356,10 +2536,11 @@ fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.
     }
     if has_p2pc {
         image.push_str(P2PC_MAGIC)
-        put_p2pc_section(st, mut image)
+        put_p2pc_section(st, mut image, !to_file && is_durable(st))?
     }
     if has_repl {
         put_repl_section(st, mut image)
+        if st.logical_log.len() > 0u64 { image.push_str(LOGICAL_MAGIC); put_logical_section(st, mut image) }
     }
     image.push_u32_le(crc32c(image.view_of()))
     move image
@@ -2371,7 +2552,9 @@ fn encode_image(st: EngineState, last_wal_xid: u64, to_file: bool) -> std.bytes.
 /// a value in toast.bg or a page in pages.bg cannot be read.
 pub fn engine_image(st: EngineState) -> std.bytes.Bytes needs { std.sys.Fs } fails { PgError } {
     if checkpoint_blocker(st) == 0u64 { return encode_image(st, st.wal_last_xid, false)? }
-    encode_image(state_of_copy(st, committed_copy(st)?), st.wal_last_xid, false)?
+    let copy = state_of_copy(st, committed_copy(st)?)
+    copy.logical_log = st.logical_log.clone()
+    encode_image(copy, st.wal_last_xid, false)?
 }
 
 /// An engine in memory that holds what `image` does. A damaged image is an error, as it is in db.bg.
@@ -2519,6 +2702,7 @@ priv fn load_db(mut st: EngineState, data: [u8]) needs { std.sys.Fs } fails { Pg
         }
         else if name == BGPG_MAGIC { apply_bgpg_section(mut st, mut r)? }
         else if name == REPL_MAGIC { apply_repl_section(mut st, mut r)? }
+        else if name == LOGICAL_MAGIC { apply_logical_section(mut st, mut r)? }
         else if name == CM_MAGIC { apply_cm_payload(mut st, mut r)? }
         else if name == NS_MAGIC { apply_ns_payload(mut st, mut r)? }
         else if name == RULE_MAGIC { apply_rules_payload(mut st, mut r)? }
@@ -2534,16 +2718,15 @@ priv fn load_db(mut st: EngineState, data: [u8]) needs { std.sys.Fs } fails { Pg
     toast_check_rows(st)?
 }
 
-/// Replay the log (v1, v2, or v3) over what db.bg held. Returns `(good_bytes, wal_version)`.
-priv fn load_wal(mut st: EngineState, data: [u8]) -> (u64, u32) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    // Commits only follow a synced header, so a log without one holds none.
-    if data.len() < WAL_V1_HEADER_BYTES { return (0u64, 0u32) }
-    if data.len() < WAL_HEADER_BYTES {
-        // Only WAL v1 has a 12-byte header; a shorter v2/v3 file is a torn header.
-        let magic_ok = true
-        for i in 0u64..WAL_MAGIC.len() { if data[i] != WAL_MAGIC.byte(i) { magic_ok = false; break } }
-        if !magic_ok || std.bytes.load_u32_le(data, WAL_MAGIC.len()) != 1u32 { return (0u64, 0u32) }
-    } else if data.len() == WAL_HEADER_BYTES && all_zero(data) {
+/// Replay the log (v1, v2, or v3) over what db.bg held, if there was one (`fresh`: there was none).
+/// Returns `(good_bytes, wal_version)`.
+priv fn load_wal(mut st: EngineState, data: [u8], fresh: bool) -> (u64, u32) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    // Only WAL v1 has a header of 12 bytes.
+    if data.len() < WAL_HEADER_BYTES && !(data.len() >= WAL_V1_HEADER_BYTES && std.bytes.load_u32_le(data, WAL_MAGIC.len()) == 1u32) {
+        // Commits only follow a synced header, and a log replaces another under its name only when it is whole.
+        // So the beginning of one is an empty log if this was the first, and damage that hides commits if not.
+        if !fresh { fail corrupted("wal.bg is cut short") }
+        for i in 0u64..data.len() { if i < WAL_MAGIC.len() && data[i] != WAL_MAGIC.byte(i) { fail corrupted("wal.bg is not a Bloodgres file") } }
         return (0u64, 0u32)
     }
     for i in 0u64..WAL_MAGIC.len() { if data[i] != WAL_MAGIC.byte(i) { fail corrupted("wal.bg is not a Bloodgres file") } }
@@ -2574,6 +2757,8 @@ priv fn load_wal(mut st: EngineState, data: [u8]) -> (u64, u32) needs { std.sys.
     if !all_torn_after(data, at, salt, ver) { fail corrupted("wal.bg is damaged before its last commit") }
     for i in 0u64..frames.len() {
         let f = frames[i]
+        repl_stamp_logical(mut st, st.wal_lsn)
+        repl_evict_logical_log(mut st)
         if i >= first { apply_frame(mut st, data[f.start + hdr_bytes..f.start + f.len - 4u64], f.op_count)? }
         st.wal_last_xid = f.xid
         if ver >= 3u32 {
@@ -2585,6 +2770,8 @@ priv fn load_wal(mut st: EngineState, data: [u8]) -> (u64, u32) needs { std.sys.
         if st.wal_lsn > st.last_receive_lsn { st.last_receive_lsn = st.wal_lsn }
         if st.wal_lsn > st.last_replay_lsn { st.last_replay_lsn = st.wal_lsn }
     }
+    repl_stamp_logical(mut st, st.wal_lsn)
+    repl_evict_logical_log(mut st)
     if first < frames.len() { toast_check_rows(st)? }
     st.next_xid = next_xid
     (at, ver)
@@ -2656,13 +2843,14 @@ pub fn engine_state_open(move path: str) -> EngineState needs { std.sys.Fs } fai
 priv fn open_files_watched(mut st: EngineState) needs { std.sys.Fs, QueryWatch } fails { std.sys.IoError, PgError } {
     ensure_dir(st.path)?
     toast_open(mut st)?
-    if read_if_exists(db_file(st.path))? is .Some(data) { load_db(mut st, data.view_of())? }
+    let fresh = true
+    if read_if_exists(db_file(st.path))? is .Some(data) { fresh = false; load_db(mut st, data.view_of())? }
     let logged: u64 = 0u64
     let good: u64 = 0u64
     let wal_ver: u32 = 0u32
     if read_if_exists(wal_file(st.path))? is .Some(data) {
         logged = data.len()
-        let loaded = load_wal(mut st, data.view_of())?
+        let loaded = load_wal(mut st, data.view_of(), fresh)?
         good = loaded.0
         wal_ver = loaded.1
     }
