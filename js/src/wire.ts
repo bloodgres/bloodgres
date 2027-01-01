@@ -8,54 +8,96 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-/** OIDs of the built-in types that are converted to and from something other than text. */
+/** OIDs of the types that are converted to and from something other than text. */
 export const Oid = {
   BOOL: 16,
   BYTEA: 17,
+  CHAR: 18,
   NAME: 19,
   INT8: 20,
   INT2: 21,
   INT4: 23,
   TEXT: 25,
   OID: 26,
+  TID: 27,
   XID: 28,
   JSON: 114,
+  POINT: 600,
+  LSEG: 601,
+  PATH: 602,
+  BOX: 603,
+  POLYGON: 604,
+  LINE: 628,
   CIDR: 650,
   FLOAT4: 700,
   FLOAT8: 701,
+  CIRCLE: 718,
+  MACADDR8: 774,
+  MONEY: 790,
+  MACADDR: 829,
   INET: 869,
+  BPCHAR: 1042,
+  VARCHAR: 1043,
   DATE: 1082,
   TIME: 1083,
   TIMESTAMP: 1114,
   TIMESTAMPTZ: 1184,
   INTERVAL: 1186,
+  BIT: 1560,
+  VARBIT: 1562,
   NUMERIC: 1700,
   UUID: 2950,
   JSONB: 3802,
   INT4RANGE: 3904,
   NUMRANGE: 3906,
+  TSRANGE: 3908,
   TSTZRANGE: 3910,
   DATERANGE: 3912,
   INT8RANGE: 3926,
+  INT4MULTIRANGE: 4451,
+  NUMMULTIRANGE: 4532,
+  TSMULTIRANGE: 4533,
+  TSTZMULTIRANGE: 4534,
+  DATEMULTIRANGE: 4535,
+  INT8MULTIRANGE: 4536,
+  // Types of extensions. PostgreSQL gives these any OID; Bloodgres always gives them these.
   VECTOR: 16385,
+  CITEXT: 16386,
+  HSTORE: 16400,
+  LTREE: 16402,
+  LQUERY: 16404,
+  LTXTQUERY: 16406,
 } as const;
 
 /** Array types and the types of their elements. */
 const ARRAY_ELEMENT: ReadonlyMap<number, number> = new Map([
   [199, Oid.JSON],
+  [629, Oid.LINE],
   [651, Oid.CIDR],
+  [719, Oid.CIRCLE],
+  [775, Oid.MACADDR8],
+  [791, Oid.MONEY],
   [1000, Oid.BOOL],
   [1001, Oid.BYTEA],
+  [1002, Oid.CHAR],
   [1003, Oid.NAME],
   [1005, Oid.INT2],
   [1007, Oid.INT4],
   [1009, Oid.TEXT],
+  [1010, Oid.TID],
   [1011, Oid.XID],
-  [1015, 1043],
+  [1014, Oid.BPCHAR],
+  [1015, Oid.VARCHAR],
   [1016, Oid.INT8],
+  [1017, Oid.POINT],
+  [1018, Oid.LSEG],
+  [1019, Oid.PATH],
+  [1020, Oid.BOX],
   [1021, Oid.FLOAT4],
   [1022, Oid.FLOAT8],
+  [1027, Oid.POLYGON],
   [1028, Oid.OID],
+  [1040, Oid.MACADDR],
   [1041, Oid.INET],
   [1115, Oid.TIMESTAMP],
   [1182, Oid.DATE],
@@ -63,13 +105,27 @@ const ARRAY_ELEMENT: ReadonlyMap<number, number> = new Map([
   [1185, Oid.TIMESTAMPTZ],
   [1187, Oid.INTERVAL],
   [1231, Oid.NUMERIC],
+  [1561, Oid.BIT],
+  [1563, Oid.VARBIT],
   [2951, Oid.UUID],
   [3807, Oid.JSONB],
   [3905, Oid.INT4RANGE],
   [3907, Oid.NUMRANGE],
+  [3909, Oid.TSRANGE],
   [3911, Oid.TSTZRANGE],
   [3913, Oid.DATERANGE],
   [3927, Oid.INT8RANGE],
+  [6150, Oid.INT4MULTIRANGE],
+  [6151, Oid.NUMMULTIRANGE],
+  [6152, Oid.TSMULTIRANGE],
+  [6153, Oid.TSTZMULTIRANGE],
+  [6155, Oid.DATEMULTIRANGE],
+  [6157, Oid.INT8MULTIRANGE],
+  [16387, Oid.CITEXT],
+  [16401, Oid.HSTORE],
+  [16403, Oid.LTREE],
+  [16405, Oid.LQUERY],
+  [16407, Oid.LTXTQUERY],
 ]);
 
 /** Range types and the types of their bounds. */
@@ -78,8 +134,75 @@ const RANGE_SUBTYPE: ReadonlyMap<number, number> = new Map([
   [Oid.INT8RANGE, Oid.INT8],
   [Oid.NUMRANGE, Oid.NUMERIC],
   [Oid.DATERANGE, Oid.DATE],
+  [Oid.TSRANGE, Oid.TIMESTAMP],
   [Oid.TSTZRANGE, Oid.TIMESTAMPTZ],
 ]);
+
+/** Multirange types and the types of the bounds of their ranges. */
+const MULTIRANGE_SUBTYPE: ReadonlyMap<number, number> = new Map([
+  [Oid.INT4MULTIRANGE, Oid.INT4],
+  [Oid.INT8MULTIRANGE, Oid.INT8],
+  [Oid.NUMMULTIRANGE, Oid.NUMERIC],
+  [Oid.DATEMULTIRANGE, Oid.DATE],
+  [Oid.TSMULTIRANGE, Oid.TIMESTAMP],
+  [Oid.TSTZMULTIRANGE, Oid.TIMESTAMPTZ],
+]);
+
+/** Length of a binary value, for types where that is always the same. */
+const FIXED_LENGTH: ReadonlyMap<number, number> = new Map([
+  [Oid.BOOL, 1],
+  [Oid.INT2, 2],
+  [Oid.INT4, 4],
+  [Oid.OID, 4],
+  [Oid.XID, 4],
+  [Oid.FLOAT4, 4],
+  [Oid.DATE, 4],
+  [Oid.TID, 6],
+  [Oid.MACADDR, 6],
+  [Oid.INT8, 8],
+  [Oid.FLOAT8, 8],
+  [Oid.MONEY, 8],
+  [Oid.TIME, 8],
+  [Oid.TIMESTAMP, 8],
+  [Oid.TIMESTAMPTZ, 8],
+  [Oid.MACADDR8, 8],
+  [Oid.UUID, 16],
+  [Oid.INTERVAL, 16],
+  [Oid.POINT, 16],
+  [Oid.LINE, 24],
+  [Oid.CIRCLE, 24],
+  [Oid.LSEG, 32],
+  [Oid.BOX, 32],
+]);
+
+/** Other types that {@link decodeValue} reads from binary form, besides ranges and arrays. */
+const VARIABLE_LENGTH: ReadonlySet<number> = new Set([
+  Oid.BYTEA,
+  Oid.NUMERIC,
+  Oid.JSON,
+  Oid.JSONB,
+  Oid.INET,
+  Oid.CIDR,
+  Oid.BIT,
+  Oid.VARBIT,
+  Oid.PATH,
+  Oid.POLYGON,
+  Oid.VECTOR,
+  Oid.HSTORE,
+  Oid.LTREE,
+  Oid.LQUERY,
+  Oid.LTXTQUERY,
+]);
+
+/**
+ * The format to ask for a result column of type `oid` in: `1` for binary if {@link decodeValue} knows
+ * the binary form, otherwise `0` for text, which is readable for every type.
+ */
+export function resultFormat(oid: number): 0 | 1 {
+  const known = FIXED_LENGTH.has(oid) || VARIABLE_LENGTH.has(oid) || RANGE_SUBTYPE.has(oid) ||
+    MULTIRANGE_SUBTYPE.has(oid) || ARRAY_ELEMENT.has(oid);
+  return known ? 1 : 0;
+}
 
 /** 2000-01-01, where PostgreSQL's dates and timestamps start, in Unix milliseconds. */
 const PG_EPOCH_MS = 946_684_800_000;
@@ -189,8 +312,11 @@ export class MessageWriter {
     return this.#end();
   }
 
-  /** Bind parameters to a statement in the unnamed portal, asking for results in binary form. */
-  bind(statement: string, params: readonly EncodedParam[]): this {
+  /**
+   * Bind parameters to a statement in the unnamed portal. `formats` has the format for each result
+   * column, or a single one for all; by default that is binary.
+   */
+  bind(statement: string, params: readonly EncodedParam[], formats: readonly (0 | 1)[] = [1]): this {
     this.#begin("B");
     this.#cstr("");
     this.#cstr(statement);
@@ -205,8 +331,8 @@ export class MessageWriter {
         this.#bytes(p.data);
       }
     }
-    this.#i16(1);
-    this.#i16(1);
+    this.#i16(formats.length);
+    for (const format of formats) this.#i16(format);
     return this.#end();
   }
 
@@ -266,7 +392,9 @@ export function* readMessages(bytes: Uint8Array): Generator<BackendMessage> {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let at = 0;
   while (at < bytes.length) {
-    const end = at + 5 <= bytes.length ? at + 1 + view.getUint32(at + 1) : Infinity;
+    const length = at + 5 <= bytes.length ? view.getUint32(at + 1) : Infinity;
+    if (length < 4) throw new RangeError("the server's reply has an invalid message length");
+    const end = at + 1 + length;
     if (end > bytes.length) throw new RangeError("the server's reply is cut short");
     yield { tag: String.fromCharCode(bytes[at]), body: bytes.subarray(at + 5, end) };
     at = end;
@@ -311,7 +439,7 @@ class BodyReader {
   }
 
   u8(): number {
-    return this.#bytes[this.#at++];
+    return this.take(1)[0];
   }
 
   u16(): number {
@@ -324,7 +452,13 @@ class BodyReader {
     return this.#view.getInt32(this.#at - 4);
   }
 
+  f64(): number {
+    this.#at += 8;
+    return this.#view.getFloat64(this.#at - 8);
+  }
+
   take(n: number): Uint8Array {
+    if (n < 0 || n > this.remaining) throw new RangeError("the value or message is cut short");
     this.#at += n;
     return this.#bytes.subarray(this.#at - n, this.#at);
   }
@@ -342,7 +476,7 @@ class BodyReader {
 export function readError(body: Uint8Array): BloodgresError {
   const r = new BodyReader(body);
   const fields = new Map<string, string>();
-  for (let kind = r.u8(); kind; kind = r.u8()) fields.set(String.fromCharCode(kind), r.cstr());
+  for (let kind = r.u8(); kind !== 0; kind = r.u8()) fields.set(String.fromCharCode(kind), r.cstr());
   return new BloodgresError(
     fields.get("M") ?? "unknown error",
     fields.get("C") ?? "XX000",
@@ -485,12 +619,13 @@ function formatDateText(days: number): string {
   return bc ? `${text} BC` : text;
 }
 
-function formatTimestamptzText(us: bigint): string {
+/** A `timestamp`, or with `zone` after the time a `timestamptz`, as text. */
+function formatTimestampText(us: bigint, zone: string): string {
   if (us === 0x7fffffffffffffffn) return "infinity";
   if (us === -0x8000000000000000n) return "-infinity";
   const { text: date, bc } = formatCivilDate(floorDiv(us, MICROS_PER_DAY));
   const time = decodeTime(floorMod(us, MICROS_PER_DAY));
-  return `${date} ${time}+00${bc ? " BC" : ""}`;
+  return `${date} ${time}${zone}${bc ? " BC" : ""}`;
 }
 
 function quoteRangeBound(s: string): string {
@@ -514,9 +649,10 @@ function decodeRangeBound(bytes: Uint8Array, subtype: number): string {
     case Oid.DATE:
       if (bytes.length !== 4) throw new RangeError("invalid binary date range bound");
       return formatDateText(view.getInt32(0));
+    case Oid.TIMESTAMP:
     case Oid.TIMESTAMPTZ:
-      if (bytes.length !== 8) throw new RangeError("invalid binary timestamptz range bound");
-      return formatTimestamptzText(view.getBigInt64(0));
+      if (bytes.length !== 8) throw new RangeError("invalid binary timestamp range bound");
+      return formatTimestampText(view.getBigInt64(0), subtype === Oid.TIMESTAMPTZ ? "+00" : "");
     default:
       return decoder.decode(bytes);
   }
@@ -555,6 +691,85 @@ function decodeRange(bytes: Uint8Array, subtype: number): string {
   }
   if (!r.done) throw new RangeError("trailing bytes in binary range");
   return `${loInc ? "[" : "("}${lo},${hi}${hiInc ? "]" : ")"}`;
+}
+
+function decodeMultirange(bytes: Uint8Array, subtype: number): string {
+  // Engines up to 0.6.1 send the elements of multirange arrays as text, and give timestamps without
+  // a time zone one. As a count, "{" would be more ranges than a message can hold.
+  if (bytes[0] === 0x7b) {
+    const text = decoder.decode(bytes);
+    return subtype === Oid.TIMESTAMP ? text.replaceAll('+00"', '"') : text;
+  }
+  const r = new BodyReader(bytes);
+  const ranges: string[] = [];
+  for (let n = r.i32(); n > 0; n--) ranges.push(decodeRange(r.take(r.i32()), subtype));
+  if (!r.done) throw new RangeError("trailing bytes in binary multirange");
+  return `{${ranges.join(",")}}`;
+}
+
+/** A `float8` as PostgreSQL writes it: the shortest digits that read back as the same number. */
+function formatFloat8(v: number): string {
+  if (Object.is(v, -0)) return "-0";
+  if (!Number.isFinite(v)) return String(v);
+  const [digits, exponent] = v.toExponential().split("e");
+  const e = Number(exponent);
+  if (e >= -4 && e < 15) return String(v);
+  return `${digits}e${e < 0 ? "-" : "+"}${String(Math.abs(e)).padStart(2, "0")}`;
+}
+
+/** The binary form of every geometric type is a list of `float8`, after a count if it can vary. */
+function decodeGeometry(bytes: Uint8Array, oid: number): string {
+  const r = new BodyReader(bytes);
+  const closed = oid !== Oid.PATH || r.u8() !== 0;
+  if (oid === Oid.PATH || oid === Oid.POLYGON) {
+    const count = r.i32();
+    if (r.remaining !== count * 16) throw new RangeError("invalid binary path or polygon length");
+  }
+  const numbers: string[] = [];
+  while (!r.done) numbers.push(formatFloat8(r.f64()));
+  if (oid === Oid.LINE) return `{${numbers.join(",")}}`;
+  const radius = oid === Oid.CIRCLE ? numbers.pop() : undefined;
+  const points: string[] = [];
+  for (let i = 0; i < numbers.length; i += 2) points.push(`(${numbers[i]},${numbers[i + 1]})`);
+  const text = points.join(",");
+  if (radius !== undefined) return `<${text},${radius}>`;
+  if (oid === Oid.POINT || oid === Oid.BOX) return text;
+  return oid === Oid.LSEG || !closed ? `[${text}]` : `(${text})`;
+}
+
+/** `money` is a number of cents. */
+function decodeMoney(cents: bigint): string {
+  const abs = cents < 0n ? -cents : cents;
+  const whole = String(abs / 100n).replace(/\B(?=(?:\d{3})+$)/g, ",");
+  return `${cents < 0n ? "-" : ""}$${whole}.${String(abs % 100n).padStart(2, "0")}`;
+}
+
+function decodeBits(bytes: Uint8Array): string {
+  const r = new BodyReader(bytes);
+  const count = r.i32();
+  if (count < 0 || r.remaining !== Math.ceil(count / 8)) throw new RangeError("invalid binary bit string length");
+  let out = "";
+  for (const b of r.take(r.remaining)) out += b.toString(2).padStart(8, "0");
+  return out.slice(0, count);
+}
+
+function decodeHstore(bytes: Uint8Array): string {
+  const r = new BodyReader(bytes);
+  const text = (length: number): string => `"${decoder.decode(r.take(length)).replace(/["\\]/g, "\\$&")}"`;
+  const pairs: string[] = [];
+  for (let n = r.i32(); n > 0; n--) {
+    const key = text(r.i32());
+    const length = r.i32();
+    pairs.push(`${key}=>${length === -1 ? "NULL" : text(length)}`);
+  }
+  if (!r.done) throw new RangeError("trailing bytes in binary hstore");
+  return pairs.join(", ");
+}
+
+/** The text after the version of a binary `ltree`, `lquery`, `ltxtquery` or `jsonb`. */
+function decodeVersioned(bytes: Uint8Array): string {
+  if (bytes[0] !== 1) throw new RangeError(`unknown version ${bytes[0]} of a binary value`);
+  return decoder.decode(bytes.subarray(1));
 }
 
 function decodeInet(bytes: Uint8Array, forceCidr: boolean): string {
@@ -605,6 +820,11 @@ function decodeInet(bytes: Uint8Array, forceCidr: boolean): string {
         continue;
       }
       if (i > 0 && i !== bestStart + bestLen) host += ":";
+      // PostgreSQL writes an IPv4 address in an IPv6 one (::ffff:0:0/96 or ::/96) as such.
+      if (i === 6 && bestStart === 0 && (bestLen === 6 || (bestLen === 5 && groups[5] === 0xffff))) {
+        host += bytes.subarray(16).join(".");
+        break;
+      }
       host += groups[i].toString(16);
       i++;
     }
@@ -661,27 +881,42 @@ function decodeTextValue(bytes: Uint8Array, oid: number): unknown {
   }
 }
 
+/** An array of `count[0]` elements, each an array of `count[1]` elements, and so on. */
 function decodeArray(bytes: Uint8Array): unknown[] {
   const r = new BodyReader(bytes);
   const dimensions = r.i32();
   r.i32(); // whether there are nulls
   const element = r.i32() >>> 0;
-  if (dimensions === 0) return [];
-  if (dimensions !== 1) throw new RangeError("multidimensional arrays are not supported");
-  const count = r.i32();
-  r.i32(); // lower bound
-  const out: unknown[] = [];
-  for (let i = 0; i < count; i++) {
-    const len = r.i32();
-    out.push(len < 0 ? null : decodeValue(r.take(len), element));
+  if (dimensions < 0 || dimensions > 6) throw new RangeError(`invalid number of array dimensions ${dimensions}`);
+  const counts: number[] = [];
+  let total = dimensions === 0 ? 0 : 1;
+  for (let i = 0; i < dimensions; i++) {
+    const count = r.i32();
+    r.i32(); // lower bound
+    if (count < 0) throw new RangeError("invalid binary array dimension");
+    counts.push(count);
+    total *= count;
   }
+  if (total * 4 > r.remaining) throw new RangeError("truncated binary array");
+  const read = (dimension: number): unknown[] => {
+    const out: unknown[] = [];
+    for (let i = 0; i < counts[dimension]; i++) {
+      if (dimension < counts.length - 1) {
+        out.push(read(dimension + 1));
+      } else {
+        const len = r.i32();
+        out.push(len === -1 ? null : decodeValue(r.take(len), element));
+      }
+    }
+    return out;
+  };
+  const out = total === 0 ? [] : read(0);
+  if (!r.done) throw new RangeError("trailing bytes in binary array");
   return out;
 }
 
-function hex(bytes: Uint8Array): string {
-  let out = "";
-  for (const b of bytes) out += b.toString(16).padStart(2, "0");
-  return out;
+function hex(bytes: Uint8Array, separator: string = ""): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(separator);
 }
 
 function decodeTime(us: bigint): string {
@@ -700,9 +935,10 @@ function decodeInterval(view: DataView): string {
   const parts: string[] = [];
   const years = Math.trunc(months / 12);
   const mons = months % 12;
-  if (years !== 0) parts.push(`${years} ${Math.abs(years) === 1 ? "year" : "years"}`);
-  if (mons !== 0) parts.push(`${mons} ${Math.abs(mons) === 1 ? "mon" : "mons"}`);
-  if (days !== 0) parts.push(`${days} ${Math.abs(days) === 1 ? "day" : "days"}`);
+  // PostgreSQL writes "1 day", but "-1 days".
+  if (years !== 0) parts.push(`${years} ${years === 1 ? "year" : "years"}`);
+  if (mons !== 0) parts.push(`${mons} ${mons === 1 ? "mon" : "mons"}`);
+  if (days !== 0) parts.push(`${days} ${days === 1 ? "day" : "days"}`);
   if (us !== 0n || parts.length === 0) {
     const neg = us < 0n;
     const abs = neg ? -us : us;
@@ -719,15 +955,23 @@ function decodeInterval(view: DataView): string {
  * | `bool` | `boolean` | `boolean` |
  * | `int2`, `int4`, `float4`, `float8`, `oid`, `xid` | `number` | `number` |
  * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` | `number` or `bigint` |
- * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` | `string` |
+ * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, `money`, `bit`, `macaddr`, `hstore`, `ltree`, geometric types, ranges, multiranges, everything else | `string` | `string` |
  * | `json`, `jsonb` | the parsed value | the parsed value |
  * | `bytea` | `Uint8Array` | `Uint8Array` |
  * | `vector` | `Float32Array` | `Float32Array` |
  * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` | `string` |
- * | arrays | `Array` | `string` |
+ * | arrays | `Array`, nested if there are more dimensions | `string` |
+ *
+ * A string is what PostgreSQL writes for the value as text. For a type that is not listed in
+ * {@link Oid}, such as a composite type, the binary form cannot be read: ask for text, see
+ * {@link resultFormat}.
  */
 export function decodeValue(bytes: Uint8Array, oid: number, format: 0 | 1 = 1): unknown {
   if (format === 0) return decodeTextValue(bytes, oid);
+  const length = FIXED_LENGTH.get(oid);
+  if (length !== undefined && bytes.length !== length) {
+    throw new RangeError(`a binary value of type ${oid} has ${bytes.length} bytes, not ${length}`);
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   switch (oid) {
     case Oid.BOOL:
@@ -754,7 +998,31 @@ export function decodeValue(bytes: Uint8Array, oid: number, format: 0 | 1 = 1): 
     case Oid.JSON:
       return JSON.parse(decoder.decode(bytes));
     case Oid.JSONB:
-      return JSON.parse(decoder.decode(bytes.subarray(1))); // after the version
+      return JSON.parse(decodeVersioned(bytes));
+    case Oid.LTREE:
+    case Oid.LQUERY:
+    case Oid.LTXTQUERY:
+      return decodeVersioned(bytes);
+    case Oid.HSTORE:
+      return decodeHstore(bytes);
+    case Oid.MONEY:
+      return decodeMoney(view.getBigInt64(0));
+    case Oid.BIT:
+    case Oid.VARBIT:
+      return decodeBits(bytes);
+    case Oid.MACADDR:
+    case Oid.MACADDR8:
+      return hex(bytes, ":");
+    case Oid.TID:
+      return `(${view.getUint32(0)},${view.getUint16(4)})`;
+    case Oid.POINT:
+    case Oid.LSEG:
+    case Oid.PATH:
+    case Oid.BOX:
+    case Oid.POLYGON:
+    case Oid.LINE:
+    case Oid.CIRCLE:
+      return decodeGeometry(bytes, oid);
     case Oid.INET:
       return decodeInet(bytes, false);
     case Oid.CIDR:
@@ -784,6 +1052,8 @@ export function decodeValue(bytes: Uint8Array, oid: number, format: 0 | 1 = 1): 
   }
   const rangeSubtype = RANGE_SUBTYPE.get(oid);
   if (rangeSubtype !== undefined) return decodeRange(bytes, rangeSubtype);
+  const multirangeSubtype = MULTIRANGE_SUBTYPE.get(oid);
+  if (multirangeSubtype !== undefined) return decodeMultirange(bytes, multirangeSubtype);
   return ARRAY_ELEMENT.has(oid) ? decodeArray(bytes) : decoder.decode(bytes);
 }
 

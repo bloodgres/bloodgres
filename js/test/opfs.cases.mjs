@@ -257,6 +257,119 @@ export function createSyncOpfsDirectory({
   };
 }
 
+/**
+ * An OPFS directory over `files` in which the `n`th call after `arm(n)` fails: only that one, or
+ * with `crash` all from then on, as if the tab was gone. Sync writes land in small chunks at once,
+ * so what was being written is torn.
+ */
+function createFaultyOpfsDirectory(files, { writable = false, move = false, remove = true } = {}) {
+  let countdown = Infinity;
+  let crashing = false;
+  const step = () => {
+    if (countdown === Infinity) return;
+    if (countdown > 0) {
+      countdown--;
+      return;
+    }
+    if (!crashing) countdown = Infinity;
+    throw new Error("injected fault");
+  };
+  const makeHandle = (name) => {
+    const handle = {
+      async getFile() {
+        step();
+        const data = files.get(name);
+        if (!data) throw notFoundError(name);
+        return { size: data.byteLength, arrayBuffer: async () => data.slice().buffer };
+      },
+    };
+    if (writable) {
+      handle.createWritable = async () => {
+        step();
+        let staged = new Uint8Array(0);
+        return {
+          write: async (chunk) => {
+            step();
+            staged = chunk.slice();
+          },
+          close: async () => {
+            step();
+            files.set(name, staged);
+          },
+          abort: async () => step(),
+        };
+      };
+      return handle;
+    }
+    handle.createSyncAccessHandle = async () => {
+      step();
+      if (!files.has(name)) throw notFoundError(name);
+      return {
+        getSize: () => (step(), files.get(name).byteLength),
+        read(target, { at = 0 } = {}) {
+          step();
+          const chunk = files.get(name).subarray(at, at + target.byteLength);
+          target.set(chunk);
+          return chunk.byteLength;
+        },
+        write(data, { at = 0 } = {}) {
+          step();
+          const chunk = data.subarray(0, 16);
+          const old = files.get(name);
+          const grown = new Uint8Array(Math.max(old.byteLength, at + chunk.byteLength));
+          grown.set(old);
+          grown.set(chunk, at);
+          files.set(name, grown);
+          return chunk.byteLength;
+        },
+        truncate(size) {
+          step();
+          files.set(name, files.get(name).slice(0, size));
+        },
+        flush: () => step(),
+        close: () => {},
+      };
+    };
+    if (move) {
+      handle.move = async (to) => {
+        step();
+        files.set(to, files.get(name));
+        files.delete(name);
+      };
+    }
+    return handle;
+  };
+  const directory = {
+    async getFileHandle(name, options) {
+      step();
+      if (!files.has(name)) {
+        if (!options?.create) throw notFoundError(name);
+        files.set(name, new Uint8Array(0));
+      }
+      return makeHandle(name);
+    },
+  };
+  if (remove) {
+    directory.removeEntry = async (name) => {
+      step();
+      if (!files.delete(name)) throw notFoundError(name);
+    };
+  }
+  return {
+    directory,
+    arm(n, crash) {
+      countdown = n;
+      crashing = crash;
+    },
+    /** Stop failing. Whether nothing has failed since `arm`. */
+    disarm() {
+      const untouched = countdown !== Infinity && !(crashing && countdown === 0);
+      countdown = Infinity;
+      return untouched;
+    },
+  };
+}
+
 function seedWithHnsw(opfs) {
   opfs.exec(`
     CREATE EXTENSION vector;
@@ -972,6 +1085,190 @@ export function opfsCases({ openOpfs, OpfsBloodgres, OpfsPersistence, BloodgresE
           delete globalThis.navigator;
         }
       }
+    },
+
+    "OPFS: a database that was opened but never saved leaves no file behind": async () => {
+      const wasmModule = await getWasmModule();
+      for (const makeMock of [
+        () => createAsyncOpfsDirectory(),
+        () => createSyncOpfsDirectory({ supportMove: true }),
+        () => createSyncOpfsDirectory({ supportMove: false }),
+        () => createSyncOpfsDirectory({ supportMove: false, supportRemove: false }),
+      ]) {
+        const mock = makeMock();
+        for (let i = 0; i < 2; i++) {
+          const db = await openOpfs("fresh.db", { directory: mock.directory, wasmModule });
+          assert.equal(db.restored, false);
+          assert.equal(mock.files.has("fresh.db"), false);
+          db.exec("CREATE TABLE unsaved (x INT4)");
+          await db.close();
+        }
+        const removable = typeof mock.directory.removeEntry === "function";
+        assert.deepEqual([...mock.files.keys()], removable ? [] : [".bloodgres-slot-a-fresh.db"]);
+
+        // Two that are open at once: the second one finds nothing either, and both can save.
+        const one = await openOpfs("fresh.db", { directory: mock.directory, wasmModule });
+        const two = await openOpfs("fresh.db", { directory: mock.directory, wasmModule });
+        one.exec("CREATE TABLE t (x INT4)");
+        await one.close({ save: true });
+        two.exec("CREATE TABLE t (x INT4); INSERT INTO t VALUES (2)");
+        await two.close({ save: true });
+        const again = await openOpfs("fresh.db", { directory: mock.directory, wasmModule });
+        assert.equal(again.restored, true);
+        assert.deepEqual(again.query("SELECT x FROM t").rows, [{ x: 2 }]);
+        await again.close();
+      }
+    },
+
+    "OPFS: a failure or crash at any step of a save leaves the old image or the new one": async () => {
+      const name = "x.db";
+      const image = (tag) => new TextEncoder().encode(`${tag}:`.padEnd(40, tag));
+      const [OLDER, OLD, NEW, NEXT] = ["older", "old", "new", "next"].map(image);
+      const kinds = [
+        { writable: true },
+        { writable: true, remove: false },
+        { move: true },
+        { move: true, remove: false },
+        {},
+        { remove: false },
+      ];
+      const on = (files, kind) => OpfsPersistence.open(name, { directory: createFaultyOpfsDirectory(files, kind).directory });
+      const text = (bytes) => bytes && String.fromCharCode(...bytes);
+      const same = (found, expected, label) => assert.equal(text(found), text(expected), label);
+      const copy = (files) => new Map([...files].map(([k, v]) => [k, v.slice()]));
+      const slots = async (...images) => {
+        const files = new Map();
+        const store = await on(files, {});
+        for (const one of images) await store.write(one);
+        return files;
+      };
+      const both = await slots(OLDER, OLD);
+      const states = {
+        nothing: [new Map(), null],
+        "the file": [new Map([[name, OLD]]), OLD],
+        "one slot": [await slots(OLD), OLD],
+        "two slots": [both, OLD],
+        "two slots, the newest is a": [await slots(OLDER, OLDER, OLD), OLD],
+        "the file and slots that are newer": [new Map([[name, OLDER], ...both]), OLD],
+        "the file and a torn slot": [new Map([[name, OLD], [`.bloodgres-slot-a-${name}`, both.get(`.bloodgres-slot-a-${name}`).slice(0, 30)]]), OLD],
+      };
+
+      let faults = 0;
+      for (const [state, [initial, before]] of Object.entries(states)) {
+        for (const kind of kinds) {
+          for (const crash of [false, true]) {
+            for (let n = 0, done = false; !done; n++) {
+              const label = `${state}, ${JSON.stringify(kind)}, ${crash ? "crash" : "failure"} at ${n}`;
+              const files = copy(initial);
+              const faulty = createFaultyOpfsDirectory(files, kind);
+              const store = await OpfsPersistence.open(name, { directory: faulty.directory });
+              faulty.arm(n, crash);
+              const saved = await store.write(NEW).then(() => true, (err) => {
+                assert.match(err.message, /injected fault/, label);
+                return false;
+              });
+              done = faulty.disarm();
+              if (done) assert.ok(saved, label);
+              else faults++;
+
+              // Whatever opens it next, in any browser, finds the new image if save() said so.
+              let expected = saved ? NEW : before;
+              if (crash && !saved) {
+                // Nobody was told anything: the last step may have been on disk already.
+                const found = await (await on(copy(files), {})).readIfExists();
+                if (found?.[0] === NEW[0]) expected = NEW;
+              }
+              for (const i of [n % kinds.length, (n + 3) % kinds.length]) {
+                const other = kinds[i];
+                const left = copy(files);
+                const reopened = await on(left, other);
+                same(await reopened.readIfExists(), expected, label);
+                await reopened.write(NEXT);
+                same(await (await on(left, kinds[(i + 1) % kinds.length])).read(), NEXT, label);
+              }
+              // And so does the instance that is still open, which can save again.
+              same(await store.readIfExists(), expected, label);
+              await store.write(NEXT);
+              same(await (await on(files, {})).read(), NEXT, label);
+            }
+          }
+        }
+      }
+      assert.ok(faults > 500, `only ${faults} faults were injected`);
+    },
+
+    "OPFS: a failure or crash at any step of open() or remove() loses nothing by half": async () => {
+      const name = "x.db";
+      const data = new Uint8Array(40).fill(7);
+      for (const kind of [{ writable: true }, { move: true }, {}]) {
+        for (const crash of [false, true]) {
+          for (let n = 0, done = false; !done; n++) {
+            const files = new Map();
+            const faulty = createFaultyOpfsDirectory(files, kind);
+            faulty.arm(n, crash);
+            await OpfsPersistence.open(name, { directory: faulty.directory }).catch(() => undefined);
+            done = faulty.disarm();
+            assert.equal(files.has(name), false);
+            const store = await OpfsPersistence.open(name, { directory: faulty.directory });
+            assert.equal(await store.readIfExists(), null);
+          }
+          for (let n = 0, done = false; !done; n++) {
+            const files = new Map();
+            const faulty = createFaultyOpfsDirectory(files, kind);
+            const slotStore = await OpfsPersistence.open(name, { directory: createFaultyOpfsDirectory(files).directory });
+            await slotStore.write(new Uint8Array([1]));
+            await slotStore.write(data);
+            files.set(name, new Uint8Array([2]));
+            const store = await OpfsPersistence.open(name, { directory: faulty.directory });
+            faulty.arm(n, crash);
+            const removed = await store.remove().then(() => true, () => false);
+            done = faulty.disarm();
+            assert.deepEqual(await store.readIfExists(), removed ? null : data, `${JSON.stringify(kind)} at ${n}`);
+          }
+        }
+      }
+    },
+
+    "OPFS: slots left by another tab or browser version never hide a later save": async () => {
+      const wasmModule = await getWasmModule();
+      const files = new Map();
+      const open = (kind) => openOpfs("tabs.db", { directory: createFaultyOpfsDirectory(files, kind).directory, wasmModule });
+      const main = await open({ writable: true });
+      main.exec("CREATE TABLE t (x INT4); INSERT INTO t VALUES (1)");
+      await main.save();
+      // A worker without move() saves to slots while `main` has the file open.
+      const worker = await open({});
+      worker.exec("INSERT INTO t VALUES (100)");
+      await worker.save();
+      await worker.close({ save: true });
+      main.exec("INSERT INTO t VALUES (2)");
+      await main.close({ save: true });
+      const again = await open({ move: true });
+      assert.deepEqual(again.query("SELECT x FROM t ORDER BY x").rows, [{ x: 1 }, { x: 2 }]);
+      await again.close();
+      assert.deepEqual([...files.keys()], ["tabs.db"]);
+    },
+
+    "OPFS: a slot that was damaged after it was saved is an error, not an empty database": async () => {
+      const files = new Map();
+      const { directory } = createFaultyOpfsDirectory(files);
+      const store = await OpfsPersistence.open("x.db", { directory });
+      await store.write(new Uint8Array(100).fill(1));
+      files.get(".bloodgres-slot-a-x.db")[50] ^= 1;
+      await assert.rejects(store.read(), (err) => err instanceof BloodgresError && err.code === "XX001");
+      await assert.rejects(openOpfs("x.db", { directory, wasmModule: await getWasmModule() }), { code: "XX001" });
+    },
+
+    "OpfsBloodgres hands out snapshots that can be freed": async () => {
+      const db = await openOpfs("snap.db", { directory: createAsyncOpfsDirectory().directory, wasmModule: await getWasmModule() });
+      db.exec("CREATE TABLE t (x INT4)");
+      const snapshot = db.snapshot();
+      const branch = db.branch(snapshot);
+      snapshot.free();
+      assert.throws(() => db.branch(snapshot), /freed/);
+      assert.deepEqual(branch.query("SELECT x FROM t").rows, []);
+      branch.close();
+      await db.close();
     },
   };
 }

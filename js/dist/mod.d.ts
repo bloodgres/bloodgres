@@ -17,6 +17,7 @@
  *
  * @module
  */
+/// <reference lib="esnext.disposable" preserve="true" />
 import { BloodgresError, type FieldInfo, type PgNotification } from "./wire.js";
 export { BloodgresError, type FieldInfo, type PgNotification };
 export { openOpfs, OpfsBloodgres, OpfsPersistence, type OpfsCloseOptions, type OpfsDirectoryLike, type OpfsFileHandleLike, type OpfsFileLike, type OpfsMode, type OpfsOptions, type OpfsPersistenceOptions, type OpfsReadWriteOptions, type OpfsResolvedMode, type OpfsSyncAccessHandleLike, type OpfsWasmOption, type OpfsWritableStreamLike, } from "./opfs.js";
@@ -83,6 +84,41 @@ export declare class BloodgresSession {
     /** Roll back what is not committed and end the session. */
     close(): void;
 }
+/**
+ * A database as it was at some point, made by {@link Bloodgres.snapshot} for {@link Bloodgres.branch}.
+ *
+ * {@link free} ends its use, and lets go of the database it belongs to; `using` does it at the end
+ * of a block. What the engine keeps for a snapshot is a part of its database: the module has no
+ * call to release one of them, so that memory is only given back when the database is closed.
+ */
+export declare class BloodgresSnapshot {
+    #private;
+    /** The number of the snapshot in its database. */
+    readonly id: number;
+    /** @internal Use {@link Bloodgres.snapshot}. */
+    constructor(owner: Bloodgres, id: number);
+    /** Whether {@link free} was called. */
+    get freed(): boolean;
+    /** End the use of the snapshot. Branches made from it stay as they are. Can be called again. */
+    free(): void;
+    /** The same as {@link free}. */
+    dispose(): void;
+    /** @internal Whether it can be used with a database. */
+    belongsTo(db: Bloodgres): boolean;
+    /** {@link id}, which is what {@link Bloodgres.snapshot} returned before 0.6.2. */
+    valueOf(): number;
+    /** {@link id}. */
+    toJSON(): number;
+    /** {@link id} as text. */
+    toString(): string;
+}
+/** What `using` needs. */
+interface UsingDisposable {
+    /** The same as {@link BloodgresSnapshot.free}. */
+    [Symbol.dispose](): void;
+}
+export interface BloodgresSnapshot extends UsingDisposable {
+}
 /** A database in memory, and a session connected to it. */
 export declare class Bloodgres {
     #private;
@@ -119,13 +155,16 @@ export declare class Bloodgres {
      * time as the others.
      */
     openSession(database?: string): BloodgresSession;
-    /** Remember everything committed now, for {@link branch}. Snapshots last as long as the database. */
-    snapshot(): number;
+    /**
+     * Remember everything committed now, for {@link branch}. Call {@link BloodgresSnapshot.free} when
+     * it is no longer needed.
+     */
+    snapshot(): BloodgresSnapshot;
     /**
      * An independent copy of the database as it was at a snapshot. It has to be closed on its own, and
-     * neither database affects the other.
+     * neither database affects the other. A snapshot can be given by its number as well.
      */
-    branch(snapshot: number): Bloodgres;
+    branch(snapshot: BloodgresSnapshot | number): Bloodgres;
     /**
      * Everything committed, in all databases, as bytes to keep in a file, OPFS or IndexedDB and give to
      * {@link fromImage}. They carry a checksum. Open transactions are left out.

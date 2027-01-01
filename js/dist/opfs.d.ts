@@ -17,7 +17,7 @@
  *
  * @module
  */
-import { Bloodgres, type BloodgresOptions, type BloodgresSession, type QueryResult } from "./mod.js";
+import { Bloodgres, type BloodgresOptions, type BloodgresSession, type BloodgresSnapshot, type QueryResult } from "./mod.js";
 import { type PgNotification } from "./wire.js";
 /** Narrow structural subset of a browser `File` / `Blob`. */
 export interface OpfsFileLike {
@@ -102,9 +102,15 @@ export interface OpfsCloseOptions {
  *
  * Serializes concurrent reads and writes (within this instance and across tabs/instances via Web
  * Locks when `navigator.locks` is available) so overlapping calls never interleave or corrupt the
- * stored file, and uses atomic swap (private temp file + `move()` when available on Worker sync
- * handles, dual-slot A/B checksummed envelopes when `move()` is unavailable, or spec-atomic
- * `createWritable()` on the main thread).
+ * stored file.
+ *
+ * An image is stored in the file itself when it can be replaced atomically: with a private temp
+ * file and `move()` on Worker sync handles, or with the swap `createWritable()` does on the main
+ * thread. Otherwise it is stored in one of two checksummed slot files, written in turn, of which
+ * the one with the higher generation counts. A valid slot always takes precedence over the file, so
+ * as long as there are any (or the file could be left empty by a first save that is cut short), a
+ * write commits to a slot first, and only then updates the file and removes the slots, the newest
+ * one last. Whatever step fails or is cut short, the database is the old one or the new one.
  */
 export declare class OpfsPersistence {
     #private;
@@ -113,11 +119,13 @@ export declare class OpfsPersistence {
     /** Active OPFS I/O backend (`"sync"` or `"writable"`). */
     readonly mode: OpfsResolvedMode;
     /** @internal Use {@link OpfsPersistence.open}. */
-    constructor(directory: OpfsDirectoryLike, handle: OpfsFileHandleLike, filename: string, mode: OpfsResolvedMode, primaryMayHaveLegacyData?: boolean, slotsMayExist?: boolean);
-    /** Open (or create) an OPFS file and detect its supported I/O mode. */
+    constructor(directory: OpfsDirectoryLike, filename: string, mode: OpfsResolvedMode);
+    /** Detect the supported I/O mode for an OPFS file. The file is not created before the first {@link write}. */
     static open(filename: string, options?: OpfsPersistenceOptions): Promise<OpfsPersistence>;
-    /** Read the entire file as a `Uint8Array` (empty if 0 bytes). */
+    /** Read the entire file as a `Uint8Array` (empty if it is 0 bytes or was never written). */
     read(): Promise<Uint8Array>;
+    /** Like {@link read}, but `null` if nothing was ever written, to tell that from a 0-byte file. */
+    readIfExists(): Promise<Uint8Array | null>;
     /**
      * Persist `bytes` atomically and return the number of bytes written.
      * The input buffer is copied synchronously before queueing, and concurrent calls are serialized
@@ -152,7 +160,8 @@ export declare class OpfsBloodgres {
     /**
      * Open a Bloodgres database backed by an OPFS file.
      *
-     * - If the file did not previously exist, creates a fresh database with {@link Bloodgres.create}.
+     * - If nothing was ever saved to the file, creates a fresh database with {@link Bloodgres.create}.
+     *   The file is not created before the first {@link save}.
      * - If the file exists and is non-empty, loads it with {@link Bloodgres.fromImage}.
      * - If the file already exists and is 0 bytes or corrupt (SQLSTATE `XX001`), rejects with
      *   {@link BloodgresError} without modifying the file unless `options.resetOnCorrupt` is `true`.
@@ -179,9 +188,9 @@ export declare class OpfsBloodgres {
     /** See {@link Bloodgres.openSession}. */
     openSession(database?: string): BloodgresSession;
     /** See {@link Bloodgres.snapshot}. */
-    snapshot(): number;
+    snapshot(): BloodgresSnapshot;
     /** See {@link Bloodgres.branch}. */
-    branch(snapshot: number): Bloodgres;
+    branch(snapshot: BloodgresSnapshot | number): Bloodgres;
     /** See {@link Bloodgres.dumpImage}. */
     dumpImage(): Uint8Array;
     /** See {@link Bloodgres.walBytesWritten}. */

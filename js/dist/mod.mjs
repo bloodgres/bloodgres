@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" preserve="true" />
 /**
  * Bloodgres: an embedded PostgreSQL-compatible database in one WebAssembly module, for browsers,
  * Node and Deno.
@@ -17,7 +18,7 @@
  *
  * @module
  */
-import { BloodgresError, encodeParam, MessageWriter, readCommandTag, readError, readFields, readMessages, readNotification, readParameterTypes, readRow, } from "./wire.mjs";
+import { BloodgresError, encodeParam, MessageWriter, readCommandTag, readError, readFields, readMessages, readNotification, readParameterTypes, readRow, resultFormat, } from "./wire.mjs";
 export { BloodgresError };
 export { openOpfs, OpfsBloodgres, OpfsPersistence, } from "./opfs.mjs";
 const ABI_VERSION = 1;
@@ -358,7 +359,7 @@ export class BloodgresSession {
             throw new BloodgresError(`the statement takes ${statement.paramTypes.length} parameters, not ${params.length}`, "08P01");
         }
         const encoded = params.map((value, i) => encodeParam(value, statement.paramTypes[i]));
-        const messages = new MessageWriter().bind(statement.name, encoded).describe("P", "").execute().sync();
+        const messages = new MessageWriter().bind(statement.name, encoded, statement.formats).describe("P", "").execute().sync();
         const { rows, fields, command } = this.#run(messages, true);
         const result = { rows: rows, fields, command };
         const changed = /^(?:INSERT \d+|UPDATE|DELETE|MERGE) (\d+)$/.exec(command);
@@ -533,8 +534,8 @@ export class BloodgresSession {
         if (statement?.catalogVersion !== this.#instance.catalogVersion) {
             const name = statement?.name ?? `s${++this.#statementCount}`;
             const catalogVersion = this.#instance.catalogVersion;
-            const { paramTypes } = this.#run(new MessageWriter().parse(name, sql).describe("S", name).sync(), false);
-            statement = { name, paramTypes, catalogVersion };
+            const { paramTypes, fields } = this.#run(new MessageWriter().parse(name, sql).describe("S", name).sync(), false);
+            statement = { name, paramTypes, formats: fields.map((f) => resultFormat(f.dataTypeID)), catalogVersion };
         }
         this.#statements.set(sql, statement);
         if (this.#statements.size > MAX_STATEMENTS) {
@@ -546,7 +547,6 @@ export class BloodgresSession {
     }
     /**
      * Send messages that end in ReadyForQuery and read the reply, throwing the first error in it.
-     * Rows can be read only if they were asked for in binary form.
      */
     #run(messages, readRows) {
         let { status, output } = this.#feed(messages.finish());
@@ -596,11 +596,12 @@ export class BloodgresSession {
         }
         if (copyIn && !ready && status !== TERMINATED) {
             const failMsg = "COPY FROM STDIN is not supported by exec() or query(); use execProtocolRaw()";
-            const abort = this.#feed(new MessageWriter().copyFail(failMsg).finish());
-            if (abort.status === TERMINATED) {
-                status = TERMINATED;
-            }
-            else {
+            // During a COPY the server ignores Sync, so that of the extended protocol has to be sent again.
+            for (const message of [new MessageWriter().copyFail(failMsg), new MessageWriter().sync()]) {
+                if (ready || status === TERMINATED)
+                    break;
+                const abort = this.#feed(message.finish());
+                status = abort.status;
                 for (const { tag, body } of readMessages(abort.output)) {
                     if (tag === "A")
                         notifications.push(readNotification(body));
@@ -635,6 +636,57 @@ export class BloodgresSession {
     }
 }
 // --- Databases ---
+/**
+ * A database as it was at some point, made by {@link Bloodgres.snapshot} for {@link Bloodgres.branch}.
+ *
+ * {@link free} ends its use, and lets go of the database it belongs to; `using` does it at the end
+ * of a block. What the engine keeps for a snapshot is a part of its database: the module has no
+ * call to release one of them, so that memory is only given back when the database is closed.
+ */
+export class BloodgresSnapshot {
+    /** The number of the snapshot in its database. */
+    id;
+    #owner;
+    static {
+        // Early versions of Node 18 do not have the symbol.
+        if (typeof Symbol.dispose === "symbol") {
+            Object.defineProperty(this.prototype, Symbol.dispose, { configurable: true, writable: true, value: this.prototype.free });
+        }
+    }
+    /** @internal Use {@link Bloodgres.snapshot}. */
+    constructor(owner, id) {
+        this.#owner = owner;
+        this.id = id;
+    }
+    /** Whether {@link free} was called. */
+    get freed() {
+        return this.#owner === undefined;
+    }
+    /** End the use of the snapshot. Branches made from it stay as they are. Can be called again. */
+    free() {
+        this.#owner = undefined;
+    }
+    /** The same as {@link free}. */
+    dispose() {
+        this.free();
+    }
+    /** @internal Whether it can be used with a database. */
+    belongsTo(db) {
+        return this.#owner === db;
+    }
+    /** {@link id}, which is what {@link Bloodgres.snapshot} returned before 0.6.2. */
+    valueOf() {
+        return this.id;
+    }
+    /** {@link id}. */
+    toJSON() {
+        return this.id;
+    }
+    /** {@link id} as text. */
+    toString() {
+        return String(this.id);
+    }
+}
 /** A database in memory, and a session connected to it. */
 export class Bloodgres {
     #instance;
@@ -730,20 +782,31 @@ export class Bloodgres {
         this.#sessions.add(session);
         return session;
     }
-    /** Remember everything committed now, for {@link branch}. Snapshots last as long as the database. */
+    /**
+     * Remember everything committed now, for {@link branch}. Call {@link BloodgresSnapshot.free} when
+     * it is no longer needed.
+     */
     snapshot() {
         this.#check();
-        return this.#instance.snapshot(this.#engine);
+        return new BloodgresSnapshot(this, this.#instance.snapshot(this.#engine));
     }
     /**
      * An independent copy of the database as it was at a snapshot. It has to be closed on its own, and
-     * neither database affects the other.
+     * neither database affects the other. A snapshot can be given by its number as well.
      */
     branch(snapshot) {
         this.#check();
-        const engine = Number.isSafeInteger(snapshot) && snapshot >= 0 ? this.#instance.branch(this.#engine, snapshot) : undefined;
+        let id = snapshot;
+        if (snapshot instanceof BloodgresSnapshot) {
+            if (snapshot.freed)
+                throw new Error(`snapshot ${snapshot.id} has been freed`);
+            if (!snapshot.belongsTo(this))
+                throw new RangeError(`snapshot ${snapshot.id} is of another database`);
+            id = snapshot.id;
+        }
+        const engine = Number.isSafeInteger(id) && id >= 0 ? this.#instance.branch(this.#engine, id) : undefined;
         if (engine === undefined)
-            throw new RangeError(`there is no snapshot ${snapshot}`);
+            throw new RangeError(`there is no snapshot ${id}`);
         return new Bloodgres(this.#instance, engine, this.database);
     }
     /**

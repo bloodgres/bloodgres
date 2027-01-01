@@ -22,6 +22,7 @@ import {
   Bloodgres,
   type BloodgresOptions,
   type BloodgresSession,
+  type BloodgresSnapshot,
   type QueryResult,
 } from "./mod.ts";
 import { BloodgresError, type PgNotification } from "./wire.ts";
@@ -148,9 +149,18 @@ interface DecodedSlot {
   payload: Uint8Array;
 }
 
+/**
+ * What a slot file holds:
+ * - `"missing"`: there is no such file.
+ * - `"pending"`: a write into it never finished, so it was never part of a saved database.
+ * - `"corrupt"`: it was written completely and has been damaged, or an older version tore it.
+ * - `"valid"`: it holds a saved image.
+ */
+type SlotState = "missing" | "pending" | "corrupt" | "valid";
+
 interface SlotScan {
-  slotAExists: boolean;
-  slotBExists: boolean;
+  a: SlotState;
+  b: SlotState;
   bestSlot: "a" | "b" | null;
   best: DecodedSlot | null;
 }
@@ -232,6 +242,11 @@ function decodeSlotEnvelope(bytes: Uint8Array): DecodedSlot | null {
     generation,
     payload: bytes.slice(SLOT_HEADER_BYTES, crcAt),
   };
+}
+
+/** Slots are written with a zeroed magic that is filled in last: see {@link writeSyncHandle}. */
+function isPendingSlot(bytes: Uint8Array): boolean {
+  return (bytes[SLOT_MAGIC.length - 1] ?? 0) === 0;
 }
 
 function validateFilename(filename: string): void {
@@ -319,19 +334,43 @@ function resolveBloodgresOptions(options: OpfsOptions): Omit<BloodgresOptions, "
   return out;
 }
 
-async function writeSyncHandle(handle: OpfsFileHandleLike, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+async function writeSyncRange(
+  sync: OpfsSyncAccessHandleLike,
+  bytes: Uint8Array<ArrayBuffer>,
+): Promise<void> {
+  let at = 0;
+  while (at < bytes.byteLength) {
+    const written = Number(await sync.write(bytes.subarray(at), { at }));
+    if (!Number.isFinite(written) || written <= 0) {
+      throw new Error(`OPFS sync write made no progress at byte ${at} of ${bytes.byteLength}`);
+    }
+    at += written;
+  }
+  await sync.flush();
+}
+
+/**
+ * Replace the contents of a private (temp or slot) file in place.
+ *
+ * With `sealBytes`, that many leading bytes are written as zeros until everything else is on disk,
+ * so a write cut short by a crash can be told apart from a finished one that was damaged later.
+ */
+async function writeSyncHandle(
+  handle: OpfsFileHandleLike,
+  bytes: Uint8Array<ArrayBuffer>,
+  sealBytes: number = 0,
+): Promise<void> {
   const sync = await handle.createSyncAccessHandle!();
   try {
     await sync.truncate(0);
-    let at = 0;
-    while (at < bytes.byteLength) {
-      const written = Number(await sync.write(bytes.subarray(at), { at }));
-      if (!Number.isFinite(written) || written <= 0) {
-        throw new Error(`OPFS sync write made no progress at byte ${at} of ${bytes.byteLength}`);
-      }
-      at += written;
+    if (sealBytes > 0) {
+      const seal = bytes.slice(0, sealBytes);
+      bytes.fill(0, 0, sealBytes);
+      await writeSyncRange(sync, bytes);
+      await writeSyncRange(sync, seal);
+    } else {
+      await writeSyncRange(sync, bytes);
     }
-    await sync.flush();
   } catch (err) {
     try {
       await sync.truncate(0);
@@ -341,6 +380,19 @@ async function writeSyncHandle(handle: OpfsFileHandleLike, bytes: Uint8Array<Arr
     throw err;
   } finally {
     await sync.close();
+  }
+}
+
+async function writeWritableHandle(handle: OpfsFileHandleLike, bytes: Uint8Array<ArrayBuffer>): Promise<void> {
+  const writable = await handle.createWritable!();
+  try {
+    await writable.write(bytes);
+    await writable.close();
+  } catch (err) {
+    if (typeof writable.abort === "function") {
+      await writable.abort(err).catch(() => undefined);
+    }
+    throw err;
   }
 }
 
@@ -364,19 +416,6 @@ async function readSyncHandle(handle: OpfsFileHandleLike, filename: string): Pro
   }
 }
 
-async function truncateSyncHandleIfNonEmpty(handle: OpfsFileHandleLike): Promise<void> {
-  const sync = await handle.createSyncAccessHandle!();
-  try {
-    const size = Number(await sync.getSize());
-    if (size > 0) {
-      await sync.truncate(0);
-      await sync.flush();
-    }
-  } finally {
-    await sync.close();
-  }
-}
-
 async function readHandle(
   handle: OpfsFileHandleLike,
   mode: OpfsResolvedMode,
@@ -392,20 +431,42 @@ async function readHandle(
   return new Uint8Array(await file.arrayBuffer());
 }
 
-async function tryReadOptionalFile(
+async function getExisting(directory: OpfsDirectoryLike, name: string): Promise<OpfsFileHandleLike | null> {
+  try {
+    return await directory.getFileHandle(name, { create: false });
+  } catch (err) {
+    if (isNotFoundError(err)) return null;
+    throw err;
+  }
+}
+
+/** The contents of a file, or `null` if it does not exist. */
+async function readOptionalFile(
   directory: OpfsDirectoryLike,
   name: string,
   mode: OpfsResolvedMode,
-): Promise<{ exists: boolean; bytes: Uint8Array }> {
-  let handle: OpfsFileHandleLike;
-  try {
-    handle = await directory.getFileHandle(name, { create: false });
-  } catch (err) {
-    if (isNotFoundError(err)) return { exists: false, bytes: new Uint8Array(0) };
-    throw err;
+): Promise<Uint8Array | null> {
+  const handle = await getExisting(directory, name);
+  return handle && await readHandle(handle, mode, name);
+}
+
+/** The size of a file that is used with `createWritable()`, or `null` if it does not exist. */
+async function optionalFileSize(directory: OpfsDirectoryLike, name: string): Promise<number | null> {
+  const handle = await getExisting(directory, name);
+  if (!handle) return null;
+  if (typeof handle.getFile !== "function") {
+    throw new Error("OPFS file handle does not implement getFile()");
   }
-  const bytes = await readHandle(handle, mode, name);
-  return { exists: true, bytes };
+  const file = await handle.getFile();
+  return file.size ?? (await file.arrayBuffer()).byteLength;
+}
+
+async function removeIfExists(directory: OpfsDirectoryLike, name: string): Promise<void> {
+  try {
+    await directory.removeEntry!(name);
+  } catch (err) {
+    if (!isNotFoundError(err)) throw err;
+  }
 }
 
 async function scanSlots(
@@ -413,69 +474,59 @@ async function scanSlots(
   filename: string,
   mode: OpfsResolvedMode,
 ): Promise<SlotScan> {
-  const aRes = await tryReadOptionalFile(directory, slotNameA(filename), mode);
-  const bRes = await tryReadOptionalFile(directory, slotNameB(filename), mode);
-  const slotA = aRes.exists ? decodeSlotEnvelope(aRes.bytes) : null;
-  const slotB = bRes.exists ? decodeSlotEnvelope(bRes.bytes) : null;
+  const readSlot = async (name: string): Promise<{ state: SlotState; slot: DecodedSlot | null }> => {
+    const bytes = await readOptionalFile(directory, name, mode);
+    if (bytes === null) return { state: "missing", slot: null };
+    if (isPendingSlot(bytes)) return { state: "pending", slot: null };
+    const slot = decodeSlotEnvelope(bytes);
+    return { state: slot ? "valid" : "corrupt", slot };
+  };
+  const a = await readSlot(slotNameA(filename));
+  const b = await readSlot(slotNameB(filename));
   let bestSlot: "a" | "b" | null = null;
-  let best: DecodedSlot | null = null;
-  if (slotA && slotB) {
-    if (slotB.generation >= slotA.generation) {
-      bestSlot = "b";
-      best = slotB;
-    } else {
-      bestSlot = "a";
-      best = slotA;
-    }
-  } else if (slotA) {
-    bestSlot = "a";
-    best = slotA;
-  } else if (slotB) {
+  if (b.slot && (!a.slot || b.slot.generation >= a.slot.generation)) {
     bestSlot = "b";
-    best = slotB;
+  } else if (a.slot) {
+    bestSlot = "a";
   }
   return {
-    slotAExists: aRes.exists,
-    slotBExists: bRes.exists,
+    a: a.state,
+    b: b.state,
     bestSlot,
-    best,
+    best: bestSlot === "a" ? a.slot : bestSlot === "b" ? b.slot : null,
   };
 }
 
-async function fileExists(directory: OpfsDirectoryLike, name: string): Promise<boolean> {
-  try {
-    await directory.getFileHandle(name, { create: false });
-    return true;
-  } catch (err) {
-    if (isNotFoundError(err)) return false;
-    throw err;
-  }
-}
-
-async function openPersistence(
+/**
+ * Find out which I/O a directory's files support without creating the database file: an empty one
+ * left behind by a database that was never saved could not be told from a truncated one.
+ */
+async function probeMode(
+  directory: OpfsDirectoryLike,
   filename: string,
-  options: OpfsPersistenceOptions = {},
-): Promise<{ persistence: OpfsPersistence; created: boolean }> {
-  validateFilename(filename);
-  const directory = options.directory ?? await defaultOpfsDirectory();
-  let handle: OpfsFileHandleLike;
-  let created = false;
-  let slotsExist = false;
-  try {
-    handle = await directory.getFileHandle(filename, { create: false });
-  } catch (err) {
-    if (!isNotFoundError(err)) throw err;
-    const slotAExists = await fileExists(directory, slotNameA(filename));
-    const slotBExists = await fileExists(directory, slotNameB(filename));
-    slotsExist = slotAExists || slotBExists;
-    handle = await directory.getFileHandle(filename, { create: true });
-    created = !slotsExist;
+  requested: OpfsMode,
+): Promise<OpfsResolvedMode> {
+  for (const name of [filename, slotNameA(filename), slotNameB(filename)]) {
+    const existing = await getExisting(directory, name);
+    if (existing) return detectMode(existing, requested);
   }
-  const mode = detectMode(handle, options.mode ?? "auto");
-  return {
-    persistence: new OpfsPersistence(directory, handle, filename, mode, !created, slotsExist),
-    created,
-  };
+  if (typeof directory.removeEntry !== "function") {
+    // What is created here has to stay: an empty slot counts as never written, and is used later.
+    return detectMode(await directory.getFileHandle(slotNameA(filename), { create: true }), requested);
+  }
+  const probeName = makeTempFilename(filename);
+  const probe = await directory.getFileHandle(probeName, { create: true });
+  try {
+    return detectMode(probe, requested);
+  } finally {
+    await directory.removeEntry(probeName).catch(() => undefined);
+  }
+}
+
+function withFileLock<T>(filename: string, fn: () => Promise<T>): Promise<T> {
+  const locks = getWebLocks();
+  if (!locks) return fn();
+  return locks.request(`bloodgres:opfs:${filename}`, { mode: "exclusive" }, () => fn());
 }
 
 /**
@@ -483,9 +534,15 @@ async function openPersistence(
  *
  * Serializes concurrent reads and writes (within this instance and across tabs/instances via Web
  * Locks when `navigator.locks` is available) so overlapping calls never interleave or corrupt the
- * stored file, and uses atomic swap (private temp file + `move()` when available on Worker sync
- * handles, dual-slot A/B checksummed envelopes when `move()` is unavailable, or spec-atomic
- * `createWritable()` on the main thread).
+ * stored file.
+ *
+ * An image is stored in the file itself when it can be replaced atomically: with a private temp
+ * file and `move()` on Worker sync handles, or with the swap `createWritable()` does on the main
+ * thread. Otherwise it is stored in one of two checksummed slot files, written in turn, of which
+ * the one with the higher generation counts. A valid slot always takes precedence over the file, so
+ * as long as there are any (or the file could be left empty by a first save that is cut short), a
+ * write commits to a slot first, and only then updates the file and removes the slots, the newest
+ * one last. Whatever step fails or is cut short, the database is the old one or the new one.
  */
 export class OpfsPersistence {
   /** File name within the OPFS directory. */
@@ -493,53 +550,42 @@ export class OpfsPersistence {
   /** Active OPFS I/O backend (`"sync"` or `"writable"`). */
   readonly mode: OpfsResolvedMode;
   readonly #directory: OpfsDirectoryLike;
-  #handle: OpfsFileHandleLike;
-  #primaryMayHaveLegacyData: boolean;
-  #slotsMayExist: boolean;
+  #movable: boolean | undefined;
   #ioChain: Promise<void> = Promise.resolve();
 
   /** @internal Use {@link OpfsPersistence.open}. */
-  constructor(
-    directory: OpfsDirectoryLike,
-    handle: OpfsFileHandleLike,
-    filename: string,
-    mode: OpfsResolvedMode,
-    primaryMayHaveLegacyData: boolean = true,
-    slotsMayExist: boolean = false,
-  ) {
+  constructor(directory: OpfsDirectoryLike, filename: string, mode: OpfsResolvedMode) {
     this.#directory = directory;
-    this.#handle = handle;
     this.filename = filename;
     this.mode = mode;
-    this.#primaryMayHaveLegacyData = primaryMayHaveLegacyData;
-    this.#slotsMayExist = slotsMayExist;
   }
 
-  /** Open (or create) an OPFS file and detect its supported I/O mode. */
+  /** Detect the supported I/O mode for an OPFS file. The file is not created before the first {@link write}. */
   static async open(filename: string, options: OpfsPersistenceOptions = {}): Promise<OpfsPersistence> {
-    const { persistence } = await openPersistence(filename, options);
-    return persistence;
+    validateFilename(filename);
+    const directory = options.directory ?? await defaultOpfsDirectory();
+    const mode = await withFileLock(filename, () => probeMode(directory, filename, options.mode ?? "auto"));
+    return new OpfsPersistence(directory, filename, mode);
   }
 
-  /** Read the entire file as a `Uint8Array` (empty if 0 bytes). */
-  read(): Promise<Uint8Array> {
-    return this.#enqueue(() => this.#withLock(async (): Promise<Uint8Array> => {
+  /** Read the entire file as a `Uint8Array` (empty if it is 0 bytes or was never written). */
+  async read(): Promise<Uint8Array> {
+    return await this.readIfExists() ?? new Uint8Array(0);
+  }
+
+  /** Like {@link read}, but `null` if nothing was ever written, to tell that from a 0-byte file. */
+  readIfExists(): Promise<Uint8Array | null> {
+    return this.#enqueue(async (): Promise<Uint8Array | null> => {
       const scan = await scanSlots(this.#directory, this.filename, this.mode);
-      if (scan.slotAExists || scan.slotBExists) {
-        this.#slotsMayExist = true;
-      }
-      if (scan.best) {
-        return scan.best.payload;
-      }
-      const primary = await readHandle(this.#handle, this.mode, this.filename);
-      if (primary.byteLength > 0) {
-        return primary;
-      }
-      if (scan.slotAExists || scan.slotBExists) {
+      if (scan.best) return scan.best.payload;
+      const primary = await readOptionalFile(this.#directory, this.filename, this.mode);
+      if (primary !== null && primary.byteLength > 0) return primary;
+      // A slot is only written over while the other one is valid: two that are not are damage too.
+      if (scan.a === "corrupt" || scan.b === "corrupt" || (scan.a === "pending" && scan.b === "pending")) {
         throw new BloodgresError("OPFS persistence slot files are corrupted", "XX001");
       }
       return primary;
-    }));
+    });
   }
 
   /**
@@ -552,101 +598,148 @@ export class OpfsPersistence {
       return Promise.reject(new TypeError("bytes must be a Uint8Array"));
     }
     const payload = copyBytes(bytes);
-    return this.#enqueue(() => this.#withLock(async (): Promise<number> => {
+    return this.#enqueue(async (): Promise<number> => {
+      // Another tab, or an earlier version in another mode, may have left slots at any time.
+      const scan = await scanSlots(this.#directory, this.filename, this.mode);
+      const hasSlots = scan.a !== "missing" || scan.b !== "missing";
+
       if (this.mode === "writable") {
-        const writable = await this.#handle.createWritable!();
-        try {
-          await writable.write(payload);
-          await writable.close();
-        } catch (err) {
-          if (typeof writable.abort === "function") {
-            await writable.abort(err).catch(() => undefined);
-          }
-          throw err;
+        // createWritable() needs the file to exist, so the first save could leave it empty.
+        if (!hasSlots && await optionalFileSize(this.#directory, this.filename)) {
+          await writeWritableHandle(await this.#create(this.filename), payload);
+          return payload.byteLength;
         }
-        await this.#cleanupSlotsIfNeeded();
+        const newest = await this.#commitToSlot(scan, payload);
+        await this.#finish(newest, async () => writeWritableHandle(await this.#create(this.filename), payload));
         return payload.byteLength;
       }
 
-      // Worker sync path: prefer unguessable private temp file + atomic `move()` when supported.
-      if (typeof this.#handle.move === "function") {
-        const tmpName = makeTempFilename(this.filename);
-        const tmpHandle = await this.#directory.getFileHandle(tmpName, { create: true });
-        if (typeof tmpHandle.createSyncAccessHandle === "function" && typeof tmpHandle.move === "function") {
-          try {
-            await writeSyncHandle(tmpHandle, payload);
-            await tmpHandle.move(this.filename);
-            this.#handle = await this.#directory.getFileHandle(this.filename, { create: true });
-            await this.#cleanupSlotsIfNeeded();
-            return payload.byteLength;
-          } catch (err) {
-            if (typeof this.#directory.removeEntry === "function") {
-              await this.#directory.removeEntry(tmpName).catch(() => undefined);
-            }
-            throw err;
-          }
+      const temp = await this.#createMovableTemp();
+      if (temp) {
+        if (!hasSlots) {
+          await this.#writeAndMove(temp, payload);
+          return payload.byteLength;
         }
-        if (typeof this.#directory.removeEntry === "function") {
-          await this.#directory.removeEntry(tmpName).catch(() => undefined);
+        let newest: "a" | "b";
+        try {
+          newest = await this.#commitToSlot(scan, payload);
+        } catch (err) {
+          await this.#discard(temp.name);
+          throw err;
         }
+        await this.#finish(newest, () => this.#writeAndMove(temp, payload));
+        return payload.byteLength;
       }
 
-      // Worker sync path without `move()`: dual-slot (A/B) atomic persistence so a mid-write
-      // failure or QuotaExceededError never destroys the last committed database.
-      const scan = await scanSlots(this.#directory, this.filename, "sync");
-      const nextGen = (scan.best ? scan.best.generation : 0n) + 1n;
-      const targetName = scan.bestSlot === "a" ? slotNameB(this.filename) : slotNameA(this.filename);
-      const envelope = encodeSlotEnvelope(nextGen, payload);
-      const targetHandle = await this.#directory.getFileHandle(targetName, { create: true });
-      try {
-        await writeSyncHandle(targetHandle, envelope);
-      } catch (err) {
-        if (typeof this.#directory.removeEntry === "function") {
-          await this.#directory.removeEntry(targetName).catch(() => undefined);
-        }
-        throw err;
-      }
-      this.#slotsMayExist = true;
-      if (this.#primaryMayHaveLegacyData) {
-        await truncateSyncHandleIfNonEmpty(this.#handle);
-        this.#primaryMayHaveLegacyData = false;
-      }
+      // Without move() the slots are where the database stays.
+      await this.#commitToSlot(scan, payload);
+      // An older image in the file is no longer needed. The slot takes precedence if this fails.
+      await this.#emptyPrimary().catch(() => undefined);
       return payload.byteLength;
-    }));
+    });
   }
 
   /** Remove the underlying file (and any companion slot files) from the OPFS directory if `removeEntry` is supported. */
   remove(): Promise<void> {
-    return this.#enqueue(() => this.#withLock(async (): Promise<void> => {
+    return this.#enqueue(async (): Promise<void> => {
       if (typeof this.#directory.removeEntry !== "function") {
         throw new Error("OPFS directory handle does not implement removeEntry()");
       }
-      await this.#directory.removeEntry(slotNameA(this.filename)).catch((err) => {
-        if (!isNotFoundError(err)) throw err;
-      });
-      await this.#directory.removeEntry(slotNameB(this.filename)).catch((err) => {
-        if (!isNotFoundError(err)) throw err;
-      });
-      this.#slotsMayExist = false;
-      await this.#directory.removeEntry(this.filename);
-    }));
+      const scan = await scanSlots(this.#directory, this.filename, this.mode);
+      await removeIfExists(this.#directory, this.filename);
+      await this.#removeSlots(scan.bestSlot ?? "a");
+    });
   }
 
-  async #cleanupSlotsIfNeeded(): Promise<void> {
-    if (!this.#slotsMayExist || typeof this.#directory.removeEntry !== "function") return;
-    await this.#directory.removeEntry(slotNameA(this.filename)).catch(() => undefined);
-    await this.#directory.removeEntry(slotNameB(this.filename)).catch(() => undefined);
-    this.#slotsMayExist = false;
+  #create(name: string): Promise<OpfsFileHandleLike> {
+    return this.#directory.getFileHandle(name, { create: true });
   }
 
-  #withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const locks = getWebLocks();
-    if (!locks) return fn();
-    return locks.request(`bloodgres:opfs:${this.filename}`, { mode: "exclusive" }, () => fn());
+  async #discard(name: string): Promise<void> {
+    if (typeof this.#directory.removeEntry !== "function") return;
+    await this.#directory.removeEntry(name).catch(() => undefined);
   }
 
+  /** Write `payload` into the slot that is not in use. Once this returns, it is the database. */
+  async #commitToSlot(scan: SlotScan, payload: Uint8Array): Promise<"a" | "b"> {
+    const slot = scan.bestSlot === "a" ? "b" : "a";
+    const name = slot === "a" ? slotNameA(this.filename) : slotNameB(this.filename);
+    const envelope = encodeSlotEnvelope((scan.best ? scan.best.generation : 0n) + 1n, payload);
+    try {
+      const handle = await this.#create(name);
+      if (this.mode === "writable") {
+        await writeWritableHandle(handle, envelope);
+      } else {
+        await writeSyncHandle(handle, envelope, SLOT_MAGIC.length);
+      }
+    } catch (err) {
+      await this.#discard(name);
+      throw err;
+    }
+    return slot;
+  }
+
+  /**
+   * Move what was committed to a slot into the file itself, and remove the slots. All of this is
+   * optional: if anything fails the newest slot stays, and the next write goes through here again.
+   */
+  async #finish(newest: "a" | "b", writePrimary: () => Promise<void>): Promise<void> {
+    try {
+      await writePrimary();
+      if (typeof this.#directory.removeEntry === "function") await this.#removeSlots(newest);
+    } catch {
+      // The newest slot is still there, and takes precedence.
+    }
+  }
+
+  /** Remove both slots, the newest last and only if the older one is gone, which it would reveal. */
+  async #removeSlots(newest: "a" | "b"): Promise<void> {
+    const [a, b] = [slotNameA(this.filename), slotNameB(this.filename)];
+    await removeIfExists(this.#directory, newest === "a" ? b : a);
+    await removeIfExists(this.#directory, newest === "a" ? a : b);
+  }
+
+  /** A new temp file, if files here can be moved: not every browser can, and only a handle can tell. */
+  async #createMovableTemp(): Promise<{ name: string; handle: OpfsFileHandleLike } | null> {
+    if (this.#movable === false) return null;
+    const name = makeTempFilename(this.filename);
+    const handle = await this.#create(name);
+    this.#movable = typeof handle.createSyncAccessHandle === "function" && typeof handle.move === "function";
+    if (this.#movable) return { name, handle };
+    await this.#discard(name);
+    return null;
+  }
+
+  async #writeAndMove(
+    temp: { name: string; handle: OpfsFileHandleLike },
+    payload: Uint8Array<ArrayBuffer>,
+  ): Promise<void> {
+    try {
+      await writeSyncHandle(temp.handle, payload);
+      await temp.handle.move!(this.filename);
+    } catch (err) {
+      await this.#discard(temp.name);
+      throw err;
+    }
+  }
+
+  async #emptyPrimary(): Promise<void> {
+    const handle = await getExisting(this.#directory, this.filename);
+    if (!handle) return;
+    const sync = await handle.createSyncAccessHandle!();
+    try {
+      if (Number(await sync.getSize()) > 0) {
+        await sync.truncate(0);
+        await sync.flush();
+      }
+    } finally {
+      await sync.close();
+    }
+  }
+
+  /** Run `fn` after everything queued before it, and while no other tab uses the file. */
   #enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const task = this.#ioChain.then(fn);
+    const task = this.#ioChain.then(() => withFileLock(this.filename, fn));
     this.#ioChain = task.then(() => undefined, () => undefined);
     return task;
   }
@@ -695,7 +788,8 @@ export class OpfsBloodgres {
   /**
    * Open a Bloodgres database backed by an OPFS file.
    *
-   * - If the file did not previously exist, creates a fresh database with {@link Bloodgres.create}.
+   * - If nothing was ever saved to the file, creates a fresh database with {@link Bloodgres.create}.
+   *   The file is not created before the first {@link save}.
    * - If the file exists and is non-empty, loads it with {@link Bloodgres.fromImage}.
    * - If the file already exists and is 0 bytes or corrupt (SQLSTATE `XX001`), rejects with
    *   {@link BloodgresError} without modifying the file unless `options.resetOnCorrupt` is `true`.
@@ -703,24 +797,17 @@ export class OpfsBloodgres {
    *   modifying the file, even when `options.resetOnCorrupt` is `true`.
    */
   static async open(filename: string, options: OpfsOptions = {}): Promise<OpfsBloodgres> {
-    const { persistence, created } = await openPersistence(filename, {
+    const persistence = await OpfsPersistence.open(filename, {
       directory: options.directory,
       mode: options.mode,
     });
     const dbOptions = resolveBloodgresOptions(options);
 
-    if (created) {
-      try {
-        const db = await Bloodgres.create(dbOptions);
-        return new OpfsBloodgres(db, persistence, false, false);
-      } catch (err) {
-        await persistence.remove().catch(() => undefined);
-        throw err;
-      }
-    }
-
     try {
-      const bytes = await persistence.read();
+      const bytes = await persistence.readIfExists();
+      if (bytes === null) {
+        return new OpfsBloodgres(await Bloodgres.create(dbOptions), persistence, false, false);
+      }
       if (bytes.byteLength === 0) {
         throw new BloodgresError(
           `the OPFS database file "${filename}" is empty (0 bytes) and may have been truncated`,
@@ -797,13 +884,13 @@ export class OpfsBloodgres {
   }
 
   /** See {@link Bloodgres.snapshot}. */
-  snapshot(): number {
+  snapshot(): BloodgresSnapshot {
     this.#checkOpen();
     return this.db.snapshot();
   }
 
   /** See {@link Bloodgres.branch}. */
-  branch(snapshot: number): Bloodgres {
+  branch(snapshot: BloodgresSnapshot | number): Bloodgres {
     this.#checkOpen();
     return this.db.branch(snapshot);
   }

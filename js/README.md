@@ -19,6 +19,7 @@ const seeded = db.snapshot();
 const branch = db.branch(seeded);
 branch.exec("DELETE FROM users");
 branch.close();
+seeded.free(); // or `using seeded = db.snapshot()`
 
 // Persistence: bytes with a checksum, for a file, OPFS or IndexedDB.
 const image = db.dumpImage();
@@ -49,7 +50,10 @@ const bytesWritten = await opfs.save();
 await opfs.close({ save: true });
 ```
 
-- Missing (brand-new) files start a fresh database (`opfs.restored === false`).
+- Missing (brand-new) files start a fresh database (`opfs.restored === false`). The file is created by
+  the first `save()`: a database that is opened and never saved leaves nothing behind.
+- If a save fails or the tab is closed in the middle of it, at any step, the next `openOpfs()` finds the
+  last saved database. A save that resolved is never undone by files of an earlier one.
 - Existing 0-byte truncated files or corrupt images reject with `BloodgresError` (`code === "XX001"`)
   without modifying the file; pass `{ resetOnCorrupt: true }` to replace a corrupt file with a fresh
   database. Images written by a newer Bloodgres format version reject with SQLSTATE `0A000` and are
@@ -65,6 +69,10 @@ await opfs.close({ save: true });
   its own. Calls are synchronous, so one that would wait for another session's lock fails at once
   with SQLSTATE `55P03`; use `FOR UPDATE SKIP LOCKED`, or try again.
 - **Errors** are `BloodgresError` with `code` (the SQLSTATE), `message` and `routine`.
+- **Snapshots.** `db.snapshot()` returns a `BloodgresSnapshot`; `free()`, `dispose()` or `using` end
+  its use. The WebAssembly module has no call to release a single snapshot yet, so the rows that only a
+  snapshot still needs stay in memory until the database is closed. Up to 0.6.1 `snapshot()` returned a
+  number: that is `snapshot.id` now, and `branch()` accepts both.
 - **Storage.** The database is in memory. Keep the result of `dumpImage()` (or use `openOpfs()`) to
   keep the data.
 - **Drivers.** `execProtocolRaw(bytes)` speaks the PostgreSQL v3.0 wire protocol.

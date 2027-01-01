@@ -35,7 +35,7 @@ const tags = (bytes) => {
 };
 const plain = (bytes) => new TextDecoder("latin1").decode(bytes);
 
-export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile) {
+export function cases({ Bloodgres, BloodgresSession, BloodgresSnapshot, BloodgresError }, readFile) {
   const throwsCode = (code, f) =>
     assert.throws(f, (e) => {
       assert.ok(e instanceof BloodgresError, String(e));
@@ -284,6 +284,145 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
       assert.deepEqual(names(b), ["seed", "b"]);
       assert.throws(() => db.snapshot(), /closed/);
       b.close();
+    }),
+
+    "snapshots can be freed": withDb(async (db) => {
+      db.exec("CREATE TABLE t (x INT4); INSERT INTO t VALUES (1)");
+      const snapshot = db.snapshot();
+      assert.ok(snapshot instanceof BloodgresSnapshot);
+      assert.equal(snapshot.freed, false);
+      // The number it was before it was an object still works.
+      assert.equal(typeof snapshot.id, "number");
+      assert.deepEqual([Number(snapshot), `${snapshot}`, JSON.stringify(snapshot)], [snapshot.id, `${snapshot.id}`, `${snapshot.id}`]);
+      const byNumber = db.branch(snapshot.id);
+      const branch = db.branch(snapshot);
+      const other = await Bloodgres.create();
+      other.snapshot();
+      assert.throws(() => other.branch(snapshot), /another database/);
+      assert.throws(() => branch.branch(snapshot), /another database/);
+      other.close();
+
+      snapshot.free();
+      snapshot.free();
+      assert.equal(snapshot.freed, true);
+      assert.throws(() => db.branch(snapshot), /has been freed/);
+      for (const copy of [byNumber, branch]) {
+        assert.deepEqual(rows(copy, "SELECT x FROM t"), [[1]]);
+        copy.close();
+      }
+
+      const disposed = db.snapshot();
+      disposed.dispose();
+      assert.equal(disposed.freed, true);
+      if (typeof Symbol.dispose === "symbol") {
+        const used = db.snapshot();
+        used[Symbol.dispose]();
+        assert.equal(used.freed, true);
+      }
+      const last = db.snapshot();
+      db.close();
+      last.free();
+    }),
+
+    "every type of PostgreSQL 18 is read in binary, alone and in arrays": withDb((db) => {
+      db.exec("CREATE EXTENSION hstore; CREATE EXTENSION ltree; CREATE EXTENSION citext; CREATE EXTENSION vector");
+      const values = {
+        money: ["$123.45", "-$9,876.54", "$0.00", "$92,233,720,368,547,758.07", "-$92,233,720,368,547,758.08"],
+        "bit(8)": ["10110010"],
+        varbit: ["10110", "1", "111111110"],
+        macaddr: ["08:00:2b:01:02:03"],
+        macaddr8: ["08:00:2b:01:02:03:04:05"],
+        tid: ["(0,1)", "(42,65535)"],
+        point: ["(1.5,2.5)", "(0.1,-3.25)"],
+        lseg: ["[(1,2),(3,4)]"],
+        line: ["{1,-1,0}"],
+        box: ["(3,4),(1,2)"],
+        path: ["((1,2),(3,4),(5,6.5))", "[(1,2),(3,4)]"],
+        polygon: ["((0,0),(1,0),(1,1))"],
+        circle: ["<(1,2),3.5>"],
+        int4range: ["[1,5)", "empty", "(,)"],
+        int8range: ["[1,9007199254740993)"],
+        numrange: ["[1.50,2.5)"],
+        daterange: ["[2025-01-01,2025-02-01)"],
+        tsrange: ['["2025-01-01 00:00:00","2025-01-02 12:30:00.5")', "empty", "(,)"],
+        tstzrange: ['["2025-01-01 00:00:00+00","2025-01-02 12:30:00+00")'],
+        int4multirange: ["{[1,3),[5,8)}", "{}", "{(,3),[5,)}"],
+        int8multirange: ["{[1,3),[5,8)}"],
+        nummultirange: ["{[1.5,3),[5,8]}"],
+        datemultirange: ["{[2025-01-01,2025-02-01)}"],
+        tsmultirange: ['{["2025-01-01 00:00:00","2025-01-02 00:00:00"),["2025-02-01 00:00:00","2025-02-02 01:02:03")}'],
+        tstzmultirange: ['{["2025-01-01 00:00:00+00","2025-01-02 00:00:00+00")}'],
+        inet: ["10.0.0.1/8", "::ffff:192.0.2.128", "2001:db8::1"],
+        cidr: ["10.0.0.0/8"],
+        interval: ["-1 years -1 mons -1 days -01:02:03.456789", "1 year 1 mon 1 day 01:00:00"],
+        hstore: ['"a"=>"1", "b"=>"he\\"l\\\\lo", "c"=>NULL', ""],
+        ltree: ["Top.Science.Astronomy"],
+        lquery: ["Top.*{1,2}.Sci*"],
+        ltxtquery: ["Europe & Russia*@"],
+        citext: ["HeLLo"],
+      };
+      assert.ok(Object.keys(values).length > 30);
+      for (const [type, samples] of Object.entries(values)) {
+        for (const sample of samples) {
+          assert.deepEqual(rows(db, `SELECT '${sample}'::${type} AS a, $1::${type} AS b, NULL::${type} AS c`, [sample]), [[sample, sample, null]], type);
+          const v = `'${sample}'::${type}`;
+          const [[one, two]] = rows(db, `SELECT ARRAY[${v}, NULL, ${v}] AS one, ARRAY[[${v}, ${v}], [${v}, NULL]] AS two`);
+          assert.deepEqual(one, [sample, null, sample], `${type}[]`);
+          assert.deepEqual(two, [[sample, sample], [sample, null]], `${type}[][]`);
+        }
+      }
+    }),
+
+    "arrays of several dimensions go in and come out": withDb((db) => {
+      const value = (sql, params) => rows(db, sql, params)[0][0];
+      assert.deepEqual(value("SELECT ARRAY[[1,2,3],[4,5,6]]"), [[1, 2, 3], [4, 5, 6]]);
+      assert.deepEqual(value("SELECT '{{{1,2},{3,4}},{{5,6},{7,NULL}}}'::int4[]"), [[[1, 2], [3, 4]], [[5, 6], [7, null]]]);
+      assert.deepEqual(value("SELECT '{}'::text[]"), []);
+      const words = [["a,b", 'q"'], [null, "\\"], ["NULL", ""]];
+      assert.deepEqual(value("SELECT $1::text[]", [words]), words);
+      db.exec("CREATE TABLE grid (cells INT8[], tags TEXT[][])");
+      db.query("INSERT INTO grid VALUES ($1, $2)", [[[1, 2], [3, 4]], [["x"], ["y"]]]);
+      assert.deepEqual(rows(db, "SELECT cells, tags, cells[2][1] FROM grid"), [[[[1, 2], [3, 4]], [["x"], ["y"]], 3]]);
+    }),
+
+    "types that are only known in this database come as text": withDb((db) => {
+      db.exec(`
+        CREATE TYPE mood AS ENUM ('sad', 'happy');
+        CREATE TYPE pair AS (a INT4, b TEXT);
+        CREATE DOMAIN positive AS INT4 CHECK (VALUE > 0);
+      `);
+      const result = db.query("SELECT 1 AS n, 'happy'::mood AS m, ROW(1, 'x y')::pair AS p, 7::positive AS d, 'a fat cat'::tsvector AS v");
+      const { n, m, p, v } = result.rows[0];
+      assert.deepEqual([n, m, p, v], [1, "happy", '(1,"x y")', "'a' 'cat' 'fat'"]);
+      assert.equal(String(result.rows[0].d), "7");
+    }),
+
+    "COPY FROM STDIN fails and leaves the session usable": withDb((db) => {
+      db.exec("CREATE TABLE t (a INT4)");
+      for (const run of [
+        () => db.query("COPY t FROM STDIN"),
+        () => db.query("COPY t FROM STDIN"),
+        () => db.exec("COPY t FROM STDIN"),
+        () => db.exec("INSERT INTO t VALUES (1); COPY t FROM STDIN; SELECT 1"),
+      ]) {
+        throwsCode("0A000", run);
+        for (let i = 1; i <= 3; i++) assert.deepEqual(rows(db, "SELECT $1::int4 + count(*) AS n FROM t", [i]), [[i]]);
+      }
+    }),
+
+    "functions can call themselves deeply": withDb((db) => {
+      db.exec(`CREATE FUNCTION deep(n int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE r int;
+        BEGIN
+          IF n <= 0 THEN RETURN 0; END IF;
+          EXECUTE 'CREATE TABLE IF NOT EXISTS t_' || n || ' (id int primary key, v text)';
+          EXECUTE 'SELECT deep(' || (n - 1) || ')' INTO r;
+          RETURN r + 1;
+        END $$`);
+      // This needs more than the 1 MiB stack that wasm-ld gives by default.
+      assert.deepEqual(rows(db, "SELECT deep(31)"), [[31]]);
+      throwsCode("54000", () => db.query("SELECT deep(32)"));
+      assert.deepEqual(rows(db, "SELECT 1"), [[1]]);
     }),
 
     "images hold everything and are checked": withDb(async (db) => {
@@ -1116,7 +1255,7 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresError }, readFile)
 }
 
 export function wireCases(wire) {
-  const { Oid, decodeValue, encodeParam, readFields, readMessages, readNotification, readRow } = wire;
+  const { MessageWriter, Oid, decodeValue, encodeParam, readFields, readMessages, readNotification, readRow, resultFormat } = wire;
   const concat = (...parts) => {
     const total = parts.reduce((n, p) => n + p.length, 0);
     const out = new Uint8Array(total);
@@ -1322,6 +1461,48 @@ export function wireCases(wire) {
       assert.equal(plain(encodeParam([1, 2], 1005).data), '{"1","2"}');
       assert.equal(plain(encodeParam([3, 4], 1011).data), '{"3","4"}');
       assert.equal(plain(encodeParam([10, 16385], 1028).data), '{"10","16385"}');
+    },
+
+    "wire: arrays of any shape, and ones that are damaged": () => {
+      const array = (element, dims, items, { nulls = 0 } = {}) =>
+        concat(i32(dims.length), i32(nulls), i32(element), ...dims.flatMap((n) => [i32(n), i32(1)]),
+          ...items.flatMap((item) => item === null ? [i32(-1)] : [i32(item.length), item]));
+      const ints = (...values) => values.map((v) => v === null ? null : i32(v));
+      const decode = (bytes) => decodeValue(bytes, 1007);
+      assert.deepEqual(decode(array(23, [], [])), []);
+      assert.deepEqual(decode(array(23, [2, 2], ints(1, 2, 3, 4))), [[1, 2], [3, 4]]);
+      assert.deepEqual(decode(array(23, [1, 2, 3], ints(1, 2, 3, 4, 5, null), { nulls: 1 })), [[[1, 2, 3], [4, 5, null]]]);
+      const good = array(23, [2, 2], ints(1, 2, 3, 4));
+      for (let n = 0; n < good.length; n++) assert.throws(() => decode(good.subarray(0, n)), RangeError, `cut at ${n}`);
+      assert.throws(() => decode(array(23, [0x7fffffff, 0x7fffffff], ints(1))), RangeError);
+      assert.throws(() => decode(array(23, [-1], [])), RangeError);
+    },
+
+    "wire: values of the wrong length are refused": () => {
+      for (const name of ["BOOL", "INT2", "INT4", "INT8", "FLOAT8", "UUID", "TID", "MACADDR", "MACADDR8", "MONEY", "POINT", "LSEG", "BOX", "LINE", "CIRCLE", "INTERVAL", "TIMESTAMP"]) {
+        assert.equal(resultFormat(Oid[name]), 1, name);
+        for (const length of [0, 3, 33]) assert.throws(() => decodeValue(new Uint8Array(length), Oid[name]), RangeError, `${name} of ${length}`);
+      }
+      // A count that is larger than what follows it must not be believed.
+      for (const name of ["BIT", "VARBIT", "PATH", "POLYGON", "VECTOR", "HSTORE", "INT4MULTIRANGE", "TSRANGE"]) {
+        assert.throws(() => decodeValue(new Uint8Array(9).fill(0x7f), Oid[name]), RangeError, name);
+      }
+    },
+
+    "wire: messages that are cut short are refused": () => {
+      const whole = message("Z", "I");
+      for (let n = 1; n < whole.length; n++) assert.throws(() => [...readMessages(whole.subarray(0, n))], RangeError);
+      assert.throws(() => [...readMessages(Uint8Array.of(90, 0, 0, 0, 3))], RangeError);
+    },
+
+    "wire: each column has a format of its own": () => {
+      assert.equal(resultFormat(Oid.INT4), 1);
+      assert.equal(resultFormat(3807), 1);
+      for (const unknown of [3614, 2249, 99999]) assert.equal(resultFormat(unknown), 0);
+      const tail = (formats) => [...new MessageWriter().bind("s", [], formats).finish()].slice(5 + 1 + 2 + 2 + 2);
+      assert.deepEqual(tail(undefined), [0, 1, 0, 1]);
+      assert.deepEqual(tail([1, 0]), [0, 2, 0, 1, 0, 0]);
+      assert.deepEqual(tail([]), [0, 0]);
     },
   };
 }

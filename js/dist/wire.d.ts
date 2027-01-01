@@ -4,37 +4,70 @@
  *
  * @module
  */
-/** OIDs of the built-in types that are converted to and from something other than text. */
+/** OIDs of the types that are converted to and from something other than text. */
 export declare const Oid: {
     readonly BOOL: 16;
     readonly BYTEA: 17;
+    readonly CHAR: 18;
     readonly NAME: 19;
     readonly INT8: 20;
     readonly INT2: 21;
     readonly INT4: 23;
     readonly TEXT: 25;
     readonly OID: 26;
+    readonly TID: 27;
     readonly XID: 28;
     readonly JSON: 114;
+    readonly POINT: 600;
+    readonly LSEG: 601;
+    readonly PATH: 602;
+    readonly BOX: 603;
+    readonly POLYGON: 604;
+    readonly LINE: 628;
     readonly CIDR: 650;
     readonly FLOAT4: 700;
     readonly FLOAT8: 701;
+    readonly CIRCLE: 718;
+    readonly MACADDR8: 774;
+    readonly MONEY: 790;
+    readonly MACADDR: 829;
     readonly INET: 869;
+    readonly BPCHAR: 1042;
+    readonly VARCHAR: 1043;
     readonly DATE: 1082;
     readonly TIME: 1083;
     readonly TIMESTAMP: 1114;
     readonly TIMESTAMPTZ: 1184;
     readonly INTERVAL: 1186;
+    readonly BIT: 1560;
+    readonly VARBIT: 1562;
     readonly NUMERIC: 1700;
     readonly UUID: 2950;
     readonly JSONB: 3802;
     readonly INT4RANGE: 3904;
     readonly NUMRANGE: 3906;
+    readonly TSRANGE: 3908;
     readonly TSTZRANGE: 3910;
     readonly DATERANGE: 3912;
     readonly INT8RANGE: 3926;
+    readonly INT4MULTIRANGE: 4451;
+    readonly NUMMULTIRANGE: 4532;
+    readonly TSMULTIRANGE: 4533;
+    readonly TSTZMULTIRANGE: 4534;
+    readonly DATEMULTIRANGE: 4535;
+    readonly INT8MULTIRANGE: 4536;
     readonly VECTOR: 16385;
+    readonly CITEXT: 16386;
+    readonly HSTORE: 16400;
+    readonly LTREE: 16402;
+    readonly LQUERY: 16404;
+    readonly LTXTQUERY: 16406;
 };
+/**
+ * The format to ask for a result column of type `oid` in: `1` for binary if {@link decodeValue} knows
+ * the binary form, otherwise `0` for text, which is readable for every type.
+ */
+export declare function resultFormat(oid: number): 0 | 1;
 /** An error reported by the database. */
 export declare class BloodgresError extends Error {
     /** The SQLSTATE, such as `"23505"` for a unique violation. */
@@ -54,8 +87,11 @@ export declare class MessageWriter {
     query(sql: string): this;
     /** Prepare `sql` as statement `name`, leaving the types of its parameters to the server. */
     parse(name: string, sql: string): this;
-    /** Bind parameters to a statement in the unnamed portal, asking for results in binary form. */
-    bind(statement: string, params: readonly EncodedParam[]): this;
+    /**
+     * Bind parameters to a statement in the unnamed portal. `formats` has the format for each result
+     * column, or a single one for all; by default that is binary.
+     */
+    bind(statement: string, params: readonly EncodedParam[], formats?: readonly (0 | 1)[]): this;
     /** Describe a statement (`"S"`) or a portal (`"P"`). */
     describe(kind: "S" | "P", name: string): this;
     /** Run the unnamed portal to its end. */
@@ -113,12 +149,16 @@ export declare function readNotification(body: Uint8Array): PgNotification;
  * | `bool` | `boolean` | `boolean` |
  * | `int2`, `int4`, `float4`, `float8`, `oid`, `xid` | `number` | `number` |
  * | `int8` | `number`, or `bigint` beyond `Number.MAX_SAFE_INTEGER` | `number` or `bigint` |
- * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, ranges, everything else | `string` | `string` |
+ * | `numeric`, `uuid`, `text`, `time`, `inet`, `cidr`, `money`, `bit`, `macaddr`, `hstore`, `ltree`, geometric types, ranges, multiranges, everything else | `string` | `string` |
  * | `json`, `jsonb` | the parsed value | the parsed value |
  * | `bytea` | `Uint8Array` | `Uint8Array` |
  * | `vector` | `Float32Array` | `Float32Array` |
  * | `date`, `timestamp`, `timestamptz` | `Date` (UTC, whole milliseconds), or `±Infinity` | `string` |
- * | arrays | `Array` | `string` |
+ * | arrays | `Array`, nested if there are more dimensions | `string` |
+ *
+ * A string is what PostgreSQL writes for the value as text. For a type that is not listed in
+ * {@link Oid}, such as a composite type, the binary form cannot be read: ask for text, see
+ * {@link resultFormat}.
  */
 export declare function decodeValue(bytes: Uint8Array, oid: number, format?: 0 | 1): unknown;
 /** A parameter in wire form; `null` is SQL's NULL. */
