@@ -467,6 +467,8 @@ fn scan_select_list_end(p: Parser) -> u64 {
                 // `a IS [NOT] DISTINCT FROM b` is an operator, not the FROM clause.
                 let distinct_from = i >= 2u64 && p_kw_at(p, i - 1u64, "distinct") && (p_kw_at(p, i - 2u64, "is") || p_kw_at(p, i - 2u64, "not"))
                 if !distinct_from { return i }
+            } else if text_is(w, "group") && i > 0u64 && p_kw_at(p, i - 1u64, "within") && p_sym_at(p, i + 1u64, "(") {
+                // Part of an ordered-set aggregate.
             } else if text_is(w, "where") || text_is(w, "group") || text_is(w, "having") || text_is(w, "order") || text_is(w, "limit") || text_is(w, "offset") || text_is(w, "union") || text_is(w, "intersect") || text_is(w, "except") || text_is(w, "for") || text_is(w, "returning") {
                 return i
             } else if text_is(w, "window") && i > 0u64 && !p_kw_at(p, i - 1u64, "as") && !p_sym_at(p, i - 1u64, ".") {
@@ -676,7 +678,7 @@ fn parse_core(mut p: Parser, mut pl: Planner, st: EngineState, first: bool, mut 
 
     let has_agg = aggs.len() > 0u64 || group.len() > 0u64 || having.code.len() > 0u64
     if has_agg {
-        check_grouping(st, post, from, width, targets, having, group)?
+        check_grouping(st, post, from, width, targets, having, group, aggs)?
     }
     if post.len() > 0u64 {
         order_windows(mut post, targets, group, distinct, distinct_on, cols.len(), order.len() > 0u64)
@@ -890,6 +892,7 @@ fn check_grouping(
     targets: Vec<ExprProg>,
     having: ExprProg,
     group: Vec<GroupKey>,
+    aggs: Vec<AggSpec>,
 ) fails { PgError } {
     let grouped: Vec<bool> = Vec.new()
     for _ in 0u64..width { grouped.push(false) }
@@ -914,6 +917,8 @@ fn check_grouping(
         ti = ti + 1u64
     }
     check_grouped_prog(having, width, grouped, targets, group)?
+    // The fraction of a percentile is the same for the whole group.
+    for a in aggs { if a.kind >= AGG_PCT_CONT && a.args.len() > 1u64 { check_grouped_prog(a.args[1u64], width, grouped, targets, group)? } }
     // Window functions and set-returning functions see the grouped rows too.
     for op in post {
         for e in op.partition { check_grouped_prog(e, width, grouped, targets, group)? }
@@ -2118,8 +2123,8 @@ fn knn_input_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
         let query = as_vec_f32(v)?
         let metric: u8 = if last.op == OP_L2_DIST { IVF_METRIC_L2 } else if last.op == OP_INNER_PRODUCT { IVF_METRIC_IP } else { IVF_METRIC_COSINE }
         let probes = active_ivfflat_probes(st, cx.gucs)
-        let fetch = if core.where_prog.code.len() > 0u64 { total } else { sat_add_u64(want * 4u64, 16u64) }
-        if fetch == 0u64 { fetch = want }
+        let fetch = if core.where_prog.code.len() > 0u64 || want > total { total } else { sat_add_u64(want * 4u64, 16u64) }
+        if fetch == 0u64 { fetch = 1u64 }
         let .Some(near) = index_search_ivf_watched(ix, query, metric, fetch, probes, cx.deadline_ns)? else { return .None }
         let ids: Vec<i64> = Vec.with_capacity(near.len())
         for hit in near { ids.push(hit.0) }
@@ -2132,7 +2137,8 @@ fn knn_input_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
     if sidx_uses_rtree(ix) {
         let (qtag, qx0, qy0, qx1, qy1) = rt_val_box(st, GS_RT_GEOM, ix.sec_index.rtree.col_oid, v)
         if qtag != 1u8 { return .None }
-        let fetch = if want * 4u64 > 32u64 { want * 4u64 } else { 32u64 }
+        if want > total { return .None }
+        let fetch = if want > 8u64 { want * 4u64 } else { 32u64 }
         while fetch <= total + 32u64 {
             let near = rt_knn(ix.sec_index.rtree, qx0, qy0, qx1, qy1, fetch, cx.deadline_ns)?
             let ids: Vec<i64> = Vec.with_capacity(near.len())
@@ -2543,7 +2549,85 @@ fn aggregate_rows(core: CorePlan, move rows: Vec<Vec<Val>>, st: EngineState, env
     move out
 }
 
+/// Is `p` a fraction of a percentile?
+fn check_fraction(p: f64) fails { PgError } {
+    if p >= 0.0f64 && p <= 1.0f64 { return }
+    fail pg_err(SqlState.NumericOverflow, "percentile value ${val_to_str(Val.Float(p)).replace(".0", "")} is not between 0 and 1")
+}
+
+/// The value at fraction `p` of the sorted `inputs`: one of them for percentile_disc, and for
+/// percentile_cont maybe one between two.
+fn percentile_at(kind: u8, p: f64, inputs: Vec<Vec<Val>>) -> Val fails { PgError } {
+    let n = inputs.len()
+    if kind == AGG_PCT_DISC {
+        let k = std.f64.ceil(p * n.to_f64()).to_u64()
+        return inputs[if k > 0u64 { k - 1u64 } else { 0u64 }][0u64].clone()
+    }
+    let at = p * (n - 1u64).to_f64()
+    let lo = std.f64.floor(at)
+    let a = inputs[lo.to_u64()][0u64].clone()
+    if at == lo { return move a }
+    let b = inputs[lo.to_u64() + 1u64][0u64].clone()
+    if a is Val.Float(x) && b is Val.Float(y) { return Val.Float(x + (at - lo) * (y - x)) }
+    eval_arith(OP_ADD, a, interval_scale(eval_arith(OP_SUB, b, a, 0u8)?, at - lo, false)?, 0u8)?
+}
+
+/// The same for an array of fractions, whose shape and NULLs the result has.
+fn percentiles_at(spec: AggSpec, elem: u32, fractions: Vec<Val>, inputs: Vec<Vec<Val>>) -> Val fails { PgError } {
+    let out: Vec<Val> = Vec.with_capacity(fractions.len())
+    for f in fractions {
+        out.push(match f {
+            Val.Null => Val.Null,
+            Val.Array(_, sub) => percentiles_at(spec, elem, sub, inputs)?,
+            _ => percentile_at(spec.kind, val_as_f64(f), inputs)?,
+        })
+    }
+    Val.Array(elem, move out)
+}
+
+/// percentile_cont(), percentile_disc() and mode() over `args[0]`; see compile_ordered_set.
+fn eval_ordered_set(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let inputs: Vec<Vec<Val>> = Vec.new()
+    for m in members {
+        charge_steps(mut cx, 1u64)?
+        if !eval_pred(spec.filter, rows[m], st, env, mut cx)? { continue }
+        let v = eval_prog(spec.args[0u64], rows[m], st, env, mut cx)?
+        if !val_is_null(v) { inputs.push([move v]) }
+    }
+    let coll_spec = collation_spec_of(st, spec.args[0u64].coll_oid)
+    let n = inputs.len()
+    if spec.kind != AGG_MODE {
+        let none: Vec<Val> = Vec.new()
+        let f = eval_prog(spec.args[1u64], if members.len() > 0u64 { rows[members[0u64]].clone() } else { none }, st, env, mut cx)?
+        if val_is_null(f) { return Val.Null }
+        if f is Val.Array(_, fractions) {
+            if n == 0u64 { return Val.Null }
+            let flat: Vec<Val> = []
+            arr_flatten(f, mut flat)
+            for q in flat { if !val_is_null(q) { check_fraction(val_as_f64(q))? } }
+            sort_all(st, mut cx, mut inputs, [SortKey { col: 0u64, desc: spec.order_desc[0u64], nulls_first: false, coll_spec }], std.u64.MAX)?
+            return percentiles_at(spec, array_elem_oid_st(st, spec.result_oid), fractions, inputs)?
+        }
+        check_fraction(val_as_f64(f))?
+        if n == 0u64 { return Val.Null }
+        sort_all(st, mut cx, mut inputs, [SortKey { col: 0u64, desc: spec.order_desc[0u64], nulls_first: false, coll_spec }], std.u64.MAX)?
+        return percentile_at(spec.kind, val_as_f64(f), inputs)?
+    }
+    if n == 0u64 { return Val.Null }
+    sort_all(st, mut cx, mut inputs, [SortKey { col: 0u64, desc: spec.order_desc[0u64], nulls_first: false, coll_spec }], std.u64.MAX)?
+    let best: u64 = 0u64        // the first of the longest run so far
+    let longest: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        tick_cx(mut cx)?
+        if val_cmp_spec_st(st, inputs[start][0u64], inputs[i][0u64], coll_spec) != 0i32 { start = i }
+        if i + 1u64 - start > longest { longest = i + 1u64 - start; best = start }
+    }
+    inputs[best][0u64].clone()
+}
+
 fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Val needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if spec.kind >= AGG_PCT_CONT { return eval_ordered_set(spec, rows, members, st, env, mut cx)? }
     let nargs = spec.args.len()
     let inputs: Vec<Vec<Val>> = Vec.new()
     for m in members {
@@ -2627,6 +2711,8 @@ fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: Eng
         for i in 0u64..n {
             if i > 0u64 && !val_is_null(inputs[i][1u64]) { encode_val_text(inputs[i][1u64], mut buf) }
             encode_val_text(inputs[i][0u64], mut buf)
+            if buf.len() > MAX_BUILT_TEXT { fail text_too_long() }
+            tick_cx(mut cx)?
         }
         return Val.Text(try { buf.to_str()? } catch { std.Malformed { .. } => "" })
     }
@@ -2647,9 +2733,9 @@ fn eval_aggregate(spec: AggSpec, rows: Vec<Vec<Val>>, members: Vec<u64>, st: Eng
     for t in inputs { items.push(t[0u64].clone()) }
     if spec.kind == AGG_JSONB || spec.kind == AGG_JSON {
         let raw_json = spec.args.len() > 0u64 && spec.args[0u64].result_oid == OID_JSON
-        return json_agg_value(items, spec.kind == AGG_JSON, raw_json)?
+        return jsonb_depth_checked(json_agg_value(items, spec.kind == AGG_JSON, raw_json)?)?
     }
-    Val.Text(array_text(items))
+    arr_accumulate(st, move items, spec.args[0u64].result_oid)?
 }
 
 // ---------------------------------------------------------------------------
