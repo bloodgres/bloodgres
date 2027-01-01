@@ -887,9 +887,6 @@ impl Server {
     fn start(engine: Engine, config: ServerConfig) -> Result<Self> {
         config.validate()?;
 
-        if let Some(ref archive_dir) = config.archive_dir {
-            engine.set_archive_dir(Some(archive_dir))?;
-        }
         let primary_endpoint = match config.replica_of.as_deref() {
             Some(url) => {
                 let endpoint = repl::parse_primary_url(url)?;
@@ -898,12 +895,16 @@ impl Server {
             }
             None => None,
         };
+        // A standby does not archive under the timeline of its primary.
+        if let Some(ref archive_dir) = config.archive_dir {
+            engine.set_archive_dir(Some(archive_dir))?;
+        }
         if config.uses_pg_authid() {
             seed_boot_password(&engine)?;
         }
         let is_standby = engine.is_standby();
         let was_standby = Arc::new(AtomicBool::new(is_standby));
-        let timeline = Arc::new(AtomicU32::new(repl::query_engine_timeline(&engine)));
+        let timeline = Arc::new(AtomicU32::new(engine.timeline()));
         let system_id = load_or_create_cluster_id(engine.data_dir())?;
         let repl_ctx = Arc::new(WalsenderContext {
             system_id,
@@ -1086,7 +1087,7 @@ impl Server {
         }
         match self.engine.promote() {
             Ok(()) => {
-                let tl = repl::query_engine_timeline(&self.engine);
+                let tl = self.engine.timeline();
                 self.timeline.store(tl, Ordering::Release);
                 self.was_standby.store(false, Ordering::Release);
                 // Roles are this server's own from now on.

@@ -29,6 +29,14 @@ pub mod __cli {
         crate::rng::random_hex(bytes)
     }
 
+    /// Replace the database in `dir`, whose owner lock the caller holds, with the one in `stage`.
+    pub fn replace_database(
+        stage: &std::path::Path,
+        dir: &std::path::Path,
+    ) -> std::io::Result<()> {
+        crate::datadir::replace_database(stage, dir)
+    }
+
     /// A session with superuser rights in `db` that is ready for queries, whether or not the role
     /// `postgres` may log in. Creates `db` if it does not exist.
     pub fn admin_session(

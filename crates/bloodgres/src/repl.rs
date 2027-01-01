@@ -255,44 +255,39 @@ pub(crate) fn check_replication_privilege(
     })
 }
 
-/// Query the real persisted WAL timeline of `engine` by inspecting the trailing `"BGRP"` section
-/// of [`Engine::dump_image`], defaulting to `1` if no `"BGRP"` section is present.
-pub(crate) fn query_engine_timeline(engine: &Engine) -> u32 {
-    if engine.is_poisoned() {
-        return 1;
-    }
-    match engine.dump_image() {
-        Ok(img) => parse_bgrp_timeline(&img),
-        Err(_) => 1,
-    }
-}
-
-/// Strictly parse the trailing `"BGRP"` replication trailer from a `BGDB0001` snapshot image,
-/// verifying exact end-of-body alignment at `image.len() - 4` before the CRC32C checksum.
+/// Timeline in the trailing `"BGRP"` section of a `BGDB0001` image, or 1 without one.
 pub(crate) fn parse_bgrp_timeline(image: &[u8]) -> u32 {
-    // 40-byte BGDB0001 header + 4-byte trailing CRC32C.
     if image.len() < 44 || &image[0..8] != b"BGDB0001" {
         return 1;
     }
-    let body = &image[40..image.len() - 4];
-    if body.len() < 22 {
-        return 1;
-    }
+    timeline_in_tail(&image[40..]).unwrap_or(1)
+}
+
+/// Strictly parse the `"BGRP"` replication section in `tail`, the end of a `BGDB0001` image,
+/// verifying exact end-of-body alignment before the trailing CRC32C checksum.
+pub(crate) fn timeline_in_tail(tail: &[u8]) -> Option<u32> {
+    let body = &tail[..tail.len().checked_sub(4)?];
     // Scan right-to-left for `"BGRP"` so table payloads containing the 4 bytes cannot spoof it,
     // and verify the entire section parses strictly to exact end-of-body.
-    let mut pos = body.len() - 4;
-    loop {
-        if &body[pos..pos + 4] == b"BGRP"
-            && let Some(tl) = validate_bgrp_at(&body[pos + 4..])
-        {
-            return tl;
-        }
-        if pos == 0 {
-            break;
-        }
-        pos -= 1;
-    }
-    1
+    (0..body.len().checked_sub(21)?)
+        .rev()
+        .filter(|&pos| body[pos..].starts_with(b"BGRP"))
+        .find_map(|pos| validate_bgrp_at(&body[pos + 4..]))
+}
+
+/// How far `engine` has written or replayed its WAL. `None` if nobody may ask.
+pub(crate) fn query_wal_lsn(engine: &Engine) -> Result<Option<u64>> {
+    let shutdown = AtomicBool::new(false);
+    let deadline = deadline_after(Duration::from_secs(10));
+    let Admin::Session(mut session) = open_admin(engine, "postgres", deadline, &shutdown)? else {
+        return Ok(None);
+    };
+    let query = build_simple_query_frame(
+        "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END",
+    );
+    Ok(query_rows(&mut session, &query, deadline, &shutdown)?
+        .and_then(std::result::Result::ok)
+        .and_then(|rows| parse_lsn_strict(rows.first()?.first()?.as_deref()?)))
 }
 
 fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
@@ -597,7 +592,7 @@ impl<'a> WalsenderState<'a> {
     fn current_timeline(&self) -> u32 {
         // Refresh cached timeline if engine transitioned out of standby (e.g., direct `engine().promote()`).
         if self.ctx.was_standby.load(Ordering::Acquire) && !self.engine.is_standby() {
-            let tl = query_engine_timeline(&self.engine);
+            let tl = self.engine.timeline();
             self.ctx.timeline.store(tl, Ordering::Release);
             self.ctx.was_standby.store(false, Ordering::Release);
         }

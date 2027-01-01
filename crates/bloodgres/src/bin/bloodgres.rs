@@ -1132,7 +1132,7 @@ fn restore_pitr_atomic(
             let _ = File::open(parent).and_then(|d| d.sync_all());
         }
     } else {
-        swap_pitr_dir_contents(stage.path(), &norm_dir)?;
+        bloodgres::__cli::replace_database(stage.path(), &norm_dir)?;
     }
     drop(owner_lock);
 
@@ -1157,105 +1157,6 @@ fn copy_pitr_files(src_dir: &Path, dst_dir: &Path) -> io::Result<()> {
             copy_to_private_file(&mut f, &dst)?;
             File::open(&dst)?.sync_all()?;
         }
-    }
-    Ok(())
-}
-
-fn unique_pitr_backup_path(dest_dir: &Path, file_name: &str) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    for _ in 0..32u32 {
-        let candidate = dest_dir.join(format!(
-            ".pitr-bak-{pid}-{}-{file_name}",
-            random_hex(16)?
-        ));
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique PITR backup path",
-    ))
-}
-
-/// Swap all restored database files from `stage_dir` into an existing (locked) `dest_dir` with
-/// rollback if any rename fails before commit.
-fn swap_pitr_dir_contents(stage_dir: &Path, dest_dir: &Path) -> io::Result<()> {
-    const DB_FILES: [&str; 4] = ["db.bg", "wal.bg", "toast.bg", "pages.bg"];
-    const STALE_TMP_FILES: [&str; 4] = ["db.bg.tmp", "wal.bg.tmp", "toast.bg.tmp", "pages.bg.tmp"];
-
-    // M4: Pre-validate that none of `DB_FILES` or `STALE_TMP_FILES` are directories BEFORE
-    // renaming or modifying anything in `dest_dir`!
-    for name in DB_FILES.into_iter().chain(STALE_TMP_FILES) {
-        let path = dest_dir.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_dir() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{} is a directory", path.display()),
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    let mut backups: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut installed: Vec<PathBuf> = Vec::new();
-
-    let result = (|| -> io::Result<()> {
-        // 1. Move any existing DB files aside to unique non-colliding backup names.
-        for name in DB_FILES {
-            let dst = dest_dir.join(name);
-            if path_exists_nofollow(&dst)? {
-                let bak = unique_pitr_backup_path(dest_dir, name)?;
-                fs::rename(&dst, &bak)?;
-                backups.push((bak, dst));
-            }
-        }
-        // 2. Rename all newly restored files from sibling `stage_dir` into `dest_dir`.
-        for name in DB_FILES {
-            let src = stage_dir.join(name);
-            if path_exists_nofollow(&src)? {
-                let dst = dest_dir.join(name);
-                fs::rename(&src, &dst)?;
-                installed.push(dst);
-            }
-        }
-        #[cfg(unix)]
-        {
-            File::open(dest_dir)?.sync_all()?;
-        }
-        Ok(())
-    })();
-
-    if let Err(err) = result {
-        for dst in installed {
-            let _ = fs::remove_file(dst);
-        }
-        for (bak, orig) in backups {
-            let _ = fs::rename(bak, orig);
-        }
-        #[cfg(unix)]
-        {
-            let _ = File::open(dest_dir).and_then(|d| d.sync_all());
-        }
-        return Err(err);
-    }
-
-    // 3. Remove backups and stale temp files only after the new DB files are synced in place.
-    for (bak, _) in backups {
-        let _ = fs::remove_file(bak);
-    }
-    for stale in STALE_TMP_FILES {
-        let _ = fs::remove_file(dest_dir.join(stale));
-    }
-    #[cfg(unix)]
-    {
-        File::open(dest_dir)?.sync_all()?;
     }
     Ok(())
 }
@@ -1438,7 +1339,7 @@ fn restore_sql_to_dir(
                 )
                 .into());
             }
-            if norm_dir.join("owner.lock").exists() {
+            if path_exists_nofollow(&norm_dir.join("owner.lock"))? {
                 let _lock = open_and_lock_owner_lock(&norm_dir)?;
             }
             if !force && dir_has_user_entries(&norm_dir)? {
@@ -1469,14 +1370,6 @@ fn restore_sql_to_dir(
 
     if force {
         Engine::restore_image_to_dir_force(&image, &norm_dir)?;
-        // Remove any stale Phase 12 sidecars since `dump_image()` is self-contained.
-        for sidecar in ["toast.bg", "pages.bg", "toast.bg.tmp", "pages.bg.tmp"] {
-            match fs::remove_file(norm_dir.join(sidecar)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
     } else {
         Engine::restore_image_to_dir(&image, &norm_dir)?;
     }

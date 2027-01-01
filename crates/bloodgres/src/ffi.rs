@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::ffi::CStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,8 +17,11 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use bloodgres_sys as sys;
 
+use crate::datadir::{
+    StageDir, claim_timeline, is_occupied, load_or_create_cluster_id, newest_timeline,
+    replace_database,
+};
 use crate::internal::AdminCache;
-use crate::rng::random_hex;
 use crate::shared::open_lock_file;
 
 #[derive(Debug, thiserror::Error)]
@@ -264,8 +267,9 @@ struct EngineInner {
     /// Mirrors Blood's standby flag, which only [`Engine::set_standby`] changes. Reading it here
     /// needs no session, so it cannot be fooled by role changes such as `NOLOGIN`.
     standby: AtomicBool,
-    /// Serializes standby transitions so that `standby` matches the last one that succeeded.
-    standby_change: Mutex<()>,
+    /// The WAL archive directory. Locked during standby transitions, so that `standby` matches the
+    /// last one that succeeded, and because a promoted standby archives under a new timeline.
+    archive_dir: Mutex<Option<PathBuf>>,
     /// The directory lock, if this engine was opened under one. Every clone and session keeps
     /// `EngineInner` alive, so the directory stays locked until the last of them has gone and the
     /// database files are closed.
@@ -286,7 +290,7 @@ impl EngineInner {
             uid: NEXT_UID.fetch_add(1, Ordering::Relaxed),
             poisoned: AtomicBool::new(false),
             standby: AtomicBool::new(false),
-            standby_change: Mutex::new(()),
+            archive_dir: Mutex::new(None),
             owner_lock: OnceLock::new(),
             admin: AdminCache::default(),
             dir,
@@ -642,8 +646,17 @@ impl Engine {
 
     /// Configure continuous WAL archiving to `path` (`Some(dir)` creates a real non-symlink
     /// `0700` directory if missing and enables archiving; `None` disables archiving).
+    ///
+    /// Fails with [`io::ErrorKind::AlreadyExists`] if another database archives the same timeline
+    /// there: one would overwrite the WAL of the other.
     pub fn set_archive_dir(&self, path: Option<&Path>) -> Result<()> {
         self.check_not_poisoned()?;
+        // Also keeps the timeline from changing under the claim.
+        let mut archive = self
+            .inner
+            .archive_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let owned = match path {
             Some(p) => {
                 if self.inner.dir.is_none() {
@@ -663,6 +676,9 @@ impl Engine {
                         )
                     })?
                     .to_owned();
+                if !self.is_standby() {
+                    self.claim_archive(&dir, self.timeline())?;
+                }
                 if utf8.contains('\0') {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -684,9 +700,51 @@ impl Engine {
                 self.inner.poisoned.store(true, Ordering::Release);
                 Err(read_thread_trap())
             }
-            sys::BLOODGRES_OK => Ok(()),
+            sys::BLOODGRES_OK => {
+                *archive = path.is_some().then(|| PathBuf::from(owned));
+                Ok(())
+            }
             other => Err(Error::Abi(other)),
         }
+    }
+
+    /// The current WAL timeline.
+    pub(crate) fn timeline(&self) -> u32 {
+        match self.data_dir() {
+            Some(dir) => timeline_on_disk(dir).unwrap_or_else(|e| {
+                eprintln!("bloodgres: cannot read the timeline in {}: {e}", dir.display());
+                1
+            }),
+            None => self
+                .dump_image()
+                .map_or(1, |image| crate::repl::parse_bgrp_timeline(&image)),
+        }
+    }
+
+    /// Make sure that no other database archives its WAL under `timeline` in `archive`.
+    fn claim_archive(&self, archive: &Path, timeline: u32) -> Result<()> {
+        let cluster_id = load_or_create_cluster_id(self.data_dir())?;
+        let lsn = crate::repl::query_wal_lsn(self)?;
+        claim_timeline(archive, timeline, &cluster_id, lsn)?;
+        Ok(())
+    }
+
+    /// Move on to the first timeline after `newest`. Only for an engine nobody else uses.
+    fn advance_timeline_past(&self, newest: u32) -> Result<()> {
+        let mut timeline = self.timeline();
+        if newest.saturating_sub(timeline) > 10_000 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("implausible timeline {newest} in the WAL archive"),
+            )
+            .into());
+        }
+        while timeline <= newest {
+            self.set_standby(true)?;
+            self.set_standby(false)?;
+            timeline += 1;
+        }
+        Ok(())
     }
 
     /// Toggle read-only standby recovery mode (`true` enters standby mode, rejecting writes with
@@ -695,11 +753,18 @@ impl Engine {
     pub fn set_standby(&self, standby: bool) -> Result<()> {
         self.check_not_poisoned()?;
         let _thread = ensure_blood_thread();
-        let _change = self
+        let archive = self
             .inner
-            .standby_change
+            .archive_dir
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if !standby
+            && self.is_standby()
+            && let Some(archive) = archive.as_deref()
+        {
+            // The checkpoint that ends recovery already archives under the new timeline.
+            self.claim_archive(archive, self.timeline().saturating_add(1))?;
+        }
         let on = i32::from(standby);
         let status = retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_set_standby(self.inner.handle, on)
@@ -816,6 +881,9 @@ impl Engine {
     /// Restore a `base_image` plus archived WAL segments from `archive_dir` into an empty or
     /// non-existent `target_dir`, stopping at `target` (inclusive when `inclusive == true`,
     /// exclusive otherwise). Returns the final recovered LSN.
+    ///
+    /// Holds the directory's owner lock while it writes to it, and refuses one that is locked by a
+    /// running server. The restored database gets a timeline that is not in use in `archive_dir`.
     pub fn restore_pitr_to_dir(
         base_image: &[u8],
         archive_dir: &Path,
@@ -824,7 +892,25 @@ impl Engine {
         inclusive: bool,
     ) -> Result<u64> {
         let archive_str = prepare_pitr_archive_dir(archive_dir)?;
-        let target_str = prepare_pitr_target_dir(target_dir)?;
+        let target_dir = prepare_pitr_target_dir(target_dir)?;
+        let existed = target_dir.is_dir();
+        // Nothing but the stage is touched until the restore has succeeded. A directory that is in
+        // use is refused right away.
+        if existed {
+            let _lock = match has_owner_lock(&target_dir)? {
+                true => Some(acquire_owner_lock(&target_dir)?),
+                false => None,
+            };
+            if is_occupied(&target_dir)? {
+                return Err(occupied(&target_dir));
+            }
+        }
+        let ancestor = target_dir
+            .ancestors()
+            .find(|dir| dir.is_dir())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let stage = StageDir::reserve(ancestor)?;
+        let stage_str = stage.path().to_str().ok_or_else(not_utf8)?;
 
         let (target_kind, target_val) = match target {
             PitrTarget::Latest => (PITR_TARGET_LATEST, 0i64),
@@ -848,8 +934,8 @@ impl Engine {
                 base_image.len(),
                 archive_str.as_ptr(),
                 archive_str.len(),
-                target_str.as_ptr(),
-                target_str.len(),
+                stage_str.as_ptr(),
+                stage_str.len(),
                 target_kind,
                 target_val,
                 i32::from(inclusive),
@@ -861,6 +947,26 @@ impl Engine {
         }
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
+        }
+        leave_used_timelines(stage.path(), archive_dir)?;
+
+        let _owner_lock;
+        if existed {
+            _owner_lock = acquire_owner_lock(&target_dir)?;
+            // Somebody may have been faster.
+            if is_occupied(&target_dir)? {
+                return Err(occupied(&target_dir));
+            }
+            replace_database(stage.path(), &target_dir)?;
+        } else {
+            // The directory appears with its lock held. Renaming fails if it has been created and
+            // filled in the meantime.
+            _owner_lock = acquire_owner_lock(stage.path())?;
+            if let Some(parent) = target_dir.parent() {
+                fs::create_dir_all(parent)?;
+                fs::rename(stage.path(), &target_dir)?;
+                sync_dir(parent)?;
+            }
         }
         Ok(out_lsn)
     }
@@ -1036,164 +1142,92 @@ fn grow_response(out: &mut Vec<u8>, needed: u64) -> io::Result<()> {
     Ok(())
 }
 
+fn occupied(dir: &Path) -> Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!(
+            "destination directory {} is not empty (pass --force or use restore_image_to_dir_force to overwrite)",
+            dir.display()
+        ),
+    )
+    .into()
+}
+
 fn restore_image_to_dir_inner(image: &[u8], dir: &Path, force: bool) -> Result<()> {
     // Validate CRC32C, schema, and recovery before creating or modifying anything on disk.
-    let validated = Engine::from_image(image)?;
-    drop(validated);
+    drop(Engine::from_image(image)?);
 
     let dir = prepare_db_dir(dir)?;
-
-    // Acquire and hold `owner.lock` FIRST (before checking directory emptiness or touching any
-    // files) so concurrent `shared()`, `snapshot`, or `restore` operations cannot race.
+    // An unrelated directory does not get a lock file.
+    if !force && !has_owner_lock(&dir)? && is_occupied(&dir)? {
+        return Err(occupied(&dir));
+    }
+    // Hold the lock for everything that follows, so that concurrent `shared()`, `snapshot`, or
+    // `restore` operations cannot race.
     let _owner_lock = acquire_owner_lock(&dir)?;
-
-    if !force && dir_has_non_lock_entries(&dir)? {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!(
-                "destination directory {} is not empty (pass --force or use restore_image_to_dir_force to overwrite)",
-                dir.display()
-            ),
-        )
-        .into());
+    if !force && is_occupied(&dir)? {
+        return Err(occupied(&dir));
     }
 
-    // Pre-validate `db.bg` and all stale paths BEFORE staging or modifying anything on disk.
-    let db_path = dir.join("db.bg");
-    validate_not_dir(&db_path)?;
-
-    let wal_path = dir.join("wal.bg");
-    let wal_exists = validate_stale_path(&wal_path)?;
-    for stale in ["wal.bg.tmp", "db.bg.tmp"] {
-        let _ = validate_stale_path(&dir.join(stale))?;
-    }
-
-    // Stage the full image into an unpredictable 0600 temp file and fsync it first.
-    let tmp_path = write_staged_file(&dir, ".db.bg.restore", image)?;
-    swap_restored_db(&dir, &tmp_path, &db_path, &wal_path, wal_exists, |src, dst| {
-        fs::rename(src, dst)
-    })?;
+    let stage = StageDir::create(&dir)?;
+    write_new_file(&stage.path().join("db.bg"), image)?;
+    replace_database(stage.path(), &dir)?;
     Ok(())
 }
 
-/// Swap a staged `db.bg` into place without destroying an existing `wal.bg` if anything fails
-/// before the atomic `db.bg` rename succeeds.
-fn swap_restored_db<F>(
-    dir: &Path,
-    tmp_path: &Path,
-    db_path: &Path,
-    wal_path: &Path,
-    wal_exists: bool,
-    swap_db: F,
-) -> io::Result<()>
-where
-    F: FnOnce(&Path, &Path) -> io::Result<()>,
-{
-    let mut wal_backup: Option<PathBuf> = None;
-    let mut db_swapped = false;
-
-    let finish = (|| -> io::Result<()> {
-        // Rename existing `wal.bg` aside to an unpredictable backup file BEFORE swapping `db.bg`
-        // so a crash cannot pair the new `db.bg` with the old `wal.bg`, while any pre-swap error
-        // can cleanly restore `wal.bg` intact.
-        if wal_exists {
-            let bak = unique_backup_path(dir, "wal.bg.restore-bak")?;
-            fs::rename(wal_path, &bak)?;
-            wal_backup = Some(bak);
-            sync_dir(dir)?;
-        }
-
-        swap_db(tmp_path, db_path)?;
-        db_swapped = true;
-        sync_dir(dir)?;
-
-        // Only after `db.bg` is safely in place and directory-fsynced, delete the backed-up
-        // `wal.bg` and any stale temp files, then fsync the directory.
-        let mut removed_any = false;
-        if let Some(bak) = wal_backup.take() {
-            match fs::remove_file(&bak) {
-                Ok(()) => removed_any = true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        for stale in ["wal.bg.tmp", "db.bg.tmp"] {
-            let stale_path = dir.join(stale);
-            match fs::remove_file(&stale_path) {
-                Ok(()) => removed_any = true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
-        }
-        if removed_any {
-            sync_dir(dir)?;
-        }
-        Ok(())
-    })();
-
-    if finish.is_err() && !db_swapped {
-        if let Some(bak) = wal_backup.take() {
-            let _ = fs::rename(&bak, wal_path);
-            let _ = sync_dir(dir);
-        }
-        let _ = fs::remove_file(tmp_path);
-    }
-    finish
-}
-
-fn dir_has_non_lock_entries(dir: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == "owner.lock" {
-            continue;
-        }
-        if name.to_str().is_some_and(|s| s.starts_with(".bg-restore-")) {
-            continue;
-        }
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-fn validate_not_dir(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is a directory", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-fn validate_stale_path(path: &Path) -> io::Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is a directory", path.display()),
-        )),
+fn has_owner_lock(dir: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join("owner.lock")) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-fn unique_backup_path(dir: &Path, prefix: &str) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let candidate = dir.join(format!("{prefix}-{pid}-{}", random_hex(16)?));
-        match fs::symlink_metadata(&candidate) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => continue,
-            Err(e) => return Err(e),
-        }
+/// Give the unserved database in `dir`, restored from a backup and the WAL in `archive`, a timeline
+/// that nobody uses in that archive, like PostgreSQL does.
+///
+/// The engine takes the next one after that of the backup. Another database restored from the same
+/// backup has taken that already if it has archived anything since.
+fn leave_used_timelines(dir: &Path, archive: &Path) -> Result<()> {
+    let newest = newest_timeline(archive)?;
+    if timeline_on_disk(dir)? > newest {
+        return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique backup file path",
-    ))
+    let dir = dir.to_str().ok_or_else(not_utf8)?;
+    Engine::open(dir)?.advance_timeline_past(newest)
+}
+
+fn not_utf8() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "database path is not valid UTF-8")
+}
+
+/// The timeline in `<dir>/db.bg`. That is the current one also of an open engine, which writes a
+/// checkpoint whenever it changes.
+pub(crate) fn timeline_on_disk(dir: &Path) -> io::Result<u32> {
+    // The section with the timeline is among the last ones of the file.
+    const MAX_TAIL: u64 = 64 * 1024 * 1024;
+    let mut file = match File::open(dir.join("db.bg")) {
+        Ok(file) => file,
+        // A new database.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(1),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let mut window = 256 * 1024;
+    loop {
+        let start = len.saturating_sub(window);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail = Vec::new();
+        (&mut file).take(window).read_to_end(&mut tail)?;
+        if let Some(timeline) = crate::repl::timeline_in_tail(&tail) {
+            return Ok(timeline);
+        }
+        // Without the section, no timeline but the first was ever entered.
+        if start == 0 || window >= MAX_TAIL {
+            return Ok(1);
+        }
+        window *= 8;
+    }
 }
 
 /// Create/open and acquire an exclusive non-blocking lock on `dir/owner.lock`.
@@ -1212,34 +1246,15 @@ fn acquire_owner_lock(dir: &Path) -> io::Result<File> {
     }
 }
 
-/// Write `payload` to a new unpredictable `0600` temp file in `dir` and fsync it.
-fn write_staged_file(dir: &Path, prefix: &str, payload: &[u8]) -> io::Result<PathBuf> {
-    let pid = std::process::id();
+/// Write `payload` to the new file `path`, mode `0600`, and fsync it.
+fn write_new_file(path: &Path, payload: &[u8]) -> io::Result<()> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     opts.mode(0o600);
-
-    for _ in 0..32 {
-        let tmp = dir.join(format!("{prefix}-{pid}-{}.tmp", random_hex(16)?));
-        match opts.open(&tmp) {
-            Ok(mut file) => {
-                let res = file.write_all(payload).and_then(|()| file.sync_all());
-                drop(file);
-                if let Err(err) = res {
-                    let _ = fs::remove_file(&tmp);
-                    return Err(err);
-                }
-                return Ok(tmp);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate unique temporary file",
-    ))
+    let mut file = opts.open(path)?;
+    file.write_all(payload)?;
+    file.sync_all()
 }
 
 fn prepare_pitr_archive_dir(path: &Path) -> io::Result<String> {
@@ -1279,7 +1294,7 @@ fn prepare_pitr_archive_dir(path: &Path) -> io::Result<String> {
     Ok(utf8.to_owned())
 }
 
-fn prepare_pitr_target_dir(path: &Path) -> io::Result<String> {
+fn prepare_pitr_target_dir(path: &Path) -> io::Result<PathBuf> {
     if path.as_os_str().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -1350,7 +1365,7 @@ fn prepare_pitr_target_dir(path: &Path) -> io::Result<String> {
             "invalid PITR target directory path",
         ));
     }
-    Ok(utf8.to_owned())
+    Ok(resolved)
 }
 
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -1394,43 +1409,5 @@ mod tests {
         assert!(matches!(engine.snapshot(), Err(Error::Poisoned)));
         drop(session);
         drop(engine);
-    }
-
-    #[test]
-    fn restore_swap_failure_restores_wal_and_cleans_staged_temp() {
-        let dir = std::env::temp_dir().join(format!(
-            "bloodgres-restore-rollback-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create dir");
-
-        let db_path = dir.join("db.bg");
-        let wal_path = dir.join("wal.bg");
-        let stale_tmp = dir.join("db.bg.tmp");
-        fs::write(&db_path, b"old-db-bytes").expect("write old db");
-        fs::write(&wal_path, b"old-wal-bytes").expect("write old wal");
-        fs::write(&stale_tmp, b"stale-tmp").expect("write stale tmp");
-
-        let staged = write_staged_file(&dir, ".db.bg.restore", b"new-db-bytes").expect("stage");
-        let err = swap_restored_db(&dir, &staged, &db_path, &wal_path, true, |_, _| {
-            Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected swap failure"))
-        })
-        .expect_err("injected failure must propagate");
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-
-        assert_eq!(fs::read(&db_path).expect("old db intact"), b"old-db-bytes");
-        assert_eq!(fs::read(&wal_path).expect("old wal restored"), b"old-wal-bytes");
-        assert_eq!(fs::read(&stale_tmp).expect("stale tmp untouched"), b"stale-tmp");
-        assert!(!staged.exists(), "staged temp file must be cleaned up");
-        for entry in fs::read_dir(&dir).expect("read_dir") {
-            let name = entry.expect("entry").file_name();
-            assert!(
-                !name.to_string_lossy().starts_with("wal.bg.restore-bak-"),
-                "backup file should be renamed back to wal.bg: {name:?}"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&dir);
     }
 }
