@@ -3,7 +3,7 @@ title: C ABI, packaging and language connectors
 description: The 25 functions of Bloodgres C ABI version 1, build and platform rules, the C, C++, Python, Go, Java, Kotlin and JavaScript connectors, recipes for other languages, and tested driver and ORM compatibility.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/c-abi-and-connectors.md
 order: 13
-applies_to: C ABI version 1, engine and connectors 0.6.0 (Phases 0-18)
+applies_to: C ABI version 1, engine and connectors 0.6.1 (Phases 0-18)
 scope: Status codes, ownership and threading rules, function signatures, trap handling, library lookup, platforms, connector APIs, driver settings that are needed, drivers that fail
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [security-auth-and-rls.md](security-auth-and-rls.md)
 sources: blood/pkg/bloodgres_cabi/src/abi.blood, crates/bloodgres-sys/src/lib.rs, crates/bloodgres-sys/build.rs, docs/PACKAGING.md, connectors/README.md, connectors/c/bloodgres_client.h, connectors/cpp/bloodgres.hpp, connectors/python/bloodgres, connectors/go/bloodgres.go, connectors/java/src, connectors/kotlin/src, connectors/js-frameworks/pg_wire_client.mjs, scripts/test-connectors.sh
@@ -23,7 +23,7 @@ sources: blood/pkg/bloodgres_cabi/src/abi.blood, crates/bloodgres-sys/src/lib.rs
 
 ## Driver and ORM compatibility {#drivers}
 
-Tested with real drivers against Bloodgres (`0.5.0`–`0.6.0`). Remaining failures come from functions, settings and catalogs that Bloodgres does not implement ([list](system-catalogs-and-gucs.md#missing-relations)).
+Tested with real drivers against Bloodgres (`0.5.0`–`0.6.1`). Remaining failures come from functions, settings and catalogs that Bloodgres does not implement ([list](system-catalogs-and-gucs.md#missing-relations)).
 
 | Driver or ORM | Result | What to do |
 | --- | --- | --- |
@@ -49,8 +49,8 @@ Tested with real drivers against Bloodgres (`0.5.0`–`0.6.0`). Remaining failur
 | Prisma 6 `migrate deploy`, `db push`, `db pull` | **Fails** (`server_version_num`) | None |
 | PostgreSQL JDBC 42.7 | Queries, batches, arrays, generated keys and `setFetchSize` work | |
 | JDBC `DatabaseMetaData` | `getTables`, `getColumns`, `getFunctions`, `getCatalogs` work. `getPrimaryKeys`, `getIndexInfo`, `getImportedKeys`, `getSchemas`, `getTypeInfo` fail | DO NOT use Hibernate `ddl-auto=update` or `validate` |
-| `psql` 16 | SQL and most listing commands work | [Which commands](#psql) |
-| `pg_dump`, `pg_restore` 16 | Work | [Options and limits](storage-durability-and-pitr.md#pg-dump) |
+| `psql` 16 / 18 | SQL and most listing commands work | [Which commands](#psql) |
+| `pg_dump`, `pg_restore` 16 / 18 | Work (verified live against PostgreSQL 18.7) | [Options and limits](storage-durability-and-pitr.md#pg-dump) |
 | pgx, Npgsql, `pdo_pgsql`, `pg` gem, Postgrex | Not tested here | Recipes: [other languages](#other-languages) |
 
 For every driver:
@@ -61,7 +61,7 @@ For every driver:
 
 ### psql commands {#psql}
 
-| Result | Commands of `psql` 16 |
+| Result | Commands of `psql` 16 / 18 |
 | --- | --- |
 | Work | `\d` without a name, `\dt`, `\di`, `\ds`, `\dv`, `\dm`, `\dP`, `\df`, `\dn`, `\du`, `\dg`, `\l`, `\dT`, `\dx`, `\dp`, `\ddp`, `\dy`, `\dA`, `\drds`; `\d name` for a view, a sequence or an index |
 | Work, but always empty | `\dC`, `\da`, `\dL`, `\dconfig` |
@@ -173,18 +173,18 @@ int32_t     bloodgres_test_trap(int32_t trigger);
 
 ## Packaging {#packaging}
 
-`0.6.0` is published across the public registries (only Maven Central for Java/Kotlin is not published yet):
+`0.6.1` is published across the public registries (only Maven Central for Java/Kotlin is not published yet):
 
 | Registry | Package(s) | Install |
 | --- | --- | --- |
-| crates.io | `bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-<target>` crates (`0.6.0`) | `cargo add bloodgres` / `cargo install bloodgres --locked` |
-| npm | `@bloodgres/bloodgres@0.6.0` | `npm install @bloodgres/bloodgres` |
-| JSR | `@bloodgres/bloodgres@0.6.0` | `deno add jsr:@bloodgres/bloodgres` |
-| PyPI | `bloodgres==0.6.0` | `pip install bloodgres` |
-| Go proxy | `github.com/bloodgres/bloodgres/connectors/go@v0.6.0` | `go get github.com/bloodgres/bloodgres/connectors/go@v0.6.0` |
-| GitHub Releases | `v0.6.0` (5 prebuilt target `.tar.gz`/`.crate` pairs, `bloodgres.oz.wasm`, `SHA256SUMS.txt`) | Download & set `BLOODGRES_PREBUILT_DIR` |
+| crates.io | `bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-<target>` crates (`0.6.1`) | `cargo add bloodgres` / `cargo install bloodgres --locked` |
+| npm | `@bloodgres/bloodgres@0.6.1` | `npm install @bloodgres/bloodgres` |
+| JSR | `@bloodgres/bloodgres@0.6.1` | `deno add jsr:@bloodgres/bloodgres` |
+| PyPI | `bloodgres==0.6.1` | `pip install bloodgres` |
+| Go proxy | `github.com/bloodgres/bloodgres/connectors/go@v0.6.1` | `go get github.com/bloodgres/bloodgres/connectors/go@v0.6.1` |
+| GitHub Releases | `v0.6.1` (5 prebuilt target `.tar.gz`/`.crate` pairs, `bloodgres.oz.wasm`, `SHA256SUMS.txt`) | Download & set `BLOODGRES_PREBUILT_DIR` |
 
-On `bloodgres-sys 0.6.0` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
+On `bloodgres-sys 0.6.1` from crates.io, all 5 prebuilt platform crates (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`) resolve automatically without a Blood compiler.
 
 ### How the Rust build finds the library {#library-lookup}
 
@@ -370,7 +370,7 @@ with Bloodgres.in_memory(db="app") as bg:
 
 ### Go {#go}
 
-Go 1.22; module `github.com/bloodgres/bloodgres/connectors/go` (`go get github.com/bloodgres/bloodgres/connectors/go@v0.6.0`); standard library only.
+Go 1.22; module `github.com/bloodgres/bloodgres/connectors/go` (`go get github.com/bloodgres/bloodgres/connectors/go@v0.6.1`); standard library only.
 
 ```go
 package app
@@ -407,7 +407,7 @@ func TestInsert(t *testing.T) {
 
 ### Java and Spring Boot {#java}
 
-Java 11; `dev.bloodgres:bloodgres-java:0.6.0` (install `connectors/java` in your local Maven repository); JDK only.
+Java 11; `dev.bloodgres:bloodgres-java:0.6.1` (install `connectors/java` in your local Maven repository); JDK only.
 
 ```java
 import dev.bloodgres.BloodgresConnection;

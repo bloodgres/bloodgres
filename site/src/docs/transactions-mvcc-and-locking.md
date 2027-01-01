@@ -3,7 +3,7 @@ title: Transactions, MVCC and locking
 description: Isolation levels, snapshots, savepoints, row locks, LOCK TABLE, advisory locks, deadlocks, timeouts and notifications in Bloodgres, with the retry rule for every concurrency SQLSTATE.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/transactions-mvcc-and-locking.md
 order: 6
-applies_to: Bloodgres engine 0.6.0 (Phases 0-18); native server and in-process sessions. WASM runs one engine per instance
+applies_to: Bloodgres engine 0.6.1 (Phases 0-18); native server and in-process sessions. WASM runs one engine per instance
 scope: Transaction statements, isolation, serializable conflicts, savepoints, transactional DDL, deferred constraints, row, table and advisory locks, deadlocks, timeouts, cancellation, retry rules
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [rust-api-and-cli.md](rust-api-and-cli.md)
 sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/ssi10.blood, blood/pkg/bloodgres/src/lock6b.blood, blood/pkg/bloodgres/src/storage.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/server.rs

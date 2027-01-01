@@ -3,7 +3,7 @@ title: Bloodgres reference for LLMs and agents
 description: Entry point of the Bloodgres reference. States what Bloodgres is, which file answers which question, how to run it, what it does not do, and the rules to follow when you write SQL or code for it.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/index.md
 order: 0
-applies_to: Bloodgres 0.6.0 (Phases 0-18), all targets
+applies_to: Bloodgres 0.6.1 (Phases 0-18), all targets
 scope: Routing table, execution modes, architecture facts, capability summary, versions, rules for generated code
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, README.md, docs/PACKAGING.md, crates/bloodgres/src/lib.rs, js/src/mod.ts, blood/pkg/bloodgres/src/engine.blood
@@ -109,8 +109,8 @@ db.close();
 | Network | Loopback TCP on a free port, and a private Unix socket |
 | Text | UTF-8, ordered by bytes by default; `CREATE COLLATION` and `COLLATE` supported |
 | Time | Output always in UTC |
-| WASM | 1,533.6 KiB (1.50 MiB) with gzip, no imports |
-| Native library | `libbloodgres.a`, 8.86 MiB (9,289,554 bytes) on Linux x86-64 |
+| WASM | 1,538.8 KiB (1.50 MiB; 1,575,751 bytes) with gzip, no imports |
+| Native library | `libbloodgres.a`, 8.88 MiB (9,311,370 bytes; `.text` 3,848,040 bytes / 3.67 MiB) on Linux x86-64 |
 
 ## Capability summary {#capabilities}
 
@@ -129,11 +129,11 @@ Bloodgres is not a cluster manager, and has no automatic failover. A standby is 
 
 | Item | State |
 | --- | --- |
-| Release; manifests of crates, npm package and connectors | `0.6.0` |
-| Registries | **Published (`0.6.0`):** crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm (`@bloodgres/bloodgres`), JSR (`@bloodgres/bloodgres`), PyPI (`bloodgres`), Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.6.0`), GitHub Releases; Maven Central not published yet ([packaging details](c-abi-and-connectors.md#packaging)) |
-| Content | Phases 0 to 18 (all 19 roadmap phases shipped) |
+| Release; manifests of crates, npm package and connectors | `0.6.1` |
+| Registries | **Published (`0.6.1`):** crates.io (`bloodgres`, `bloodgres-sys`, 5 `bloodgres-lib-*`), npm (`@bloodgres/bloodgres`), JSR (`@bloodgres/bloodgres`), PyPI (`bloodgres`), Go proxy (`github.com/bloodgres/bloodgres/connectors/go@v0.6.1`), GitHub Releases; Maven Central not published yet ([packaging details](c-abi-and-connectors.md#packaging)) |
+| Content | Phases 0 to 18 (all 19 roadmap phases shipped) plus v0.6.1 privilege, regex, multi-schema dump, SQL `POSITION`, and PostgreSQL 18.7 verification updates |
 | Remaining limits | Exact non-goals and remaining PostgreSQL differences: [boundaries table](wire-protocol-and-troubleshooting.md#boundaries) |
-| Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.0)` |
+| Reported server version | `16.0`; `SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.1)` (wire `server_version`; live differential oracle and `pg_dump`/`pg_restore` verified against PostgreSQL 18.7) |
 | Formats of files, ABI and wire | C ABI version 1. Not frozen before `v1.0` |
 
 ## Conventions {#conventions}

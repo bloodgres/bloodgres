@@ -3,7 +3,7 @@ title: Functions and aggregates
 description: Complete inventory of the built-in Bloodgres functions, aggregates, window functions and set-returning functions, with return types, and the PostgreSQL functions that are absent.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.md
 order: 4
-applies_to: Bloodgres engine 0.6.0 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.6.1 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Text, regex, math, date, JSON, array, range, network, full-text, trigram, vector, hash, XML, catalog, privilege, advisory and replication functions; aggregates; window functions; absent functions
 related: [types-and-operators.md](types-and-operators.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [replication-and-cdc.md](replication-and-cdc.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/fns6b.blood, blood/pkg/bloodgres/src/fromfn.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood, blood/pkg/bloodgres/src/row6b.blood, blood/pkg/bloodgres/src/window6b.blood, blood/pkg/bloodgres/src/xml6b.blood
@@ -36,7 +36,8 @@ sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/exp
 | `lpad(text, n [, fill])`, `rpad(text, n [, fill])` | `text` | Longer text is cut to `n` |
 | `replace(text, from, to)` | `text` | |
 | `repeat(text, n)` | `text` | |
-| `strpos(text, part)` | `int8` | 1-based, 0 when absent. `position(a IN b)` is `42601` |
+| `strpos(text, part)` | `int8` | 1-based Unicode character offset, 0 when absent |
+| `position(substring IN string)` | `int4` | SQL-standard 1-based Unicode character offset (0 when absent); supports text-family types, `citext`, `bit`/`varbit`, `\|\|`, arithmetic, casts, `CASE`, and subqueries. `pg_catalog.position(string, substring)` also works |
 | `concat(any, ...)` | `text` | Skips `NULL` |
 | `concat_ws(sep, any, ...)` | `text` | Skips `NULL` |
 | `format(fmt, any, ...)` | `text` | `%s`, `%I`, `%L`, `%%`, `%2$s`, `%-5s`. Other letters or missing arguments: `22023` |
@@ -55,7 +56,7 @@ SELECT quote_literal('it''s'), quote_nullable(NULL::text);            -- => 'it'
 SELECT array_upper(ARRAY[4,5], 1), array_upper(ARRAY[4,5], 2);        -- => 2|NULL
 SELECT format('INSERT INTO %I VALUES (%L)', 'my table', 'it''s');     -- => INSERT INTO "my table" VALUES ('it''s')
 SELECT unaccent('José Ação'), lower('ÁB'), length('é');               -- => Jose Acao|áb|1
-SELECT position('b' IN 'abc');                                        -- ERROR 42601
+SELECT position('b' IN 'abc'), position('é' IN 'aéb');                -- => 2|2
 SELECT split_part('a,b', ',', 1);                                     -- ERROR 42883
 ```
 
@@ -68,8 +69,8 @@ Operators `~`, `~*`, `!~`, `!~*`, and one function:
 | Syntax | Status |
 | --- | --- |
 | `.` `*` `+` `?` `{m,n}` (up to 255), `*?` `+?` `??`, `\|`, `( )`, `(?: )`, `^`, `$` | Supported |
-| `[a-z]`, `[^a]`, `[[:alpha:]]`, also `alnum`, `digit`, `xdigit`, `space`, `blank`, `lower`, `upper`, `punct` | Supported |
-| `\d \D \s \S \w \W`, `\m \M \y \Y`, `\A \Z`, `\t \n \r`, `\xHH`, `\uHHHH` | Supported |
+| `[a-z]`, `[^a]`, `[[:alpha:]]`, also `alnum`, `digit`, `xdigit`, `space`, `blank` (space/tab), `lower`, `upper`, `punct`, `cntrl`, `graph`, `print`, `ascii`, `word` | Supported |
+| `\d \D \s \S \w \W`, `\m \M \y \Y`, `\A \Z`, `\a \b \e \f \n \r \t \v`, `\xH+`, `\uHHHH`, `\UHHHHHHHH`, `\cX`, octal escapes | Supported outside **and** inside `[...]` bracket expressions (PostgreSQL ARE rules; invalid escapes or class shorthands as range endpoints fail with `22023`) |
 | `(?i)` and other option letters at the start | Supported |
 | `\b` | Not a word boundary, as in PostgreSQL. Use `\y` |
 | Lookaround `(?=`, `(?!`, `(?<=`, `(?<!`; back references `\1`–`\9` in the pattern | Supported (bounded backtracking engine with step budget) |
@@ -81,6 +82,7 @@ Plain patterns run in linear time; patterns with back references or lookarounds 
 SELECT regexp_replace('John Smith', '(\w+) (\w+)', '\2, \1');  -- => Smith, John
 SELECT regexp_replace('123.456-00', '[^0-9]', '', 'g');        -- => 12345600
 SELECT 'ab' ~ '\yab\y', 'AB' ~* 'ab';                          -- => t|t
+SELECT E'\t' ~ '[[:blank:]]', 'A' ~ '[\x41-\x5a]', '!' ~ '[[:graph:]]';  -- => t|t|t
 SELECT 'aa' ~ '(a)\1', 'foobar' ~ 'foo(?=bar)';                -- => t|t
 ```
 
@@ -241,7 +243,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.6.0)` |
+| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.6.1)` |
 | `current_database()`, `current_catalog` | `text` | |
 | `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | First existing schema on `search_path`; e.g. `public` / `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |
@@ -402,7 +404,7 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | Absent | Use instead |
 | --- | --- |
 | `split_part(s, sep, n)` | `(string_to_array(s, sep))[n]` |
-| `position(a IN b)`, `overlay` | `strpos(b, a)`; `left`, `right` and `\|\|` |
+| `overlay` | `left`, `right` and `\|\|` |
 | `initcap`, `reverse`, `translate`, `ascii`, `chr`, `starts_with` | `s LIKE 'x%'` for `starts_with`; the rest in the application |
 | `octet_length`, `bit_length`, `sha256` | Use `digest(x, 'sha256')` (`pgcrypto`) or `length(bytea)` |
 | `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `substring(x FROM pattern)` | `regexp_replace(s, '^.*(pattern).*$', '\1')`, `string_to_array` |

@@ -3,7 +3,7 @@ title: Security, authentication and row-level security
 description: Roles, GRANT and REVOKE, SET ROLE, privilege functions, row-level security, cleartext and SCRAM login, TLS 1.3, Unix socket trust, files on disk and connection limits in Bloodgres.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/security-auth-and-rls.md
 order: 7
-applies_to: Bloodgres engine 0.6.0 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
+applies_to: Bloodgres engine 0.6.1 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
 scope: Role statements and options, object privileges, membership, RLS policies, authentication modes, channel binding, TLS, socket trust, credential files, admission limits
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/engine.blood, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs
@@ -64,7 +64,7 @@ SELECT pg_has_role('ana', 'staff', 'member');              -- => t
 CREATE ROLE pg_mine;                                       -- ERROR 42939
 CREATE ROLE ana;                                           -- ERROR 42710
 CREATE ROLE tmp LOGIN VALID UNTIL '2030-01-01';            -- ERROR 42601
-ALTER ROLE ana SET work_mem = '8MB';                       -- Supported in v0.6.0
+ALTER ROLE ana SET work_mem = '8MB';                       -- Persisted per-role GUC default
 ```
 
 ## Switching the current role {#set-role}
@@ -115,7 +115,7 @@ SET ROLE reader;
 SELECT total FROM invoice;                                 -- => 10
 UPDATE invoice SET total = 0;                              -- ERROR 42501
 RESET ROLE;
-GRANT SELECT (id) ON invoice TO reader;                    -- Supported in v0.6.0
+GRANT SELECT (id) ON invoice TO reader;                    -- Column-level privilege
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 SET ROLE reader;
 CREATE TABLE mine (id int);                                -- ERROR 42501
@@ -311,8 +311,14 @@ DO NOT print `TCP_URL`, `TLS_URL` or the ready file into logs: they contain the 
 | Action | Needs |
 | --- | --- |
 | `CREATE DATABASE` | superuser or `CREATEDB` |
+| `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` | superuser or owner of `public` (`42501` for plain login or `CREATEDB` roles); `AUTHORIZATION role` also requires membership in `role` (ability to `SET ROLE`) or superuser |
 | `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE` | superuser or `CREATEROLE` |
-| `CREATE EXTENSION`, `CHECKPOINT` | superuser |
+| `CREATE EXTENSION`, `DROP EXTENSION` | superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`); matching PostgreSQL 18.7, `CREATE EXTENSION IF NOT EXISTS <already-installed>` skips with a notice and unknown extensions fail with `0A000` before the superuser check |
+| `CREATE` / `ALTER` / `DROP FOREIGN DATA WRAPPER`, `CREATE SERVER` | superuser (`42501`) |
+| `ALTER` / `DROP SERVER`, `CREATE` / `ALTER` / `DROP USER MAPPING` | superuser or server owner (`42501`) |
+| `CREATE` / `ALTER` / `DROP FOREIGN TABLE` | `CREATE` privilege on target schema plus superuser or server owner (`CREATE`); superuser or table owner (`ALTER`/`DROP`, and new owner must have server access on `OWNER TO`) |
+| `pg_user_mappings.umoptions` visibility | superuser sees all options; non-superusers see only options for their own or `PUBLIC` mappings on servers they own (other rows' `umoptions` are masked to `NULL`, matching PostgreSQL 18) |
+| `CHECKPOINT` | superuser |
 | `SET shared_buffers`, `SET autovacuum`, read `archive_dir` | superuser |
 | `pg_authid`, `pg_statistic` | superuser |
 | Replication slots, `pg_switch_wal()`, walsender connections | superuser |

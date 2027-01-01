@@ -3,7 +3,7 @@ title: Wire protocol, compatibility boundaries and error recovery
 description: PostgreSQL v3 protocol messages that Bloodgres accepts and sends, parameter type inference, binary formats, COPY framing, cancel, limits, every unsupported feature with its error code, and a playbook from error to fix.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.md
 order: 14
-applies_to: Bloodgres engine 0.6.0 (Phases 0-18); protocol version 3.0
+applies_to: Bloodgres engine 0.6.1 (Phases 0-18); protocol version 3.0
 scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, Phases 14 to 18, silent differences, error recovery
 related: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [security-auth-and-rls.md](security-auth-and-rls.md), [replication-and-cdc.md](replication-and-cdc.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/query.blood, crates/bloodgres/src/server.rs, crates/bloodgres/src/repl.rs, README.md
@@ -29,7 +29,7 @@ After login the server sends `AuthenticationOk`, these `ParameterStatus` values,
 
 | Parameter | Value |
 | --- | --- |
-| `server_version` | `16.0 (Bloodgres)` |
+| `server_version` | `16.0 (Bloodgres)` (`SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.1)`; differential oracle & `pg_dump`/`pg_restore` verified against PostgreSQL 18.7) |
 | `server_encoding`, `client_encoding` | `UTF8` |
 | `DateStyle` | `ISO, MDY` |
 | `TimeZone` | `UTC` |
@@ -167,15 +167,15 @@ A cancel request is accepted without TLS, also with `--require-tls`. In process,
 
 ## What is not supported {#boundaries}
 
-Version 0.6.0 ships **all 19 roadmap phases (Phases 0 to 18)**. The sections below summarize what moved from unsupported to supported in `v0.6.0` (preserving section anchors) and list the remaining PostgreSQL differences.
+Version 0.6.1 builds on `v0.6.0` (**all 19 roadmap phases, Phases 0 to 18**) with privilege enforcement for schemas/extensions/FDWs (#11), PostgreSQL ARE bracket escapes & POSIX classes (#12), multi-schema `bloodgres dump` & `restore --sql` (#13), SQL-standard `POSITION(substring IN string)` (#14), and live **PostgreSQL 18.7** oracle & `pg_dump`/`pg_restore` verification. The sections below summarize what moved from unsupported to supported in `v0.6.0` (preserving section anchors) and list the remaining PostgreSQL differences.
 
 ### Phase 14: schemas and DDL (Shipped in v0.6.0) {#phase-14}
 
-All Phase 14 items are now **supported** in `v0.6.0`:
+All Phase 14 items are **supported** (since `v0.6.0`; `CREATE SCHEMA` privilege checks tightened in `v0.6.1`):
 
-| Feature | Status in v0.6.0 | Notes |
+| Feature | Status | Notes |
 | --- | --- | --- |
-| `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA`, `search_path` | **Supported** | Multi-schema resolution, per-schema privileges, `BGNS` persistence |
+| `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA`, `search_path` | **Supported** | Multi-schema resolution, per-schema privileges, `BGNS` persistence; `CREATE SCHEMA` requires superuser or `public` owner (`42501`) |
 | `GRANT`/`REVOKE` on columns | **Supported** | `SELECT`/`INSERT`/`UPDATE`/`REFERENCES` column-level privileges |
 | `ALTER ROLE … SET`, `ALTER DATABASE … SET` | **Supported** | Persisted session defaults applied on connect |
 | `CREATE TABLE (LIKE t)` | **Supported** | Including `INCLUDING`/`EXCLUDING` options |
@@ -187,24 +187,24 @@ All Phase 14 items are now **supported** in `v0.6.0`:
 
 ### Phase 15: queries (Shipped in v0.6.0) {#phase-15}
 
-All Phase 15 items are now **supported** in `v0.6.0`:
+All Phase 15 items are **supported** (since `v0.6.0`; regex bracket escapes/POSIX classes and SQL-standard `POSITION(substring IN string)` added in `v0.6.1`):
 
-| Feature | Status in v0.6.0 | Notes |
+| Feature | Status | Notes |
 | --- | --- | --- |
 | Window frames `ROWS`, `RANGE`, `GROUPS`, `EXCLUDE`, named `WINDOW` | **Supported** | O(1) sliding aggregates for associative ops |
 | `NATURAL JOIN`, parenthesized join trees | **Supported** | Full join-tree evaluation |
 | `UPDATE … SET (a, b) = (…)` | **Supported** | Multi-column row & sub-SELECT assignments |
 | `MERGE … WHEN NOT MATCHED BY SOURCE` | **Supported** | `UPDATE`, `DELETE`, `DO NOTHING` (rejected with `0A000` on tables with rules, matching PG16) |
-| `BETWEEN SYMMETRIC` | **Supported** | |
+| `BETWEEN SYMMETRIC`, `POSITION(substring IN string)` | **Supported** | `POSITION(... IN ...)` supports text-family types, `citext`, `bit`/`varbit`, complex expressions & Unicode (plus `pg_catalog.position`) |
 | Multidimensional arrays `ARRAY[[1,2],[3,4]]`, slices, `[2:4]={…}` | **Supported** | Full N-D storage, custom lower bounds, binary wire encoding |
 | `to_char` of numbers | **Supported** | PostgreSQL numeric format templates |
-| Regex back references and lookarounds | **Supported** | Bounded backtracking engine for backrefs/lookarounds |
+| Regex back references, lookarounds, bracket escapes & POSIX classes | **Supported** | Bounded backtracking engine plus full PostgreSQL ARE bracket escapes & POSIX classes (`cntrl`, `graph`, `print`, `ascii`, `word`, `blank`) |
 
 ### Phase 16: types and indexes (Shipped in v0.6.0) {#phase-16}
 
-All Phase 16 items are now **supported** in `v0.6.0`:
+All Phase 16 items are **supported** (since `v0.6.0`):
 
-| Feature | Status in v0.6.0 | Notes |
+| Feature | Status | Notes |
 | --- | --- | --- |
 | Composite types, custom range types, `CREATE DOMAIN` | **Supported** | Persisted in catalog; domain `NOT NULL`/`DEFAULT`/`CHECK` enforced |
 | Multiranges, `money`, `bit`/`varbit`, `macaddr`/`macaddr8`, 2D geometric types | **Supported** | Full text & binary codecs, operators, casts |
@@ -213,23 +213,23 @@ All Phase 16 items are now **supported** in `v0.6.0`:
 
 ### Phase 17: PL/pgSQL and extensions (Shipped in v0.6.0) {#phase-17}
 
-All Phase 17 items are now **supported** in `v0.6.0`:
+All Phase 17 items are **supported** (since `v0.6.0`; superuser enforcement on all extensions tightened in `v0.6.1`):
 
-| Feature | Status in v0.6.0 | Notes |
+| Feature | Status | Notes |
 | --- | --- | --- |
 | `INSTEAD OF` triggers, `REFERENCING` transition tables, partitioned row triggers | **Supported** | Full view DML via `INSTEAD OF` triggers; partition inheritance & `ATTACH`/`DETACH` |
 | `RETURN NEXT`, `RETURN QUERY [EXECUTE]` in PL/pgSQL | **Supported** | Full PL/pgSQL SRFs returning `SETOF` or `TABLE(...)` |
 | Named (`a => 1`, `a := 1`) & `VARIADIC` arguments | **Supported** | For user functions and procedures |
 | `CREATE PROCEDURE`, `CALL` | **Supported** | `OUT`/`INOUT` params; non-atomic `COMMIT`/`ROLLBACK` in top-level `CALL` |
-| Strict `CREATE EXTENSION` + 11 built-in/contrib extensions | **Supported** | `vector`, `pg_trgm`, `unaccent`, `btree_gist`, `uuid-ossp`, `citext`, `pgcrypto`, `hstore`, `ltree`, `file_fdw`, `memory_fdw`. Unknown names now fail with `0A000` |
+| Strict `CREATE EXTENSION` + 11 built-in/contrib extensions | **Supported** | `vector`, `pg_trgm`, `unaccent`, `btree_gist`, `uuid-ossp`, `citext`, `pgcrypto`, `hstore`, `ltree`, `file_fdw`, `memory_fdw`. Requires superuser (`42501`) for all extensions; unknown names fail with `0A000` |
 
 ### Phase 18: FDWs, large objects and two-phase commit (Shipped in v0.6.0) {#phase-18}
 
-All Phase 18 features are now **supported** in `v0.6.0` (only wire/file format freeze awaits `v1.0`):
+All Phase 18 features are **supported** (since `v0.6.0`; PostgreSQL 18 FDW/server/user-mapping/foreign-table privilege checks & `pg_user_mappings.umoptions` masking tightened in `v0.6.1`; only wire/file format freeze awaits `v1.0`):
 
-| Feature | Status in v0.6.0 | Notes |
+| Feature | Status | Notes |
 | --- | --- | --- |
-| Foreign data wrappers (`file_fdw`, `memory_fdw`) | **Supported** | Sandboxed `file_fdw` (canonical path under root), MVCC `memory_fdw`, `BGFD` persistence |
+| Foreign data wrappers (`file_fdw`, `memory_fdw`) | **Supported** | Sandboxed `file_fdw` (canonical path under root), MVCC `memory_fdw`, `BGFD` persistence; superuser & PG 18 ownership/schema privileges enforced, `pg_user_mappings.umoptions` masked for non-superusers |
 | Large objects (`lo_*` 18 functions, `pg_largeobject`, `pg_largeobject_metadata`) | **Supported** | `lo_import`/`lo_export` intentionally rejected (`0A000`) for sandbox safety |
 | `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `pg_prepared_xacts` | **Supported** | WAL crash & `BG2P` checkpoint recovery; DDL inside a prepared tx rejected (`0A000`) |
 | Frozen formats of files, ABI and wire | Not promised before `v1.0` | Keep SQL dumps for upgrades |
