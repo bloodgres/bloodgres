@@ -172,7 +172,7 @@ fn print_main_help() -> io::Result<()> {
          \n\
          Usage:\n\
          \x20 bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
-         \x20                 [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
+         \x20                 [--archive-dir PATH] [--replica-of PRIMARY_URL | --promote]\n\
          \x20                 [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
          \x20                 [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
          \x20                 [--user NAME] [--extension NAME ...]\n\
@@ -207,6 +207,7 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     let mut ready_file: Option<PathBuf> = None;
     let mut archive_dir: Option<PathBuf> = None;
     let mut replica_of: Option<String> = None;
+    let mut promote = false;
     let mut auth_mode = AuthMode::Cleartext;
     let mut tls_cert: Option<PathBuf> = None;
     let mut tls_key: Option<PathBuf> = None;
@@ -256,16 +257,20 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
             tls_cert = Some(PathBuf::from(val));
         } else if let Some(val) = take_opt_os(&arg, "--tls-key", &mut args)? {
             tls_key = Some(PathBuf::from(val));
+        } else if arg == "--promote" {
+            promote = true;
         } else if arg == "--require-tls" {
             require_tls = true;
         } else if arg == "-h" || arg == "--help" {
             write_stdout(
                 "Usage: bloodgres serve [--memory | --dir PATH] [--db NAME ...] [--ready-file PATH]\n\
-                 \x20                      [--archive-dir PATH] [--replica-of PRIMARY_URL]\n\
+                 \x20                      [--archive-dir PATH] [--replica-of PRIMARY_URL | --promote]\n\
                  \x20                      [--auth=cleartext|scram-sha-256|scram-sha-256-plus]\n\
                  \x20                      [--tls-cert=PATH --tls-key=PATH] [--require-tls]\n\
                  \x20                      [--user NAME] [--extension NAME ...]\n\
                  \n\
+                 \x20 --replica-of URL  follow a primary, read-only; the directory stays a standby from then on\n\
+                 \x20 --promote         make a standby directory a primary of its own\n\
                  \x20 --user NAME       create a non-superuser role (LOGIN CREATEDB) and print its URLs\n\
                  \x20 --extension NAME  install an extension in each database (repeatable)\n",
             )?;
@@ -280,6 +285,12 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
     }
     if archive_dir.is_some() && data_dir.is_none() {
         return Err("serve: --archive-dir requires --dir PATH".into());
+    }
+    if promote && replica_of.is_some() {
+        return Err("serve: --promote and --replica-of cannot be used together".into());
+    }
+    if promote && data_dir.is_none() {
+        return Err("serve: --promote requires --dir PATH".into());
     }
     if replica_of.is_some() && !dbs.is_empty() {
         return Err(
@@ -377,7 +388,22 @@ fn cmd_serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
                 .into());
             }
             if !is_replica {
-                precreate_databases(shared.server().expect("owner").engine(), &dbs)?;
+                let server = shared.server().expect("owner");
+                if server.is_standby() {
+                    if !promote {
+                        return Err(format!(
+                            "serve: {} belongs to a standby; use --replica-of PRIMARY_URL to go on \
+                             following its primary, or --promote to make it a primary of its own, \
+                             which cannot be undone",
+                            dir.display()
+                        )
+                        .into());
+                    }
+                    server
+                        .promote()
+                        .map_err(|e| format!("serve: cannot promote {}: {e}", dir.display()))?;
+                }
+                precreate_databases(server.engine(), &dbs)?;
             }
             ServeHandle::Dir(shared)
         }

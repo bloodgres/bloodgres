@@ -8,9 +8,9 @@ use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -18,8 +18,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use bloodgres_sys as sys;
 
 use crate::datadir::{
-    StageDir, claim_timeline, is_occupied, load_or_create_cluster_id, newest_timeline,
-    replace_database,
+    History, STANDBY_FILE, StageDir, Upstream, claim_timeline, is_occupied,
+    load_or_create_archive_id, load_or_create_cluster_id, newest_timeline, read_cluster_id,
+    read_history, read_standby_marker, remove_standby_marker, replace_database, write_cluster_id,
+    write_history, write_standby_marker,
 };
 use crate::internal::AdminCache;
 use crate::shared::open_lock_file;
@@ -280,6 +282,24 @@ struct EngineInner {
     /// Whether the bootstrap superuser had a password at some time, so that `NULL` means that it was
     /// taken away.
     boot_password_seeded: AtomicBool,
+    lineage: Mutex<Lineage>,
+}
+
+/// Which cluster a database belongs to, and the timelines its WAL has been on.
+#[derive(Default)]
+struct Lineage {
+    /// `None` until somebody asks.
+    system_id: Option<Arc<str>>,
+    /// The engine's timeline; 0 if it was not looked up yet.
+    timeline: u32,
+    /// Whether this is the standby of a primary it may not have reached yet.
+    replica: bool,
+    /// The primary of a standby that has streamed from one. The engine keeps the timeline it had
+    /// before, so this is where the timeline of the primary is.
+    upstream: Option<Upstream>,
+    /// Whether the directory has a standby marker.
+    marked: bool,
+    history: History,
 }
 
 impl EngineInner {
@@ -295,6 +315,7 @@ impl EngineInner {
             admin: AdminCache::default(),
             dir,
             boot_password_seeded: AtomicBool::new(false),
+            lineage: Mutex::default(),
         }
     }
 }
@@ -358,6 +379,9 @@ impl Engine {
     /// Open a Bloodgres engine on the database directory `path`, creating it (mode `0700` on
     /// Unix) if it does not exist. The path must be valid UTF-8.
     ///
+    /// The directory of a standby that has followed a primary opens read-only, also without that
+    /// primary, until [`promote`](Self::promote) makes it a primary on a timeline of its own.
+    ///
     /// This takes no cross-process lock; use [`shared`](crate::shared()) when more than one
     /// process may open the same directory.
     pub fn open_dir(path: impl AsRef<Path>) -> Result<Self> {
@@ -375,6 +399,18 @@ impl Engine {
             "" | ":memory:" => None,
             _ => Some(std::path::absolute(path)?),
         };
+        let mut lineage = Lineage::default();
+        match &dir {
+            Some(dir) => {
+                if let Some(upstream) = read_standby_marker(dir)? {
+                    lineage.marked = true;
+                    lineage.system_id = upstream.as_ref().map(|u| Arc::clone(&u.system_id));
+                    lineage.upstream = upstream;
+                }
+                lineage.history = read_history(dir)?;
+            }
+            None => lineage.timeline = 1,
+        }
         let _thread = ensure_blood_thread();
         let mut handle: u64 = 0;
         let bytes = path.as_bytes();
@@ -385,9 +421,24 @@ impl Engine {
         if status != sys::BLOODGRES_OK {
             return Err(Error::Abi(status));
         }
-        Ok(Self {
-            inner: Arc::new(EngineInner::new(handle, dir)),
-        })
+        let mut inner = EngineInner::new(handle, dir);
+        let marked = lineage.marked;
+        inner.lineage = Mutex::new(lineage);
+        let engine = Self {
+            inner: Arc::new(inner),
+        };
+        if marked {
+            engine.set_standby(true).map_err(|e| match e {
+                Error::Abi(_) => io::Error::other(format!(
+                    "{path} belongs to a standby but cannot be opened as one, perhaps because of \
+                     a prepared transaction; removing {STANDBY_FILE} there makes it a primary, \
+                     which must not be done while another one exists"
+                ))
+                .into(),
+                e => e,
+            })?;
+        }
+        Ok(engine)
     }
 
     /// Whether a Blood runtime trap has made this engine unusable.
@@ -652,11 +703,7 @@ impl Engine {
     pub fn set_archive_dir(&self, path: Option<&Path>) -> Result<()> {
         self.check_not_poisoned()?;
         // Also keeps the timeline from changing under the claim.
-        let mut archive = self
-            .inner
-            .archive_dir
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut archive = self.archive_lock();
         let owned = match path {
             Some(p) => {
                 if self.inner.dir.is_none() {
@@ -690,42 +737,133 @@ impl Engine {
             }
             None => String::new(),
         };
-        let _thread = ensure_blood_thread();
-        let bytes = owned.as_bytes();
-        let status = retry_transient_not_found(16, || unsafe {
-            sys::bloodgres_engine_set_archive_dir(self.inner.handle, bytes.as_ptr(), bytes.len())
-        });
-        match status {
-            sys::BLOODGRES_TRAP => {
-                self.inner.poisoned.store(true, Ordering::Release);
-                Err(read_thread_trap())
-            }
-            sys::BLOODGRES_OK => {
-                *archive = path.is_some().then(|| PathBuf::from(owned));
-                Ok(())
-            }
-            other => Err(Error::Abi(other)),
-        }
+        self.switch_archive(&owned)?;
+        *archive = path.is_some().then(|| PathBuf::from(owned));
+        Ok(())
     }
 
-    /// The current WAL timeline.
-    pub(crate) fn timeline(&self) -> u32 {
-        match self.data_dir() {
-            Some(dir) => timeline_on_disk(dir).unwrap_or_else(|e| {
-                eprintln!("bloodgres: cannot read the timeline in {}: {e}", dir.display());
-                1
-            }),
-            None => self
-                .dump_image()
-                .map_or(1, |image| crate::repl::parse_bgrp_timeline(&image)),
+    fn lineage(&self) -> MutexGuard<'_, Lineage> {
+        self.inner.lineage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The timeline of the engine itself. On a standby, that of the WAL may be a later one.
+    fn own_timeline(&self, lineage: &mut Lineage) -> u32 {
+        if lineage.timeline == 0 {
+            lineage.timeline = match self.data_dir() {
+                Some(dir) => match timeline_on_disk(dir) {
+                    Ok(timeline) => timeline,
+                    Err(e) => {
+                        eprintln!("bloodgres: cannot read the timeline in {}: {e}", dir.display());
+                        return 1;
+                    }
+                },
+                None => self
+                    .dump_image()
+                    .map_or(1, |image| crate::repl::parse_bgrp_timeline(&image)),
+            };
         }
+        lineage.timeline
+    }
+
+    /// The timeline of the WAL of this database, which for a standby is that of its primary.
+    pub(crate) fn timeline(&self) -> u32 {
+        let mut lineage = self.lineage();
+        let own = self.own_timeline(&mut lineage);
+        lineage.upstream.as_ref().map_or(own, |u| own.max(u.timeline))
+    }
+
+    /// Like [`Self::timeline`], but waits for a promotion in progress. WAL that was read before is
+    /// on this timeline or an earlier one.
+    pub(crate) fn settled_timeline(&self) -> u32 {
+        let _transition = self.archive_lock();
+        self.timeline()
+    }
+
+    /// Where the timelines before the current one ended, as far as that is known.
+    pub(crate) fn history(&self) -> History {
+        self.lineage().history.clone()
+    }
+
+    /// The identifier of the cluster this database belongs to, which a standby shares with its
+    /// primary. Fails with [`io::ErrorKind::NotConnected`] on a standby that does not know yet.
+    pub(crate) fn system_id(&self) -> io::Result<Arc<str>> {
+        let mut lineage = self.lineage();
+        if let Some(id) = &lineage.system_id {
+            return Ok(Arc::clone(id));
+        }
+        if lineage.replica && self.is_standby() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "this standby has not reached its primary yet",
+            ));
+        }
+        let id = match self.data_dir() {
+            Some(dir) => load_or_create_cluster_id(dir)?,
+            None => crate::repl::generate_system_id()?,
+        };
+        Ok(Arc::clone(lineage.system_id.insert(id)))
+    }
+
+    /// Become a standby that is going to follow a primary.
+    pub(crate) fn become_replica(&self) -> Result<()> {
+        self.set_standby(true)?;
+        self.lineage().replica = true;
+        Ok(())
+    }
+
+    /// The primary this standby has streamed from.
+    pub(crate) fn upstream(&self) -> Option<Upstream> {
+        self.lineage().upstream.clone()
+    }
+
+    /// Record, before any of its WAL is applied, that this standby follows `upstream`, whose
+    /// earlier timelines are `history`. From now on the directory does not open as a primary until
+    /// it is promoted.
+    pub(crate) fn follow(&self, upstream: Upstream, history: History) -> Result<()> {
+        // Keeps a promotion from happening meanwhile.
+        let _transition = self.archive_lock();
+        if !self.is_standby() {
+            return Err(io::Error::other("no longer a standby").into());
+        }
+        let mut lineage = self.lineage();
+        if let Some(dir) = self.data_dir() {
+            if !lineage.marked || lineage.upstream.as_ref() != Some(&upstream) {
+                // The marker also names the cluster, in place of `cluster.id`, until a promotion.
+                if !lineage.marked
+                    && let Some(old) = read_cluster_id(dir)?
+                    && old != upstream.system_id
+                {
+                    eprintln!(
+                        "bloodgres: {} now follows the cluster {} (it had the identifier {old})",
+                        dir.display(),
+                        upstream.system_id
+                    );
+                }
+                write_standby_marker(dir, &upstream)?;
+                lineage.marked = true;
+            }
+            if lineage.history != history {
+                write_history(dir, &history)?;
+            }
+        }
+        lineage.system_id = Some(Arc::clone(&upstream.system_id));
+        lineage.history = history;
+        lineage.upstream = Some(upstream);
+        Ok(())
+    }
+
+    /// Lock against changes between standby and primary, and of the archive directory.
+    fn archive_lock(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        self.inner.archive_dir.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Make sure that no other database archives its WAL under `timeline` in `archive`.
     fn claim_archive(&self, archive: &Path, timeline: u32) -> Result<()> {
-        let cluster_id = load_or_create_cluster_id(self.data_dir())?;
-        let lsn = crate::repl::query_wal_lsn(self)?;
-        claim_timeline(archive, timeline, &cluster_id, lsn)?;
+        // Only a database in a directory has an archive.
+        if let Some(dir) = self.data_dir() {
+            let id = load_or_create_archive_id(dir)?;
+            claim_timeline(archive, timeline, &id, crate::repl::query_wal_lsn(self)?)?;
+        }
         Ok(())
     }
 
@@ -740,9 +878,10 @@ impl Engine {
             .into());
         }
         while timeline <= newest {
-            self.set_standby(true)?;
-            self.set_standby(false)?;
+            self.switch_standby(true)?;
+            self.switch_standby(false)?;
             timeline += 1;
+            self.lineage().timeline = timeline;
         }
         Ok(())
     }
@@ -752,32 +891,118 @@ impl Engine {
     /// timeline).
     pub fn set_standby(&self, standby: bool) -> Result<()> {
         self.check_not_poisoned()?;
-        let _thread = ensure_blood_thread();
-        let archive = self
-            .inner
-            .archive_dir
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if !standby
-            && self.is_standby()
-            && let Some(archive) = archive.as_deref()
-        {
-            // The checkpoint that ends recovery already archives under the new timeline.
-            self.claim_archive(archive, self.timeline().saturating_add(1))?;
+        let archive = self.archive_lock();
+        if standby {
+            self.switch_standby(true)?;
+            self.inner.standby.store(true, Ordering::Release);
+            return Ok(());
         }
+        if !self.is_standby() {
+            return self.switch_standby(false);
+        }
+
+        let old = self.timeline();
+        let new = old
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("there is no timeline left"))?;
+        if let Some(archive) = archive.as_deref() {
+            // The checkpoint that ends recovery already archives under the new timeline.
+            self.claim_archive(archive, new)?;
+        }
+        let switch_lsn = crate::repl::query_wal_lsn(self)?;
+        self.skip_timelines_before(new, archive.as_deref())?;
+        self.switch_standby(false)?;
+        self.inner.standby.store(false, Ordering::Release);
+
+        let mut lineage = self.lineage();
+        lineage.timeline = new;
+        lineage.upstream = None;
+        lineage.history.retain(|(timeline, _)| *timeline < old);
+        lineage.history.extend(switch_lsn.filter(|lsn| *lsn > 0).map(|lsn| (old, lsn)));
+        let marked = std::mem::take(&mut lineage.marked);
+        if let Some(dir) = self.data_dir() {
+            if let Err(e) = write_history(dir, &lineage.history) {
+                // Only standbys of this database miss it, and they say so.
+                eprintln!("bloodgres: cannot record the end of timeline {old}: {e}");
+            }
+            // Not before the new timeline is on disk.
+            if marked {
+                let identified = match &lineage.system_id {
+                    Some(id) => write_cluster_id(dir, id),
+                    None => Ok(()),
+                };
+                identified.and_then(|()| remove_standby_marker(dir)).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "promoted, but {} would be a standby again when reopened, because its \
+                             {STANDBY_FILE} could not be replaced: {e}",
+                            dir.display()
+                        ),
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bring the engine of a standby to the timeline before `new`. It follows a primary on a later
+    /// timeline than its own without noticing, and a promotion only ever takes it to the next one.
+    fn skip_timelines_before(&self, new: u32, archive: Option<&Path>) -> Result<()> {
+        let own = self.own_timeline(&mut self.lineage());
+        if own + 1 >= new {
+            return Ok(());
+        }
+        // The timelines on the way belong to others.
+        if archive.is_some() {
+            self.switch_archive("")?;
+        }
+        for timeline in own + 1..new {
+            self.switch_standby(false)?;
+            self.lineage().timeline = timeline;
+            // For a moment clients can write, and an open transaction that has is in the way.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while let Err(e) = self.switch_standby(true) {
+                if !matches!(e, Error::Abi(_)) || Instant::now() >= deadline {
+                    self.inner.standby.store(false, Ordering::Release);
+                    return Err(io::Error::other(format!(
+                        "promotion stopped at timeline {timeline}, which is not free: {e}; \
+                         restart the server and promote it again"
+                    ))
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        match archive.and_then(Path::to_str) {
+            Some(archive) => self.switch_archive(archive),
+            None => Ok(()),
+        }
+    }
+
+    fn switch_standby(&self, standby: bool) -> Result<()> {
+        let _thread = ensure_blood_thread();
         let on = i32::from(standby);
-        let status = retry_transient_not_found(16, || unsafe {
+        self.check(retry_transient_not_found(16, || unsafe {
             sys::bloodgres_engine_set_standby(self.inner.handle, on)
-        });
+        }))
+    }
+
+    /// Archive WAL to `dir`, or nowhere if it is empty.
+    fn switch_archive(&self, dir: &str) -> Result<()> {
+        let _thread = ensure_blood_thread();
+        self.check(retry_transient_not_found(16, || unsafe {
+            sys::bloodgres_engine_set_archive_dir(self.inner.handle, dir.as_ptr(), dir.len())
+        }))
+    }
+
+    fn check(&self, status: i32) -> Result<()> {
         match status {
             sys::BLOODGRES_TRAP => {
                 self.inner.poisoned.store(true, Ordering::Release);
                 Err(read_thread_trap())
             }
-            sys::BLOODGRES_OK => {
-                self.inner.standby.store(standby, Ordering::Release);
-                Ok(())
-            }
+            sys::BLOODGRES_OK => Ok(()),
             other => Err(Error::Abi(other)),
         }
     }

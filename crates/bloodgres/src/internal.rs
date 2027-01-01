@@ -42,6 +42,9 @@ impl Drop for RoleRecord {
     }
 }
 
+/// Roles, with the amount of WAL written and the time when they were read.
+type CachedRoles = (u64, Instant, Arc<Vec<RoleRecord>>);
+
 /// What [`open_admin`] remembers about an engine between calls.
 #[derive(Default)]
 pub(crate) struct AdminCache {
@@ -50,7 +53,7 @@ pub(crate) struct AdminCache {
     /// Roles read from an image, when, and [`Engine::wal_bytes_written`] before it was taken. Role
     /// changes are WAL-logged, so that number tells of them, but possibly a moment before they can be
     /// seen, which [`ROLES_MAX_AGE`] covers.
-    roles: Mutex<Option<(u64, Instant, Arc<Vec<RoleRecord>>)>>,
+    roles: Mutex<Option<CachedRoles>>,
 }
 
 const ROLES_MAX_AGE: Duration = Duration::from_secs(1);

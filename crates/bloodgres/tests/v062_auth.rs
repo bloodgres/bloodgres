@@ -411,9 +411,7 @@ fn silent_connections_cannot_keep_a_cancel_request_out() {
     };
     let (mut busy, key) = log_in();
     let (other, _) = log_in();
-    busy.send(&query(
-        "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
-    ));
+    busy.send(&query("SELECT pg_sleep(30)"));
 
     /// Ends the flood also when an assertion fails.
     struct Stop<'a>(&'a AtomicBool);

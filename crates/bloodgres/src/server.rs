@@ -19,7 +19,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 #[cfg(not(unix))]
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,12 +38,12 @@ use crate::auth::{
     lookup_role, recheck_after_proof, resolve_role, seed_boot_password, set_role_password,
     zeroize_bytes,
 };
-use crate::datadir::{load_or_create_cluster_id, load_or_create_mock_secret};
+use crate::datadir::load_or_create_mock_secret;
 use crate::ffi::{
     Engine, Error, FeedStatus, OwnerLock, Result, Session, Snapshot, prepare_db_dir,
 };
 use crate::repl::{
-    self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupInfo, WalsenderContext,
+    self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupInfo,
 };
 use crate::rng::random_hex;
 #[cfg(unix)]
@@ -264,6 +264,10 @@ impl ServerConfig {
 
     /// Configure this server as a read-only live streaming standby replicating WAL from
     /// `primary_url` (`postgres://` / `postgresql://` over TCP or Unix domain socket).
+    ///
+    /// The standby takes over the system identifier of that primary once it streams, and then only
+    /// follows primaries of the same cluster whose timeline continues its own. Its directory opens
+    /// read-only from then on, with or without a primary, until [`Server::promote`].
     pub fn with_replica_of(mut self, primary_url: impl Into<String>) -> Self {
         self.replica_of = Some(primary_url.into());
         self
@@ -805,8 +809,6 @@ pub struct Server {
     shutdown: Arc<AtomicBool>,
     lock_waiter: Arc<LockWaiter>,
     accept_wake: Arc<AcceptWake>,
-    was_standby: Arc<AtomicBool>,
-    timeline: Arc<AtomicU32>,
     promote_lock: Mutex<()>,
     walrecv_endpoint: Option<PrimaryEndpoint>,
     walrecv_stop: Arc<AtomicBool>,
@@ -890,7 +892,7 @@ impl Server {
         let primary_endpoint = match config.replica_of.as_deref() {
             Some(url) => {
                 let endpoint = repl::parse_primary_url(url)?;
-                engine.set_standby(true)?;
+                engine.become_replica()?;
                 Some(endpoint)
             }
             None => None,
@@ -902,15 +904,9 @@ impl Server {
         if config.uses_pg_authid() {
             seed_boot_password(&engine)?;
         }
-        let is_standby = engine.is_standby();
-        let was_standby = Arc::new(AtomicBool::new(is_standby));
-        let timeline = Arc::new(AtomicU32::new(engine.timeline()));
-        let system_id = load_or_create_cluster_id(engine.data_dir())?;
-        let repl_ctx = Arc::new(WalsenderContext {
-            system_id,
-            timeline: Arc::clone(&timeline),
-            was_standby: Arc::clone(&was_standby),
-        });
+        if !engine.is_standby() {
+            engine.system_id()?;
+        }
 
         // Always bind an ephemeral loopback TCP port (works on Linux, macOS, and Windows).
         let tcp_listener = TcpListener::bind("127.0.0.1:0")?;
@@ -975,8 +971,6 @@ impl Server {
             shutdown: Arc::new(AtomicBool::new(false)),
             lock_waiter: Arc::clone(&lock_waiter),
             accept_wake: Arc::clone(&accept_wake),
-            was_standby,
-            timeline,
             promote_lock: Mutex::new(()),
             walrecv_endpoint: primary_endpoint.clone(),
             walrecv_stop: Arc::new(AtomicBool::new(false)),
@@ -992,14 +986,13 @@ impl Server {
         {
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
-            let ctx = Arc::clone(&repl_ctx);
             let lw = Arc::clone(&lock_waiter);
             let aw = Arc::clone(&accept_wake);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-tcp-accept".into())
                     .spawn(move || {
-                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions, ctx, lw, aw)
+                        accept_tcp_loop(tcp_listener, eng, stop, tcp_auth, max_sessions, lw, aw)
                     })?,
             );
         }
@@ -1023,14 +1016,13 @@ impl Server {
             let eng = server.engine.clone();
             let stop = Arc::clone(&server.shutdown);
             let auth_timeout = server.config.auth_timeout;
-            let ctx = Arc::clone(&repl_ctx);
             let lw = Arc::clone(&lock_waiter);
             let aw = Arc::clone(&accept_wake);
             server.accept_handles.push(
                 thread::Builder::new()
                     .name("bloodgres-uds-accept".into())
                     .spawn(move || {
-                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout, ctx, lw, aw)
+                        accept_unix_loop(unix_listener, eng, stop, max_sessions, auth_timeout, lw, aw)
                     })?,
             );
         }
@@ -1071,7 +1063,7 @@ impl Server {
     }
 
     /// Stop any live WAL receiver cleanly and promote a read-only standby server to a writable
-    /// primary (bumping its WAL timeline).
+    /// primary on a timeline of its own, after that of its former primary.
     pub fn promote(&self) -> Result<()> {
         let _guard = self.promote_lock.lock().unwrap_or_else(|e| e.into_inner());
         // Stop and join the WAL receiver thread BEFORE calling `engine.promote()` so no
@@ -1087,9 +1079,6 @@ impl Server {
         }
         match self.engine.promote() {
             Ok(()) => {
-                let tl = self.engine.timeline();
-                self.timeline.store(tl, Ordering::Release);
-                self.was_standby.store(false, Ordering::Release);
                 // Roles are this server's own from now on.
                 if self.config.uses_pg_authid()
                     && let Err(e) = seed_boot_password(&self.engine)
@@ -2108,7 +2097,6 @@ impl<S: HangUp> Sessions<S> {
         stream: S,
         engine: Engine,
         shutdown: Arc<AtomicBool>,
-        repl_ctx: Arc<WalsenderContext>,
         lock_waiter: Arc<LockWaiter>,
         accept_wake: Arc<AcceptWake>,
         admit: A,
@@ -2195,7 +2183,6 @@ impl<S: HangUp> Sessions<S> {
                             &mut transport,
                             engine,
                             &shutdown,
-                            &repl_ctx,
                             mode,
                             &user,
                             &database,
@@ -2342,7 +2329,6 @@ fn accept_tcp_loop(
     shutdown: Arc<AtomicBool>,
     auth: Arc<TcpAuthConfig>,
     max_sessions: usize,
-    repl_ctx: Arc<WalsenderContext>,
     lock_waiter: Arc<LockWaiter>,
     accept_wake: Arc<AcceptWake>,
 ) {
@@ -2378,7 +2364,6 @@ fn accept_tcp_loop(
                         stream,
                         engine.clone(),
                         Arc::clone(&shutdown),
-                        Arc::clone(&repl_ctx),
                         Arc::clone(&lock_waiter),
                         Arc::clone(&accept_wake),
                         move |stream, engine, shutdown, admission| {
@@ -2430,7 +2415,6 @@ fn accept_unix_loop(
     shutdown: Arc<AtomicBool>,
     max_sessions: usize,
     auth_timeout: Duration,
-    repl_ctx: Arc<WalsenderContext>,
     lock_waiter: Arc<LockWaiter>,
     accept_wake: Arc<AcceptWake>,
 ) {
@@ -2465,7 +2449,6 @@ fn accept_unix_loop(
                         stream,
                         engine.clone(),
                         Arc::clone(&shutdown),
-                        Arc::clone(&repl_ctx),
                         Arc::clone(&lock_waiter),
                         Arc::clone(&accept_wake),
                         move |stream, engine, shutdown, admission| {
@@ -4165,11 +4148,6 @@ mod tests {
 
         let engine = Engine::in_memory().expect("in-memory engine");
         let shutdown = Arc::new(AtomicBool::new(false));
-        let repl_ctx = Arc::new(WalsenderContext {
-            system_id: Arc::from("1"),
-            timeline: Arc::new(AtomicU32::new(1)),
-            was_standby: Arc::new(AtomicBool::new(false)),
-        });
         let mut sessions = Sessions::<DummyStream>::new(8);
         let lock_waiter = Arc::new(LockWaiter::new());
         let accept_wake = Arc::new(AcceptWake::new(0).expect("accept wake"));
@@ -4183,7 +4161,6 @@ mod tests {
                 DummyStream,
                 engine.clone(),
                 Arc::clone(&shutdown),
-                Arc::clone(&repl_ctx),
                 Arc::clone(&lock_waiter),
                 Arc::clone(&accept_wake),
                 move |_s, _e, _stop, _admission| {
@@ -4301,11 +4278,6 @@ mod tests {
 
         let engine = Engine::in_memory().expect("in-memory engine");
         let shutdown = Arc::new(AtomicBool::new(false));
-        let repl_ctx = Arc::new(WalsenderContext {
-            system_id: Arc::from("1"),
-            timeline: Arc::new(AtomicU32::new(1)),
-            was_standby: Arc::new(AtomicBool::new(false)),
-        });
         let mut sessions = Sessions::<DummyStream>::new(8);
         let lock_waiter = Arc::new(LockWaiter::new());
         let accept_wake = Arc::new(AcceptWake::new(0).expect("accept wake"));
@@ -4318,7 +4290,6 @@ mod tests {
                 DummyStream,
                 engine.clone(),
                 Arc::clone(&shutdown),
-                Arc::clone(&repl_ctx),
                 Arc::clone(&lock_waiter),
                 Arc::clone(&accept_wake),
                 move |_s, _e, _stop, _admission| {
@@ -4360,7 +4331,6 @@ mod tests {
                 DummyStream,
                 engine.clone(),
                 Arc::clone(&shutdown),
-                Arc::clone(&repl_ctx),
                 Arc::clone(&lock_waiter),
                 Arc::clone(&accept_wake),
                 move |_s, _e, _stop, _admission| {

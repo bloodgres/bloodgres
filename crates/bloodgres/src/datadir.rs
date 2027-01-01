@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use crate::auth::csprng_bytes;
 use crate::ffi::sync_dir;
-use crate::repl::{format_lsn, generate_system_id};
+use crate::repl::{format_lsn, generate_system_id, parse_lsn_strict};
 use crate::rng::random_hex;
 #[cfg(unix)]
 use crate::shared::{O_NOFOLLOW, O_NONBLOCK};
@@ -25,8 +25,14 @@ pub(crate) const CLUSTER_ID_FILE: &str = "cluster.id";
 /// Present once the bootstrap superuser had any `rolpassword`; see [`crate::auth::seed_boot_password`].
 pub(crate) const BOOT_PASSWORD_FILE: &str = "boot_password.seeded";
 
-/// Present in the directory of a standby; which must not be opened as a primary by accident.
+/// Present in the directory of a standby, which must not be opened as a primary by accident. Names
+/// the primary it follows; see [`Upstream`].
 pub(crate) const STANDBY_FILE: &str = "standby.signal";
+/// Where each earlier timeline of this database ended.
+const HISTORY_FILE: &str = "timeline.history";
+/// Names this directory in the claims of a WAL archive. Not the cluster identifier, which a promoted
+/// standby shares with its former primary.
+const ARCHIVE_ID_FILE: &str = "archive.id";
 
 /// Contents of a state file, or `None` if it does not exist. Anything but a regular file is refused.
 pub(crate) fn read_state_file(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
@@ -86,31 +92,119 @@ pub(crate) fn load_or_create_mock_secret(dir: Option<&Path>) -> io::Result<[u8; 
     Ok(secret)
 }
 
-/// The cluster identifier stored in `dir`, if there is a valid one.
-pub(crate) fn read_cluster_id(dir: &Path) -> io::Result<Option<Arc<str>>> {
-    let bytes = read_state_file(&dir.join(CLUSTER_ID_FILE), 64)?;
+fn read_id(dir: &Path, name: &str) -> io::Result<Option<Arc<str>>> {
+    let bytes = read_state_file(&dir.join(name), 64)?;
     Ok(bytes
         .and_then(|b| String::from_utf8(b).ok())
-        .map(|t| t.trim().to_owned())
-        .filter(|t| t.parse::<u64>().is_ok_and(|v| v > 0))
-        .map(Arc::from))
+        .and_then(|t| parse_id(t.trim())))
+}
+
+fn parse_id(text: &str) -> Option<Arc<str>> {
+    text.parse::<u64>().is_ok_and(|v| v > 0).then(|| text.into())
+}
+
+fn load_or_create_id(dir: &Path, name: &str) -> io::Result<Arc<str>> {
+    if let Some(id) = read_id(dir, name)? {
+        return Ok(id);
+    }
+    let id = generate_system_id()?;
+    write_state_file(dir, name, format!("{id}\n").as_bytes())?;
+    Ok(id)
+}
+
+/// The cluster identifier stored in `dir`, if there is a valid one.
+pub(crate) fn read_cluster_id(dir: &Path) -> io::Result<Option<Arc<str>>> {
+    read_id(dir, CLUSTER_ID_FILE)
 }
 
 pub(crate) fn write_cluster_id(dir: &Path, id: &str) -> io::Result<()> {
     write_state_file(dir, CLUSTER_ID_FILE, format!("{id}\n").as_bytes())
 }
 
-/// Load or create the cluster identifier; a random one without a directory to keep it in.
-pub(crate) fn load_or_create_cluster_id(dir: Option<&Path>) -> io::Result<Arc<str>> {
-    let Some(dir) = dir else {
-        return generate_system_id();
+pub(crate) fn load_or_create_cluster_id(dir: &Path) -> io::Result<Arc<str>> {
+    load_or_create_id(dir, CLUSTER_ID_FILE)
+}
+
+pub(crate) fn load_or_create_archive_id(dir: &Path) -> io::Result<Arc<str>> {
+    load_or_create_id(dir, ARCHIVE_ID_FILE)
+}
+
+// ---------------------------------------------------------------------------
+// Standbys and timelines
+// ---------------------------------------------------------------------------
+
+/// The primary a standby follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Upstream {
+    pub(crate) system_id: Arc<str>,
+    pub(crate) timeline: u32,
+}
+
+/// What `dir` says about being a standby: `None` if it is not one, `Some(None)` if it does not say of
+/// which primary.
+pub(crate) fn read_standby_marker(dir: &Path) -> io::Result<Option<Option<Upstream>>> {
+    let Some(bytes) = read_state_file(&dir.join(STANDBY_FILE), 1024)? else {
+        return Ok(None);
     };
-    if let Some(id) = read_cluster_id(dir)? {
-        return Ok(id);
+    let text = String::from_utf8_lossy(&bytes);
+    let field = |name: &str| {
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim())
+    };
+    Ok(Some((|| {
+        Some(Upstream {
+            system_id: parse_id(field("system_id")?)?,
+            timeline: field("timeline")?.parse().ok().filter(|tl| *tl > 0)?,
+        })
+    })()))
+}
+
+pub(crate) fn write_standby_marker(dir: &Path, upstream: &Upstream) -> io::Result<()> {
+    let Upstream { system_id, timeline } = upstream;
+    let text = format!("system_id = {system_id}\ntimeline = {timeline}\n");
+    write_state_file(dir, STANDBY_FILE, text.as_bytes())
+}
+
+pub(crate) fn remove_standby_marker(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(dir.join(STANDBY_FILE)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => sync_dir(dir),
     }
-    let id = generate_system_id()?;
-    write_cluster_id(dir, &id)?;
-    Ok(id)
+}
+
+/// Timelines and the LSN at which each was left for the next one, in order.
+pub(crate) type History = Vec<(u32, u64)>;
+
+/// Parse PostgreSQL's timeline history format, `<timeline> <switch LSN> <reason>` on each line.
+/// Leaves out a switch at 0/0, which stands for an unknown one.
+pub(crate) fn parse_history(text: &str) -> History {
+    let mut history: History = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let timeline = fields.next()?.parse().ok()?;
+            let lsn = parse_lsn_strict(fields.next()?)?;
+            (timeline > 0 && lsn > 0).then_some((timeline, lsn))
+        })
+        .collect();
+    history.sort_unstable();
+    history.dedup_by_key(|(timeline, _)| *timeline);
+    history
+}
+
+pub(crate) fn read_history(dir: &Path) -> io::Result<History> {
+    let bytes = read_state_file(&dir.join(HISTORY_FILE), 1024 * 1024)?;
+    Ok(bytes.map_or_else(Vec::new, |b| parse_history(&String::from_utf8_lossy(&b))))
+}
+
+pub(crate) fn write_history(dir: &Path, history: &History) -> io::Result<()> {
+    let text: String = history
+        .iter()
+        .map(|(timeline, lsn)| format!("{timeline}\t{}\tpromoted\n", format_lsn(*lsn)))
+        .collect();
+    write_state_file(dir, HISTORY_FILE, text.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -122,10 +216,12 @@ const ENGINE_FILES: [&str; 4] = ["toast.bg", "pages.bg", "wal.bg", "db.bg"];
 
 /// Files of the server that describe the database in a directory rather than the directory: a
 /// database that takes its place is another cluster, with other passwords, and nobody's standby.
-const SERVER_FILES: [&str; 4] = [
+const SERVER_FILES: [&str; 6] = [
     "endpoint.meta",
     CLUSTER_ID_FILE,
+    ARCHIVE_ID_FILE,
     BOOT_PASSWORD_FILE,
+    HISTORY_FILE,
     STANDBY_FILE,
 ];
 
@@ -269,18 +365,18 @@ pub(crate) fn is_occupied(dir: &Path) -> io::Result<bool> {
 
 /// Archived segments are named after their timeline and LSNs, but two clusters restored from the same
 /// backup get the same timeline and may write different WAL at the same LSNs, and the engine replaces
-/// an archived segment of the same name. So each timeline in an archive belongs to the one cluster
+/// an archived segment of the same name. So each timeline in an archive belongs to the one database
 /// named in its claim, `<timeline>.owner`, and nobody else archives under it.
 fn claim_path(archive: &Path, timeline: u32) -> PathBuf {
     archive.join(format!("{timeline:08X}.owner"))
 }
 
-/// Take `timeline` of `archive` for the cluster `cluster_id`, whose WAL ends at `lsn`, if known. Fails
+/// Take `timeline` of `archive` for the database `owner_id`, whose WAL ends at `lsn`, if known. Fails
 /// with [`io::ErrorKind::AlreadyExists`] if it is another's.
 pub(crate) fn claim_timeline(
     archive: &Path,
     timeline: u32,
-    cluster_id: &str,
+    owner_id: &str,
     lsn: Option<u64>,
 ) -> io::Result<()> {
     let taken = |by: String| {
@@ -294,7 +390,7 @@ pub(crate) fn claim_timeline(
         )
     };
     // Every frame was in our WAL before it was archived, so what lies beyond it is not ours. This
-    // also tells a copy of a database directory, which has the same cluster identifier, and archives
+    // also tells a copy of a database directory, which has the same identifier, and archives
     // from before there were claims.
     if let Some(lsn) = lsn
         && let Some(last) = archived_segments(archive)?
@@ -314,15 +410,15 @@ pub(crate) fn claim_timeline(
     for _ in 0..2 {
         let claimed = read_state_file(&path, 64)?;
         match claimed.as_deref().map(<[u8]>::trim_ascii) {
-            Some(owner) if owner == cluster_id.as_bytes() => return Ok(()),
+            Some(owner) if owner == owner_id.as_bytes() => return Ok(()),
             // Left by a crash while it was written.
             Some(b"") => {
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                return write_state_file(archive, &name, format!("{cluster_id}\n").as_bytes());
+                return write_state_file(archive, &name, format!("{owner_id}\n").as_bytes());
             }
             Some(owner) => {
                 let owner = String::from_utf8_lossy(owner);
-                return Err(taken(format!("the cluster {owner} (this is {cluster_id})")));
+                return Err(taken(format!("the database {owner} (this is {owner_id})")));
             }
             None => {}
         }
@@ -332,7 +428,7 @@ pub(crate) fn claim_timeline(
         opts.mode(0o600);
         match opts.open(&path) {
             Ok(mut file) => {
-                file.write_all(format!("{cluster_id}\n").as_bytes())?;
+                file.write_all(format!("{owner_id}\n").as_bytes())?;
                 file.sync_all()?;
                 return sync_dir(archive);
             }
@@ -341,7 +437,7 @@ pub(crate) fn claim_timeline(
             Err(e) => return Err(e),
         }
     }
-    Err(taken("another cluster".to_owned()))
+    Err(taken("another database".to_owned()))
 }
 
 /// The highest timeline that is in use in `archive`, or 0.

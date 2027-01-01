@@ -11,7 +11,7 @@ use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ use crate::auth::{
     base64_decode, base64_encode, csprng_bytes, ct_eq, hmac_sha256,
     pbkdf2_hmac_sha256_interruptible, sha256, zeroize_bytes,
 };
+use crate::datadir::{History, Upstream, parse_history};
 use crate::ffi::{Engine, Error, FeedStatus, PG_EPOCH_UNIX_MICROS, Result, Session};
 use crate::internal::{
     Admin, PgQueryOutcome, build_param_query_pipeline, build_simple_query_frame,
@@ -35,6 +36,8 @@ const MAX_WALSENDER_MSG_BYTES: usize = 1024 * 1024;
 const MAX_WALRECV_FRAME_BYTES: usize = 64 * 1024 * 1024 + 4096;
 /// Maximum SCRAM PBKDF2 iterations accepted by the WAL receiver client (caps DoS latency).
 const MAX_CLIENT_SCRAM_ITERATIONS: u32 = 1_000_000;
+/// How many timelines a primary may be ahead of a standby that starts to follow it.
+const MAX_TIMELINE_STEP: u32 = 10_000;
 /// Rows of a logical slot that the first peek asks for. Later ones ask for more; see
 /// [`LogicalCursor`].
 const LOGICAL_STREAM_BATCH_ROWS: usize = 256;
@@ -370,13 +373,6 @@ fn validate_bgrp_at(tail: &[u8]) -> Option<u32> {
     valid_end.then_some(timeline)
 }
 
-/// Shared server-level metadata exposed to walsender connections.
-pub(crate) struct WalsenderContext {
-    pub(crate) system_id: Arc<str>,
-    pub(crate) timeline: Arc<AtomicU32>,
-    pub(crate) was_standby: Arc<AtomicBool>,
-}
-
 /// Generate a 64-bit PostgreSQL-style decimal cluster system identifier.
 pub(crate) fn generate_system_id() -> io::Result<Arc<str>> {
     let mut bytes = [0u8; 8];
@@ -592,7 +588,6 @@ struct WalsenderState<'a> {
     io: BufferedTransport<'a>,
     engine: Engine,
     shutdown: &'a AtomicBool,
-    ctx: &'a WalsenderContext,
     mode: ReplicationMode,
     user: String,
     database: String,
@@ -607,16 +602,6 @@ struct WalsenderState<'a> {
 }
 
 impl<'a> WalsenderState<'a> {
-    fn current_timeline(&self) -> u32 {
-        // Refresh cached timeline if engine transitioned out of standby (e.g., direct `engine().promote()`).
-        if self.ctx.was_standby.load(Ordering::Acquire) && !self.engine.is_standby() {
-            let tl = self.engine.timeline();
-            self.ctx.timeline.store(tl, Ordering::Release);
-            self.ctx.was_standby.store(false, Ordering::Release);
-        }
-        self.ctx.timeline.load(Ordering::Acquire)
-    }
-
     fn ensure_admin_session(&mut self) -> Result<&mut Session> {
         if self.admin_session.is_none() {
             // M1: Physical replication NEVER binds to or auto-creates `self.database`. In Database
@@ -753,7 +738,6 @@ pub(crate) fn run_walsender(
     transport: &mut ClientTransport,
     engine: Engine,
     shutdown: &AtomicBool,
-    ctx: &WalsenderContext,
     mode: ReplicationMode,
     user: &str,
     database: &str,
@@ -766,7 +750,6 @@ pub(crate) fn run_walsender(
         io: BufferedTransport::new(transport),
         engine,
         shutdown,
-        ctx,
         mode,
         user: user.to_owned(),
         database: database.to_owned(),
@@ -1036,8 +1019,18 @@ fn handle_identify_system(
             },
         );
     }
+    let system_id = match state.engine.system_id() {
+        Ok(id) => id,
+        Err(e) => {
+            return Ok(if state.send_error_and_ready("57P03", &e.to_string()) {
+                WalsenderStep::Continue
+            } else {
+                WalsenderStep::Abort
+            });
+        }
+    };
     let xlogpos = state.current_wal_lsn_str()?;
-    let timeline = state.current_timeline().to_string();
+    let timeline = state.engine.settled_timeline().to_string();
     let dbname = match state.mode {
         ReplicationMode::Physical => None,
         ReplicationMode::Database => Some(state.database.as_str()),
@@ -1049,7 +1042,7 @@ fn handle_identify_system(
         ("dbname", PG_OID_TEXT, -1),
     ]);
     out.extend_from_slice(&build_data_row(&[
-        Some(state.ctx.system_id.as_ref()),
+        Some(system_id.as_ref()),
         Some(timeline.as_str()),
         Some(xlogpos.as_str()),
         dbname,
@@ -1089,14 +1082,17 @@ fn handle_timeline_history(
             },
         );
     };
-    let cur_tli = state.current_timeline();
+    let cur_tli = state.engine.settled_timeline();
     // L4: Timeline 1 has no history file (58P01); promoted/PITR timelines 2..=cur_tli return
     // standard PG 2-column history content (`filename`, `content`).
     if tli >= 2 && tli <= cur_tli {
         let filename = format!("{tli:08X}.history");
+        let history = state.engine.history();
         let mut content = String::new();
         for prev in 1..tli {
-            let _ = writeln!(content, "{prev}\t0/0\tpromoted");
+            // 0/0 if nobody knows, as for timelines from before this was recorded.
+            let lsn = history.iter().find(|(tl, _)| *tl == prev).map_or(0, |(_, lsn)| *lsn);
+            let _ = writeln!(content, "{prev}\t{}\tpromoted", format_lsn(lsn));
         }
         let mut out = build_row_description(&[
             ("filename", PG_OID_TEXT, -1),
@@ -1526,6 +1522,7 @@ fn handle_start_replication(
     }
 
     // Optional TIMELINE <tli> for physical replication
+    let cur_tli = state.engine.settled_timeline();
     if let Some(tok) = tokens.get(idx) {
         if tok
             .as_word()
@@ -1548,7 +1545,6 @@ fn handle_start_replication(
                 });
             };
             idx += 1;
-            let cur_tli = state.current_timeline();
             if tli != cur_tli {
                 return Ok(if state.send_error_and_ready(
                     "22023",
@@ -1604,7 +1600,7 @@ fn handle_start_replication(
         }
     }
 
-    run_physical_streaming(state, start_lsn)
+    run_physical_streaming(state, start_lsn, cur_tli)
 }
 
 /// Verify a replication slot exists with the expected `slot_type` (`"physical"` or `"logical"`).
@@ -1642,6 +1638,7 @@ fn verify_slot_type(
 fn run_physical_streaming(
     state: &mut WalsenderState<'_>,
     start_lsn: u64,
+    timeline: u32,
 ) -> Result<WalsenderStep> {
     if !state
         .io
@@ -1664,7 +1661,13 @@ fn run_physical_streaming(
 
         // Poll Blood for committed WAL v3 frames after `cursor_lsn`.
         let mut sent_wal = false;
-        match state.engine.wal_read_since(cursor_lsn) {
+        let wal = state.engine.wal_read_since(cursor_lsn);
+        // After a promotion, which may have been before that, the client has to look up how the
+        // timelines connect and ask for the new one.
+        if state.engine.settled_timeline() != timeline {
+            return Ok(end_physical_stream(state));
+        }
+        match wal {
             Ok(wal_bytes) if !wal_bytes.is_empty() => {
                 let Some(wal_end) = scan_wal_v3_last_lsn(&wal_bytes, cursor_lsn) else {
                     let _ = state.send_error_and_ready(
@@ -1735,6 +1738,32 @@ fn run_physical_streaming(
             }
             ClientFrame::Frame { .. } => {}
         }
+    }
+}
+
+/// End a stream on a timeline that is over.
+fn end_physical_stream(state: &mut WalsenderState<'_>) -> WalsenderStep {
+    if !state.io.write_all_checked(&copy_done_frame(), state.shutdown) {
+        return WalsenderStep::Abort;
+    }
+    let deadline = deadline_after(REPL_WRITE_STALL_LIMIT);
+    loop {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match state.io.next_frame(MAX_WALSENDER_MSG_BYTES, wait, state.shutdown) {
+            ClientFrame::Frame { tag: b'c', .. } => break,
+            ClientFrame::Frame { tag: b'X', .. } | ClientFrame::Eof => {
+                return WalsenderStep::Terminate;
+            }
+            ClientFrame::Frame { .. } => {}
+            ClientFrame::Timeout | ClientFrame::Error(_) => return WalsenderStep::Abort,
+        }
+    }
+    let mut out = command_complete_frame("START_REPLICATION");
+    out.extend_from_slice(&ready_for_query_frame(b'I'));
+    if state.io.write_all_checked(&out, state.shutdown) {
+        WalsenderStep::Continue
+    } else {
+        WalsenderStep::Abort
     }
 }
 
@@ -2154,6 +2183,16 @@ pub(crate) enum PrimaryTransportAddr {
     Tcp { host: String, port: u16 },
     #[cfg(unix)]
     Unix { socket_path: PathBuf },
+}
+
+impl std::fmt::Display for PrimaryTransportAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tcp { host, port } => write!(f, "{host}:{port}"),
+            #[cfg(unix)]
+            Self::Unix { socket_path } => write!(f, "{}", socket_path.display()),
+        }
+    }
 }
 
 /// Parsed primary connection details for [`ServerConfig::with_replica_of`](crate::ServerConfig::with_replica_of).
@@ -2658,6 +2697,36 @@ impl RecvClient {
         Some(RecvFrame::Frame { tag, body })
     }
 
+    /// The rows of a replication command.
+    fn query(
+        &mut self,
+        command: &str,
+        deadline: Instant,
+        stop: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        self.write_all_by(&build_simple_query_frame(command), deadline)?;
+        let mut reply = Vec::new();
+        loop {
+            match self.read_frame_until(deadline, stop, shutdown) {
+                RecvFrame::Frame { tag: b'E', body } => return Err(server_error(&body)),
+                RecvFrame::Frame { tag: b'Z', .. } => break,
+                RecvFrame::Frame { tag: b'D', body } => {
+                    if reply.len() + body.len() > MAX_WALRECV_FRAME_BYTES {
+                        return Err(lost(format!("the reply to {command} is too long")));
+                    }
+                    reply.extend_from_slice(&encode_frame(b'D', &body));
+                }
+                RecvFrame::Frame { .. } => {}
+                _ => return Err(lost(format!("no reply to {command}"))),
+            }
+        }
+        if reply.is_empty() {
+            return Ok(Vec::new());
+        }
+        parse_data_rows(&reply).ok_or_else(|| lost(format!("invalid reply to {command}")))
+    }
+
     fn read_frame_until(
         &mut self,
         deadline: Instant,
@@ -2719,26 +2788,35 @@ pub(crate) fn run_wal_receiver(
     shutdown: Arc<AtomicBool>,
 ) {
     let mut backoff = WALRECV_INITIAL_BACKOFF;
+    let mut reported = String::new();
     while !stop.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
         if engine.is_poisoned() {
             shut_down_poisoned(&shutdown, None);
             break;
         }
 
-        let established = match run_wal_receiver_session(&engine, &endpoint, &stop, &shutdown) {
-            Ok(est) => est,
-            Err(e @ (Error::Trap { .. } | Error::Poisoned)) => {
-                shut_down_poisoned(&shutdown, Some(&e));
-                break;
-            }
-            Err(_) => false,
-        };
-
+        let mut streamed = false;
+        let end = run_wal_receiver_session(&engine, &endpoint, &stop, &shutdown, &mut streamed);
+        if let Err(e @ (Error::Trap { .. } | Error::Poisoned)) = &end {
+            shut_down_poisoned(&shutdown, Some(e));
+            break;
+        }
         if stop.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
             break;
         }
-        if established {
+        if streamed {
             backoff = WALRECV_INITIAL_BACKOFF;
+            reported.clear();
+        }
+        // Once, and not on every attempt.
+        let message = match end {
+            Ok(()) => "the primary ended the stream".to_owned(),
+            Err(Error::Io(e)) => e.to_string(),
+            Err(e) => e.to_string(),
+        };
+        if message != reported {
+            eprintln!("bloodgres: standby of {}: {message}; will keep trying", endpoint.addr);
+            reported = message;
         }
         sleep_interruptible(backoff, &stop, &shutdown);
         backoff = (backoff * 2).min(WALRECV_MAX_BACKOFF);
@@ -2775,19 +2853,76 @@ fn query_standby_start_lsn(engine: &Engine) -> Result<u64> {
     engine.apply_wal_frames(&[])
 }
 
+/// Why a stream cannot be had, or is over.
+fn lost(why: impl Into<String>) -> Error {
+    io::Error::other(why.into()).into()
+}
+
+/// Whether a standby on `timeline` that has replayed up to `lsn` can go on with the WAL of `primary`,
+/// whose earlier timelines are `history`. `known` is the primary it has followed until now.
+fn check_primary(
+    known: Option<&Upstream>,
+    timeline: u32,
+    lsn: u64,
+    primary: &Upstream,
+    history: &History,
+) -> std::result::Result<(), String> {
+    if let Some(known) = known
+        && known.system_id != primary.system_id
+    {
+        return Err(format!(
+            "it belongs to another cluster: its system identifier is {}, this standby's is {}",
+            primary.system_id, known.system_id
+        ));
+    }
+    if primary.timeline == timeline {
+        return Ok(());
+    }
+    if primary.timeline < timeline {
+        return Err(format!(
+            "it is on timeline {}, and this standby already on timeline {timeline}",
+            primary.timeline
+        ));
+    }
+    // An implausible one would take as many steps to get past when this standby is promoted.
+    if primary.timeline - timeline > MAX_TIMELINE_STEP {
+        return Err(format!("implausible timeline {}", primary.timeline));
+    }
+    let left = history.iter().find(|(tl, _)| *tl == timeline).map(|(_, lsn)| *lsn);
+    match left {
+        // An empty database is the beginning of every timeline.
+        _ if lsn == 0 => Ok(()),
+        Some(left) if lsn <= left => Ok(()),
+        Some(left) => Err(format!(
+            "it left timeline {timeline} at {} for timeline {}, and this standby is already at {}; \
+             create the standby again from a snapshot of it",
+            format_lsn(left),
+            primary.timeline,
+            format_lsn(lsn)
+        )),
+        None => Err(format!(
+            "it is on timeline {} and does not know where it left timeline {timeline}, which this \
+             standby is on; create the standby again from a snapshot of it",
+            primary.timeline
+        )),
+    }
+}
+
+/// Stream from the primary until `stop`, `shutdown` or an error. Sets `streamed` once it has
+/// started.
 fn run_wal_receiver_session(
     engine: &Engine,
     endpoint: &PrimaryEndpoint,
     stop: &AtomicBool,
     shutdown: &AtomicBool,
-) -> Result<bool> {
+    streamed: &mut bool,
+) -> Result<()> {
     // H2: One single absolute deadline covers connect + auth + IDENTIFY_SYSTEM + CopyBoth setup
     // so a malicious/trickling peer cannot reset timeouts indefinitely with 'N'/'S' frames.
     let handshake_deadline = deadline_after(WALRECV_CONNECT_TIMEOUT);
 
-    let Ok(stream) = RecvStream::connect(&endpoint.addr, handshake_deadline, stop, shutdown) else {
-        return Ok(false);
-    };
+    let stream = RecvStream::connect(&endpoint.addr, handshake_deadline, stop, shutdown)
+        .map_err(|e| lost(format!("cannot connect: {e}")))?;
     let mut client = RecvClient::new(stream);
 
     // 1. M1: Physical replication startup (`replication=true`)
@@ -2797,9 +2932,7 @@ fn run_wal_receiver_session(
         Some("true"),
         Some(&endpoint.application_name),
     );
-    if client.write_all_by(&startup, handshake_deadline).is_err() {
-        return Ok(false);
-    }
+    client.write_all_by(&startup, handshake_deadline)?;
 
     // 2. C2: Strict mutual-auth client state machine (Peer-trust / Cleartext / SCRAM-SHA-256)
     if !complete_client_auth(
@@ -2811,52 +2944,67 @@ fn run_wal_receiver_session(
         stop,
         shutdown,
     ) {
-        return Ok(false);
+        return Err(lost("authentication failed"));
     }
 
-    // 3. M1: IDENTIFY_SYSTEM with response validation (`systemid`, `timeline >= 1`, `xlogpos`)
-    if client
-        .write_all_by(
-            &build_simple_query_frame("IDENTIFY_SYSTEM"),
-            handshake_deadline,
-        )
-        .is_err()
-    {
-        return Ok(false);
+    // 3. Is this our primary, and does its WAL continue ours?
+    let mut ask = |command: &str| client.query(command, handshake_deadline, stop, shutdown);
+    let invalid = || lost("invalid reply to IDENTIFY_SYSTEM");
+    let rows = ask("IDENTIFY_SYSTEM")?;
+    let [Some(system_id), Some(timeline), Some(lsn), ..] =
+        rows.first().map(Vec::as_slice).ok_or_else(invalid)?
+    else {
+        return Err(invalid());
+    };
+    if system_id.parse::<u64>().is_err() || parse_lsn_strict(lsn).is_none() {
+        return Err(invalid());
     }
-    if !read_and_validate_identify_system(&mut client, handshake_deadline, stop, shutdown) {
-        return Ok(false);
-    }
-
-    // 4. Determine standby starting LSN and send START_REPLICATION <lsn>
+    let primary = Upstream {
+        system_id: Arc::from(system_id.as_str()),
+        timeline: timeline.parse().ok().filter(|tl| *tl >= 1).ok_or_else(invalid)?,
+    };
+    let history = match primary.timeline {
+        1 => History::new(),
+        // The first column is the name of the file.
+        tl => ask(&format!("TIMELINE_HISTORY {tl}"))?
+            .first()
+            .and_then(|row| row.get(1)?.as_deref())
+            .map(parse_history)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(earlier, _)| *earlier < tl)
+            .collect(),
+    };
     let mut current_lsn = query_standby_start_lsn(engine)?;
-    let start_cmd = format!("START_REPLICATION {}", format_lsn(current_lsn));
-    if client
-        .write_all_by(&build_simple_query_frame(&start_cmd), handshake_deadline)
-        .is_err()
-    {
-        return Ok(false);
-    }
+    let known = engine.upstream();
+    check_primary(known.as_ref(), engine.timeline(), current_lsn, &primary, &history)
+        .map_err(|why| lost(format!("refusing to follow this primary: {why}")))?;
 
+    // 4. Ask for the WAL of that timeline, so that the primary refuses if it has just left it.
+    let start = format!(
+        "START_REPLICATION {} TIMELINE {}",
+        format_lsn(current_lsn),
+        primary.timeline
+    );
+    client.write_all_by(&build_simple_query_frame(&start), handshake_deadline)?;
     // Wait for CopyBothResponse ('W') under the same handshake deadline.
     loop {
         match client.read_frame_until(handshake_deadline, stop, shutdown) {
             RecvFrame::Frame { tag: b'W', .. } => break,
-            RecvFrame::Frame { tag: b'N' | b'S', .. } => continue,
-            _ => return Ok(false),
+            RecvFrame::Frame { tag: b'N' | b'S', .. } => {}
+            RecvFrame::Frame { tag: b'E', body } => return Err(server_error(&body)),
+            _ => return Err(lost("no reply to START_REPLICATION")),
         }
     }
+    engine.follow(primary, history)?;
+    *streamed = true;
 
     // Streaming established! Send an initial standby status update right away.
     let mut last_status = Instant::now();
     let init_status = build_standby_status_frame(current_lsn, now_pg_micros(), false);
-    if client
-        .write_all_by(&init_status, deadline_after(Duration::from_secs(2)))
-        .is_err()
-    {
-        return Ok(true);
-    }
+    client.write_all_by(&init_status, deadline_after(Duration::from_secs(2)))?;
 
+    let mut end = Ok(());
     // 5. Continuous streaming receive & atomic WAL apply loop
     while !stop.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire) {
         match client.read_frame_until(deadline_after(Duration::from_millis(50)), stop, shutdown) {
@@ -2867,6 +3015,7 @@ fn run_wal_receiver_session(
                         .write_all_by(&st, deadline_after(Duration::from_secs(2)))
                         .is_err()
                     {
+                        end = Err(lost("connection lost"));
                         break;
                     }
                     last_status = Instant::now();
@@ -2891,12 +3040,19 @@ fn run_wal_receiver_session(
                                     .write_all_by(&st, deadline_after(Duration::from_secs(2)))
                                     .is_err()
                                 {
+                                    end = Err(lost("connection lost"));
                                     break;
                                 }
                                 last_status = Instant::now();
                             }
                             Err(e @ (Error::Trap { .. } | Error::Poisoned)) => return Err(e),
-                            Err(_) => break,
+                            Err(e) => {
+                                end = Err(lost(format!(
+                                    "cannot apply its WAL after {}: {e}",
+                                    format_lsn(current_lsn)
+                                )));
+                                break;
+                            }
                         }
                     }
                 } else if body.len() >= 18 && body[0] == b'k' {
@@ -2907,6 +3063,7 @@ fn run_wal_receiver_session(
                             .write_all_by(&st, deadline_after(Duration::from_secs(2)))
                             .is_err()
                         {
+                            end = Err(lost("connection lost"));
                             break;
                         }
                         last_status = Instant::now();
@@ -2918,7 +3075,18 @@ fn run_wal_receiver_session(
                 break;
             }
             RecvFrame::Frame { tag: b'N' | b'S', .. } => {}
-            _ => break,
+            RecvFrame::Frame { tag: b'E', body } => {
+                end = Err(server_error(&body));
+                break;
+            }
+            RecvFrame::Closed => {
+                end = Err(lost("connection closed"));
+                break;
+            }
+            _ => {
+                end = Err(lost("protocol violation"));
+                break;
+            }
         }
     }
 
@@ -2929,7 +3097,7 @@ fn run_wal_receiver_session(
         let _ = client.write_all_by(&bye, deadline_after(WALRECV_BYE_TIMEOUT));
     }
     client.stream.shutdown();
-    Ok(true)
+    end
 }
 
 enum ClientAuthState {
@@ -3168,43 +3336,10 @@ fn parse_scram_server_first(
     Some((full_nonce.to_owned(), salt, iters))
 }
 
-/// M1 + H2: Read and validate the `IDENTIFY_SYSTEM` response under `deadline`: requires a
-/// DataRow with valid decimal `systemid`, `timeline >= 1`, and valid `xlogpos` LSN.
-fn read_and_validate_identify_system(
-    client: &mut RecvClient,
-    deadline: Instant,
-    stop: &AtomicBool,
-    shutdown: &AtomicBool,
-) -> bool {
-    let mut valid_row = false;
-    loop {
-        match client.read_frame_until(deadline, stop, shutdown) {
-            RecvFrame::Frame { tag: b'D', body } => {
-                let mut raw = Vec::with_capacity(5 + body.len());
-                raw.push(b'D');
-                raw.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-                raw.extend_from_slice(&body);
-                if let Some(rows) = parse_data_rows(&raw)
-                    && let Some(row) = rows.first()
-                    && row.len() >= 3
-                {
-                    let sysid_ok = row[0]
-                        .as_deref()
-                        .is_some_and(|s| !s.is_empty() && s.parse::<u64>().is_ok());
-                    let tl_ok = row[1]
-                        .as_deref()
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .is_some_and(|t| t >= 1);
-                    let lsn_ok = row[2].as_deref().and_then(parse_lsn_strict).is_some();
-                    valid_row = sysid_ok && tl_ok && lsn_ok;
-                }
-            }
-            RecvFrame::Frame { tag: b'Z', .. } => return valid_row,
-            RecvFrame::Frame { tag: b'E', .. } => return false,
-            RecvFrame::Frame { .. } => {}
-            _ => return false,
-        }
-    }
+/// The `ErrorResponse` with the body `body`.
+fn server_error(body: &[u8]) -> Error {
+    let (code, message) = extract_pg_error(&encode_frame(b'E', body)).unwrap_or_default();
+    lost(format!("it reports: {message} ({code})"))
 }
 
 // ---------------------------------------------------------------------------
@@ -3450,6 +3585,33 @@ mod tests {
         let slot: Vec<LogicalRow> = tx(10, 9000).chain(tx(20, 3)).chain(tx(25, 2)).chain(tx(30, 3)).collect();
         assert_eq!(drain(&mut cursor, &slot, false), slot[9003..]);
         assert_eq!(cursor.acknowledge(22), Some(22));
+    }
+
+    #[test]
+    fn a_primary_is_followed_only_if_its_wal_continues_ours() {
+        let at = |id: &str, timeline| Upstream {
+            system_id: id.into(),
+            timeline,
+        };
+        let history = parse_history("1\t0/50\tx\n2\t0/0\tx\n\nx\n3\t0/90\ty z\n");
+        assert_eq!(history, [(1, 0x50), (3, 0x90)]);
+        let (a1, a4, b1) = (at("7", 1), at("7", 4), at("8", 1));
+        for (known, timeline, lsn, primary, ok) in [
+            (None, 1, 5, &a1, true),
+            (Some(&a1), 1, 5, &a1, true),
+            (Some(&a1), 1, 0, &b1, false),
+            (Some(&a1), 2, 5, &a1, false),
+            (None, 2, 0, &a1, false),
+            (Some(&a1), 1, 0x50, &a4, true),
+            (Some(&a1), 1, 0x51, &a4, false),
+            (Some(&a1), 2, 5, &a4, false),
+            (None, 2, 0, &a4, true),
+            (None, 3, 0x90, &a4, true),
+            (None, 1, 0, &at("7", u32::MAX), false),
+        ] {
+            let result = check_primary(known, timeline, lsn, primary, &history);
+            assert_eq!(result.is_ok(), ok, "{timeline} {lsn:x} {primary:?}: {result:?}");
+        }
     }
 
     #[test]
