@@ -722,6 +722,7 @@ fn parse_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool nee
         extended_error(mut sess, mut st, SqlState.ProgramLimitExceeded, "too many prepared statements")
         return false
     }
+    if reads_escapes(mut sess, mut st, sql) { sql = escape_plain_strings(sql) }
     let meta: Option<PreparedMeta> = .None
     let path = ""
     let wait = plan_statement(mut sess, mut st, sql, hints, mut meta, mut path)
@@ -730,6 +731,15 @@ fn parse_message(mut sess: Session, mut st: EngineState, body: [u8]) -> bool nee
         write_simple_msg(mut sess.tx_buf, 49u8) // '1' ParseComplete
     }
     wait == PlanWait.Wait
+}
+
+/// Is there a backslash in `sql` that means something in a plain string, standard_conforming_strings being off?
+fn reads_escapes(mut sess: Session, mut st: EngineState, sql: str) -> bool {
+    if !sql.contains("\\") { return false }
+    lend_to_planner(mut sess, mut st)
+    let set = read_setting(st, [], "standard_conforming_strings", st.running_iso) ?? "on"
+    take_from_planner(mut sess, mut st)
+    guc_bool(set) == .Some(false)
 }
 
 /// Analyze `sql` with the settings, the role and the database of the session, as it will run. Without a
@@ -1455,7 +1465,7 @@ fn write_point_row(st: EngineState, mut out: std.bytes.Bytes, picked: Vec<u64>, 
 /// Several statements outside a transaction block run as one transaction, as in PostgreSQL, so an
 /// error undoes them all. BEGIN turns it into an ordinary block, COMMIT and ROLLBACK end it early.
 fn run_simple_query(mut sess: Session, mut st: EngineState, sql: str) -> bool needs { std.sys.Fs, QueryWatch } {
-    let stmts = split_sql_statements(sql.trim())
+    let stmts = split_sql_statements(if reads_escapes(mut sess, mut st, sql) { escape_plain_strings(sql).trim() } else { sql.trim() })
     if stmts.len() == 0u64 {
         write_empty_query(mut sess.tx_buf)
         ready(mut sess)
@@ -1723,6 +1733,10 @@ fn sess_activity(sess: Session) -> u8 {
 
 /// DISCARD ALL forgets what was prepared. DISCARD PLANS does not: a plan is made again when it is needed.
 fn discard_wire_plans(mut sess: Session, mut st: EngineState, tag: str) {
+    if text_is(tag, "DEALLOCATE ALL") {
+        sess.stmts.retain { s => s.name.len() == 0u64 }
+        for at in 0u64..sess.plans.len() { if at < sess.plans.len() { release_plan(mut sess, at) } }
+    }
     if !text_is(tag, "DISCARD ALL") { return }
     sess.stmts = Vec.new()
     sess.portals = Vec.new()
@@ -1731,7 +1745,36 @@ fn discard_wire_plans(mut sess: Session, mut st: EngineState, tag: str) {
     st.session_iso.retain { e => e.0 != sess.id }
 }
 
+const DEALLOCATE: str = "deallocate"
+
+/// `DEALLOCATE [PREPARE] name` of a statement that Parse has prepared. Those of PREPARE are not known here.
+fn deallocates_parsed(mut sess: Session, sql: str) -> bool {
+    let at: u64 = 0u64
+    while at < sql.len() && sql.byte(at) <= 32u8 { at = at + 1u64 }
+    if at + 10u64 > sql.len() || sess_tx_indicator(sess) == 69u8 { return false }
+    if sql.byte(at) == 45u8 || sql.byte(at) == 47u8 {
+        if batch_word(sql, 0u64) != "deallocate" { return false }
+    } else {
+        for i in 0u64..10u64 { if sql.byte(at + i) | 32u8 != DEALLOCATE.byte(i) { return false } }
+    }
+    let p = Parser { toks: lex_sql(sql) catch { PgError { .. } => return false }, pos: 1u64 }
+    let _ = p_eat_kw(mut p, "prepare")
+    if p_is_kw(p, "all") || p_peek(p).kind != TOK_IDENT { return false }
+    let name = p_peek(p).text
+    p.pos = p.pos + 1u64
+    if !p_at_end(p) { return false }
+    for i in 0u64..sess.stmts.len() {
+        if sess.stmts[i].name != name { continue }
+        let plan = sess.stmts[i].plan
+        let _ = try sess.stmts.remove(i)
+        release_plan(mut sess, plan)
+        return true
+    }
+    false
+}
+
 fn run_statement(mut sess: Session, mut st: EngineState, sql: str, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
+    if deallocates_parsed(mut sess, sql) { return .Ok(exec_tag_only("DEALLOCATE")) }
     let xid = lend_to_statement(mut sess, mut st, sql)
     let due = st.stmt_deadline_ns
     let res = try execute_sql_for_session_watched(mut st, mut sess.active_txn, sql, params, sess.database, sess.id)
@@ -1767,6 +1810,7 @@ fn send_notices(mut sess: Session, mut st: EngineState, res: Result<ExecOutput, 
 /// Run a prepared statement from its tokens.
 fn run_prepared(mut sess: Session, mut st: EngineState, mut meta: PreparedMeta, params: Vec<Val>) -> Result<ExecOutput, PgError> needs { std.sys.Fs, QueryWatch } {
     if meta.toks.len() == 0u64 { meta.toks = lex_sql(meta.sql.trim()) catch { PgError { state, message } => return .Err(pg_err(state, message.clone())) } }
+    if deallocates_parsed(mut sess, meta.sql) { return .Ok(exec_tag_only("DEALLOCATE")) }
     let xid = lend_to_statement(mut sess, mut st, meta.sql)
     let due = st.stmt_deadline_ns
     let res = try i10_execute_tokens_cached(mut st, mut sess.active_txn, mut meta.toks, params, sess.database, sess.id, mut meta.i10_cache)
@@ -1919,12 +1963,18 @@ fn add_plan(mut sess: Session, move meta: PreparedMeta) -> u64 {
     at
 }
 
+fn plan_used(sess: Session, at: u64) -> bool {
+    for s in sess.stmts { if s.plan == at { return true } }
+    for p in sess.portals { if p.plan == at { return true } }
+    false
+}
+
 /// Drop plan `at` once neither a statement nor a portal has it.
 fn release_plan(mut sess: Session, at: u64) {
-    for s in sess.stmts { if s.plan == at { return } }
-    for p in sess.portals { if p.plan == at { return } }
+    if plan_used(sess, at) { return }
     sess.plans[at] = .None
-    while sess.plans.len() > 0u64 && sess.plans[sess.plans.len() - 1u64] is .None {
+    // The place of a plan that is lent to its statement (see execute_message) is empty, but not free.
+    while sess.plans.len() > 0u64 && sess.plans[sess.plans.len() - 1u64] is .None && !plan_used(sess, sess.plans.len() - 1u64) {
         let _ = try sess.plans.pop()
     }
     if sess.plans.len() == 0u64 && sess.plans.cap() > 64u64 { sess.plans = Vec.new() }
@@ -1943,7 +1993,7 @@ fn read_cstr(buf: [u8], off: u64) -> (str, u64) {
 /// Position after the string literal or quoted identifier at `at`, or the end if it is not closed.
 fn quoted_end(sql: str, at: u64) -> u64 {
     let escapes = sql.byte(at) == 69u8 || sql.byte(at) == 101u8
-    let i = if escapes { at + 1u64 } else { at }
+    let i = if sql.byte(at) == 39u8 || sql.byte(at) == 34u8 { at } else { at + 1u64 }
     let quote = sql.byte(i)
     i = i + 1u64
     while i < sql.len() {
@@ -1978,7 +2028,7 @@ fn split_sql_statements(sql: str) -> Vec<str> {
             start = i
             blank = true
         } else if b == 45u8 && next == 45u8 {
-            while i < n && sql.byte(i) != 10u8 { i = i + 1u64 }
+            while i < n && sql.byte(i) != 10u8 && sql.byte(i) != 13u8 { i = i + 1u64 }
         } else if b == 47u8 && next == 42u8 {
             let open: u64 = 1u64
             i = i + 2u64
