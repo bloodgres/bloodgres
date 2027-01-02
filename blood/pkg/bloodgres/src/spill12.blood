@@ -5,6 +5,9 @@ namespace bloodgres
 // memory, in the same order. An engine in memory has no directory of its own: its sorts, and DISTINCT and
 // GROUP BY, take one in /tmp for the statement, and only if work_mem was set below its default.
 //
+// A sort that is given all its rows at once saves no memory by that, they are there already. So a query
+// that sorts one table reads it into the sort, see `spill_scan_sort`.
+//
 // A file holds records [length u32][number of values][values as in db.bg], in spans: a sorted run, or some
 // of the rows of a partition. Files are opened for each piece that is read or written, so there is no
 // descriptor to keep; whoever lets files be made drops them (`spill_drop`), whether it succeeds or not.
@@ -496,6 +499,130 @@ pub fn sort_all(st: EngineState, mut cx: ExecCx, mut rows: Vec<Vec<Val>>, keys: 
     let each = rows_weight(rows) / rows.len()
     if keep < rows.len() && keep * each <= active_work_mem(st, cx.gucs) { top_rows(mut rows, keys, keep, mut cx)? }
     else { spill_sort_rows(st, mut cx, mut rows, keys, keep, false)? }
+}
+
+/// The rows of `s` that are in a file, back in memory for good: one has come that cannot go there.
+priv fn spill_stay(st: EngineState, mut cx: ExecCx, mut s: SpillSort) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    s.room = std.u64.MAX
+    if s.spans.len() == 0u64 { return }
+    let m = spill_sort_end(st, mut cx, mut s)?
+    let rows: Vec<Vec<Val>> = []
+    while merge_next(mut m, s.keys, mut cx)? is .Some(row) { rows.push(move row) }
+    s.batch = move rows
+    s.spans.clear()
+    s.path = ""
+    s.len = 0u64
+}
+
+/// Give a row to a sort of which only the first `keep` rows are wanted.
+@overflow(wrap)
+fn spill_take(st: EngineState, mut cx: ExecCx, mut s: SpillSort, move row: Vec<Val>, keep: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if s.room != std.u64.MAX && nests_too_deep(row) { spill_stay(st, mut cx, mut s)? }
+    s.weight = s.weight + row_weight(row)
+    s.batch.push(move row)
+    if s.weight <= s.room { return }
+    if keep <= s.batch.len() / 2u64 {
+        // What is not among the first of these is not among the first of all.
+        top_rows(mut s.batch, s.keys, keep, mut cx)?
+        s.weight = rows_weight(s.batch)
+        if s.weight <= s.room / 2u64 { return }
+    }
+    if !spill_ready(st, mut s.files) { s.room = std.u64.MAX; return }
+    spill_run(st, mut cx, mut s)?
+}
+
+/// The result of a query that sorts one table, if the table may be larger than work_mem: each row goes to
+/// the sort as it is read, and only those that OFFSET and LIMIT leave are held at the end. .None if it is
+/// not that kind of query, or has an index to go by.
+pub fn spill_scan_sort(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, bounds: LimitBounds) -> Option<Vec<Vec<Val>>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if plan.order.len() == 0u64 || plan.for_update || plan.body.op != SET_LEAF || plan.body.core.len() != 1u64 { return .None }
+    let core: view CorePlan = plan.body.core[0u64]
+    if core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 || core.const_rows.len() > 0u64 || core.from.len() != 1u64 { return .None }
+    let item: view FromItem = core.from[0u64]
+    if item.src != SRC_TABLE || item.lock != 0u8 || item.sys_cols != 0u8 || may_have_inherit_kids(st, item.index, item.only) { return .None }
+    let t: view TableDef = st.tables[item.index]
+    if t.relkind == REL_MATVIEW && !t.populated { return .None }
+    let .Some(room) = spill_sort_room(st, cx) else { return .None }
+    // Rows take this much at least, whatever is in them.
+    let least = 24u64 + 16u64 * core.targets.len()
+    if table_row_count_est(st, item.index) <= room / least { return .None }
+    let path = choose_access(st, env, mut cx, item.index, core.where_prog)?
+    if path.kind != ACCESS_SCAN { return .None }
+    let paged = table_is_paged(st, item.index)
+    if paged && secondary_candidate_ids(st, env, mut cx, item.index, core.where_prog)? is .Some(_) { return .None }
+    let s = spill_sort_new(plan.order.clone(), room)
+    let res = try spill_scan_into(plan, st, env, mut cx, bounds, path, paged, mut s)
+    spill_drop(s.files)
+    match move res {
+        .Ok(rows) => .Some(move rows),
+        .Err(PgError { state, message }) => fail PgError { state, message: move message },
+    }
+}
+
+@overflow(wrap)
+priv fn spill_scan_into(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, bounds: LimitBounds, path: AccessPath, paged: bool, mut s: SpillSort) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let core: view CorePlan = plan.body.core[0u64]
+    let ti = core.from[0u64].index
+    let keep = if bounds.has_limit { sat_add_u64(bounds.skip, bounds.limit) } else { std.u64.MAX }
+    let began = trace_now(cx)
+    let seen: u64 = 0u64
+    if paged {
+        let open_fd: Option<std.os.Fd> = .None
+        defer bp_close_opt_fd(move open_fd)
+        let scan = bp_seq_start(st, env, mut cx, ti, path, needed_columns(core, st, 0u64), core.where_prog, mut open_fd)?
+        let batch: Vec<Vec<Val>> = []
+        let more = true
+        while more {
+            more = bp_seq_next(st, env, mut cx, mut scan, core.where_prog, mut open_fd, mut batch)?
+            for r in batch {
+                charge_steps(mut cx, 1u64)?
+                let out = project_row(core.targets, r, st, env, mut cx)?
+                spill_take(st, mut cx, mut s, move out, keep)?
+            }
+            seen = seen + batch.len()
+            batch.truncate(0u64)
+        }
+    } else {
+        let scan = row_scan_start(st, env, mut cx, ti, path, core.where_prog)?
+        while row_scan_next(st, env, mut cx, mut scan, core.where_prog)? is .Some((ri, ver)) {
+            let row: view RowRecord = st.tables[ti].rows[ri]
+            let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
+            charge_steps(mut cx, 1u64)?
+            let out = project_row(core.targets, cols, st, env, mut cx)?
+            spill_take(st, mut cx, mut s, move out, keep)?
+            seen = seen + 1u64
+        }
+    }
+    trace_node(mut cx, TRACE_ITEM, seen, began, 0u8)
+    trace_node(mut cx, TRACE_BODY, seen, began, 0u8)
+
+    // The columns that are only there to sort by are not for the result.
+    let width = plan.cols.len()
+    let out: Vec<Vec<Val>> = []
+    if s.spans.len() == 0u64 {
+        let rows = std.mem.take(mut s.batch)
+        sort_rows(mut rows, s.keys)
+        let at: u64 = 0u64
+        for r in move rows {
+            at = at + 1u64
+            if at <= bounds.skip { continue }
+            if at > keep { break }
+            out.push(move r)
+        }
+    } else {
+        let m = spill_sort_end(st, mut cx, mut s)?
+        let at: u64 = 0u64
+        while at < keep {
+            let .Some(row) = merge_next(mut m, s.keys, mut cx)? else { break }
+            at = at + 1u64
+            if at <= bounds.skip { continue }
+            let kept = move row
+            kept.truncate(width)
+            out.push(move kept)
+        }
+    }
+    trace_node(mut cx, TRACE_SORT, seen, began, 0u8)
+    move out
 }
 
 /// Give each row its number as another column, and `extra` before that if there is one.

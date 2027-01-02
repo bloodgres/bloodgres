@@ -375,3 +375,106 @@ test "a7: an engine in memory that can make no files sorts in memory" { provide 
     let (small, through) = a7_sorted(mut st, "64kB")?
     assert !through && small == plain
 } }
+
+// --- A sort that reads its table ----------------------------------------------------------------
+
+/// What `spill_scan_sort` makes of a query, and the runs and files it took; .None if it leaves it alone.
+fn a7_scan_sort(st: EngineState, sql: str) -> Option<(str, u64, u64)> needs { std.sys.Fs } fails { PgError } {
+    let p = Parser { toks: lex_sql(sql)?, pos: 0u64 }
+    let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, P1_DB), [], false)
+    let plan = parse_query(mut p, mut pl, st)?
+    let cx = exec_cx_for(st)
+    provide { QueryWatch.None } {
+        let bounds = eval_limit_bounds(plan, st, pl.env, mut cx)?
+        let .Some(rows) = spill_scan_sort(plan, st, pl.env, mut cx, bounds)? else { return .None }
+        .Some((t_dump(rows), cx.sort_runs, cx.spill_files))
+    }
+}
+
+/// Each query gives the same as with memory for all rows. Returns the most runs that one of them took.
+fn a7_sorts_agree(mut st: EngineState, sqls: Vec<str>) -> u64 needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let runs: u64 = 0u64
+    for sql in sqls {
+        let _ = t_run(mut st, mut tx, P1_DB, "SET work_mem = '64MB'")?
+        let want = t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows)
+        let _ = t_run(mut st, mut tx, P1_DB, "SET work_mem = '64kB'")?
+        let .Some((got, took, _)) = a7_scan_sort(st, sql)? else { dbg("not taken: ${sql}"); assert false; return 0u64 }
+        if got != want { dbg("differs: ${sql}") }
+        assert got == want
+        if took > runs { runs = took }
+    }
+    runs
+}
+
+fn a7_sort_sqls() -> Vec<str> { [
+    "SELECT id, k, s FROM big ORDER BY k, s DESC",
+    "SELECT id FROM big ORDER BY k",
+    "SELECT id, upper(s) AS u FROM big ORDER BY u DESC, k NULLS FIRST OFFSET 2480",
+    "SELECT s FROM big ORDER BY k DESC NULLS LAST, pad, id OFFSET 1000 LIMIT 700",
+    "SELECT id, k FROM big ORDER BY k LIMIT 9",
+    "SELECT id, (SELECT max(n) FROM few WHERE few.n <= big.k) AS m FROM big WHERE k % 3 <> 1 ORDER BY m, id DESC OFFSET 100 LIMIT 300",
+    "SELECT id FROM big WHERE id % 2 = 0 ORDER BY k OFFSET 5000",
+    "SELECT id FROM big ORDER BY array[k, id] LIMIT 2000",
+    "SELECT id, CASE WHEN id = 2222 THEN array[[[[1]]]] END AS a FROM big ORDER BY s, id",
+] }
+
+const A7_BIG: [str; 6] = [
+    "CREATE TABLE few (n INT)",
+    "INSERT INTO few SELECT g * 10 FROM generate_series(1, 9) g",
+    "CREATE TABLE big (id BIGINT PRIMARY KEY, k INT, s TEXT, pad TEXT)",
+    "INSERT INTO big SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE (g * 7919) % 97 END, md5((g % 800)::text), repeat('p', 200) || g FROM generate_series(1, 2500) g",
+    "UPDATE big SET k = 200, s = 'later' WHERE id % 31 = 0",
+    "DELETE FROM big WHERE id % 29 = 0",
+]
+
+test "a7: a sort reads its table row by row and gives what the sort in memory gives" { provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    for sql in A7_BIG { p1_ok(mut st, mut tx, [sql.clone()])? }
+    assert a7_sorts_agree(mut st, a7_sort_sqls())? > 4u64
+    assert std.sys.Fs.list("/tmp")?.len() == 0u64
+    // Few rows of many need no file, and a small table, an index or a group are for others.
+    let .Some((_, runs, files)) = a7_scan_sort(st, "SELECT id, k FROM big ORDER BY k LIMIT 9")? else { assert false; return }
+    assert runs == 0u64 && files == 0u64
+    for sql in ["SELECT n FROM few ORDER BY n", "SELECT id FROM big WHERE id < 50 ORDER BY k", "SELECT k FROM big GROUP BY k ORDER BY k", "SELECT DISTINCT k FROM big ORDER BY k", "SELECT id FROM big"] {
+        if a7_scan_sort(st, sql)? is .Some(_) { dbg("taken: ${sql}"); assert false }
+    }
+} }
+
+test "a7: a sort reads a paged table with changes that are not in its pages yet" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["SET shared_buffers = '128kB'"])?
+    for i in 0u64..4u64 { p1_ok(mut st, mut tx, [A7_BIG[i].clone()])? }
+    p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+    assert table_is_paged(st, a7_table(st, "big"))
+    p1_ok(mut st, mut tx, [A7_BIG[4u64].clone(), A7_BIG[5u64].clone(), "INSERT INTO big SELECT g, g % 5, 'new', 'n' FROM generate_series(2600, 2650) g"])?
+    assert a7_sorts_agree(mut st, a7_sort_sqls())? > 4u64
+    assert std.sys.Fs.list("${A7_PATH}/tmp")?.len() == 0u64
+} }
+
+test "a7: a row that no file can hold brings a sort back to memory" { provide { std.sys.MemFs, QueryWatch.None } {
+    let st = a7_open()?
+    let cx = exec_cx_for(st)
+    let s = spill_sort_new([SortKey { col: 0u64, desc: false, nulls_first: false }], 65536u64)
+    let deep = Val.Int(1i64)
+    for _ in 0u64..12u64 { deep = Val.Array(OID_INT4, [move deep]) }
+    for i in 0u64..6000u64 {
+        let last = if i == 4000u64 { deep.clone() } else { Val.Int(i.to_i64()) }
+        spill_take(st, mut cx, mut s, [Val.Int((i * 7919u64 % 64u64).to_i64()), move last], std.u64.MAX)?
+        if i == 3999u64 { assert s.spans.len() > 2u64 }
+    }
+    assert s.spans.len() == 0u64 && s.batch.len() == 6000u64
+    spill_drop(s.files)
+    // Rows that are equal are still in the order in which they came.
+    sort_rows(mut s.batch, s.keys)
+    let last: i64 = -1i64
+    for i in 0u64..s.batch.len() {
+        if i > 0u64 && val_as_i64(s.batch[i][0u64]) != val_as_i64(s.batch[i - 1u64][0u64]) { last = -1i64 }
+        let n = if s.batch[i][1u64] is Val.Int(n) { n } else { 4000i64 }
+        assert n > last
+        last = n
+    }
+} }

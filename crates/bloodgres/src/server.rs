@@ -3593,30 +3593,33 @@ fn pump(
     lock_waiter: &LockWaiter,
     accept_wake: &AcceptWake,
 ) -> PumpOutcome {
+    let mut sent = 0;
     loop {
         let gen_before = lock_waiter.generation();
         match session.feed_chunk(input, tx) {
             Ok(FeedStatus::Ok(written)) => {
                 lock_waiter.notify();
-                let sent = written == 0
-                    || transport.write_all_checked(&tx[..written], shutdown, WRITE_STALL_LIMIT);
-                if !sent {
-                    shrink_response(tx);
+                if written > 0
+                    && !transport.write_all_checked(&tx[..written], shutdown, WRITE_STALL_LIMIT)
+                {
+                    shrink_response(tx, sent + written);
                     return PumpOutcome::Abort;
                 }
+                sent += written;
                 // A full buffer may hold only the first part of a large response.
                 if written >= RESPONSE_CHUNK_BYTES && written == tx.len() {
                     if written > RESPONSE_CHUNK_BYTES {
-                        shrink_response(tx);
+                        tx.truncate(BUFFER_BYTES);
+                        tx.shrink_to_fit();
                     }
                     input = &[];
                     continue;
                 }
-                shrink_response(tx);
+                shrink_response(tx, sent);
                 return PumpOutcome::Continue;
             }
             Ok(FeedStatus::NeedMore) => {
-                shrink_response(tx);
+                shrink_response(tx, sent);
                 return PumpOutcome::Continue;
             }
             Ok(FeedStatus::WouldBlock) => {
@@ -3655,19 +3658,21 @@ fn pump(
             Err(e) => {
                 lock_waiter.notify();
                 eprintln!("bloodgres: closing a session: {e}");
-                // None of this response has been sent, so the client can be told why.
+                // The client can be told why, if what it has got so far is whole.
                 let (code, message) = match &e {
                     Error::Io(e) if e.kind() == io::ErrorKind::OutOfMemory => {
                         ("53200", "out of memory")
                     }
                     _ => ("XX000", "internal error, the session ends"),
                 };
-                shrink_response(tx);
-                if transport.write_all_checked(
-                    &fatal_error(code, message),
-                    shutdown,
-                    WRITE_STEP_TIMEOUT,
-                ) {
+                shrink_response(tx, sent);
+                if sent == 0
+                    && transport.write_all_checked(
+                        &fatal_error(code, message),
+                        shutdown,
+                        WRITE_STEP_TIMEOUT,
+                    )
+                {
                     transport.linger_close(deadline_after(LINGER_TIMEOUT));
                 }
                 return PumpOutcome::Abort;
@@ -3676,15 +3681,16 @@ fn pump(
     }
 }
 
-/// One large result must not stay allocated for the life of the session.
-fn shrink_response(tx: &mut Vec<u8>) {
+/// One large result, of which `sent` bytes went out, must not stay allocated for the life of the
+/// session: neither the buffer nor what the engine had it in.
+fn shrink_response(tx: &mut Vec<u8>, sent: usize) {
+    let large = sent.max(tx.capacity()) >= TRIM_FROM_BYTES;
     if tx.capacity() > 64 * 1024 {
-        let large = tx.capacity() >= TRIM_FROM_BYTES;
         tx.truncate(BUFFER_BYTES);
         tx.shrink_to_fit();
-        if large {
-            trim_heap();
-        }
+    }
+    if large {
+        trim_heap();
     }
 }
 
