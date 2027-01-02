@@ -3,7 +3,7 @@ title: C ABI, packaging and language connectors
 description: The 25 functions of Bloodgres C ABI version 1, build and platform rules, the C, C++, Python, Go, Java, Kotlin and JavaScript connectors, recipes for other languages, and tested driver and ORM compatibility.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/c-abi-and-connectors.md
 order: 13
-applies_to: C ABI version 1, engine and connectors 0.6.2 (Phases 0-18)
+applies_to: C ABI version 1, engine and connectors 0.7.0 (Phases 0-18)
 scope: Status codes, ownership and threading rules, function signatures, trap handling, library lookup, platforms, connector APIs, driver settings that are needed, drivers that fail
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [security-auth-and-rls.md](security-auth-and-rls.md)
 sources: blood/pkg/bloodgres_cabi/src/abi.blood, crates/bloodgres-sys/src/lib.rs, crates/bloodgres-sys/build.rs, docs/PACKAGING.md, connectors/README.md, connectors/c/bloodgres_client.h, connectors/cpp/bloodgres.hpp, connectors/python/bloodgres, connectors/go/bloodgres.go, connectors/java/src, connectors/kotlin/src, connectors/js-frameworks/pg_wire_client.mjs, scripts/test-connectors.sh

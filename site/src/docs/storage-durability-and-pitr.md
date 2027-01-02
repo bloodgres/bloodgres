@@ -3,7 +3,7 @@ title: Storage, durability, backup and point-in-time recovery
 description: Files of a Bloodgres database directory, WAL and page formats, checkpoints, group commit, TOAST, VACUUM, snapshots, images, WAL archiving and point-in-time recovery, with exact limits.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/storage-durability-and-pitr.md
 order: 8
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18). Files and archiving need the native engine with a directory; snapshots and images work on every target
 scope: Durability guarantees, directory layout, db.bg, wal.bg, pages.bg, toast.bg, checkpoints, VACUUM, work_mem spill, copy-on-write branches, images, backup, pg_dump and pg_restore, archive, PITR
 related: [replication-and-cdc.md](replication-and-cdc.md), [rust-api-and-cli.md](rust-api-and-cli.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/persist.blood, blood/pkg/bloodgres/src/pitr13.blood, blood/pkg/bloodgres/src/bufpool12.blood, blood/pkg/bloodgres/src/toast12.blood, blood/pkg/bloodgres/src/spill12.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/bin/bloodgres.rs

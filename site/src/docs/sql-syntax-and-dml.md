@@ -3,7 +3,7 @@ title: SQL syntax and DML
 description: Every SQL statement, clause and expression form the Bloodgres parser accepts, what it accepts but ignores, and the SQLSTATE of everything it rejects.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/sql-syntax-and-dml.md
 order: 1
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Lexical rules, SELECT, INSERT, UPDATE, DELETE, MERGE, COPY, EXPLAIN, PREPARE and EXECUTE, utility statements, hard limits, unsupported grammar
 related: [ddl-and-schema.md](ddl-and-schema.md), [types-and-operators.md](types-and-operators.md), [functions-and-aggregates.md](functions-and-aggregates.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/query.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/dml6b.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/explain6b.blood, blood/pkg/bloodgres/src/join9.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/session_state.blood
@@ -17,7 +17,7 @@ Reading rule for this page: **Supported** means the statement does what PostgreS
 
 | Statement | Status | Details |
 | --- | --- | --- |
-| `SELECT`, `VALUES`, `WITH` | Supported | [SELECT](#select) |
+| `SELECT`, `VALUES`, `WITH`, `TABLE name` | Supported | [SELECT](#select) |
 | `INSERT`, `UPDATE`, `DELETE`, `MERGE` | Supported | [INSERT](#insert), [UPDATE](#update), [DELETE](#delete), [MERGE](#merge) |
 | `COPY ... FROM STDIN`, `COPY ... TO STDOUT` | Supported | [COPY](#copy) |
 | `EXPLAIN` | Supported for queries | [EXPLAIN](#explain) |
@@ -33,8 +33,9 @@ Reading rule for this page: **Supported** means the statement does what PostgreS
 | `LOCK [TABLE]` | Supported | [Table locks](transactions-mvcc-and-locking.md#lock-table) |
 | `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED` | Supported | Two-phase commit ([transactions page](transactions-mvcc-and-locking.md#statements)); DDL inside a prepared tx is `0A000` |
 | `CALL` | Supported | Calls a `CREATE PROCEDURE` with `IN`/`OUT`/`INOUT` params ([PL/pgSQL page](plpgsql-and-triggers.md#create-function)) |
-| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` (SQL level) | Rejected `0A000` | Cursors exist only inside PL/pgSQL |
-| `CLUSTER`, `REINDEX`, `LOAD`, `SECURITY LABEL`, `IMPORT FOREIGN SCHEMA`, `REASSIGN OWNED`, `TABLE name` | Rejected `0A000` | Message: `unsupported SQL statement '<word>'` |
+| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` | Supported | [Cursors](#cursors) |
+| `REINDEX`, `CLUSTER` | Supported | [Maintenance](#maintenance) |
+| `LOAD`, `SECURITY LABEL`, `IMPORT FOREIGN SCHEMA`, `REASSIGN OWNED` | Rejected `0A000` | Message: `unsupported SQL statement '<word>'` |
 
 ### Several statements in one query string {#multi-statement}
 
@@ -47,22 +48,22 @@ A simple query may hold several statements separated by `;`. They run in one imp
 | Unquoted identifier | ASCII letters, digits, `_`; folded to lower case. A non-ASCII letter fails with `42601` |
 | Quoted identifier | `"Name"` keeps case, is never a keyword; `""` (zero length) fails with `42601` |
 | String | `'it''s'`; backslashes are literal |
-| Escape string | `E'...'` decodes **only** `\n`, `\t`, `\r`. Every other `\x` yields the character after the backslash |
+| Escape string | `E'...'` decodes `\b`, `\f`, `\n`, `\r`, `\t`, `\101` (octal), `\x41`, `\u0041` and `\U00000041`, as PostgreSQL does |
 | Dollar quoting | `$$ ... $$`, `$tag$ ... $tag$` |
 | Parameter | `$1` to `$65535` |
 | Integer literal | Typed `int8` (OID 20), not `int4`. Beyond `bigint` it becomes `numeric` |
 | Decimal or exponent literal | `1.5`, `1e3`: typed `numeric`. `_` separators are accepted: `1_000` |
+| Hexadecimal, octal, binary | `0x1F`, `0o17`, `0b101`. Up to 64 bits; longer ones fail with `22003`, where PostgreSQL gives a `numeric` |
+| Number followed by a letter | `1a`, `0x`: `42601`, as in PostgreSQL |
+| Literal behind a type name | `int '5'`, `inet '10.0.0.1'`, `jsonb '{}'`, `date '2026-01-31'`: same as a cast |
 | Comment | `-- line`, nested `/* block /* inner */ */` |
 
 Literal forms that do **not** work:
 
 | Input | What happens |
 | --- | --- |
-| `0x1F`, `0b101`, `0o17` | **Silently wrong**: parses as `0` with the column alias `x1f` |
-| `E'\x41'`, `E'\101'`, `E'\u0041'` | **Silently wrong**: gives `x41`, `101`, `u0041` |
-| `U&'...'`, `N'...'` | `42703` (the prefix is read as a column name). `B'...'` and `X'...'` bit-string literals are supported |
+| `U&'...'` | `42703` (the prefix is read as a column name); write `E'\u0061'`. `N'...'`, `B'...'` and `X'...'` are supported |
 | `'a' 'b'` on adjacent lines | `42601`; join with `\|\|` |
-| `int '5'`, `inet '10.0.0.1'` | `42703`. Typed literals exist only for `date`, `time`, `timestamp`, `timestamptz`, `interval`; use `'5'::int` |
 
 ```sql Literals
 SELECT 1;                        -- => 1
@@ -71,7 +72,10 @@ SELECT E'a\tb' = 'a' || E'\t' || 'b';  -- => t
 SELECT $q$it's$q$;               -- => it's
 SELECT '5'::int, CAST('5' AS int);     -- => 5|5
 SELECT date '2026-01-31', interval '1 day 2 hours';  -- => 2026-01-31|1 day 02:00:00
-SELECT inet '10.0.0.1';          -- ERROR 42703
+SELECT inet '10.0.0.1', int '5'; -- => 10.0.0.1|5
+SELECT 0x1F, 0b101, 0o17;        -- => 31|5|15
+SELECT E'\x41\u0062';            -- => Ab
+SELECT 1a;                       -- ERROR 42601
 ```
 
 ## SELECT {#select}
@@ -86,6 +90,7 @@ SELECT [ ALL | DISTINCT [ ON ( expr, ... ) ] ] [ target [ [ AS ] alias ], ... ]
 [ { UNION | INTERSECT | EXCEPT } [ ALL | DISTINCT ] query ]
 [ ORDER BY expr | position | output_name [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [, ...] ]
 [ LIMIT { n | ALL } ] [ OFFSET n [ ROW | ROWS ] ]
+[ FETCH { FIRST | NEXT } [ n ] { ROW | ROWS } { ONLY | WITH TIES } ]
 [ FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [ OF table, ... ] [ NOWAIT | SKIP LOCKED ] ]
 ```
 
@@ -95,10 +100,10 @@ SELECT [ ALL | DISTINCT [ ON ( expr, ... ) ] ] [ target [ [ AS ] alias ], ... ]
 | --- | --- | --- |
 | `DISTINCT`, `DISTINCT ON (...)` | Supported | |
 | `WHERE`, `GROUP BY`, `HAVING` | Supported | |
-| `ORDER BY ... NULLS FIRST/LAST` | Supported | On a set operation only output columns and positions; an expression fails with `0A000`. Wrap the set operation in a subquery to sort by an expression |
+| `ORDER BY ... NULLS FIRST/LAST` | Supported | On a set operation only output columns and positions; an expression fails with `0A000`, as in PostgreSQL |
 | `LIMIT n`, `LIMIT ALL`, `OFFSET n ROWS` | Supported | |
-| `FETCH FIRST n ROWS ONLY` | Rejected `42601` | Write `LIMIT n` |
-| `ORDER BY x USING >` | Rejected `42601` | Write `DESC` |
+| `FETCH { FIRST \| NEXT } [n] { ROW \| ROWS } { ONLY \| WITH TIES }` | Supported | `WITH TIES` needs `ORDER BY` |
+| `ORDER BY x USING >` | Supported | |
 | `GROUPING SETS` | Rejected `42703` | Union separate `GROUP BY` queries |
 | `ROLLUP(...)`, `CUBE(...)` | Rejected `42883` | Union separate `GROUP BY` queries |
 | `GROUP BY ()` | Rejected `42601` | |
@@ -106,17 +111,17 @@ SELECT [ ALL | DISTINCT [ ON ( expr, ... ) ] ] [ target [ [ AS ] alias ], ... ]
 | Window frame `ROWS/RANGE/GROUPS ...` | Supported | `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`, `EXCLUDE CURRENT ROW \| GROUP \| TIES \| NO OTHERS` |
 | `TABLESAMPLE` | Rejected `42601` | |
 | `SELECT ... INTO table` | Rejected `42601` | `CREATE TABLE name AS SELECT ...` |
-| `TABLE name` | Rejected `0A000` | `SELECT * FROM name` |
+| `TABLE [ONLY] name` | Supported | Same as `SELECT * FROM name` |
 
 ### FROM items {#from-items}
 
 | Item | Status |
 | --- | --- |
 | `table [ [AS] alias [ (col, ...) ] ]` | Supported |
-| `ONLY table` | Supported for table inheritance (`INHERITS`), `LOCK TABLE ONLY`, and `COPY ONLY`; on partitioned tables `SELECT ... FROM ONLY parent` still reads partitions |
+| `ONLY table` | Supported for inheritance and partitioned tables (`SELECT ... FROM ONLY parent` reads no partition), `LOCK TABLE ONLY` and `COPY ONLY` |
 | `(query) [AS] alias`, `(VALUES ...) AS v(a, b)` | Supported |
 | `LATERAL (query)`, `LATERAL function(...)` | Supported |
-| `function(...) [ WITH ORDINALITY ] [AS] alias (cols)` | Supported for the set-returning functions listed in [functions-and-aggregates.md](functions-and-aggregates.md#set-returning) and user SQL or PL/pgSQL functions |
+| `function(...) [ WITH ORDINALITY ] [AS] alias (cols)` | Supported for the set-returning functions listed in [functions-and-aggregates.md](functions-and-aggregates.md#set-returning), for functions of one value such as `current_schema()` or `lower('A')`, and for user SQL or PL/pgSQL functions |
 | `CROSS JOIN`, `[INNER] JOIN`, `LEFT/RIGHT/FULL [OUTER] JOIN` with `ON` or `USING` | Supported |
 | `NATURAL JOIN` | Supported (inner, left, right, full) |
 | Parenthesized join tree `a JOIN (b JOIN c ON ...) ON ...` | Supported |
@@ -145,7 +150,7 @@ WITH RECURSIVE up(id, boss) AS (
   SELECT e.id, e.boss FROM emp e JOIN up ON e.id = up.boss
 ) SELECT id FROM up;  -- => 4 / 3 / 1
 SELECT 1 UNION ALL SELECT 1 EXCEPT SELECT 2 ORDER BY 1;  -- => 1
-SELECT * FROM emp FETCH FIRST 1 ROWS ONLY;  -- ERROR 42601
+SELECT id FROM emp ORDER BY id FETCH FIRST 1 ROWS ONLY;  -- => 1
 SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 2 / 3
 ```
 
@@ -161,7 +166,7 @@ SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 2 / 3
 | `BETWEEN`, `NOT BETWEEN`, `BETWEEN SYMMETRIC`, `IN (list)`, `IN (query)`, `EXISTS` | Supported |
 | `x op ANY/SOME/ALL (array or query)` | Supported |
 | `IS [NOT] NULL`, `ISNULL`, `NOTNULL`, `IS [NOT] TRUE/FALSE`, `IS [NOT] DISTINCT FROM` | Supported |
-| `IS UNKNOWN` | Rejected `42601`; write `IS NULL` |
+| `IS [NOT] UNKNOWN` | Supported |
 | `LIKE`, `ILIKE` with `ESCAPE`; `~`, `~*`, `!~`, `!~*` | Supported |
 | `POSITION(substring IN string)` | Supported; returns `int4` 1-based Unicode character position (0 when absent) for text-family types, `citext`, and `bit`/`varbit`, including `\|\|`, arithmetic, casts, `CASE`, and subqueries. `pg_catalog.position(string, substring)` also works |
 | `SIMILAR TO` | Rejected `42601`; use `~` |
@@ -169,11 +174,12 @@ SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 2 / 3
 | `ROW(1, 2)` as a composite value | Supported; cast to a `CREATE TYPE ... AS (...)` composite or access fields `(r).f`. `(a, b) OVERLAPS (c, d)` is `0A000` |
 | `ARRAY[1, 2]`, `ARRAY[[1],[2]]`, `arr[1]`, `arr[1:2]`, `jsonb['key']` | Supported (including multidimensional arrays and slices) |
 | `ARRAY(query)` | Supported; more than one column fails with `42601`, no rows give `{}` |
-| `x::type`, `CAST(x AS type)` | Supported; a length such as `::varchar(3)` is **not** applied, see [types](types-and-operators.md#typmod) |
-| `expr COLLATE "name"` | Supported for the built-in `default`, `C`, `POSIX`, `ucs_basic` and `und-x-icu`, and for `CREATE COLLATION` collations (deterministic and nondeterministic). Any other name is `42704`, also `C.UTF-8`, which `pg_collation` lists |
+| `x::type`, `CAST(x AS type)` | Supported; a length such as `::varchar(3)` is applied, see [types](types-and-operators.md#typmod) |
+| `expr COLLATE "name"` | Supported for the built-in `default`, `C`, `POSIX`, `ucs_basic` and `und-x-icu`, and for `CREATE COLLATION` collations (deterministic and nondeterministic, also `PG_UNICODE_FAST`). Any other name is `42704`, also `C.UTF-8`, which `pg_collation` lists |
 | `x OPERATOR(pg_catalog.=) y` | Supported for comparison and regular expression operators (`~`, `~*`, `!~`, `!~*`), otherwise `0A000` |
 | `f(name => value)`, `f(name := value)` | Supported for `make_interval`, user functions, and procedures |
-| `ts AT TIME ZONE 'America/Sao_Paulo'` | Supported for [the listed zones](types-and-operators.md#time-zones) |
+| `ts AT TIME ZONE 'America/Sao_Paulo'`, `AT LOCAL`, `timezone(zone, ts)` | Supported for `timestamp`, `timestamptz`, `time` and `timetz`, and for [all IANA zones](types-and-operators.md#time-zones) |
+| `(a, b) LIKE ANY (...)`, `x op ANY (query)` with several columns | Supported |
 
 Operator precedence, lowest to highest: `OR`, `AND`, `NOT`, `IS`, comparison (`= <> < > <= >=`), `IN`/`LIKE`/`ILIKE`/`BETWEEN`, other operators (`||`, `->`, `@>`, `<=>`, ...), `+ -`, `* / %`, unary minus and `AT TIME ZONE`, then `::` and `[]`.
 
@@ -210,17 +216,18 @@ SELECT 'Z' < 'a', 'Z' < 'a' COLLATE "C";                                  -- => 
 | No partition accepts the row | `23514` |
 | Explicit value for a `GENERATED ALWAYS AS IDENTITY` column | `428C9`; `OVERRIDING SYSTEM VALUE` allows it |
 | `OVERRIDING USER VALUE` | An explicit value for an identity column is ignored, and the sequence gives one |
-| Explicit value for a `serial` or `BY DEFAULT` identity column | Accepted; the sequence also moves on. PostgreSQL leaves the sequence alone |
+| Explicit value for a `serial` or `BY DEFAULT` identity column | Accepted; the sequence stays where it is, as in PostgreSQL. Move it with `setval` |
+| No value for a plain `int PRIMARY KEY` | `23502`. Versions before `0.7.0` made up the next number |
 
-`EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden columns `xmin`, `xmax`, `cmin` and `cmax` (as `int8`), but not `tableoid`.
+`EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden columns `tableoid`, `xmin`, `xmax`, `cmin` and `cmax`. `RETURNING old.v, new.v` gives a row before and after the change, in `INSERT ... ON CONFLICT`, `UPDATE`, `DELETE` and `MERGE`; `RETURNING WITH (OLD AS o, NEW AS n) ...` gives them other names.
 
 ### Hidden columns {#system-columns}
 
 | Column | Where it works |
 | --- | --- |
-| `tableoid` | In `SELECT` on tables, partitions and catalogs. `tableoid::regclass` gives the name; for a partitioned table it is the partition of the row. In `RETURNING` and in the `WHERE` of an `UPDATE` it fails with `42703` |
+| `tableoid` | On tables, partitions and catalogs, also in `RETURNING` and in the `WHERE` of an `UPDATE` or `DELETE`. `tableoid::regclass` gives the name; for a partitioned table it is the partition of the row |
 | `xmin` | On tables, as `int8`. Not on catalogs |
-| `ctid` | Supported on tables (returns `(block,offset)` tuple identifier `tid`) |
+| `ctid` | In `SELECT` on tables, as `(block,offset)` of type `tid`. In `RETURNING` of an `UPDATE` with a `FROM` it may fail with `42703` |
 | `xmax`, `cmin`, `cmax` | Supported, also in `RETURNING`: `RETURNING (xmax = 0) AS inserted` tells an insert from an update of `ON CONFLICT DO UPDATE`. A mark that a lock or a rolled back change would leave in PostgreSQL is shown as `0` |
 
 ```sql
@@ -232,7 +239,7 @@ INSERT INTO kv AS t (k, v) VALUES ('a', 5)
 INSERT INTO kv (k) VALUES ('a') ON CONFLICT DO NOTHING RETURNING k;  -- =>
 INSERT INTO kv (k) VALUES ('a');  -- ERROR 23505
 SELECT DISTINCT tableoid::regclass FROM kv;  -- => kv
-INSERT INTO kv (k) VALUES ('z') RETURNING tableoid;  -- ERROR 42703
+INSERT INTO kv (k) VALUES ('z') RETURNING tableoid::regclass;  -- => kv
 INSERT INTO kv (k) VALUES ('a') ON CONFLICT (v) DO NOTHING;  -- ERROR 42P10
 CREATE TABLE gen (id int GENERATED ALWAYS AS IDENTITY, a int, b int GENERATED ALWAYS AS (a * 2) STORED);
 INSERT INTO gen (id, a) VALUES (10, 1);  -- ERROR 428C9
@@ -257,6 +264,7 @@ SET col = { expr | DEFAULT } [, ...]
 UPDATE emp SET pay = coalesce(e2.pay, 0) + 1 FROM emp e2
   WHERE e2.id = emp.boss AND emp.dept = 'b' RETURNING emp.id, emp.pay;  -- => 3|11 / 4|31
 UPDATE emp SET (dept, pay) = ('z', 99) WHERE id = 1 RETURNING dept, pay;  -- => z|99
+UPDATE emp SET pay = pay + 1 WHERE id = 1 RETURNING old.pay, new.pay;  -- => 99|100
 ```
 
 ## DELETE {#delete}
@@ -284,7 +292,8 @@ WHEN NOT MATCHED BY SOURCE [ AND condition ] THEN { UPDATE SET ... | DELETE | DO
 | Case | Result |
 | --- | --- |
 | `WHEN NOT MATCHED BY SOURCE` | Supported (`UPDATE`, `DELETE`, `DO NOTHING`) |
-| Target table has `CREATE RULE` rules | `0A000` (matching PostgreSQL 16) |
+| `RETURNING merge_action(), ...` | `INSERT`, `UPDATE` or `DELETE` for each row |
+| Target table has `CREATE RULE` rules | `0A000`, as in PostgreSQL |
 | Source refers to the target table | `0A000` |
 | One target row matched twice | `21000` |
 | No `WHEN` clause | `42601` |
@@ -315,7 +324,10 @@ The old style `COPY t TO STDOUT CSV HEADER DELIMITER ';'` works too.
 | `QUOTE` | One one-byte character | `"` | csv only (`0A000`) |
 | `ESCAPE` | One one-byte character | Same as `QUOTE` | csv only (`0A000`) |
 | `ENCODING` | `utf8`, `utf-8` | `utf8` | Other encodings: `0A000` |
-| `FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL`, `FREEZE`, `ON_ERROR`, `LOG_VERBOSITY`, `WHERE` | None | None | Rejected `0A000` |
+| `ON_ERROR` | `stop`, `ignore` | `stop` | Only `COPY FROM`, not with binary. `ignore` skips rows whose values cannot be read |
+| `REJECT_LIMIT` | Number | None | With `ON_ERROR ignore`: more bad rows than this fail with `22P02` |
+| `LOG_VERBOSITY` | `default`, `verbose`, `silent` | `default` | `verbose` names every row that was skipped |
+| `FORCE_QUOTE`, `FORCE_NOT_NULL`, `FORCE_NULL`, `FREEZE`, `WHERE` | None | None | Rejected `0A000` |
 
 | Case | SQLSTATE |
 | --- | --- |
@@ -354,7 +366,7 @@ COPY kv TO STDOUT (FORMAT csv, FORCE_QUOTE *);  -- ERROR 0A000
 | --- | --- |
 | `ANALYZE` | Runs the query and reports actual rows; on `INSERT`, `UPDATE`, `DELETE` or `MERGE` it fails with `0A000` |
 | `FORMAT TEXT`, `FORMAT JSON` | Supported; `XML` and `YAML` fail with `0A000` |
-| `BUFFERS`, `VERBOSE`, `COSTS`, `TIMING`, `SUMMARY` | Accepted |
+| `BUFFERS`, `VERBOSE`, `COSTS`, `TIMING`, `SUMMARY`, `SETTINGS`, `WAL`, `MEMORY`, `SERIALIZE` | Accepted; `SERIALIZE` needs `ANALYZE` (`22023`) |
 
 Explaining anything that is not a query or DML statement fails with `42601`. `EXPLAIN` without `ANALYZE` works on DML. The plan names node types such as `Seq Scan`, `Index Scan`, `Hash Join` and `Append`; treat the cost figures as relative numbers, not as PostgreSQL's.
 
@@ -364,6 +376,35 @@ EXPLAIN (ANALYZE, FORMAT json) SELECT count(*) FROM kv;
 EXPLAIN ANALYZE DELETE FROM kv;  -- ERROR 0A000
 ```
 
+## Cursors {#cursors}
+
+```sql Template: Cursor grammar
+DECLARE name [ BINARY ] [ [ NO ] SCROLL ] CURSOR [ { WITH | WITHOUT } HOLD ] FOR query
+{ FETCH | MOVE } [ NEXT | PRIOR | FIRST | LAST | ABSOLUTE n | RELATIVE n | n | ALL | FORWARD [ n | ALL ] | BACKWARD [ n | ALL ] ] [ FROM | IN ] name
+CLOSE { name | ALL }
+```
+
+| Case | Result |
+| --- | --- |
+| `DECLARE` outside a transaction, without `WITH HOLD` | `25P01` |
+| `WITH HOLD` | The cursor lives on after the commit, until `CLOSE` or the end of the session |
+| Backwards in a `NO SCROLL` cursor | `55000` |
+| Unknown cursor | `34000` |
+| `UPDATE` or `DELETE ... WHERE CURRENT OF name` | `42703`: use the key of the row |
+
+`pg_cursors` lists the open cursors. Cursors of PL/pgSQL are described [there](plpgsql-and-triggers.md#cursors).
+
+```sql
+DECLARE c CURSOR FOR SELECT 1;  -- ERROR 25P01
+BEGIN;
+DECLARE c SCROLL CURSOR FOR SELECT id FROM emp ORDER BY id;
+FETCH 2 FROM c;                 -- => 1 / 3
+MOVE LAST IN c;
+FETCH PRIOR FROM c;             -- => 3
+CLOSE c;
+COMMIT;
+```
+
 ## Session settings {#session-settings}
 
 | Statement | Behaviour |
@@ -371,10 +412,10 @@ EXPLAIN ANALYZE DELETE FROM kv;  -- ERROR 0A000
 | `SET [SESSION] name = value`, `SET name TO value` | Transactional: undone by `ROLLBACK` |
 | `SET LOCAL name = value` | Until the end of the transaction; does nothing outside one |
 | `SET name TO DEFAULT`, `RESET name`, `RESET ALL` | Back to the default |
-| `SHOW name` | Unknown name: `42704`. `SHOW ALL` also fails with `42704` |
+| `SHOW name`, `SHOW ALL` | Unknown name: `42704` |
 | `SET unknown_name = x` | `42704`, as in PostgreSQL. A name with a dot, such as `app.tenant`, is a custom setting and is accepted |
-| `SET TIME ZONE 'x'` | Stored, and used by `age()`; output stays in UTC. See [types](types-and-operators.md#time-zones) |
-| `SET NAMES`, `SET SCHEMA` | Ignored |
+| `SET TIME ZONE 'x'`, `SET timezone = 'x'` | Used for the text of `timestamptz`, casts, `to_char`, `extract` and `date_trunc`. Unknown zone: `22023`. See [types](types-and-operators.md#time-zones) |
+| `SET NAMES 'x'`, `SET SCHEMA 'x'` | Same as `SET client_encoding` and `SET search_path` |
 
 Every recognized setting with its range: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md#gucs).
 
@@ -396,6 +437,8 @@ Notifications reach all sessions of the same engine and database, across process
 | --- | --- |
 | `VACUUM [FULL] [ANALYZE] [VERBOSE] [table]`, `VACUUM (options) [table]` | In a transaction block: `25001` |
 | `ANALYZE [VERBOSE] [table [(cols)]]` | Refreshes `pg_stats` |
+| `REINDEX { INDEX \| TABLE \| SCHEMA \| DATABASE } name` | Builds the indexes again |
+| `CLUSTER [table [USING index]]` | Writes the rows in the order of the index |
 | `CHECKPOINT` | Superuser only (`42501`) |
 
 Unknown `VACUUM` options fail with `42601`.
@@ -414,7 +457,7 @@ DEALLOCATE [ PREPARE ] { name | ALL }
 | Name | Folded to lower case, **also in quotes**: `"Q1"` and `q1` are the same |
 | Name in use | `42P05`; `DEALLOCATE` it first |
 | Unknown name in `EXECUTE` or `DEALLOCATE` | `26000` |
-| More than 256 in one session | `54000` |
+| Plan | Kept between calls of `EXECUTE`, and made again after the tables change |
 | Another kind of statement after `AS` | `0A000` |
 | Arguments of `EXECUTE` | **Constants only**: strings, numbers, `true`, `false`, `NULL`, each with an optional `::type`. An expression, a function call or `ARRAY[...]` fails with `42601` |
 | Wrong number of arguments | `42601` |
@@ -440,7 +483,7 @@ EXECUTE by_key('a');              -- ERROR 26000
 | `DISCARD ALL` | Resets settings, ends `LISTEN`, removes all prepared statements |
 | `DISCARD PLANS` | Removes all prepared statements, those of the wire protocol too. Settings stay |
 | `DISCARD TEMP`, `DISCARD TEMPORARY` | Drops the temporary tables of the session |
-| `DISCARD SEQUENCES` | Accepted, no effect |
+| `DISCARD SEQUENCES` | Forgets what `currval` and `lastval` return |
 | `DEALLOCATE ALL` | Removes all prepared statements |
 
 `DISCARD` fails with `25001` in a transaction block. Each form returns its own command tag, such as `DISCARD PLANS`.

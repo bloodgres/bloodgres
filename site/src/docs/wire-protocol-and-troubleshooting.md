@@ -3,7 +3,7 @@ title: Wire protocol, compatibility boundaries and error recovery
 description: PostgreSQL v3 protocol messages that Bloodgres accepts and sends, parameter type inference, binary formats, COPY framing, cancel, limits, every unsupported feature with its error code, and a playbook from error to fix.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.md
 order: 14
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18); protocol version 3.0
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18); protocol version 3.0
 scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, Phases 14 to 18, silent differences, error recovery
 related: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [security-auth-and-rls.md](security-auth-and-rls.md), [replication-and-cdc.md](replication-and-cdc.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/query.blood, crates/bloodgres/src/server.rs, crates/bloodgres/src/repl.rs, README.md

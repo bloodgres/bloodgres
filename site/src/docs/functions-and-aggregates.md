@@ -3,7 +3,7 @@ title: Functions and aggregates
 description: Complete inventory of the built-in Bloodgres functions, aggregates, window functions and set-returning functions, with return types, and the PostgreSQL functions that are absent.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.md
 order: 4
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Text, regex, math, date, JSON, array, range, network, full-text, trigram, vector, hash, XML, catalog, privilege, advisory and replication functions; aggregates; window functions; absent functions
 related: [types-and-operators.md](types-and-operators.md), [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [replication-and-cdc.md](replication-and-cdc.md), [transactions-mvcc-and-locking.md](transactions-mvcc-and-locking.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/expr.blood, blood/pkg/bloodgres/src/vm.blood, blood/pkg/bloodgres/src/fns6b.blood, blood/pkg/bloodgres/src/fromfn.blood, blood/pkg/bloodgres/src/catalog_fns.blood, blood/pkg/bloodgres/src/numeric_json_fts.blood, blood/pkg/bloodgres/src/temporal_regex.blood, blood/pkg/bloodgres/src/range_net10.blood, blood/pkg/bloodgres/src/row6b.blood, blood/pkg/bloodgres/src/window6b.blood, blood/pkg/bloodgres/src/xml6b.blood
@@ -28,25 +28,28 @@ sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/exp
 | Signature | Returns | Notes |
 | --- | --- | --- |
 | `lower(text)`, `upper(text)` | `text` | Unicode aware. `ß` stays `ß` |
-| `length(text)`, `char_length(text)`, `character_length(text)` | `int8` | Characters. PostgreSQL returns `int4`. On `bytea` it wrongly counts the text form |
+| `length(text)`, `char_length(text)`, `character_length(text)` | `int4` | Characters; bytes of a `bytea`; `char(n)` without its padding |
 | `octet_length(x)`, `bit_length(x)` | `int4` | Bytes and bits of text, `bytea` or a bit string |
-| `substring(text, start [, count])`, `substr(...)`, `substring(text FROM n FOR m)` | `text` | Negative count: `22023`. The pattern form `substring(x FROM 'regex')` is `22P02` |
+| `substring(text, start [, count])`, `substr(...)`, `substring(text FROM n FOR m)` | `text`, `bytea` | Negative count: `22011`. The pattern form `substring(x FROM 'regex')` is `22P02` |
 | `left(text, n)`, `right(text, n)` | `text` | Negative `n` drops from the other end |
 | `trim([BOTH\|LEADING\|TRAILING] [chars FROM] text)` | `text` | |
-| `btrim`, `ltrim`, `rtrim(text [, chars])` | `text` | Default: spaces |
+| `btrim`, `ltrim`, `rtrim(text [, chars])` | `text`, `bytea` | Default: spaces. Whole characters, not bytes |
 | `lpad(text, n [, fill])`, `rpad(text, n [, fill])` | `text` | Longer text is cut to `n` |
 | `replace(text, from, to)` | `text` | |
 | `repeat(text, n)` | `text` | |
-| `strpos(text, part)` | `int8` | 1-based Unicode character offset, 0 when absent |
+| `strpos(text, part)` | `int4` | 1-based Unicode character offset, 0 when absent |
 | `position(substring IN string)` | `int4` | SQL-standard 1-based Unicode character offset (0 when absent); supports text-family types, `citext`, `bit`/`varbit`, `\|\|`, arithmetic, casts, `CASE`, and subqueries. `pg_catalog.position(string, substring)` also works |
 | `concat(any, ...)` | `text` | Skips `NULL` |
 | `concat_ws(sep, any, ...)` | `text` | Skips `NULL` |
 | `format(fmt, any, ...)` | `text` | `%s`, `%I`, `%L`, `%%`, `%2$s`, `%-5s`. Other letters or missing arguments: `22023` |
 | `quote_literal(any)`, `quote_nullable(any)` | `text` | `quote_literal(5)` is `'5'`. For `NULL`, `quote_nullable` gives the text `NULL` |
-| `quote_ident(text)` | `text` | Always adds quotes: `quote_ident('abc')` is `"abc"` |
-| `md5(text)` | `text` | |
+| `quote_ident(text)` | `text` | Quotes only where they are needed: `abc`, `"a b"` |
+| `md5(text)`, `md5(bytea)` | `text` | |
+| `casefold(text)`, `unicode_assigned(text)` | `text`, `boolean` | As in PostgreSQL 18 |
+| `to_hex(n)`, `to_oct(n)`, `to_bin(n)` | `text` | |
+| `get_byte`, `set_byte`, `crc32`, `crc32c` of `bytea` | `int4`, `bytea`, `int8` | |
 | `encode(bytea, fmt)`, `decode(text, fmt)` | `text`, `bytea` | Formats: `base64`, `hex`, `escape` |
-| `convert_from(bytea, enc)`, `convert_to(text, enc)` | `text`, `bytea` | `UTF8` / `SQL_ASCII` / `LATIN1` |
+| `convert_from(bytea, enc)`, `convert_to(text, enc)` | `text`, `bytea` | `UTF8`, `SQL_ASCII`, `LATIN1`, `WIN1252`. Bytes that are not text in the encoding: `22021`; other encodings: `0A000` |
 | `unaccent([dictionary,] text)` | `text` | Removes accents; no extension needed |
 | `similarity(text, text)` | `real` | Trigram similarity, 0 to 1 |
 
@@ -97,9 +100,11 @@ SELECT 'aa' ~ '(a)\1', 'foobar' ~ 'foo(?=bar)';                -- => t|t
 | `trunc(n)`, `trunc(n, digits)` | Same type | |
 | `ceil(n)`, `ceiling(n)`, `floor(n)` | Same type | |
 | `power(a, b)`, `pow(a, b)` | `float8` | |
+| `random()`, `random(min, max)`, `setseed(x)` | `float8`, type of `min`, `void` | |
+| `gamma(x)`, `lgamma(x)` | `float8` | |
 | `greatest(a, ...)`, `least(a, ...)` | Type of the first argument | Skips `NULL`. `greatest(1, 2.5)` holds `2.5` but is declared `int8`: cast the first argument |
 
-`sqrt`, `ln`, `exp`, `log`, `mod`, `sign`, `random`, `pi` and trigonometry do not exist. Use `power(x, 0.5)` for a square root and `a % b` for `mod`.
+`sqrt`, `ln`, `exp`, `log`, `mod`, `sign`, `pi` and trigonometry do not exist. Use `power(x, 0.5)` for a square root and `a % b` for `mod`.
 
 ## Conditional {#conditional}
 
@@ -115,21 +120,22 @@ SELECT 'aa' ~ '(a)\1', 'foobar' ~ 'foo(?=bar)';                -- => t|t
 | --- | --- | --- |
 | `now()`, `current_timestamp`, `transaction_timestamp()` | `timestamptz` | Start of the transaction |
 | `statement_timestamp()`, `clock_timestamp()` | `timestamptz` | Start of the statement; actual time |
-| `localtimestamp` | `timestamp` | UTC |
-| `current_date` | `date` | UTC |
-| `current_time`, `localtime` | `time` | UTC, no zone |
+| `localtimestamp` | `timestamp` | In the zone of the session |
+| `current_date` | `date` | In the zone of the session |
+| `current_time`, `localtime` | `timetz`, `time` | In the zone of the session |
+| `timezone(zone, x)`, `timezone(x)` | As `AT TIME ZONE`, `AT LOCAL` | |
 | `extract(unit FROM x)` | `numeric` | See units below |
 | `date_part(unit, x)` | `float8` | |
 | `date_trunc(unit, x [, zone])` | `timestamp`, `timestamptz`, `interval` | A `date` gives `timestamptz` |
-| `make_date(y, m, d)` | `date` | Impossible date: `22023` |
+| `make_date(y, m, d)` | `date` | Impossible date: `22008` |
 | `make_interval(years, months, weeks, days, hours, mins, secs)` | `interval` | Positional or `name => value` |
 | `age(ts [, ts])` | `interval` | Calendar year/month/day difference (1-arg subtracts from midnight UTC today) |
-| `to_timestamp(seconds)` | `timestamptz` | The text form `to_timestamp(text, format)` does not exist |
+| `to_timestamp(seconds)` | `timestamptz` | The text form `to_timestamp(text, format)` fails with `22P02` |
 | `to_char(x, format)` | `text` | Dates, timestamps, intervals, **and numbers** (`9`, `0`, `.`, `,`, `FM`, `S`, `MI`, `PR`, `L`, `RN`, `EEEE`, etc.) |
 
-Units for `extract` and `date_part`: `epoch`, `year`, `month`, `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `doy`, `week`, `quarter`, `milliseconds`, `microseconds`, `century`, `decade`, `millennium`, `isoyear`, `timezone` (always 0). Units for `date_trunc`: the same calendar units from `microseconds` to `millennium`, with `week` and `quarter`. Another unit fails with `22023`.
+Units for `extract` and `date_part`: `epoch`, `year`, `month`, `day`, `hour`, `minute`, `second`, `dow`, `isodow`, `doy`, `week`, `quarter`, `milliseconds`, `microseconds`, `century`, `decade`, `millennium`, `isoyear`, `julian`, `timezone`, `timezone_hour`, `timezone_minute`. Units for `date_trunc`: the same calendar units from `microseconds` to `millennium`, with `week` and `quarter`. Another unit fails with `22023`.
 
-`to_char` patterns: `Y,YYY` `YYYY` `YYY` `YY` `Y` `IYYY` `MONTH` `Month` `month` `MON` `Mon` `mon` `MM` `IW` `WW` `W` `DAY` `Day` `day` `DY` `Dy` `dy` `DDD` `DD` `D` `ID` `Q` `CC` `J` `HH24` `HH12` `HH` `MI` `SS` `SSSS` `MS` `US` `FF1` to `FF6` `AM` `PM` `A.M.` `P.M.` (either case) `TZ` `TZH` `TZM` `OF`, the `FM` prefix, the `TH` suffix and `"quoted text"`. Any other pattern, such as `RM`, `IYY` or `BC`, is copied to the output or read as shorter patterns.
+`to_char` patterns: `Y,YYY` `YYYY` `YYY` `YY` `Y` `IYYY` `MONTH` `Month` `month` `MON` `Mon` `mon` `MM` `IW` `WW` `W` `DAY` `Day` `day` `DY` `Dy` `dy` `DDD` `DD` `D` `ID` `Q` `CC` `J` `HH24` `HH12` `HH` `MI` `SS` `SSSS` `MS` `US` `FF1` to `FF6` `AM` `PM` `A.M.` `P.M.` (either case) `TZ` `TZH` `TZM` `OF`, the `FM` prefix, the `TH` suffix and `"quoted text"`. `RM`, `BC` and `AD`. Any other pattern is copied to the output or read as shorter patterns.
 
 ```sql
 SELECT date_trunc('month', timestamp '2026-03-15 10:00');                    -- => 2026-03-01 00:00:00
@@ -155,18 +161,24 @@ SELECT to_char(1234.5, '9999.99');                                           -- 
 | `jsonb_exists(jsonb, key)` | `boolean` | Same as `?`; useful when a driver takes `?` as a placeholder |
 | `jsonb_extract_path(doc, key, ...)`, `json_extract_path(...)` | `jsonb`, `json` | Same as `#>` |
 | `jsonb_extract_path_text(doc, key, ...)`, `json_extract_path_text(...)` | `text` | Same as `#>>` |
-| `jsonb_path_query_array(jsonb, path)` | `jsonb` | See below |
+| `jsonb_path_exists`, `jsonb_path_match`, `jsonb_path_query_array`, `jsonb_path_query_first` `(jsonb, path [, vars [, silent]])` | `boolean`, `jsonb` | See below |
+| `jsonb_path_query(jsonb, path [, vars [, silent]])` | Set of `jsonb` | [Set-returning functions](#set-returning) |
+| `JSON_VALUE(doc, path [PASSING ...] [RETURNING type] [... ON EMPTY] [... ON ERROR])` | `text` or the type | One scalar |
+| `JSON_QUERY(doc, path ... [WITH WRAPPER] [OMIT QUOTES])`, `JSON_EXISTS(doc, path)` | `jsonb`, `boolean` | |
+| `JSON_TABLE(doc, path COLUMNS (...))` | Rows | In `FROM`; with `FOR ORDINALITY`, `EXISTS`, `NESTED PATH` |
 | `(jsonb_populate_record(NULL::table, doc)).*`, `(json_populate_record(NULL::table, doc)).*` | Columns of the table | Only in this exact form, in the select list |
 | `jsonb_array_elements`, `json_array_elements`, `..._text` | Set | [Set-returning functions](#set-returning) |
 
-Path language of `jsonb_path_query_array`: `$`, `.key`, `."key"`, `.*`, `[*]`, `[0]`, `[last]`, `[0 to 2]` and the word `lax`. Filters `? (...)`, methods such as `.size()` and `strict` fail with `0A000`.
+Path language: `$`, `.key`, `."key"`, `.*`, `[*]`, `[0]`, `[last]`, `[0 to 2]` `lax` and `strict`, filters `? (@.a > 1 && ...)`, arithmetic, variables `$x`, and methods such as `.size()`, `.type()`, `.integer()`, `.datetime()` and `.keyvalue()`.
 
 ```sql
 SELECT jsonb_build_object('id', 1, 'tags', ARRAY['x']);                     -- => {"id": 1, "tags": ["x"]}
 SELECT jsonb_set('{"a":{"b":1}}', '{a,b}', '2');                            -- => {"a": {"b": 2}}
 SELECT jsonb_path_query_array('{"a":[{"b":1},{"b":2}]}', '$.a[*].b');       -- => [1, 2]
 SELECT row_to_json(t) FROM (SELECT 1 AS a, 'x' AS b) t;                     -- => {"a":1,"b":"x"}
-SELECT jsonb_path_query_array('[1,2]', '$[*] ? (@ > 1)');                   -- ERROR 0A000
+SELECT jsonb_path_query_array('[1,2]', '$[*] ? (@ > 1)');                   -- => [2]
+SELECT JSON_VALUE('{"a":1}', '$.a' RETURNING int);                          -- => 1
+SELECT * FROM JSON_TABLE('[{"a":1},{"a":2}]', '$[*]' COLUMNS (n FOR ORDINALITY, a int PATH '$.a'));  -- => 1|1 / 2|2
 SELECT jsonb_extract_path('{"a":{"b":1}}'::jsonb, 'a', 'b');                -- => 1
 SELECT jsonb_strip_nulls('{"a":null}');                                     -- ERROR 42883
 ```
@@ -179,6 +191,9 @@ SELECT jsonb_strip_nulls('{"a":null}');                                     -- E
 | `array_lower(array, dim)`, `array_upper(array, dim)`, `array_ndims(array)`, `array_dims(array)` | `int4` / `text` | N-D arrays too. Lower bounds are always 1 |
 | `cardinality(array)` | `int4` | 0 for an empty array |
 | `array_remove(array, value)` | Array | |
+| `array_position(array, value [, start])` | `int4` | |
+| `array_sort(array [, desc [, nulls_first]])`, `array_reverse(array)`, `array_shuffle(array)`, `array_sample(array, n)` | Array | As in PostgreSQL 18 |
+| `generate_subscripts(array, dim)` | Set of `int4` | |
 | `array_to_string(array, sep [, null_text])` | `text` | |
 | `string_to_array(text, sep [, null_text])` | `text[]` | `NULL` separator splits into characters |
 | `unnest(array [, array ...])` | Set | [Set-returning functions](#set-returning) |
@@ -240,10 +255,14 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `gen_random_uuid()`, `uuid_generate_v4()`, `uuid_generate_v1()`, `uuid_generate_v1mc()`, `uuid_generate_v3(ns, name)`, `uuid_generate_v5(ns, name)`, `uuid_nil()`, `uuid_ns_dns/url/oid/x500()` | `uuid` | `uuid-ossp` (RFC 4122) |
+| `gen_random_uuid()`, `uuidv4()` | `uuid` | Version 4 |
+| `uuidv7([interval])`, `uuid_extract_timestamp(uuid)`, `uuid_extract_version(uuid)` | `uuid`, `timestamptz`, `int2` | As in PostgreSQL 18; later values are greater |
+| `uuid_generate_v4()`, `uuid_generate_v1()`, `uuid_generate_v1mc()`, `uuid_generate_v3(ns, name)`, `uuid_generate_v5(ns, name)`, `uuid_nil()`, `uuid_ns_dns/url/oid/x500()` | `uuid` | `uuid-ossp` (RFC 4122) |
 | `hashtext(text)`, `hashtextextended(text, seed)` | `int4`, `int8` | PostgreSQL hash values |
-| `md5(text)`, `digest(data, type)`, `hmac(data, key, type)`, `gen_random_bytes(n)` | `text`, `bytea` | `pgcrypto` (`md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`) |
-| `gen_salt(type [, iter])`, `crypt(password, salt)`, `pgp_sym_encrypt(msg, psw)`, `pgp_sym_decrypt(msg, psw)` | `text`, `bytea` | `pgcrypto` (`bf`, `md5`, `xdes`, `sha256`, `sha512`) |
+| `digest(data, type)`, `hmac(data, key, type)`, `gen_random_bytes(n)` | `bytea` | `pgcrypto` (`md5`, `sha1`, `sha224`, `sha256`, `sha384`, `sha512`, `ripemd160`) |
+| `gen_salt(type [, iter])`, `crypt(password, salt)` | `text` | `pgcrypto` (`bf`, `md5`, `sha256crypt`, `sha512crypt`). `des` and `xdes`: `0A000` |
+| `pgp_sym_encrypt`, `pgp_sym_decrypt`, `pgp_pub_encrypt`, `pgp_pub_decrypt` and their `_bytea` forms, `pgp_key_id`, `armor`, `dearmor` | `bytea`, `text` | `pgcrypto` |
+| `show_limit()`, `set_limit(real)` | `real` | `pg_trgm` |
 | `hstore(...)`, `akeys`, `avals`, `skeys`, `svals`, `each`, `exist`, `defined`, `delete`, `slice`, `hstore_to_jsonb`, `hstore_to_array` | `hstore` / `text[]` / set | `hstore` extension |
 | `nlevel`, `subltree`, `subpath`, `index`, `text2ltree`, `ltree2text`, `lca` | `int4` / `ltree` / `text` | `ltree` extension |
 | `lo_create`, `lo_creat`, `lo_unlink`, `lo_open`, `lo_close`, `lo_read`, `lo_write`, `lo_lseek`, `lo_lseek64`, `lo_tell`, `lo_tell64`, `lo_truncate`, `lo_truncate64`, `loread`, `lowrite`, `lo_from_bytea`, `lo_get`, `lo_put` | `oid` / `int4` / `int8` / `bytea` | All 18 MVCC large-object functions. `lo_import` and `lo_export` fail with `0A000` (sandboxed) |
@@ -259,16 +278,19 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns | Notes |
 | --- | --- | --- |
-| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.6.2)` |
+| `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.7.0)` |
 | `current_database()`, `current_catalog` | `text` | |
 | `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | First existing schema on `search_path`; e.g. `public` / `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |
 | `current_setting(name [, missing_ok])` | `text` | Unknown name: `42704`, or `NULL` with `true` |
+| `pg_client_encoding()`, `getdatabaseencoding()` | `name` | |
+| `pg_postmaster_start_time()` | `timestamptz` | |
 | `set_config(name, value, is_local)` | `text` | |
 | `pg_backend_pid()` | `int4` | |
 | `pg_blocking_pids(pid)` | `int4[]` | |
 | `pg_sleep(seconds)` | `void` | Waits, and stops with `57014` at `statement_timeout`. Each call waits, so one over several rows waits once per row |
-| `pg_typeof(any)` | `text` | The type name. `pg_typeof(1)` is `bigint` |
+| `pg_typeof(any)` | `regtype` | The type name, such as `integer` or `time with time zone` |
+| `pg_basetype(regtype)` | `regtype` | The type below a domain |
 | `pg_notify(channel, payload)` | `void` | See [LISTEN and NOTIFY](sql-syntax-and-dml.md#listen-notify) |
 | `pg_stat_reset()` | `void` | |
 | `txid_current()`, `pg_current_xact_id()` | `int8` | |
@@ -281,12 +303,12 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 
 | Signature | Returns |
 | --- | --- |
-| `to_regclass(text)`, `to_regprocedure(text)` | `oid`, or `NULL` when missing |
+| `to_regclass(text)`, `to_regprocedure(text)`, `to_regproc(text)`, `to_regtype(text)`, `to_regnamespace(text)` | The object, or `NULL` when missing |
 | `format_type(type_oid, typmod)` | `text`, for example `numeric(10,2)` |
 | `obj_description(oid [, catalog])`, `col_description(oid, n)` | The [comment](ddl-and-schema.md#comments), or `NULL` |
 | `shobj_description(oid, catalog)` | The comment of a database, or `NULL` |
 | `pg_get_userbyid(oid)` | Role name, or `unknown (OID=n)` |
-| `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | `boolean` |
+| `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)`, `pg_collation_is_visible(oid)` | `boolean`, by `search_path` |
 | `pg_encoding_to_char(int)` | `UTF8` for 6, `SQL_ASCII` for 0, `LATIN1` for 8, otherwise empty |
 | `acldefault(char, owner_oid)` | `text[]` |
 | `pg_options_to_table(text[])` | Set of `option_name`, `option_value`; in `FROM` only |
@@ -303,11 +325,10 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `pg_get_expr(expr, relation_oid [, pretty])` | A default, a policy or the bounds of a partition |
 | `pg_get_partkeydef(oid)` | The partition key, such as `RANGE (day)` |
 | `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)` | Arguments with defaults, arguments without them, result type |
+| `pg_get_functiondef(oid)` | The `CREATE OR REPLACE FUNCTION` |
 | `pg_get_serial_sequence(table, column)` | `<schema>.<table>_<column>_seq` with the real schema of the table, or `NULL` |
 | `pg_get_ruledef(oid [, pretty])` | The `CREATE RULE` definition |
 | `pg_get_statisticsobjdef`, `pg_get_function_sqlbody` | Always `NULL` |
-
-`pg_get_functiondef` does not exist: read `pg_proc.prosrc`.
 
 ```sql
 CREATE TABLE doc (id serial PRIMARY KEY, n int CHECK (n > 0));
@@ -326,15 +347,17 @@ SELECT pg_export_snapshot();                         -- ERROR 25P01
 | Signature | Returns | Notes |
 | --- | --- | --- |
 | `nextval(name)` | `int8` | |
-| `setval(name, n [, is_called])` | `int8` | Below 1: `22003` |
+| `setval(name, n [, is_called])` | `int8` | Outside the limits of the sequence: `22003` |
+| `currval(name)`, `lastval()` | `int8` | What `nextval` gave this session last; before it `55000` |
+| `pg_sequence_last_value(regclass)` | `int8` | |
 
 ## Privilege functions {#privileges}
 
-`has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege`, `has_function_privilege` `([role,] object, privilege)` and `pg_has_role([user,] role, privilege)` return `boolean`. A list such as `'select, update'` is true when any item holds. Unknown object: `42P01`; role: `42704`; privilege name: `22023`. `has_column_privilege([role,] table, column, privilege)` works too; `column` is a name or a number. `has_database_privilege` and `has_any_column_privilege` do not exist (`42883`).
+`has_table_privilege`, `has_sequence_privilege`, `has_schema_privilege`, `has_function_privilege` `([role,] object, privilege)` and `pg_has_role([user,] role, privilege)` return `boolean`. A list such as `'select, update'` is true when any item holds. Unknown object: `42P01`; role: `42704`; privilege name: `22023`. `has_column_privilege([role,] table, column, privilege)` works too; `column` is a name or a number. `has_database_privilege` works too. `has_any_column_privilege` does not exist (`42883`).
 
 ## Advisory lock functions {#advisory}
 
-`pg_advisory_lock`, `pg_advisory_xact_lock`, `pg_try_advisory_lock`, `pg_try_advisory_xact_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all`. They must be the whole statement; see [advisory locks](transactions-mvcc-and-locking.md#advisory-locks).
+`pg_advisory_lock`, `pg_advisory_xact_lock`, `pg_try_advisory_lock`, `pg_try_advisory_xact_lock`, `pg_advisory_unlock`, `pg_advisory_unlock_all`, and the `_shared` forms. They work anywhere in an expression; see [advisory locks](transactions-mvcc-and-locking.md#advisory-locks).
 
 ## Replication functions {#replication}
 
@@ -403,19 +426,21 @@ SELECT stddev(x) FROM generate_series(1, 2) x;                    -- ERROR 42883
 | Function | Returns |
 | --- | --- |
 | `row_number()`, `rank()`, `dense_rank()` | `int8` |
+| `ntile(n)` | `int4` |
+| `percent_rank()`, `cume_dist()` | `float8` |
 | `lag(x [, n [, default]])`, `lead(x [, n [, default]])` | Type of `x` |
 | `first_value(x)`, `last_value(x)`, `nth_value(x, n)` | Type of `x` |
 | Every aggregate above, with `FILTER` | As the aggregate |
 
 | Not supported | SQLSTATE |
 | --- | --- |
-| `ntile`, `percent_rank`, `cume_dist` | `0A000` |
 | `DISTINCT` in a windowed aggregate | `0A000` |
 | A window function in `WHERE`, `GROUP BY` or `HAVING` | `42P20` |
 
 Window frames (`ROWS`, `RANGE`, `GROUPS` with `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING`, `UNBOUNDED FOLLOWING`, and `EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS`) and named `WINDOW w AS (...)` clauses are supported. Associative sliding frames run in O(1) per row.
 
 ```sql
+SELECT ntile(2) OVER (ORDER BY x), cume_dist() OVER (ORDER BY x) FROM generate_series(1, 2) x;  -- => 1|0.5 / 2|1.0
 SELECT x, row_number() OVER (ORDER BY x), lag(x) OVER (ORDER BY x), sum(x) OVER (ORDER BY x)
   FROM (VALUES (1), (2), (2)) v(x);                               -- => 1|1|NULL|1 / 2|2|1|5 / 2|3|2|5
 SELECT x, sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
@@ -431,32 +456,29 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `split_part(s, sep, n)` | `(string_to_array(s, sep))[n]` |
 | `overlay` | `left`, `right` and `\|\|` |
 | `initcap`, `reverse`, `translate`, `ascii`, `chr`, `starts_with` | `s LIKE 'x%'` for `starts_with`; the rest in the application |
-| `sha256`, `sha512` | `digest(x, 'sha256')` (`pgcrypto`) |
+| `sha224`, `sha256`, `sha384`, `sha512` | `digest(x, 'sha256')` (`pgcrypto`) |
 | `regexp_match`, `regexp_matches`, `regexp_split_to_array`, `regexp_split_to_table`, `regexp_count`, `substring(x FROM pattern)` | `regexp_replace(s, '^.*(pattern).*$', '\1')`, `string_to_array` |
-| `mod`, `div`, `sign`, `sqrt`, `ln`, `log`, `exp`, `pi`, `gcd`, `width_bucket` | `%`, `/`, `CASE`, `power(x, 0.5)` |
-| `random`, `setseed`, `uuidv7` | `hashtext(gen_random_uuid()::text)`; generate UUIDv7 in the client |
-| `to_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `date_bin`, `justify_days`, `justify_hours`, `isfinite`, `timeofday` | ISO literals, `make_date`, `date_trunc` |
-| `to_json`, `array_to_json` | `to_jsonb` |
+| `mod`, `div`, `sign`, `sqrt`, `cbrt`, `ln`, `log`, `exp`, `pi`, `gcd`, `lcm`, `factorial`, `width_bucket`, `random_normal` and trigonometry | `%`, `/`, `CASE`, `power(x, 0.5)` |
+| `to_date`, `to_number`, `make_time`, `make_timestamp`, `make_timestamptz`, `date_bin`, `justify_days`, `justify_hours`, `justify_interval`, `isfinite`, `timeofday` | ISO literals, `make_date`, `date_trunc` |
+| `to_json`, `array_to_json`, `json_object`, `JSON_ARRAY`, `JSON_SCALAR`, `JSON_SERIALIZE`, `x IS JSON` | `to_jsonb`, `jsonb_build_object`, `jsonb_build_array` |
 | `jsonb_each`, `jsonb_each_text`, `jsonb_object_keys`, `jsonb_to_record`, `jsonb_to_recordset` | `->`, `jsonb_array_elements`, `jsonb_populate_record` |
-| `jsonb_object_agg`, `json_object_agg` | Build the object in the application |
+| `jsonb_object_agg`, `json_object_agg`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG` | `jsonb_agg`, or build the object in the application |
 | `jsonb_insert`, `jsonb_strip_nulls`, `jsonb_pretty` | `jsonb_set`, `-` |
-| `jsonb_path_query`, `jsonb_path_query_first`, `jsonb_path_exists`, `jsonb_path_match` | `jsonb_path_query_array(...) -> 0` |
 | `json_array_length` | `jsonb_array_length(x::jsonb)` |
 | `array_append`, `array_prepend`, `array_cat` | `\|\|` |
-| `array_position`, `array_positions`, `array_replace`, `array_fill`, `trim_array`, `generate_subscripts` | `unnest(...) WITH ORDINALITY`, `cardinality` |
+| `array_positions`, `array_replace`, `array_fill`, `trim_array` | `unnest(...) WITH ORDINALITY` |
 | `string_to_table` | `unnest(string_to_array(...))` |
 | `range_intersect_agg`, `multirange(range)` | `max(lower(r))`, `min(upper(r))`; the constructor of the type, such as `int4multirange(r)` |
 | `broadcast`, `netmask`, `hostmask`, `set_masklen` | None |
 | `ts_headline`, `strip`, `tsvector_to_array`, `numnode`, `querytree` | None |
-| `word_similarity`, `show_trgm`, `show_limit` | `similarity` |
+| `word_similarity`, `strict_word_similarity`, `show_trgm`, `<%`, `<<%` | `similarity` |
 | `cosine_distance`, `l2_distance`, `inner_product`, `l1_distance`, `vector_dims`, `vector_norm`, `l2_normalize` | [Vector operators](types-and-operators.md#vector-operators) |
 | `stddev`, `variance`, `corr`, `covar_pop`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
-| `currval`, `lastval` | `INSERT ... RETURNING` |
-| `pg_get_functiondef`, `pg_get_keywords` | `pg_proc.prosrc` |
-| `to_regtype`, `to_regproc` | `SELECT oid FROM pg_type WHERE typname = …`, `to_regprocedure` |
-| `pg_collation_is_visible`, `pg_opclass_is_visible`, `pg_operator_is_visible`, `pg_ts_config_is_visible`, `pg_tablespace_location`, `pg_partition_ancestors`, `getdatabaseencoding` | None |
+| `pg_get_keywords`, `pg_input_is_valid`, `pg_input_error_info` | None |
+| `to_regrole`, `to_regoper`, `to_regcollation`, `to_regtypemod` | A query on the catalog |
+| `pg_opclass_is_visible`, `pg_operator_is_visible`, `pg_ts_config_is_visible`, `pg_tablespace_location`, `pg_partition_ancestors` | None |
 | `pg_cancel_backend`, `pg_terminate_backend` | The protocol's CancelRequest |
-| `pg_postmaster_start_time`, `inet_server_addr`, `inet_client_addr`, `pg_wal_lsn_diff` | None |
+| `inet_server_addr`, `inet_client_addr`, `pg_wal_lsn_diff`, `pg_my_temp_schema`, `normalize` | None |
 | `enum_range`, `enum_first`, `enum_last` | `pg_enum` |
 
 ```sql

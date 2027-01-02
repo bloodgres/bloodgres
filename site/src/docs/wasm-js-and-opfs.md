@@ -3,7 +3,7 @@ title: JavaScript, WebAssembly and OPFS
 description: The npm and JSR package @bloodgres/bloodgres for Node, Deno, browsers and workers, with every export, type mapping, limit and error, OPFS persistence, the wire helpers and the raw WebAssembly ABI.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wasm-js-and-opfs.md
 order: 12
-applies_to: Package @bloodgres/bloodgres, version 0.6.2 (Phases 0-18), Node 18 or later, Deno, current browsers
+applies_to: Package @bloodgres/bloodgres, version 0.7.0 (Phases 0-18), Node 18 or later, Deno, current browsers
 scope: Install, Bloodgres, BloodgresSession, type decoding and parameters, transactions, branches, images, OPFS storage, wire module, WASM ABI, differences from the native engine
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wire.ts, js/dist/mod.d.ts, js/dist/opfs.d.ts, js/dist/wire.d.ts, blood/pkg/bloodgres_wasm/src, docs/PACKAGING.md

@@ -3,7 +3,7 @@ title: Bloodgres reference for LLMs and agents
 description: Entry point of the Bloodgres reference. States what Bloodgres is, which file answers which question, how to run it, what it does not do, and the rules to follow when you write SQL or code for it.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/index.md
 order: 0
-applies_to: Bloodgres 0.6.2 (Phases 0-18), all targets
+applies_to: Bloodgres 0.7.0 (Phases 0-18), all targets
 scope: Routing table, execution modes, architecture facts, capability summary, versions, rules for generated code
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wasm-js-and-opfs.md](wasm-js-and-opfs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, README.md, docs/PACKAGING.md, crates/bloodgres/src/lib.rs, js/src/mod.ts, blood/pkg/bloodgres/src/engine.blood

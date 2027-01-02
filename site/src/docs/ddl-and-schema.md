@@ -3,7 +3,7 @@ title: DDL and schema
 description: Every CREATE, ALTER, DROP, TRUNCATE and COMMENT form in Bloodgres, with constraint rules, index methods, partitioning, ignored options and exact SQLSTATEs.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/ddl-and-schema.md
 order: 2
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18); all targets (native, WASM, C ABI)
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18); all targets (native, WASM, C ABI)
 scope: Databases, tables, columns, constraints, sequences, indexes (B-tree, GIN, HNSW), views, materialized views, enums, extensions, partitioning, ALTER, DROP, TRUNCATE, COMMENT
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [security-auth-and-rls.md](security-auth-and-rls.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/pgdump_cat13.blood, blood/pkg/bloodgres/src/sql.blood, blood/pkg/bloodgres/src/ddl.blood, blood/pkg/bloodgres/src/constraints.blood, blood/pkg/bloodgres/src/fk.blood, blood/pkg/bloodgres/src/fk_ddl.blood, blood/pkg/bloodgres/src/secindex.blood, blood/pkg/bloodgres/src/partition11.blood, blood/pkg/bloodgres/src/merge_mview10.blood, blood/pkg/bloodgres/src/hnsw.blood, blood/pkg/bloodgres/src/gin9.blood, blood/pkg/bloodgres/src/range_net10.blood

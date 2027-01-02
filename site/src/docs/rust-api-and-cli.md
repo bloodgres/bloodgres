@@ -3,7 +3,7 @@ title: Rust API and command-line tool
 description: Every public item of the bloodgres and bloodgres-sys crates with signatures, limits and errors, Laravel for Rust wiring, and every subcommand, flag, output line and exit code of the bloodgres CLI.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/rust-api-and-cli.md
 order: 11
-applies_to: Crates bloodgres and bloodgres-sys, version 0.6.2 (Phases 0-18), Rust edition 2024, rustc 1.88 or later
+applies_to: Crates bloodgres and bloodgres-sys, version 0.7.0 (Phases 0-18), Rust edition 2024, rustc 1.88 or later
 scope: Cargo setup, Server, ServerBuilder, ServerConfig, shared, Engine, Session, Snapshot, PITR, auth and TLS types, errors, raw FFI, Laravel wiring, CLI serve, snapshot, dump, restore, verify
 related: [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [replication-and-cdc.md](replication-and-cdc.md), [security-auth-and-rls.md](security-auth-and-rls.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs, crates/bloodgres/src/ffi.rs, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/bin/bloodgres.rs, crates/bloodgres-sys/src/lib.rs, docs/PACKAGING.md
