@@ -256,7 +256,7 @@ async fn c4_h1_rolled_back_ddl_touches_nobody_else() {
     b.batch_execute("ALTER TYPE mood ADD VALUE 'happy'; CREATE EXTENSION vector; DROP INDEX t_plain").await.expect("their DDL");
     a.batch_execute("ROLLBACK TO SAVEPOINT s; COMMIT").await.expect("rollback to savepoint");
     assert_eq!(rows(&a, "SELECT 'happy'::mood").await, ["happy"]);
-    assert_eq!(rows(&a, "SELECT extname FROM pg_extension").await, ["vector"]);
+    assert_eq!(rows(&a, "SELECT extname FROM pg_extension WHERE extname <> 'plpgsql'").await, ["vector"]);
     assert_eq!(rows(&a, "SELECT relname FROM pg_class WHERE relname IN ('t_plain', 'side', 'side2')").await, ["side"]);
 
     a.batch_execute("BEGIN; DROP INDEX t_k").await.expect("drop index");

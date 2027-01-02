@@ -4571,7 +4571,7 @@ fn dump_database_sql(
          WHERE {NS_USER_FILTER} \
          ORDER BY n.nspname"
     ))?;
-    let ext_rows = sess.query("SELECT oid, extname FROM pg_extension ORDER BY extname")?;
+    let ext_rows = sess.query("SELECT oid, extname FROM pg_extension WHERE extname <> 'plpgsql' ORDER BY extname")?;
     let enum_rows = sess.query(&format!(
         "SELECT t.oid, n.nspname, t.typname, e.enumlabel \
          FROM pg_type t \
@@ -4679,7 +4679,7 @@ fn dump_database_sql(
     let con_rows = sess.query(
         "SELECT oid, conname, contype, conrelid, confrelid, contypid, \
                 pg_catalog.pg_get_constraintdef(oid) \
-         FROM pg_catalog.pg_constraint \
+         FROM pg_catalog.pg_constraint WHERE contype <> 'n' \
          ORDER BY conrelid, contype, conname",
     )?;
     let viewdef_rows = sess.query(&format!(

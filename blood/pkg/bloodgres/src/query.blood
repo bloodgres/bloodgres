@@ -1188,6 +1188,7 @@ fn parse_target(mut p: Parser, mut pl: Planner, st: EngineState, mut targets: Ve
             if wanted {
                 let prog = empty_prog()
                 emit_scope_col(mut prog, pl.scopes[level].cols, 0u64, i, star_rel.len() == 0u64)?
+                expand_virtual(pl, st, mut prog, level, i, pl.scopes[level].cols[i].virt)?
                 prog.result_oid = c.oid
                 targets.push(move prog)
                 cols.push(col_desc_new(c.label.clone(), c.oid))
@@ -1395,7 +1396,9 @@ fn apply_using_cols(st: EngineState, mut pl: Planner, item: FromItem, names: Vec
         let (co, _) = resolve_cmp_coll(st, pl.scopes[level].cols[l].coll_oid, if pl.scopes[level].cols[l].coll_oid != 0u32 { 2u8 } else { 0u8 }, pl.scopes[level].cols[r].coll_oid, if pl.scopes[level].cols[r].coll_oid != 0u32 { 2u8 } else { 0u8 })?
         let first = cond.code.len() == 0u64
         emit_scope_col(mut cond, pl.scopes[level].cols, 0u64, l, true)?
+        expand_virtual(pl, st, mut cond, level, l, pl.scopes[level].cols[l].virt)?
         emit_op(mut cond, OP_LOAD_COL, 0u8, r.to_u32())
+        expand_virtual(pl, st, mut cond, level, r, pl.scopes[level].cols[r].virt)?
         emit_op(mut cond, OP_EQ, pack_coll_aux(collation_spec_of(st, co)), 0u32)
         if !first { emit_op(mut cond, OP_AND, 0u8, 0u32) }
         pl.scopes[level].cols[r].qualified_only = true
@@ -1583,7 +1586,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
             if fn_kind == SRF_JSON_TABLE { call.push(compile_json_table(mut p, mut pl, st, mut defs)?) }
             else if fn_kind != 0u8 {
                 let c = if fn_kind >= SRF_SCALAR { compile_plain_srf(mut p, mut pl, st, fn_kind, name)? } else { compile_srf(mut p, mut pl, st, fn_kind)? }
-                for ci in 0u64..c.cols.len() { defs.push(output_column(if fn_kind >= SRF_SCALAR { name.clone() } else { srf_col_name_at(fn_kind, ci) }, c.cols[ci])) }
+                for ci in 0u64..c.cols.len() { defs.push(output_column(if fn_kind >= SRF_SCALAR || fn_kind == SRF_FROM_SCALAR { name.clone() } else { srf_col_name_at(fn_kind, ci) }, c.cols[ci])) }
                 call.push(move c)
             } else {
                 let qfn = if schema.len() > 0u64 { "${schema}.${name}" } else { name.clone() }
@@ -1698,6 +1701,7 @@ fn parse_from_item(mut p: Parser, mut pl: Planner, st: EngineState, mut from: Ve
     for d in defs {
         scope_push_col(mut pl.scopes[level], rel, d.name, d.oid, false)
         let last = pl.scopes[level].cols.len() - 1u64
+        if src == SRC_TABLE && col_is_virtual(d) { pl.scopes[level].cols[last].virt = virtual_toks(st.tables[index].cols, last - offset) }
         pl.scopes[level].cols[last].coll_oid = d.collation_oid
         if right_nullable {
             pl.scopes[level].cols[last].nullable_join = true
@@ -2237,7 +2241,12 @@ fn row_positions(rows: Vec<RowRecord>, ids: Vec<i64>, deadline_ns: u64) -> Vec<u
     move out
 }
 
-const KNN_MIN_FETCH: u64 = 64u64
+/// How many rows an hnsw index is asked for first, of a query that wants `want`.
+fn knn_fetch(st: EngineState, cx: ExecCx, want: u64) -> u64 {
+    let ef = active_hnsw_ef_search(st, cx.gucs)
+    if want > ef { want } else { ef }
+}
+
 const KNN_MIN_BEAM: u64 = 128u64
 
 /// The vector or spatial KNN index that answers `ORDER BY col (<=>|<->|<#>) value LIMIT n`,
@@ -2262,9 +2271,9 @@ fn knn_index(plan: QueryPlan, st: EngineState, snap: Snapshot) -> i64 {
     let at: i64 = -1i64
     for i in 0u64..st.indexes.len() {
         let ix: view IndexDef = st.indexes[i]
-        if ix.table_oid != st.tables[ti].oid || !ix.sec_index.built || !index_visible(st, snap, ix) || !index_leads_with(ix, st.tables[ti], term.col) { continue }
+        if ix.table_oid != st.tables[ti].oid || !ix.sec_index.built || !index_visible(st, snap, ix) || !(index_leads_with(ix, st.tables[ti], term.col) || index_serves_knn(st, ix, ti, term.col, core.where_prog)) { continue }
         if is_vec {
-            if text_is(ix.method, "hnsw") && vmetric != IVF_METRIC_IP && ix.metric_l2 == (vmetric == IVF_METRIC_L2) { at = i.to_i64() }
+            if text_is(ix.method, "hnsw") && hnsw_metric(ix.sec_index.hnsw) == vmetric { at = i.to_i64() }
             else if text_is(ix.method, "ivfflat") && ix.sec_index.ivf.metric == vmetric { at = i.to_i64() }
         } else if sidx_uses_rtree(ix) && ix.sec_index.rtree.kind == GS_RT_GEOM {
             at = i.to_i64()
@@ -2328,10 +2337,9 @@ fn knn_input_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
     if text_is(ix.method, "ivfflat") {
         let query = as_vec_f32(v)?
         let metric: u8 = if last.op == OP_L2_DIST { IVF_METRIC_L2 } else if last.op == OP_INNER_PRODUCT { IVF_METRIC_IP } else { IVF_METRIC_COSINE }
-        let probes = active_ivfflat_probes(st, cx.gucs)
         let fetch = if core.where_prog.code.len() > 0u64 || want > total { total } else { sat_add_u64(want * 4u64, 16u64) }
         if fetch == 0u64 { fetch = 1u64 }
-        let .Some(near) = index_search_ivf_watched(ix, query, metric, fetch, probes, cx.deadline_ns)? else { return .None }
+        let .Some(near) = index_search_vector(st, env.snap, cx.gucs, at.to_u64(), query, metric, fetch, cx.deadline_ns)? else { return .None }
         let ids: Vec<i64> = Vec.with_capacity(near.len())
         for hit in near { ids.push(hit.0) }
         let out = knn_collect_rows(st, env, mut cx, ti, core.where_prog, ids)?
@@ -2360,14 +2368,13 @@ fn knn_input_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: ExecC
     }
 
     // 3. HNSW vector KNN.
-    let l2 = last.op == OP_L2_DIST
+    let metric = hnsw_metric(ix.sec_index.hnsw)
     if bounds.limit > total || bounds.skip > total { return .None }
-    let fetch = if want * 4u64 > KNN_MIN_FETCH { want * 4u64 } else { KNN_MIN_FETCH }
+    let fetch = knn_fetch(st, cx, want)
     if fetch > total / 4u64 { return .None }
     let query = as_vec_f32(v)?
     while fetch <= total / 4u64 {
-        let beam = if fetch > KNN_MIN_BEAM { fetch } else { KNN_MIN_BEAM }
-        let .Some(near) = index_search_knn_watched(ix, query, l2, fetch, beam, cx.deadline_ns)? else { return .None }
+        let .Some(near) = index_search_vector(st, env.snap, cx.gucs, at.to_u64(), query, metric, fetch, cx.deadline_ns)? else { return .None }
         let ids: Vec<i64> = Vec.with_capacity(near.len())
         for hit in near { ids.push(hit.0) }
         let out = knn_collect_rows(st, env, mut cx, ti, core.where_prog, ids)?

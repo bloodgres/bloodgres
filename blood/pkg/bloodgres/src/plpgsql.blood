@@ -34,6 +34,7 @@ pub fn validate_generated(st: EngineState, snap: Snapshot, table: str, cols: Vec
         if !is_immutable(prog) { fail pg_err(SqlState.InvalidObjectDefinition, "generation expression is not immutable") }
         check_default_type(st, cols[ci].name, prog.result_oid, cols[ci].oid)?
     }
+    validate_virtual(st, snap, table, cols)?
 }
 
 /// A generated column whose expression uses column `ci`.
@@ -61,6 +62,7 @@ pub fn add_generated(st: EngineState, ti: u64, mut changed: Vec<u64>) {
 pub fn apply_generated(st: EngineState, ti: u64, mut row: Vec<Val>, env: QueryEnv, mut cx: ExecCx) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     for ci in 0u64..st.tables[ti].cols.len() {
         if st.tables[ti].cols[ci].generated_toks.len() == 0u64 { continue }
+        if col_is_virtual(st.tables[ti].cols[ci]) { row[ci] = Val.Null; continue }
         let table_oid = st.tables[ti].oid
         let at: u64 = 0u64
         while at < cx.defaults.len() && !(cx.defaults[at].table_oid == table_oid && cx.defaults[at].ci == ci) { at = at + 1u64 }
@@ -261,7 +263,7 @@ fn current_of(st: EngineState, cx: ExecCx, oid: u32) -> Option<i64> {
 }
 
 /// currval(regclass)
-pub fn eval_currval(st: EngineState, snap: Snapshot, seq: Val, cx: ExecCx) -> Val fails { PgError } {
+pub fn eval_a6_currval(st: EngineState, snap: Snapshot, seq: Val, cx: ExecCx) -> Val fails { PgError } {
     let ti = sequence_arg(st, snap, seq)?
     need_sequence(st, snap, ti, PRIV_USAGE | PRIV_SELECT)?
     let .Some(v) = current_of(st, cx, st.tables[ti].oid) else { fail pg_err(custom_state("55000"), "currval of sequence \"${st.tables[ti].name}\" is not yet defined in this session") }
@@ -349,7 +351,7 @@ fn eval_routine_fn(fn_id: u32, args: Vec<Val>, st: EngineState, env: QueryEnv, m
     if fn_id == FN_TXID_CURRENT { return Val.Int((if st.running_xid != 0u64 { st.running_xid } else { env.snap.self_xid }).to_i64()) }
     if fn_id > FN_A6_SEQ_VALUE && is_fn_a6(fn_id) { return eval_fn_a6(fn_id, args, st, env, mut cx)? }
     for a in args { if val_is_null(a) { return Val.Null } }
-    if fn_id == FN_A6_CURRVAL { return eval_currval(st, env.snap, args[0u64], cx)? }
+    if fn_id == FN_A6_CURRVAL { return eval_a6_currval(st, env.snap, args[0u64], cx)? }
     if fn_id == FN_A6_LASTVAL { return eval_lastval(st, env.snap, cx)? }
     if fn_id == FN_A6_SEQ_VALUE { return eval_pg_sequence_last_value(st, env.snap, args[0u64], cx)? }
     if fn_id == FN_REGCLASS_NAME { return Val.Text(regclass_name(st, env.snap, val_as_i64(args[0u64]))) }
@@ -1778,7 +1780,7 @@ pub fn compile_user_call(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
 /// `name` as a whole row in an expression: every column of the relation `name`, as one document.
 /// Or a PL/pgSQL variable. False when it is neither.
 @overflow(wrap)
-pub fn compile_variable(mut pl: Planner, mut prog: ExprProg, qual: str, name: str) -> bool fails { PgError } {
+pub fn compile_variable(mut pl: Planner, st: EngineState, mut prog: ExprProg, qual: str, name: str) -> bool fails { PgError } {
     for v in pl.vars {
         if v.name == name && v.rel == qual {
             emit_op(mut prog, OP_LOAD_PARAM, 0u8, v.at.to_u32())
@@ -1790,17 +1792,20 @@ pub fn compile_variable(mut pl: Planner, mut prog: ExprProg, qual: str, name: st
     for depth in 0u64..pl.scopes.len() {
         let level = pl.scopes.len() - 1u64 - depth
         let argc: u64 = 0u64
+        let nullable = false
         for i in 0u64..pl.scopes[level].cols.len() {
             let c: view ScopeCol = pl.scopes[level].cols[i]
             if c.rel != name || c.hidden { continue }
+            if c.nullable_join { nullable = true }
             emit_const(mut prog, Val.Text(c.label.clone()))
             emit_op(mut prog, if depth == 0u64 { OP_LOAD_COL } else { OP_LOAD_OUTER }, depth.to_u8(), i.to_u32())
+            expand_virtual(pl, st, mut prog, level, i, c.virt)?
             if c.oid == OID_TIMESTAMP { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TS_ISO) }
             argc = argc + 2u64
         }
         if argc == 0u64 { continue }
         if argc > 254u64 { fail pg_err(SqlState.ProgramLimitExceeded, "a row of more than 127 columns cannot be used as a value") }
-        emit_op(mut prog, OP_CALL_FN, argc.to_u8(), FN_JSONB_BUILD_OBJECT)
+        if nullable { emit_op(mut prog, OP_JSON_ROW, 2u8, (argc / 2u64).to_u32()) } else { emit_op(mut prog, OP_CALL_FN, argc.to_u8(), FN_JSONB_BUILD_OBJECT) }
         prog.result_oid = OID_JSONB
         return true
     }
@@ -4615,6 +4620,7 @@ fn raise_heard(st: EngineState, level: u64, cx: ExecCx) -> bool {
 /// RAISE and a failed ASSERT.
 @overflow(wrap)
 fn pl_raise_now(st: EngineState, op: PlOp, vals: Vec<Val>, cols: Vec<ColDesc>, mut cx: ExecCx) fails { PgError } {
+    if op.b == RAISE_ASSERT && !guc_plpgsql_check_asserts(guc_live(st, cx.gucs)) { return }
     let out = std.bytes.Bytes.new()
     let arg: u64 = 0u64
     let i: u64 = 0u64
@@ -5282,7 +5288,7 @@ fn pl_setting(st: EngineState, snap: Snapshot, op: PlOp) -> TxnGuc fails { PgErr
     if is_role_setting(op.text) { fail pg_err_of(SqlState.FeatureNotSupported, if snap.definer { "cannot set parameter \"%\" within security-definer function" } else { "setting \"%\" in a function is not supported" }, op.text) }
     check_cluster_guc(st, snap, op.text, op.strict)?
     let raw_value: Option<str> = if op.names.len() > 0u64 { .Some(op.names[0u64].clone()) } else { .None }
-    TxnGuc { name: op.text.clone(), value: normalize_guc_value(op.text, move raw_value)?, local: op.strict }
+    TxnGuc { name: op.text.clone(), value: normalize_live_guc(st, st.running_gucs, op.text, move raw_value)?, local: op.strict, session_id: st.running_session }
 }
 
 /// One statement of EXECUTE.
@@ -6125,6 +6131,8 @@ pub fn trigger_set(st: EngineState, snap: Snapshot, ti: u64, event: u8, assigned
     if st.triggers.len() == 0u64 { return move s }
     let table_oid = st.tables[ti].oid
     let mine: Vec<u64> = []
+    // ENABLE REPLICA and ENABLE ALWAYS are not kept apart, so a replica fires none.
+    if guc_is_replica_role(guc_live(st, [])) { return move s }
     for i in 0u64..st.triggers.len() {
         let t: view TriggerDef = st.triggers[i]
         if t.table_oid != table_oid || !t.enabled || (t.events & event) == 0u8 || !trigger_seen(st, snap, i) { continue }
