@@ -33,7 +33,7 @@ All tracking issues and milestones live on GitHub:
 
 `v0.7.0` holds the work of both milestones below: `v0.6.3` was not released on its own.
 
-*Verified on `v0.7.0`: `1014/1014` Blood tests (`0 unsafe`/FFI in `149` files), `205/205` Rust release tests with live **PostgreSQL 18.7**, `61/61` Node + `63/63` Deno WASM tests, `7/7` live connector suites, `6.37 MiB` `libbloodgres.a`, `1.59 MiB` gzipped zero-import WASM, and `8.22 MiB` stripped CLI.*
+*Verified on `v0.7.0`: `1019/1019` Blood tests (`0 unsafe`/FFI in `149` files), `206/206` Rust release tests with live **PostgreSQL 18.7**, `61/61` Node + `63/63` Deno WASM tests, `7/7` live connector suites, `6.38 MiB` `libbloodgres.a`, `1.59 MiB` gzipped zero-import WASM, and `8.24 MiB` stripped CLI.*
 
 **Left over from these issues:**
 

@@ -548,4 +548,4 @@ config :my_app, MyApp.Repo,
 BLOODGRES_LIB_DIR="$PWD/blood/target" BLOODGRES_BIN="$PWD/target/release/bloodgres" ./scripts/test-connectors.sh
 ```
 
-Runs the C, C++, Python, Java and JavaScript suites. For Go, run `go test ./...` in `connectors/go`. The Kotlin connector has no test suite.
+Runs the suites of all seven connectors: `c`, `cpp`, `python`, `java`, `node`, `go` and `kotlin`. Name some of them to run only those.

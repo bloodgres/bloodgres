@@ -53,9 +53,9 @@ No error tells you about these. Check generated migrations for them.
 
 | Statement | Rule |
 | --- | --- |
-| `CREATE DATABASE [IF NOT EXISTS] name` | Superuser or `CREATEDB` (`42501`). Not in a transaction block (`25001`). Exists: `42P04` |
+| `CREATE DATABASE [IF NOT EXISTS] name` | Superuser or `CREATEDB` (`42501`). Not in a transaction block (`25001`). Exists: `42P04`. The role that runs it owns the database, if there is no `OWNER role`. It gets the extensions of `template1` and the rights on its schema `public`, but no tables; with `TEMPLATE template0` it gets neither |
 | `DROP DATABASE [IF EXISTS] name` | Superuser. Not in a transaction block (`25001`). Missing: `3D000`. Current database, or one with a logical replication slot: `55006` |
-| Connecting to a name that does not exist | **Creates the database.** On a standby it fails with `25006` instead |
+| Connecting to a name that does not exist | **Creates the database**, for a superuser or a role with `CREATEDB`, which then owns it. Anybody else gets `3D000`. On a standby it fails with `25006` instead |
 
 `CREATE DATABASE IF NOT EXISTS` is an extension over PostgreSQL. Queries never cross databases.
 

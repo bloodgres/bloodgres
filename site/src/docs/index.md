@@ -109,8 +109,8 @@ db.close();
 | Network | Loopback TCP on a free port, and a private Unix socket |
 | Text | UTF-8, ordered as in `en_US.UTF-8` by default (`a`, `A`, `b`, `Z`); `COLLATE "C"` orders by bytes, and `CREATE COLLATION` is supported |
 | Time | `timestamptz` output in UTC by default; `SET TIME ZONE` changes it for the session |
-| WASM | 1,625.3 KiB (1.59 MiB; 1,664,285 bytes) with gzip, 4 MiB stack, no imports |
-| Native library | `libbloodgres.a`, 6.37 MiB (6,678,170 bytes; `.text` 4,787,224 bytes / 4.57 MiB) on Linux x86-64 |
+| WASM | 1,633.2 KiB (1.59 MiB; 1,672,440 bytes) with gzip, 4 MiB stack, no imports |
+| Native library | `libbloodgres.a`, 6.38 MiB (6,695,002 bytes; `.text` 4,792,296 bytes / 4.57 MiB) on Linux x86-64 |
 
 ## Capability summary {#capabilities}
 
