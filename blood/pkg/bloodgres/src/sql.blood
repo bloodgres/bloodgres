@@ -2300,7 +2300,8 @@ struct InsertPlan {
     checks: Vec<ExprProg>
     guards: Vec<ExprProg>
     sys_cols: bool = false       // does RETURNING read tableoid?
-    rows: Vec<Vec<Val>> = []     // of COPY or of VALUES with only literals, in place of values and query
+    rows: Vec<Vec<Val>> = []     // of COPY or of a VALUES list, in place of values and query
+    holes: Vec<ValueHole> = []   // what is missing in `rows`, in their order
     unheeded: Vec<u64> = []      // columns that OVERRIDING USER VALUE gives their default
 }
 
@@ -2590,32 +2591,72 @@ fn parse_assignments(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, m
     }
 }
 
+/// A value of a VALUES list that is not a literal.
+struct ValueHole {
+    row: u64
+    at: u64
+    param: u32              // the number of the parameter it is, from 1, or 0
+    prog: Vec<ExprProg>     // otherwise its program; none: DEFAULT
+}
+
+fn uneven_values() -> PgError { pg_err(SqlState.SyntaxError, "VALUES lists must all be the same length") }
+
+/// The rows of a VALUES list with two of them or more. Only what is no literal and no parameter is compiled, and that
+/// is left to `holes`. Empty, with nothing consumed, for one row, and for columns that are not to be given values.
 @overflow(wrap)
-/// The rows of a long VALUES list if every one has only literals that their columns take as they are: compiling
-/// an expression for each would cost more than storing the rows. Empty, with `p` where it was, for any other list.
-fn literal_rows(mut p: Parser, cols: Vec<ColumnDef>, targets: Vec<u64>, all: bool) -> Vec<Vec<Val>> {
-    let start = p.pos
-    let rows: Vec<Vec<Val>> = []
+fn value_rows(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, targets: Vec<u64>, all: bool, mut holes: Vec<ValueHole>) -> Vec<Vec<Val>> fails { PgError } {
     for dest in targets {
-        if cols[dest].generated_toks.len() > 0u64 || cols[dest].identity == 97u8 { return [] }
+        if st.tables[ti].cols[dest].generated_toks.len() > 0u64 || st.tables[ti].cols[dest].identity == 97u8 { return [] }
     }
-    while p_eat_sym(mut p, "(") {
+    if !p_is_sym(p, "(") { return [] }
+    let end = p.pos
+    let depth: u64 = 0u64
+    while end < p.toks.len() && p.toks[end].kind != TOK_EOF {
+        if p_sym_at(p, end, "(") { depth += 1u64 }
+        else if p_sym_at(p, end, ")") { depth -= 1u64; if depth == 0u64 { break } }
+        end += 1u64
+    }
+    if !p_sym_at(p, end + 1u64, ",") { return [] }
+    let rows: Vec<Vec<Val>> = []
+    while true {
+        p_require_sym(mut p, "(")?
         let row: Vec<Val> = Vec.with_capacity(targets.len())
-        while row.len() < targets.len() {
-            let .Some(v) = literal_for(mut p, cols[targets[row.len()]].oid) else { break }
-            row.push(move v)
+        while !p_is_sym(p, ")") && !p_at_end(p) {
+            if row.len() == targets.len() {
+                // Too many, but an error in it comes first.
+                let _ = compile_expr(mut p, mut pl, st)?
+                while p_eat_sym(mut p, ",") { let _ = compile_expr(mut p, mut pl, st)? }
+                p_require_sym(mut p, ")")?
+                fail if rows.len() > 0u64 { uneven_values() } else { pg_err(SqlState.SyntaxError, "INSERT has more expressions than target columns") }
+            }
+            let oid = st.tables[ti].cols[targets[row.len()]].oid
+            let from = p.pos
+            let lit = literal_for(mut p, oid)
+            if lit is .Some(_) && !p_is_sym(p, ",") && !p_is_sym(p, ")") { lit = .None; p.pos = from }
+            if lit is .Some(v) {
+                row.push(v.clone())
+            } else {
+                let hole = ValueHole { row: rows.len(), at: row.len(), param: 0u32, prog: [] }
+                if !p_eat_kw(mut p, "default") {
+                    let prog = compile_expr(mut p, mut pl, st)?
+                    infer_param(mut pl, mut prog, 0u64, prog.code.len(), oid)
+                    let ins = prog.code[0u64]
+                    if prog.code.len() == 1u64 && ins.op == OP_LOAD_PARAM && pl.env.param_oids[ins.arg.to_u64()] == oid { hole.param = ins.arg + 1u32 }
+                    else { assign_typed(st, mut prog, oid); hole.prog.push(move prog) }
+                }
+                holes.push(move hole)
+                row.push(Val.Null)
+            }
             if !p_eat_sym(mut p, ",") { break }
+            if p_is_sym(p, ")") { fail pg_err(SqlState.SyntaxError, "syntax error at or near ')'") }
         }
-        let whole = row.len() == targets.len() || !all && row.len() > 0u64
-        if !whole || p_sym_at(p, p.pos - 1u64, ",") || !p_eat_sym(mut p, ")") { break }
+        p_require_sym(mut p, ")")?
+        if rows.len() > 0u64 && row.len() != rows[0u64].len() { fail uneven_values() }
+        if all && row.len() < targets.len() { fail pg_err(SqlState.SyntaxError, "INSERT has more target columns than expressions") }
         rows.push(move row)
-        if !p_eat_sym(mut p, ",") {
-            if rows.len() < 2u64 { break }
-            return move rows
-        }
+        if !p_eat_sym(mut p, ",") { return move rows }
     }
-    p.pos = start
-    []
+    move rows
 }
 
 /// The literal at `p` as the expression compiler has it, if a column of type `oid` takes it without a cast.
@@ -2676,13 +2717,14 @@ fn plan_insert(mut p: Parser, mut pl: Planner, st: EngineState) -> InsertPlan fa
 
     let values: Vec<Vec<ExprProg>> = Vec.new()
     let rows: Vec<Vec<Val>> = []
+    let holes: Vec<ValueHole> = []
     let query: Vec<QueryPlan> = Vec.new()
     if p_eat_kw(mut p, "default") {
         p_require_kw(mut p, "values")?
         let none: Vec<ExprProg> = Vec.new()
         values.push(move none)
     } else if p_eat_kw(mut p, "values") {
-        rows = literal_rows(mut p, st.tables[ti].cols, targets, has_column_list)
+        rows = value_rows(mut p, mut pl, st, ti, targets, has_column_list, mut holes)?
         while rows.len() == 0u64 {
             p_require_sym(mut p, "(")?
             let row: Vec<ExprProg> = Vec.with_capacity(targets.len())
@@ -2764,7 +2806,7 @@ fn plan_insert(mut p: Parser, mut pl: Planner, st: EngineState) -> InsertPlan fa
     let reads = if (conflict.len() > 0u64 && conflict[0u64].has_target) || read_cols.len() > 0u64 { PRIV_SELECT } else { 0u32 }
     let changed: [u32; 2] = if upsert { [PRIV_UPDATE, PRIV_SELECT] } else { [0u32, 0u32] }
     let guards = target_guards(mut pl, st, ti, 0u32, [[0u32, 0u32], [PRIV_INSERT, reads], changed, changed, [0u32, 0u32], [0u32, 0u32]])?
-    InsertPlan { ti, targets: move targets, values: move values, query: move query, conflict: move conflict, returning: move returning, ret_cols: move ret_cols, checks: move checks, guards: move guards, unheeded: move unheeded, rows: move rows, sys_cols }
+    InsertPlan { ti, targets: move targets, values: move values, query: move query, conflict: move conflict, returning: move returning, ret_cols: move ret_cols, checks: move checks, guards: move guards, unheeded: move unheeded, rows: move rows, holes: move holes, sys_cols }
 }
 
 @overflow(wrap)
@@ -3457,6 +3499,8 @@ fn build_insert_row(
     exprs: Vec<ExprProg>,
     source: Vec<Val>,
     from_query: bool,
+    number: u64,
+    mut hole: u64,
 ) -> Vec<Val> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let ti = plan.ti
     let ncols = st.tables[ti].cols.len()
@@ -3472,10 +3516,22 @@ fn build_insert_row(
     while i < count && i < plan.targets.len() {
         let dest = plan.targets[i]
         if plan.unheeded.contains(dest) {
+            if hole < plan.holes.len() && plan.holes[hole].row == number && plan.holes[hole].at == i { hole = hole + 1u64 }
             i = i + 1u64
             continue
         }
-        if from_query {
+        if from_query && hole < plan.holes.len() && plan.holes[hole].row == number && plan.holes[hole].at == i {
+            let h: view ValueHole = plan.holes[hole]
+            hole = hole + 1u64
+            if h.param != 0u32 {
+                let at = h.param.to_u64() - 1u64
+                row[dest] = coerce_to_column_in(st, if at < env.params.len() { env.params[at].clone() } else { Val.Null }, st.tables[ti].cols[dest], mut cx.notices)?
+                supplied[dest] = true
+            } else if h.prog.len() > 0u64 {
+                row[dest] = coerce_to_column_in(st, eval_prog(h.prog[0u64], empty_row, st, env, mut cx)?, st.tables[ti].cols[dest], mut cx.notices)?
+                supplied[dest] = true
+            }
+        } else if from_query {
             // The rows were sorted and told apart as what they are.
             let cast: Option<Val> = if plan.query.len() > 0u64 { assigned_as(st, source[i], plan.query[0u64].cols[i].type_oid, st.tables[ti].cols[dest].oid, mut cx)? } else { .None }
             row[dest] = if cast is .Some(v) { coerce_to_column_in(st, v, st.tables[ti].cols[dest], mut cx.notices)? } else { coerce_to_column_in(st, source[i], st.tables[ti].cols[dest], mut cx.notices)? }
@@ -3505,6 +3561,7 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
 
     // Phase 1: build every row, then find anything that would make us wait, before mutating.
     let new_rows: Vec<Vec<Val>> = Vec.new()
+    let hole: u64 = 0u64
     if plan.query.len() > 0u64 {
         let source: Vec<Vec<Val>> = Vec.new()
         if plan.query[0u64].for_update {
@@ -3518,17 +3575,17 @@ fn run_insert(mut st: EngineState, mut tx: TxnState, plan: InsertPlan, env: Quer
         let none: Vec<ExprProg> = Vec.new()
         for r in source {
             tick_cx(mut cx)?
-            new_rows.push(build_insert_row(mut st, plan, env, mut cx, none, r, true)?)
+            new_rows.push(build_insert_row(mut st, plan, env, mut cx, none, r, true, 0u64, mut hole)?)
         }
     } else {
         let none: Vec<Val> = Vec.new()
         for exprs in plan.values {
             tick_cx(mut cx)?
-            new_rows.push(build_insert_row(mut st, plan, env, mut cx, exprs, none, false)?)
+            new_rows.push(build_insert_row(mut st, plan, env, mut cx, exprs, none, false, 0u64, mut hole)?)
         }
-        for r in plan.rows {
+        for n in 0u64..plan.rows.len() {
             tick_cx(mut cx)?
-            new_rows.push(build_insert_row(mut st, plan, env, mut cx, [], r, true)?)
+            new_rows.push(build_insert_row(mut st, plan, env, mut cx, [], plan.rows[n], true, n, mut hole)?)
         }
     }
 
