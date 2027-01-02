@@ -22,7 +22,8 @@ sources: blood/pkg/bloodgres/src/repl13.blood, crates/bloodgres/src/repl.rs, cra
 | Bloodgres primary, client that reads `test_decoding` over streaming | Yes: one text line in each message |
 | Bloodgres primary, client that expects **binary** `pgoutput` (PostgreSQL subscriptions, Debezium, most CDC libraries) | **No.** The `pgoutput` plugin here sends text lines; see [formats](#cdc-formats) |
 | `CREATE PUBLICATION`, `CREATE SUBSCRIPTION` | `0A000` |
-| `pg_recvlogical`, `pg_receivewal`, `pg_basebackup` | **No.** They first send `SHOW data_directory_mode`, which fails |
+| `pg_recvlogical` with `test_decoding` | Yes |
+| `pg_receivewal`, `pg_basebackup` | **No.** They first send `SHOW data_directory_mode`, which fails in physical mode |
 | `psycopg2` `LogicalReplicationConnection` with `test_decoding` | Yes, tested; see [the example](#copyboth) |
 | Synchronous replication, cascading standby settings | Not supported. All replication is asynchronous |
 

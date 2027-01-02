@@ -4,9 +4,9 @@
 
 **PostgreSQL semantics, inside your process — a clean-room, embeddable PostgreSQL-dialect database written in [Blood](https://github.com/anomalyco/blood) with zero `unsafe` in its core.**
 
-[Website & Guides](https://bloodgres.github.io/bloodgres/) · [Reference Docs (`llms.txt`)](https://bloodgres.github.io/bloodgres/llms.txt) · [crates.io](https://crates.io/crates/bloodgres) · [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) · [JSR](https://jsr.io/@bloodgres/bloodgres) · [PyPI](https://pypi.org/project/bloodgres/) · [Go](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) · [Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2)
+[Website & Guides](https://bloodgres.github.io/bloodgres/) · [Reference Docs (`llms.txt`)](https://bloodgres.github.io/bloodgres/llms.txt) · [crates.io](https://crates.io/crates/bloodgres) · [npm](https://www.npmjs.com/package/@bloodgres/bloodgres) · [JSR](https://jsr.io/@bloodgres/bloodgres) · [PyPI](https://pypi.org/project/bloodgres/) · [Go](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) · [Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.7.0)
 
-Bloodgres is not a fork and contains no PostgreSQL code. Link it **in-process** (Rust, C11, C++20), ship it to browsers and edge workers as a **freestanding ~1.55 MiB gzipped WebAssembly module** with zero host imports (`@bloodgres/bloodgres`), or run `bloodgres serve` behind a standard **PostgreSQL v3.0 wire URL** so unmodified drivers and frameworks—including **Laravel for Rust (`0.5.0+`, with the AI SDK & `pgvector`)**, `tokio-postgres`, `sqlx`, `psycopg 3`, `asyncpg`, `pgx/v5`, JDBC, Prisma Client, Drizzle, `psql`, and `pg_dump`/`pg_restore`—connect directly.
+Bloodgres is not a fork and contains no PostgreSQL code. Link it **in-process** (Rust, C11, C++20), ship it to browsers and edge workers as a **freestanding ~@WM@ MiB gzipped WebAssembly module** with zero host imports (`@bloodgres/bloodgres`), or run `bloodgres serve` behind a standard **PostgreSQL v3.0 wire URL** so unmodified drivers and frameworks—including **Laravel for Rust (`0.5.0+`, with the AI SDK & `pgvector`)**, `tokio-postgres`, `sqlx`, `psycopg 3`, `asyncpg`, `pgx/v5`, JDBC, Prisma Client, Drizzle, `psql`, and `pg_dump`/`pg_restore`—connect directly.
 
 ---
 
@@ -31,9 +31,9 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 | **HNSW Insert (`2,000×64`)** | **406 ms** | **463 ms** | 2,667 ms | **5.76× – 6.57× faster** |
 | **`SKIP LOCKED` Queue (500 jobs, 8 workers)** | **2,489 jobs/s** (`200.9 ms`) | **1,185 jobs/s** *(WAL group commit)* | 1,113 jobs/s (`449.3 ms`) | **1.06× – 2.24× faster** |
 | **Single Durable `UPDATE` (fsync)** | **0.051 ms** | **3.217 ms** *(prealloc + `fdatasync`)* | 3.358 ms | **1.04× – 65.4× faster** |
-| **Staticlib / WASM Artifact** | **6.24 MiB** `.a` (`4.40 MiB` `.text`, compacted) / **1.55 MiB** gz WASM (0 imports) | **6.24 MiB** `.a` | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **~2× smaller WASM** |
+| **Staticlib / WASM Artifact** | **@AM@ MiB** `.a` (`@TM@ MiB` `.text`, compacted) / **@WM@ MiB** gz WASM (0 imports) | **@AM@ MiB** `.a` | 10.55 MB `postgres` (~45 MB install) / ~3 MB gz PGlite | **~1.9× smaller WASM** |
 
-*Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`), including the full production **ActaZ** Laravel Rust 0.5.0 SaaS suite (**176/176 migrations** in `2.18 s` durable, `db:seed` in `1.80 s`, `513 KB` checkpoint + reopen, `migrate:fresh --seed`, and **3,114/3,114 (100%) database integration tests** across all 6 area suites: `filing` 379, `crm` 435, `agents` 498, `law` 638, `platform` 524, `finance` 640), plus **745/745 Blood tests** (**1,290+ simulated power-cut crashes**, **0 `unsafe`/FFI** in 124 core files), **197/197 Rust release, integration & differential oracle tests** (including 3/3 live **PostgreSQL 18.7 Differential Oracles** covering Phases 0–18, `v0.6.1`, and `v0.6.2` fixes, Jepsen `SERIALIZABLE` bank/Elle soak, live PostgreSQL **18.7** `pg_dump` & `pg_restore` round-trips, PITR, physical/logical streaming replication, TLS 1.3 & `SCRAM-SHA-256-PLUS`), **61/61 Node + 63/63 Deno WASM tests**, and **5/5 live connector suites**.*
+*Verified end-to-end against unmodified **Laravel for Rust `v0.5.0`** (`database-postgres`, `ai`, `search`), including the full production **ActaZ** Laravel Rust 0.5.0 SaaS suite (**176/176 migrations** in `2.18 s` durable, `db:seed` in `1.80 s`, `513 KB` checkpoint + reopen, `migrate:fresh --seed`, and **3,114/3,114 (100%) database integration tests** across all 6 area suites: `filing` 379, `crm` 435, `agents` 498, `law` 638, `platform` 524, `finance` 640), plus, at `v0.7.0`, **@BT@/@BT@ Blood tests** (**1,290+ simulated power-cut crashes**, **0 `unsafe`/FFI** in @FILES@ core files), **@RT@/@RT@ Rust release, integration & differential oracle tests** (including the live **PostgreSQL 18.7 Differential Oracles**, Jepsen `SERIALIZABLE` bank/Elle soak, live PostgreSQL **18.7** `pg_dump` & `pg_restore` round-trips, PITR, physical/logical streaming replication, TLS 1.3 & `SCRAM-SHA-256-PLUS`), **@NT@/@NT@ Node + @DT@/@DT@ Deno WASM tests**, and **@CT@ live connector suites**. The Laravel figures and the speed comparisons above were measured at earlier releases and have not been repeated for `v0.7.0`.*
 
 ---
 
@@ -48,9 +48,18 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 
 ---
 
-## What Ships in `v0.6.2` (and Current Limits)
+## What Ships in `v0.7.0` (and Current Limits)
 
-- **New in `v0.6.2` (Issues #15–#24 — Security, Stability, Durability, Performance & Binary Size):**
+- **New in `v0.7.0` (Issues #25–#38 — PostgreSQL 18 behaviour, ORMs and migration tools):**
+  - **Time and Types (#25, #26):** `SET TIME ZONE`, `DateStyle`, `IntervalStyle` and `bytea_output` change what is printed; `timetz` keeps its zone; days around a change of summer time and infinite times are counted as PostgreSQL does. `char(n)` is `bpchar` with padding, lengths apply in casts, and `bytea` functions work on the bytes.
+  - **SQL, Indexes and PL/pgSQL (#27, #28):** fixes to `UNION`, `DISTINCT ON`, `MERGE RETURNING`, sequences, KNN searches by GiST, `VACUUM` and `ANALYZE`; transition tables of partitions and cascades, one evaluation of `CASE`, qualified variables, and overloads resolved by PostgreSQL's rules.
+  - **Planner, Memory and Size (#29, #30, #31):** hash joins on `numeric` and floats, reordering of `LEFT JOIN`, semi and anti joins for more subqueries, plans kept for `EXECUTE`, sorts in constant memory, replies over 64 MiB, and files that shrink again after `VACUUM`.
+  - **Settings, Catalogs and Drivers (#33, #34):** one table of settings behind `SHOW`, `pg_settings` and `ParameterStatus`; `xmax`, `cmin` and `cmax`; `int2vector` and `oidvector`; 20 views of `information_schema` with all columns; the origin of each column in `RowDescription`. SQLAlchemy reflection, Alembic, Django's `inspectdb`, Prisma Migrate, TypeORM and JDBC metadata work: [tested drivers](https://bloodgres.github.io/bloodgres/docs/c-abi-and-connectors.html#drivers).
+  - **Cursors and Migrations (#35):** `DECLARE`, `FETCH`, `MOVE`, `CLOSE` and `WITH HOLD`, shared advisory locks, `VALIDATE CONSTRAINT`, identity columns in `ALTER TABLE`, `REINDEX`, `CLUSTER`, foreign keys to partitioned tables and `DESC` keys.
+  - **PostgreSQL 17 and 18 SQL (#36, #37, #38):** `RETURNING old/new`, `uuidv7()`, virtual generated columns, `WITHOUT OVERLAPS` and `PERIOD`, `casefold()`, `JSON_TABLE` and the SQL/JSON functions, `merge_action()`, `COPY ... ON_ERROR`, `FETCH FIRST ... WITH TIES`, HNSW and IVFFlat tuning, and OpenPGP in `pgcrypto`.
+  - **Tools:** `pg_dump --inserts`, `pg_dumpall`, `vacuumdb`, `reindexdb`, `clusterdb`, `pgbench` and `pg_recvlogical` of PostgreSQL 16 and 18 work.
+  - **Upgrade note:** a directory of `v0.6.2` opens as it is. Columns declared `char(n)` there keep the old type `"char"` until `ALTER TABLE t ALTER COLUMN c TYPE char(n)`.
+- **Included from `v0.6.2` (Issues #15–#24 — Security, Stability, Durability, Performance & Binary Size):**
   - **Ordered-Set Aggregates (#15) & Database/Relation Size Functions (#16):** Added `percentile_cont`, `percentile_disc` (scalar & array fractions), and `mode()` with `WITHIN GROUP (ORDER BY ...)`, `FILTER`, and `GROUP BY`, plus all 8 size functions (`pg_database_size`, `pg_relation_size`, `pg_table_size`, `pg_total_relation_size`, `pg_indexes_size`, `pg_tablespace_size`, `pg_size_pretty`, `pg_size_bytes`).
   - **Schemas & `search_path` (#17):** PostgreSQL 18 `CREATE SCHEMA` authorization (superuser, database owner, or `CREATE ON DATABASE`), real `ALTER DATABASE ... OWNER TO`, extended-query `Parse`/`Bind` `search_path` resolution and re-planning, case-sensitive `DROP SCHEMA`, dotted schema names, and inline `CREATE SCHEMA` elements.
   - **Core Stability & Security Hardening (#18, #19):** Eliminated P0 parser/VM/decoder traps (`X'é'`/`B'é'`, `ARRAY(SELECT)`, extended `DISCARD ALL`, unary/rule recursion limits, 16 MiB text cap + cancel, `BGFD`/`BG2P` OOM guards, 4 MiB WASM stack); fixed missing/unknown-role & `--user` auth, CVE-2018-1058 (`PUBLIC` `CREATE` on `public` revoked), GUC context & `ALTER DATABASE SET` auth, `INHERITS` ownership, view owner RLS & `search_path` hijacking, `LOCK TABLE` / `CREATEROLE` / `REVOKE RESTRICT|CASCADE`, `pg_largeobject` (`42501`) & LO grants, 2PC `current_user`, `fdw_safe_path` & `bg_open` symlink checks, OS CSPRNG (`rng_key`), and TLS/cancel headroom.
@@ -72,7 +81,7 @@ Legacy PostgreSQL's 1986 process-per-connection (`fork()`) and append-only heap 
 
 - **SQL, Transactions & Indexes:** Multi-schema databases, joins, CTEs (`WITH` / `WITH RECURSIVE`, data-modifying CTEs), full window frames, `LATERAL`, `ON CONFLICT`, `MERGE` (including `BY SOURCE`), `JSONB`, exact `NUMERIC`, multidimensional arrays, built-in & custom range/multirange types + `EXCLUDE`, domains, composites, `money`/`bit`/`macaddr`/geometric types, `COPY` (text/CSV/binary), `LISTEN`/`NOTIFY`, PL/pgSQL functions/procedures/SRFs & `INSTEAD OF`/transition-table/partitioned triggers, materialized views, declarative partitioning & `INHERITS`, `CREATE RULE`, cost-based planner (`ANALYZE`, `EXPLAIN ANALYZE`), true `SERIALIZABLE` (SSI) & `REPEATABLE READ`, 2PC, multi-column B-trees (`INCLUDE`), `HASH`, `BRIN`, `GIN`, `GiST`, `SP-GiST`, `IVFFlat`, and persisted `HNSW` vector indexes.
 - **Storage, Security & Operations:** Out-of-core 8 KiB CRC32C slotted pages behind a bounded `shared_buffers` CLOCK pool, LZ4 TOAST compression, `work_mem` disk-spilling sorts & hash joins, `VACUUM`/autovacuum, roles & column/table/schema/function `GRANT`/`REVOKE`, Row-Level Security (`CREATE POLICY`), TLS 1.3, `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS`, live PostgreSQL 16/18 `pg_dump`/`pg_restore` (verified against PostgreSQL 18.7), multi-schema offline `bloodgres dump`/`restore --sql`, continuous WAL archiving + Point-in-Time Recovery (PITR), physical/logical streaming replication, FDWs (`file_fdw`/`memory_fdw`), and Large Objects (`lo_*`).
-- **Current Limits:** No dynamically loaded third-party C shared-library extensions (11 built-in/contrib extensions ship directly in the core: `vector`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, `citext`, `pgcrypto`, `hstore`, `ltree`, `file_fdw`, `memory_fdw`), no automatic replica failover (manual: `bloodgres serve --promote` or `Server::promote()`), and server-side `lo_import`/`lo_export` are intentionally disabled (`0A000`) for sandbox safety. If you use Bloodgres to test an app deployed to production PostgreSQL, keep at least one real PostgreSQL instance in CI for production query-plan tuning and external extensions.
+- **Current Limits:** No dynamically loaded third-party C shared-library extensions (11 built-in/contrib extensions ship directly in the core: `vector`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, `citext`, `pgcrypto`, `hstore`, `ltree`, `file_fdw`, `memory_fdw`), no automatic replica failover (manual: `bloodgres serve --promote` or `Server::promote()`), and server-side `lo_import`/`lo_export` are intentionally disabled (`0A000`) for sandbox safety. Not there yet: `GROUPING SETS`, `TABLESAMPLE`, `CREATE AGGREGATE`/`OPERATOR`/`STATISTICS`, writing through simple views, and a number of functions ([full list](https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.html#no-phase)). If you use Bloodgres to test an app deployed to production PostgreSQL, keep at least one real PostgreSQL instance in CI for production query-plan tuning and external extensions.
 
 See the full [Capabilities Matrix](https://bloodgres.github.io/bloodgres/roadmap.html#capabilities) and [Architecture & Comparison](https://bloodgres.github.io/bloodgres/architecture.html#choose).
 
@@ -80,35 +89,35 @@ See the full [Capabilities Matrix](https://bloodgres.github.io/bloodgres/roadmap
 
 ## Quick Start
 
-### Install `v0.6.2` (No Blood Compiler Required)
+### Install `v0.7.0` (No Blood Compiler Required)
 
-`v0.6.2` is on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) and the Go module proxy. **crates.io, npm, JSR, and PyPI still serve `0.5.0`**, so a plain `cargo add`, `npm install`, or `pip install` gives you that older version.
+`v0.7.0` is on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.7.0) and the Go module proxy. **crates.io, npm, JSR, and PyPI still serve `0.5.0`**, so a plain `cargo add`, `npm install`, or `pip install` gives you that older version.
 
 ```bash
-# Standalone CLI for Linux x86_64 or aarch64 (glibc 2.34+)
-curl -LO https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres-cli-x86_64-unknown-linux-gnu-0.6.2.tar.gz
-tar -xzf bloodgres-cli-x86_64-unknown-linux-gnu-0.6.2.tar.gz
-export PATH="$PWD/bloodgres-cli-x86_64-unknown-linux-gnu-0.6.2/bin:$PATH"
+# Standalone CLI for Linux x86_64 or aarch64 (glibc 2.34+; the linux-musl one is static and runs on any Linux)
+curl -LO https://github.com/bloodgres/bloodgres/releases/download/v0.7.0/bloodgres-cli-x86_64-unknown-linux-gnu-0.7.0.tar.gz
+tar -xzf bloodgres-cli-x86_64-unknown-linux-gnu-0.7.0.tar.gz
+export PATH="$PWD/bloodgres-cli-x86_64-unknown-linux-gnu-0.7.0/bin:$PATH"
 
 # Rust library: the crate from the tag, the prebuilt engine from the release
-curl -LO https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres-lib-x86_64-unknown-linux-gnu-0.6.2.tar.gz
-tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.6.2.tar.gz
+curl -LO https://github.com/bloodgres/bloodgres/releases/download/v0.7.0/bloodgres-lib-x86_64-unknown-linux-gnu-0.7.0.tar.gz
+tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.7.0.tar.gz
 export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
-cargo add bloodgres --git https://github.com/bloodgres/bloodgres --tag v0.6.2
+cargo add bloodgres --git https://github.com/bloodgres/bloodgres --tag v0.7.0
 
 # TypeScript / JavaScript / WebAssembly (Browser + OPFS, Node 18+, Deno, Edge Workers)
-git clone --branch v0.6.2 https://github.com/bloodgres/bloodgres
-curl -L -o bloodgres/js/dist/bloodgres.oz.wasm https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres.oz.wasm
+git clone --branch v0.7.0 https://github.com/bloodgres/bloodgres
+curl -L -o bloodgres/js/dist/bloodgres.oz.wasm https://github.com/bloodgres/bloodgres/releases/download/v0.7.0/bloodgres.oz.wasm
 npm install ./bloodgres/js
 
 # Python connector (FastAPI, SQLAlchemy 2, Django, psycopg 3, asyncpg, pytest)
-pip install "bloodgres @ git+https://github.com/bloodgres/bloodgres@v0.6.2#subdirectory=connectors/python"
+pip install "bloodgres @ git+https://github.com/bloodgres/bloodgres@v0.7.0#subdirectory=connectors/python"
 
 # Go connector (pgx/v5, database/sql, GORM, sqlc)
-go get github.com/bloodgres/bloodgres/connectors/go@v0.6.2
+go get github.com/bloodgres/bloodgres/connectors/go@v0.7.0
 ```
 
-Official **C11** (`connectors/c`), **C++20** (`connectors/cpp`), **Java 11+ / Spring Boot** (`connectors/java`), **Kotlin** (`connectors/kotlin`), and **JS/TS ORM** (`connectors/js-frameworks`) connectors—plus recipes for **.NET, PHP, Ruby, and Elixir**—are in [`connectors/`](connectors/README.md) (Maven Central publishing for Java/Kotlin is pending). The release has native libraries for Linux (`x86_64`/`aarch64`, glibc and musl) and `x86_64` Windows; on macOS, build from source.
+Official **C11** (`connectors/c`), **C++20** (`connectors/cpp`), **Java 11+ / Spring Boot** (`connectors/java`), **Kotlin** (`connectors/kotlin`), and **JS/TS ORM** (`connectors/js-frameworks`) connectors—plus recipes for **.NET, PHP, Ruby, and Elixir**—are in [`connectors/`](connectors/README.md) (Maven Central publishing for Java/Kotlin is pending). The release has native libraries for Linux (`x86_64`/`aarch64`, glibc and musl), and builds for Apple Silicon and `x86_64` Windows that a release may lack: see [the platform table](docs/PACKAGING.md).
 
 ### Prerequisites (Building From Source)
 - **Blood `0.0.23`** (`~/.blood/bin/blood`)
@@ -159,7 +168,7 @@ let url = handle.url("app");
 ```ts
 import { Bloodgres } from "@bloodgres/bloodgres";
 
-const db = await Bloodgres.create(); // ~1.55 MiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
+const db = await Bloodgres.create(); // ~@WM@ MiB gz zero-import WASM (~19 ms cold start, 11–14 µs PK lookup!)
 db.exec(`
   CREATE EXTENSION IF NOT EXISTS vector;
   CREATE TABLE docs (id BIGSERIAL PRIMARY KEY, title TEXT, embedding vector(4));
@@ -229,6 +238,7 @@ bloodgres/
 - [x] **Phase 18 (`v0.6.0`):** Foreign Data Wrappers (`CREATE`/`ALTER`/`DROP FOREIGN DATA WRAPPER | SERVER | USER MAPPING | FOREIGN TABLE`, sandboxed `file_fdw`, transactional MVCC `memory_fdw`, `"BGFD"`), Large Objects (all 18 `lo_*` functions, multi-page MVCC storage), two-phase commit (`PREPARE TRANSACTION`/`COMMIT PREPARED`/`ROLLBACK PREPARED`, `pg_prepared_xacts`, WAL crash & `"BG2P"` checkpoint recovery), and live PostgreSQL 16.16 differential parity across Phases 14–18 — ships as **`v0.6.0`**.
 - [x] **`v0.6.1` (Issues #11–#14 & PostgreSQL 18.7 Verification):** Enforced DDL privileges on `CREATE SCHEMA`, `CREATE EXTENSION` (all extensions), FDWs/servers/user mappings/foreign tables, and `pg_user_mappings.umoptions` masking (#11); full PostgreSQL ARE bracket-expression escapes & POSIX classes `cntrl`/`graph`/`print`/`ascii`/`word`/`blank` (#12); full multi-schema `bloodgres dump` & `restore --sql` (#13); SQL-standard `POSITION(substring IN string)` & `pg_catalog.position` (#14); and live **PostgreSQL 18.7** differential oracle + `pg_dump`/`pg_restore` verification (`pg_class.relallvisible`/`relallfrozen`, `pg_database.datlocale`; `672/672` Blood+ASAN, `142/142` Rust release, `45/45` Node, `47/47` Deno, `0 unsafe`/FFI in `119` core files, `8.88 MiB` `.a` / `3.67 MiB` `.text`, `1.50 MiB` gz WASM).
 - [x] **`v0.6.2` (Issues #15–#24 — Security, Stability, Durability, Performance & Binary Size):** Ordered-set aggregates `percentile_cont`/`percentile_disc`/`mode` (#15), all 8 `pg_*_size` / `pg_size_pretty` / `pg_size_bytes` functions (#16), PostgreSQL 18 `CREATE SCHEMA` DB-owner/grant auth + extended `search_path` + dotted/cased schemas (#17), P0 trap/DoS elimination (#18), comprehensive auth/CVE-2018-1058/GUC/view-RLS/LO/2PC/FDW/CSPRNG hardening (#19), wire framing + `PortalSuspended` + Phase 16–18 JS/wire codecs (#20), `TEMP`/`UNLOGGED`/`ONLY`/cascade/read-only/DDL-rollback/deadlock fixes (#21), group-commit 2PC + PITR/restore/standby `--promote` + CDC `>4096` + active slots + FFI/OPFS/connector fixes (#22), 5,080× GIN fix + `-2.77 MB` staticlib (`6.24 MiB`) + `1.55 MiB` gz WASM + `8.13 MiB` stripped CLI (#23), and SHA-pinned CI + MIT `LICENSE` (#24) — verified with `745/745` Blood tests (`0 unsafe`/FFI in `124` core files), `197/197` Rust release tests (3/3 live **PostgreSQL 18.7** oracles), `61/61` Node, `63/63` Deno, and `5/5` live connector suites. See [`ROADMAP.md`](ROADMAP.md) for Milestones `v0.6.3`, `v0.7.0`, and `v1.0.0`.
+- [x] **`v0.7.0` (Issues #25–#38 — PostgreSQL 18 behaviour, ORMs and migration tools):** what is listed under [What Ships](#what-ships-in-v070-and-current-limits) — verified with `@BT@/@BT@` Blood tests, `@RT@/@RT@` Rust release tests with live PostgreSQL 18.7, `@NT@/@NT@` Node, `@DT@/@DT@` Deno, `@AM@ MiB` `.a`, and `@WM@ MiB` gz WASM. What is left of these issues is in [`ROADMAP.md`](ROADMAP.md).
 
 ## License
 

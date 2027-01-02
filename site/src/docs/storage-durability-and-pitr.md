@@ -159,7 +159,7 @@ HNSW graphs of paged tables are not saved in `db.bg`: they are built again after
 
 ## work_mem and spill files {#spill}
 
-Sorts and hash joins over `work_mem` (default 4 MB; 64 kB to 1 GB) use files in `tmp/` when the engine is durable. The files are removed when the statement ends, and leftovers are removed at open. `EXPLAIN ANALYZE` shows `Sort Method: external merge  Disk: ...`. An in-memory engine does not spill: it uses more memory.
+Sorts over `work_mem` (default 4 MB; 64 kB to 1 GB), and hash joins over `work_mem` times `hash_mem_multiplier` (default 2), use files in `tmp/` when the engine is durable. The files are removed when the statement ends, and leftovers are removed at open. `EXPLAIN ANALYZE` shows `Sort Method: external merge  Disk: ...`. An in-memory engine does not spill: it uses more memory.
 
 ```sql Template: spill
 SET work_mem = '64MB';
@@ -173,7 +173,7 @@ Dead row versions are removed by small steps after commits. A table qualifies wh
 | Statement | Effect |
 | --- | --- |
 | `VACUUM [FULL] [FREEZE] [VERBOSE] [ANALYZE] [table [(cols)], ...]` | Removes versions that no snapshot needs |
-| `VACUUM (FULL, ANALYZE, VERBOSE, FREEZE, SKIP_LOCKED) table` | Same, with options in brackets. Any other option: `42601` |
+| `VACUUM (FULL, ANALYZE, VERBOSE, FREEZE, SKIP_LOCKED) table` | Same, with options in brackets. The other options of PostgreSQL, such as `PARALLEL`, `TRUNCATE` and `SKIP_DATABASE_STATS`, are accepted and have no effect. An unknown one: `42601` |
 | `VACUUM FULL` | Also rebuilds indexes, runs a checkpoint and makes `pages.bg` smaller |
 | `ANALYZE [table [(cols)]]` | Statistics from 30,000 sampled rows |
 | `SET autovacuum = off` | Superuser; for the whole engine; not kept after a restart |
@@ -245,7 +245,8 @@ Images are portable between the native engine and WASM.
 | Some tables only | `pg_dump -t name` |
 | Go back to any commit or time | Base image and [WAL archive](#archive) |
 | A second live copy | [Streaming replication](replication-and-cdc.md#standby) |
-| `pg_basebackup`, `pg_dumpall` | Not supported |
+| All databases and the roles | `pg_dumpall`, `pg_dumpall -g` |
+| `pg_basebackup` | Not supported |
 
 ## pg_dump and pg_restore {#pg-dump}
 
@@ -261,11 +262,11 @@ pg_restore --exit-on-error --no-owner --dbname="$COPY_URL" app.dump
 | `pg_dump` option | Result |
 | --- | --- |
 | Plain SQL, `-Fc`, `-Ft`, `-Fd` | Works |
+| `--inserts`, `--column-inserts`, `--rows-per-insert` | Works |
 | `-s`, `-a`, `--section`, `-t`, `-T`, `-n <schema>` | Works (all user schemas supported) |
 | `--no-owner`, `-x`, `--no-comments`, `--disable-triggers`, `--quote-all-identifiers`, `-Z` | Works |
 | `-c --if-exists`, `-C` | Works |
 | `--enable-row-security` | Works; without it a role that a policy limits gets `42501` instead of a partial dump |
-| `--inserts`, `--column-inserts`, `--rows-per-insert` | **Fails**: needs `DECLARE CURSOR` |
 | `-j N`, `--snapshot` | **Fails**: needs `SET TRANSACTION SNAPSHOT` |
 
 | Restore | Result |
@@ -277,12 +278,12 @@ pg_restore --exit-on-error --no-owner --dbname="$COPY_URL" app.dump
 | `pg_restore -j N` | DO NOT use: foreign keys and partition indexes can run in the wrong order and fail |
 | `bloodgres dump` & `bloodgres restore --sql` | Offline multi-schema dump/restore covering **all user schemas** (`CREATE SCHEMA`, schema-qualified collations, enums/composites/ranges/domains, FDWs/servers/foreign tables, sequences + `OWNED BY` + `setval`, tables/partitions/inheritance, `COPY` data, cross-schema FKs, indexes, dependency-ordered views & materialized views, functions & procedures, rules, triggers, RLS policies, owners, grants/revokes, comments). Plain `pg_dump` SQL files also load via `restore --sql` after removing `\restrict` and `\unrestrict` lines |
 
-- **Roles are not in the dump**, and `pg_dumpall` fails. Create the roles first, or use `--no-owner` and `-x`. `bloodgres snapshot` keeps roles (and `bloodgres dump` emits role/grant statements for objects in the dumped database).
+- **Roles are not in the dump.** Copy them with `pg_dumpall -g`, create them first, or use `--no-owner` and `-x`. `ALTER ROLE ... NOREPLICATION` in the output of `pg_dumpall` loads. `bloodgres snapshot` keeps roles (and `bloodgres dump` emits role/grant statements for objects in the dumped database).
 - The dump holds schemas, collations, domains, composites, custom ranges, tables, constraints, indexes, partitions, inheritance, sequences, views, materialized views, functions, procedures, rules, triggers, policies, grants, enums, extensions, FDWs and [comments](ddl-and-schema.md#comments).
-- An identity column is written as a sequence with a default.
 - **To PostgreSQL:** a dump loads into PostgreSQL 16 and 18 (verified live against PostgreSQL 18.7). `CREATE EXTENSION vector` needs pgvector there.
-- **From PostgreSQL:** a `pg_dump` loads when it uses only [supported DDL](ddl-and-schema.md#migration-checklist). Identity columns (`ADD GENERATED`) fail with `0A000`.
-- `createdb`, `dropdb` and `pg_isready` work. `vacuumdb`, `reindexdb` and `clusterdb` fail.
+- **From PostgreSQL:** a `pg_dump` loads when it uses only [supported DDL](ddl-and-schema.md#migration-checklist). Identity columns keep their kind and the name of their sequence.
+- `createdb`, `dropdb`, `createuser`, `dropuser`, `vacuumdb`, `reindexdb`, `clusterdb`, `pgbench` and `pg_isready` work.
+- **From an older Bloodgres:** version 0.7.0 opens a directory of `0.6.2` as it is. Columns declared `char(n)` there stay of type `"char"` until you change them: [what to do](types-and-operators.md#typmod).
 
 ## WAL archiving {#archive}
 

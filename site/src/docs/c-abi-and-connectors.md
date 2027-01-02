@@ -486,7 +486,6 @@ await server.close();
 | Result | `columns`, `columnTypeOids`, `rows`, `rowObjects`, `commandTag`, `rowCount`, `scalar()` |
 | `BloodgresError` | `code`, `sqlstate`, `serverMessage`, `detail`, `hint`, `severity`, `routine` |
 
-In `connectors/js-frameworks/README.md`, the NestJS/TypeORM recipe does not work with this engine, and Prisma works without Prisma Migrate; see [compatibility](#drivers).
 
 ## Other languages {#other-languages}
 

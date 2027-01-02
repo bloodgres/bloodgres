@@ -109,8 +109,8 @@ db.close();
 | Network | Loopback TCP on a free port, and a private Unix socket |
 | Text | UTF-8, ordered as in `en_US.UTF-8` by default (`a`, `A`, `b`, `Z`); `COLLATE "C"` orders by bytes, and `CREATE COLLATION` is supported |
 | Time | `timestamptz` output in UTC by default; `SET TIME ZONE` changes it for the session |
-| WASM | 1,587.1 KiB (1.55 MiB; 1,625,202 bytes) with gzip, 4 MiB stack, no imports |
-| Native library | `libbloodgres.a`, 6.24 MiB (6,542,746 bytes; `.text` 4,617,816 bytes / 4.40 MiB) on Linux x86-64 |
+| WASM | @WK@ KiB (@WM@ MiB; @WB@ bytes) with gzip, 4 MiB stack, no imports |
+| Native library | `libbloodgres.a`, @AM@ MiB (@AB@ bytes; `.text` @TB@ bytes / @TM@ MiB) on Linux x86-64 |
 
 ## Capability summary {#capabilities}
 
@@ -121,7 +121,7 @@ db.close();
 | Schema | Multi-schema (`CREATE SCHEMA`, `search_path`), `LIKE`, `INHERITS`, `CREATE RULE`, `CREATE COLLATION`, `CREATE TABLE AS`, constraints, foreign keys, exclusion, identity & generated columns, full sequences, partitions, materialized views, comments, 11 built-in extensions | `WITH CHECK OPTION`, `CREATE AGGREGATE`/`OPERATOR`/`CAST`/`STATISTICS`, third-party C extensions |
 | Code | SQL & PL/pgSQL functions (including PL/pgSQL SRFs `RETURN NEXT`/`RETURN QUERY`), `PROCEDURE` & `CALL`, named & `VARIADIC` args, `DO`, row/statement/constraint/`INSTEAD OF`/transition-table/partitioned triggers | Polymorphic arguments, `CREATE EVENT TRIGGER`, `CREATE LANGUAGE` |
 | Security | Roles, `ALTER ROLE`/`DATABASE ... SET`, table/schema/column privileges, row-level security, SCRAM-SHA-256(-PLUS), TLS 1.3 | `pg_hba.conf`, client certificates, `ALTER DEFAULT PRIVILEGES` |
-| Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `pg_dump`, `pg_restore`, `LOCK TABLE`, two-phase commit (`PREPARE TRANSACTION`), large objects (`lo_*`), FDWs (`file_fdw`, `memory_fdw`) | `lo_import`/`lo_export`, `pg_dumpall`, `pg_dump -j`, automatic failover |
+| Operations | `EXPLAIN ANALYZE`, `VACUUM`, statistics, archive, PITR, standby, slots, `pg_dump`, `pg_dumpall`, `pg_restore`, `LOCK TABLE`, two-phase commit (`PREPARE TRANSACTION`), large objects (`lo_*`), FDWs (`file_fdw`, `memory_fdw`) | `lo_import`/`lo_export`, `pg_basebackup`, `pg_dump -j`, automatic failover |
 
 Bloodgres is not a cluster manager, and has no automatic failover. A standby is another Bloodgres; it cannot follow PostgreSQL, and PostgreSQL cannot follow it with physical replication.
 

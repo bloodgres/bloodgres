@@ -207,6 +207,7 @@ These gaps, and the empty relations, make some tools fail. Tested results: [driv
 | `role` | `none` | A role you may use | Same as `SET ROLE` |
 | `session_authorization` | Login role | | Same as `SET SESSION AUTHORIZATION` |
 | `work_mem` | `4MB` | `64kB` to `1GB` | Memory of one sort or hash before it [spills](storage-durability-and-pitr.md#spill) |
+| `hash_mem_multiplier` | `2` | `1` to `1000` | A hash table for `GROUP BY` or a join may take `work_mem` times this |
 | `shared_buffers` | `32MB` | `128kB` to `16GB` | Page cache. Superuser; for the whole server, at once |
 | `toast_tuple_target` | `2048` | 128 to 8160 | Row size at which large values move [out of the row](storage-durability-and-pitr.md#toast) |
 | `autovacuum` | `on` | Boolean | Superuser; for the whole server |

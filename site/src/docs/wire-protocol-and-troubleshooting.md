@@ -190,7 +190,7 @@ Version 0.7.0 closes most of what `0.6.2` still refused; [what is new](#v0-7-0) 
 | Queries | `FETCH FIRST … ROWS ONLY` and `WITH TIES`, `TABLE t`, functions with one value in `FROM`, [`JSON_TABLE` and jsonpath functions](functions-and-aggregates.md#json) |
 | Types | Real `char(n)` (`bpchar`), lengths of `varchar(n)` and `timestamp(n)` also in casts, `&`, `\|`, `#`, `<<`, `>>` on integers, [ranges as keys over time](ddl-and-schema.md#temporal) |
 | Sessions | `SET TIME ZONE` changes the output, `DateStyle`, `IntervalStyle`, `bytea_output`; advisory locks, `LOCK TABLE` against readers, and the timeouts for idle transactions |
-| Catalogs | `pg_settings`, `pg_operator`, `pg_cast`, `pg_locks`, `pg_cursors` and others have rows; all `information_schema` views have the columns of PostgreSQL 18 |
+| Catalogs | `pg_settings`, `pg_operator`, `pg_cast`, `pg_locks`, `pg_cursors` and others have rows; the 20 `information_schema` views have the columns of PostgreSQL 18 |
 | Tools | ORM reflection, `inspectdb`, Prisma Migrate, TypeORM, JDBC metadata and `\d table` of `psql`; see [drivers](c-abi-and-connectors.md#drivers) |
 | Results | `RowDescription` names the table, column and type modifier of each plain column |
 

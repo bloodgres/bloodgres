@@ -1,4 +1,4 @@
-# Bloodgres Roadmap (`v0.6.2` → `v1.0.0`)
+# Bloodgres Roadmap (`v0.7.0` → `v1.0.0`)
 
 All 19 foundational roadmap phases (Phases 0–18) shipped through **`v0.6.1`** (`dd14041`). Following a 100-agent differential audit of Bloodgres `0.6.1` against live **PostgreSQL `18.7`**, this roadmap sequences every open issue, security/stability fix, silent semantic divergence, performance/memory/size optimization, ORM compatibility upgrade, and PostgreSQL 17/18 flagship feature into three concrete milestones leading to **`v1.0.0`**.
 
@@ -29,7 +29,24 @@ All tracking issues and milestones live on GitHub:
 
 ---
 
-## Milestone 2: `v0.6.3` — Silent P1 Semantic Parity, Planner/Memory Wins & CI Hardening
+## `v0.7.0` — What Shipped
+
+`v0.7.0` holds the work of both milestones below: `v0.6.3` was not released on its own.
+
+*Verified on `v0.7.0`: `@BT@/@BT@` Blood tests (`0 unsafe`/FFI in `@FILES@` files), `@RT@/@RT@` Rust release tests with live **PostgreSQL 18.7**, `@NT@/@NT@` Node + `@DT@/@DT@` Deno WASM tests, `@CT@` live connector suites, `@AM@ MiB` `libbloodgres.a`, `@WM@ MiB` gzipped zero-import WASM, and `@CM@ MiB` stripped CLI.*
+
+**Left over from these issues:**
+
+- **#29:** `jsonb` is still kept as text, without a binary form in memory. A join still copies the rows that match. An `INSERT` with many `VALUES` reads rows of plain literals directly, but compiles the whole list if one value is an expression or a parameter.
+- **#31:** some large functions of the engine are not split yet. The limits of `v1.0.0` for its size (below) are not reached.
+- **#34:** `pg_describe_object`, `ts_token_type` and a few other catalog functions are missing: see [the list](https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.html).
+- **Not in any issue:** [features that PostgreSQL has and Bloodgres has not](https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.html#no-phase), such as `GROUPING SETS`, `TABLESAMPLE` and `CREATE AGGREGATE`.
+
+**Upgrade from `v0.6.2`:** the directory opens as it is. Columns declared `char(n)` there keep the old type `"char"` until `ALTER TABLE t ALTER COLUMN c TYPE char(n)`.
+
+---
+
+## Milestone 2: `v0.6.3` — Silent P1 Semantic Parity, Planner/Memory Wins & CI Hardening (Shipped with `v0.7.0`)
 
 **Goal:** Eliminate silent semantic divergences where Bloodgres returns `OK` with different results from PostgreSQL 18.7, close the remaining planner/memory performance cliffs, gate every PR on live PostgreSQL 18 differential CI, and achieve 100% docs/snippet accuracy.
 
@@ -46,7 +63,7 @@ All tracking issues and milestones live on GitHub:
 
 ---
 
-## Milestone 3: `v0.7.0` — Full ORM Ecosystem & PostgreSQL 17/18 Flagship Parity
+## Milestone 3: `v0.7.0` — Full ORM Ecosystem & PostgreSQL 17/18 Flagship Parity (Shipped)
 
 **Goal:** Deliver drop-in introspection compatibility across Python, Rust, JS/TS, Java, Ruby, and Elixir ORMs/migration tools, plus PostgreSQL 17 & 18 flagship SQL features.
 
