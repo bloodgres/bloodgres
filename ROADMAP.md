@@ -37,9 +37,9 @@ All tracking issues and milestones live on GitHub:
 
 **Left over from these issues:**
 
-- **#29:** `jsonb` is still kept as text, without a binary form in memory. A join still copies the rows that match. An `INSERT` with many `VALUES` reads rows of plain literals directly, but compiles the whole list if one value is an expression or a parameter.
-- **#31:** some large functions of the engine are not split yet. The limits of `v1.0.0` for its size (below) are not reached.
-- **#34:** `pg_describe_object`, `ts_token_type` and a few other catalog functions are missing: see [the list](https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.html).
+- **#29:** `jsonb` has no binary form. `->`, `->>`, `@>` and `?` read its stored text in place instead, without building a tree.
+- **#31:** `EngineState` is not boxed, because nearly all functions only borrow it. The limits of `v1.0.0` for its size (below) are not reached.
+- **#34:** `pg_identify_object`, `ts_parse` and a few other catalog functions are missing: see [the list](https://bloodgres.github.io/bloodgres/docs/functions-and-aggregates.html).
 - **Not in any issue:** [features that PostgreSQL has and Bloodgres has not](https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.html#no-phase), such as `GROUPING SETS`, `TABLESAMPLE` and `CREATE AGGREGATE`.
 
 **Upgrade from `v0.6.2`:** the directory opens as it is. Columns declared `char(n)` there keep the old type `"char"` until `ALTER TABLE t ALTER COLUMN c TYPE char(n)`.

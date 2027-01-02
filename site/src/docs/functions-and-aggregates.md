@@ -239,6 +239,7 @@ Configurations: `simple`, `english`, `portuguese`, `spanish`, `french`, `german`
 | `plainto_tsquery`, `phraseto_tsquery`, `websearch_to_tsquery` `([config,] text)` | `tsquery` | Safe for user input |
 | `ts_rank([weights,] tsvector, tsquery [, normalization])` | `real` | `weights` is a `real[]` of four numbers for `D`, `C`, `B`, `A`. Same results as PostgreSQL |
 | `ts_rank_cd([weights,] tsvector, tsquery [, normalization])` | `real` | Cover density, same arguments |
+| `ts_token_type(parser)` | rows | The token types of the `default` parser: `tokid`, `alias`, `description` |
 | `setweight(tsvector, 'A'\|'B'\|'C'\|'D')` | `tsvector` | Other letter: `22023` |
 
 ```sql
@@ -307,6 +308,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `format_type(type_oid, typmod)` | `text`, for example `numeric(10,2)` |
 | `obj_description(oid [, catalog])`, `col_description(oid, n)` | The [comment](ddl-and-schema.md#comments), or `NULL` |
 | `shobj_description(oid, catalog)` | The comment of a database, or `NULL` |
+| `pg_describe_object(catalog, oid, n)` | What an object is, as `pg_depend` readers want it: `table t`, `column a of table t`, or `NULL` |
 | `pg_get_userbyid(oid)` | Role name, or `unknown (OID=n)` |
 | `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)`, `pg_collation_is_visible(oid)` | `boolean`, by `search_path` |
 | `pg_encoding_to_char(int)` | `UTF8` for 6, `SQL_ASCII` for 0, `LATIN1` for 8, otherwise empty |
@@ -478,7 +480,7 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `stddev`, `variance`, `corr`, `covar_pop`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
 | `pg_get_keywords`, `pg_input_is_valid`, `pg_input_error_info` | None |
 | `to_regrole`, `to_regoper`, `to_regcollation`, `to_regtypemod` | A query on the catalog |
-| `pg_describe_object`, `pg_identify_object`, `ts_token_type` | None |
+| `pg_identify_object`, `ts_parse` | None |
 | `pg_cancel_backend`, `pg_terminate_backend` | The protocol's CancelRequest |
 | `inet_server_addr`, `inet_client_addr`, `pg_wal_lsn_diff`, `pg_my_temp_schema`, `normalize` | None |
 | `enum_range`, `enum_first`, `enum_last` | `pg_enum` |

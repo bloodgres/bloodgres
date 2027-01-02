@@ -171,7 +171,7 @@ SELECT a.id FROM emp a NATURAL JOIN emp b ORDER BY 1 LIMIT 2;  -- => 2 / 3
 | `POSITION(substring IN string)` | Supported; returns `int4` 1-based Unicode character position (0 when absent) for text-family types, `citext`, and `bit`/`varbit`, including `\|\|`, arithmetic, casts, `CASE`, and subqueries. `pg_catalog.position(string, substring)` also works |
 | `SIMILAR TO` | Rejected `42601`; use `~` |
 | Row comparison `(a, b) = (1, 2)`, `(a, b) < (...)`, `(a, b) IN (...)` | Supported |
-| `ROW(1, 2)` and `(1, 2)` as a value | Supported, of type `record`; a column or parameter of a `CREATE TYPE ... AS (...)` type takes it without a cast, also in `INSERT ... SELECT` (where PostgreSQL wants one). `(r).f` needs a named type: `(ROW(1, 2)).f1` is `42703`, and `(r).*` is `42601`. An uncast `record` shows a `time` or `timestamp` in it with a zone. `(a, b) OVERLAPS (c, d)` is `0A000` |
+| `ROW(1, 2)` and `(1, 2)` as a value | Supported, of type `record`; a column or parameter of a `CREATE TYPE ... AS (...)` type takes it without a cast, also in `INSERT ... SELECT` (where PostgreSQL wants one). `(r).f` and `(r).*` give its fields, which are `f1`, `f2`, … without a named type. `(a, b) OVERLAPS (c, d)` is `0A000` |
 | `ARRAY[1, 2]`, `ARRAY[[1],[2]]`, `arr[1]`, `arr[1:2]`, `jsonb['key']` | Supported (including multidimensional arrays and slices) |
 | `ARRAY(query)` | Supported; more than one column fails with `42601`, no rows give `{}` |
 | `x::type`, `CAST(x AS type)` | Supported; a length such as `::varchar(3)` is applied, see [types](types-and-operators.md#typmod) |
