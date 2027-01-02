@@ -3943,10 +3943,11 @@ mod tests {
         let (mut s1, pid1, secret1) = start_tcp_session(port, &token);
         let (s2, _, _) = start_tcp_session(port, &token);
 
-        // Start a slow CPU query on slot 1.
-        s1.write_all(&pg_query_packet(
-            "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
-        ))
+        // Start a slow CPU query on slot 1. It takes seconds on any machine: a larger join would end by
+        // itself within half a second, at the limit for its result, and could do so before the cancel.
+        const SLOW_QUERY: &str = "SELECT count(*) FROM generate_series(1, 2000) a, \
+             generate_series(1, 2000) b WHERE md5(a.a::text || b.b::text) = ''";
+        s1.write_all(&pg_query_packet(SLOW_QUERY))
         .expect("send slow query");
         thread::sleep(Duration::from_millis(25));
 
@@ -4035,10 +4036,8 @@ mod tests {
 
             let (mut u1, upid1, usecret1) = start_uds();
             let (u2, _, _) = start_uds();
-            u1.write_all(&pg_query_packet(
-                "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
-            ))
-            .expect("uds slow query");
+            u1.write_all(&pg_query_packet(SLOW_QUERY))
+                .expect("uds slow query");
             thread::sleep(Duration::from_millis(25));
 
             let mut u3 = UnixStream::connect(&sock_path).expect("connect uds 3rd");
