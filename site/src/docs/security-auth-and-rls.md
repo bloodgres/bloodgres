@@ -92,14 +92,15 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...]
 | Column list `priv (col, ...) ON table` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES` |
 | `SEQUENCE name`, `ALL SEQUENCES IN SCHEMA s` | `USAGE`, `SELECT`, `UPDATE`, `ALL` |
 | `SCHEMA name` | `USAGE`, `CREATE`, `ALL` |
+| `DATABASE name` | `CONNECT`, `CREATE`, `TEMPORARY`, `ALL` |
 | `LARGE OBJECT oid` | `SELECT`, `UPDATE`, `ALL` |
 | `FUNCTION \| PROCEDURE name(args)`, `ALL FUNCTIONS IN SCHEMA s` | `EXECUTE`, `ALL` |
 
 | Not supported | SQLSTATE |
 | --- | --- |
-| `ON TYPE`, `ON DATABASE` | `0A000` |
+| `ON TYPE`, `ON DOMAIN`, `ON LANGUAGE` | `0A000` |
 | `MAINTAIN` or any unknown privilege | `42601` |
-| `GRANTED BY` | `42601` |
+| `GRANTED BY`, `WITH INHERIT` or `SET` for a membership | `42601` |
 | Circular membership | `0LP01` |
 
 Following PostgreSQL 15+ (CVE-2018-1058), `PUBLIC` does **not** have `CREATE` on schema `public` by default (only `USAGE`). Grant it explicitly when needed with `GRANT CREATE ON SCHEMA public TO role`. Role membership `REVOKE` enforces `RESTRICT` / `CASCADE` (`2BP01` on dependent privileges without `CASCADE`).
@@ -133,7 +134,8 @@ RESET ROLE;
 | `has_function_privilege([role,] function, privs)` | `execute` |
 | `pg_has_role([role,] role, mode)` | `member`, `usage`, `set` |
 | `has_column_privilege([role,] table, column, privs)` | `select`, `insert`, `update`, `references`; `column` is a name or a number |
-| `has_database_privilege`, `has_any_column_privilege` | Do not exist: `42883` |
+| `has_database_privilege([role,] database, privs)` | `connect`, `create`, `temp` |
+| `has_any_column_privilege`, `has_type_privilege`, `has_language_privilege`, `has_parameter_privilege` | Do not exist: `42883` |
 
 ```sql
 CREATE TABLE has_priv (id int);

@@ -20,11 +20,11 @@ DDL is transactional: `ROLLBACK` undoes any statement on this page except `CREAT
 | `DATABASE` | [Yes](#databases) | `OWNER TO`, `SET`/`RESET` | Yes |
 | `SCHEMA` | Yes (`CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` + inline elements; needs superuser, DB owner, or `CREATE ON DATABASE`, `42501`) | `RENAME TO`, `OWNER TO` | Yes (`CASCADE`/`RESTRICT`, case-sensitive) |
 | `TABLE` | [Yes](#create-table) | [Yes](#alter-table) | Yes |
-| `INDEX` | [Yes](#indexes) | `RENAME TO`, `ATTACH PARTITION` | Yes |
+| `INDEX` | [Yes](#indexes) | `RENAME TO`, `ATTACH PARTITION` | Yes, also `REINDEX` |
 | `SEQUENCE` | [Yes](#sequences) | `RESTART`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `CYCLE`, `OWNER TO`, `OWNED BY` | Yes |
 | `VIEW` | [Yes](#views) | `OWNER TO`, `SET SCHEMA` | Yes |
 | `MATERIALIZED VIEW` | [Yes](#materialized-views) | `OWNER TO` | Yes |
-| `TYPE` | [Enum, composite, range](#enums) | `ADD VALUE [BEFORE\|AFTER]`, `RENAME TO`, `OWNER TO` | Yes |
+| `TYPE` | [Enum, composite, range](#enums) | `ADD VALUE [BEFORE\|AFTER]`, `RENAME VALUE`, `ADD ATTRIBUTE`, `RENAME TO`, `OWNER TO` | Yes |
 | `DOMAIN` | [Yes](#enums) | `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `ADD/DROP CONSTRAINT`, `RENAME`, `OWNER TO` | Yes |
 | `COLLATION` | Yes (`CREATE COLLATION`) | `RENAME TO`, `OWNER TO` | Yes |
 | `RULE` | Yes (`CREATE [OR REPLACE] RULE`) | `0A000` | Yes |
@@ -44,9 +44,7 @@ No error tells you about these. Check generated migrations for them.
 | --- | --- |
 | `GLOBAL`, `LOCAL` (on `CREATE TEMP TABLE`) | Ignored (session-scoped `TEMP`/`TEMPORARY`, `ON COMMIT PRESERVE ROWS \| DELETE ROWS \| DROP`, and non-persistent `UNLOGGED` tables are supported) |
 | `WITH (fillfactor = ...)`, `TABLESPACE x` after a table definition | Ignored |
-| Index key `ASC`, `DESC`, `NULLS FIRST/LAST`, `WITH (...)`, `TABLESPACE` | Ignored (except `IVFFlat` `lists` and `INCLUDE (...)`, which are supported) |
-| `WITH (m = ..., ef_construction = ...)` on an HNSW index | Ignored; see [HNSW](#hnsw) |
-| `CHECK (...) NO INHERIT` | Behaves as a plain `CHECK` |
+| `WITH (fillfactor = ...)` of an index | Shown in `pg_indexes`, no other effect |
 | Sequence `CACHE` | Ignored (sequences allocate one value at a time) |
 | `COMMENT ON FUNCTION f()` for a function that does not exist | No error, nothing is stored |
 | Options after `CREATE DATABASE name` | Ignored |
@@ -92,7 +90,7 @@ CREATE [ TEMP | TEMPORARY | UNLOGGED ] TABLE [ IF NOT EXISTS ] name [ (column_na
 
 | Case | Result |
 | --- | --- |
-| Query | `SELECT`, `VALUES` or `WITH`. `AS TABLE name` and `AS EXECUTE name` are `42601` |
+| Query | `SELECT`, `VALUES`, `WITH` or `TABLE name`. `AS EXECUTE name` is `42601` |
 | Copied | Column names, types and rows. No constraint, default, index or comment |
 | Integer literal in the query | The column becomes `bigint`, not `integer`: write `1::int` |
 | Two columns with the same name, or more names than columns | `42601` |
@@ -104,19 +102,19 @@ CREATE [ TEMP | TEMPORARY | UNLOGGED ] TABLE [ IF NOT EXISTS ] name [ (column_na
 
 | Constraint | Notes |
 | --- | --- |
-| `NOT NULL`, `NULL` | Violation `23502` |
+| `[CONSTRAINT name] NOT NULL [NO INHERIT]`, `NULL` | Violation `23502`. Listed in `pg_constraint` with `contype` `n`, as in PostgreSQL 18 |
 | `DEFAULT expr` | Constants, functions such as `now()` or `gen_random_uuid()`, `nextval('seq')`. A column reference or subquery fails with `0A000`; a wrong type with `42804` |
 | `PRIMARY KEY` | Violation `23505` |
 | `UNIQUE [NULLS [NOT] DISTINCT]` | Violation `23505` |
-| `CHECK (expr)` | Violation `23514` |
+| `CHECK (expr) [NO INHERIT]` | Violation `23514`. `NOT ENFORCED` is `0A000` |
 | `REFERENCES table [(col)] ...` | See [foreign keys](#foreign-keys) |
-| `GENERATED ALWAYS AS (expr) STORED` | See below |
+| `GENERATED ALWAYS AS (expr) [STORED \| VIRTUAL]` | See below |
 | `GENERATED {ALWAYS \| BY DEFAULT} AS IDENTITY [(options)]` | Creates sequence `<table>_<column>_seq` |
 | `serial`, `bigserial`, `smallserial` (types) | Same sequence naming, plus `NOT NULL` |
 | `CONSTRAINT name` prefix | Names the constraint that follows |
 | `DEFERRABLE`, `INITIALLY DEFERRED` | Works for unique, primary key, foreign key and exclusion constraints |
 
-Generated columns: `VIRTUAL` fails with `42601`; a non-immutable expression or a reference to another generated column with `42P17`; a column with both `DEFAULT` and `GENERATED` with `42601`; writing anything but `DEFAULT` to one with `428C9`.
+Generated columns: without a word they are `VIRTUAL`, as in PostgreSQL 18, and are worked out when they are read. A non-immutable expression or a reference to another generated column with `42P17`; a column with both `DEFAULT` and `GENERATED` with `42601`; writing anything but `DEFAULT` to one with `428C9`.
 
 Identity columns: with `GENERATED ALWAYS`, an explicit value fails with `428C9` unless the `INSERT` says `OVERRIDING SYSTEM VALUE`. With `BY DEFAULT` an explicit value is stored. `OVERRIDING USER VALUE` [stores the next value of the sequence instead](sql-syntax-and-dml.md#insert).
 
@@ -126,9 +124,10 @@ Every `serial` and identity column has a sequence of its own. Only its default m
 
 | Constraint | Automatic name |
 | --- | --- |
-| `PRIMARY KEY (cols)` | `<table>_pkey` |
-| `UNIQUE [NULLS [NOT] DISTINCT] (cols)` | `<table>_<cols>_key` |
-| `FOREIGN KEY (cols) REFERENCES ...` | `<table>_<cols>_fkey` |
+| `PRIMARY KEY (cols [, range WITHOUT OVERLAPS])` | `<table>_pkey` |
+| `UNIQUE [NULLS [NOT] DISTINCT] (cols [, range WITHOUT OVERLAPS])` | `<table>_<cols>_key` |
+| `FOREIGN KEY (cols [, PERIOD range]) REFERENCES ...` | `<table>_<cols>_fkey` |
+| `NOT NULL col` | `<table>_<col>_not_null` |
 | `CHECK (expr)` | `<table>_check`, or `<table>_<col>_check` on a column |
 | `EXCLUDE ...` | `<table>_<cols>_excl` |
 | Unnamed index | `<table>_<cols>_idx`; an expression key is called `expr` |
@@ -144,6 +143,8 @@ CREATE TABLE IF NOT EXISTS invoice (
   at     timestamptz NOT NULL DEFAULT now()
 );
 INSERT INTO org (name) VALUES ('Acme') RETURNING id;  -- => 1
+CREATE TABLE price (net int, gross int GENERATED ALWAYS AS (net * 2));
+INSERT INTO price VALUES (4) RETURNING gross;         -- => 8
 INSERT INTO invoice (org_id, net, tax) VALUES (1, 10, 2.5) RETURNING total;  -- => 12.50
 INSERT INTO invoice (org_id, net) VALUES (9, 1);   -- ERROR 23503
 INSERT INTO invoice (org_id, net) VALUES (1, -1);  -- ERROR 23514
@@ -162,12 +163,26 @@ CREATE TABLE app.t (a int);
 | `ON DELETE`, `ON UPDATE`: `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL`, `SET DEFAULT` | Supported |
 | `ON DELETE SET NULL (cols)`, `SET DEFAULT (cols)` | Supported; a column list on `ON UPDATE` is `0A000` |
 | `DEFERRABLE [INITIALLY DEFERRED]`, `NOT VALID` | Supported |
-| `MATCH SIMPLE` | Supported (default). `MATCH FULL`, `MATCH PARTIAL`: `0A000` |
+| `MATCH SIMPLE`, `MATCH FULL` | Supported. `MATCH PARTIAL`: `0A000`, as in PostgreSQL |
 | Referenced columns not unique | `42830` |
 | Referenced table missing / has no primary key | `42P01` / `42704` |
 | Column types differ | `42804`; mixing `int` and `bigint` is allowed |
-| Referenced table is partitioned | `42809` |
+| Referenced table is partitioned | Supported |
 | Violation | `23503` |
+
+## Keys over time {#temporal}
+
+`PRIMARY KEY (id, during WITHOUT OVERLAPS)` allows the same `id` several times as long as the ranges do not overlap. `FOREIGN KEY (id, PERIOD during) REFERENCES t` asks for rows that cover the whole range. Scalar key columns need `CREATE EXTENSION btree_gist`, as in PostgreSQL 18.
+
+```sql
+CREATE EXTENSION btree_gist;
+CREATE TABLE rate (id int, during daterange, PRIMARY KEY (id, during WITHOUT OVERLAPS));
+INSERT INTO rate VALUES (1, '[2026-01-01,2026-02-01)'), (1, '[2026-02-01,2026-03-01)');
+INSERT INTO rate VALUES (1, '[2026-01-15,2026-01-20)');  -- ERROR 23P01
+CREATE TABLE stay (id int, during daterange, FOREIGN KEY (id, PERIOD during) REFERENCES rate);
+INSERT INTO stay VALUES (1, '[2026-01-20,2026-02-10)');
+INSERT INTO stay VALUES (1, '[2026-02-20,2026-03-10)');  -- ERROR 23503
+```
 
 ## Exclusion constraints {#exclusion}
 
@@ -197,7 +212,7 @@ INSERT INTO booking VALUES (1, '[2026-01-01 10:30Z,2026-01-01 10:45Z)');  -- ERR
 | `INCREMENT [BY] n` | Non-zero positive or negative integer (`0` gives `22023`) |
 | `MINVALUE n`, `NO MINVALUE`, `MAXVALUE n`, `NO MAXVALUE` | Enforced; exceeding bounds without `CYCLE` fails with `2200H` |
 | `CYCLE`, `NO CYCLE` | Wraps to `MINVALUE` (ascending) or `MAXVALUE` (descending) when enabled |
-| `CACHE n` | Accepted, no effect |
+| `CACHE n` | Accepted; the sequence still gives one value at a time |
 | `OWNED BY { t.c \| NONE }` | Supported in both `CREATE SEQUENCE` and `ALTER SEQUENCE`; dropping the column or table drops the sequence too |
 | `ALTER SEQUENCE` | Supports `RESTART [WITH n]`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `[NO] CYCLE`, `OWNER TO`, `OWNED BY`, `RENAME TO`, `SET SCHEMA` |
 | `DROP SEQUENCE s` while a column default uses it, or for the sequence of a `serial` or identity column | `2BP01` |
@@ -206,7 +221,7 @@ The sequence of a `serial` or identity column is called `<table>_<column>_seq`. 
 
 Read the state of a sequence with `SELECT last_value, log_cnt, is_called FROM name`.
 
-Use `nextval('name')` and `setval('name', n [, is_called])`. **`currval` and `lastval` do not exist** (`42883`): read a generated key with `RETURNING`. Sequence changes are not undone by `ROLLBACK`.
+Use `nextval('name')` and `setval('name', n [, is_called])`. `currval('name')` and `lastval()` give what `nextval` gave this session last. Sequence changes are not undone by `ROLLBACK`.
 
 ```sql
 CREATE TABLE ticket (id serial PRIMARY KEY, no bigint);
@@ -225,8 +240,8 @@ SELECT last_value FROM ticket_no;                    -- ERROR 42P01
 ```sql Template: CREATE INDEX grammar
 CREATE [ UNIQUE ] INDEX [ CONCURRENTLY ] [ [ IF NOT EXISTS ] name ] ON [ ONLY ] table
   [ USING { btree | hash | brin | gin | gist | spgist | hnsw | ivfflat } ]
-  ( { column | ( expression ) } [ COLLATE coll ] [ opclass ] [, ...] )
-  [ INCLUDE ( col [, ...] ) ] [ NULLS [ NOT ] DISTINCT ] [ WHERE predicate ]
+  ( { column | ( expression ) } [ COLLATE coll ] [ opclass ] [ ASC | DESC ] [ NULLS { FIRST | LAST } ] [, ...] )
+  [ INCLUDE ( col [, ...] ) ] [ NULLS [ NOT ] DISTINCT ] [ WITH ( option = value [, ...] ) ] [ WHERE predicate ]
 ```
 
 | Method | Keys | Operator classes | Used for |
@@ -234,10 +249,10 @@ CREATE [ UNIQUE ] INDEX [ CONCURRENTLY ] [ [ IF NOT EXISTS ] name ] ON [ ONLY ] 
 | `btree` (default) | Many columns or immutable expressions; supports `INCLUDE (...)` covering columns | `text_pattern_ops`, `varchar_pattern_ops`, `bpchar_pattern_ops` (prefix `LIKE 'abc%'` scans) | `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, ordering, uniqueness, index-only covering scans |
 | `hash` | One or more columns/expressions | Default | Fast equality `=` lookups |
 | `brin` | Ordered/numeric/temporal columns | Default | Block-range min/max pruning over large tables |
-| `gin` | Exactly one | `jsonb_ops` (default for `jsonb`), `jsonb_path_ops`, `tsvector_ops`, `array_ops`, `gin_trgm_ops` (default for `text`) | `@>`, `?`, `?\|`, `?&`, `@@`, `&&`, `LIKE`, `ILIKE`, `%` |
+| `gin` | Exactly one column or expression, also with `WHERE` | `jsonb_ops` (default for `jsonb`), `jsonb_path_ops`, `tsvector_ops`, `array_ops`, `gin_trgm_ops` (default for `text`) | `@>`, `<@` of arrays, `?`, `?\|`, `?&`, `@@`, `&&`, `LIKE`, `ILIKE`, `%` |
 | `gist` | Ranges, multiranges, 2D geometry, `inet`, `text` (`gist_trgm_ops`), `btree_gist` | `range_ops`, `multirange_ops`, `point_ops`, `box_ops`, `poly_ops`, `circle_ops`, `inet_ops`, `gist_trgm_ops` | `&&`, `@>`, `<@`, `<<`, `>>`, exclusion constraints, KNN |
 | `spgist` | `point`, `box`, `text`, ranges, `inet` | Default | Space-partitioned lookups and prefix/range containment |
-| `hnsw` | Exactly one `vector(n)` column | `vector_cosine_ops`, `vector_l2_ops`; naming one is mandatory | `ORDER BY v <=> $1 LIMIT k`, `ORDER BY v <-> $1 LIMIT k` |
+| `hnsw` | Exactly one `vector(n)` column | `vector_cosine_ops`, `vector_l2_ops`, `vector_ip_ops`; naming one is mandatory | `ORDER BY v <=> $1 LIMIT k`, the same with `<->` and `<#>` |
 | `ivfflat` | Exactly one `vector(n)` column | `vector_l2_ops`, `vector_cosine_ops`, `vector_ip_ops` | Approximate nearest-neighbor search (`WITH (lists = n)`) |
 
 | Case | SQLSTATE |
@@ -248,7 +263,8 @@ CREATE [ UNIQUE ] INDEX [ CONCURRENTLY ] [ [ IF NOT EXISTS ] name ] ON [ ONLY ] 
 | Non-immutable expression or predicate | `42P17` |
 | GIN: several keys or unknown operator class | `0A000` |
 | GIN: operator class does not fit the column type | `42804` |
-| HNSW: no operator class, or `vector_ip_ops` | `0A000` |
+| HNSW: no operator class | `0A000` |
+| HNSW: `m` or `ef_construction` out of range | `22023` |
 | `CONCURRENTLY` in a transaction block | `25001` |
 | Dropping the index of a primary key | `2BP01`; use `ALTER TABLE ... DROP CONSTRAINT` |
 
@@ -261,7 +277,8 @@ CREATE INDEX item_brin ON item USING brin (id);
 CREATE INDEX item_doc ON item USING gin (doc jsonb_path_ops);
 CREATE INDEX item_tags ON item USING gin (tags);
 CREATE INDEX item_trgm ON item USING gin (name gin_trgm_ops);
-CREATE INDEX item_emb ON item USING hnsw (emb vector_cosine_ops);
+CREATE INDEX item_emb ON item USING hnsw (emb vector_cosine_ops) WITH (m = 8, ef_construction = 32);
+CREATE INDEX item_ord ON item (name DESC NULLS LAST, id);
 CREATE INDEX ON item USING hnsw (emb);        -- ERROR 0A000
 CREATE INDEX ON item ((now()::text));         -- ERROR 42P17
 ```
@@ -270,7 +287,7 @@ Which conditions the planner can answer from an index (checked with `EXPLAIN`):
 
 | Condition | Index used |
 | --- | --- |
-| `col = ANY (list)`, `col IN (list)`, ranges, `ORDER BY col [DESC]` | `btree`, also as an index-only scan |
+| `col = ANY (list)`, `col IN (list)`, ranges, `ORDER BY col [DESC]`, `ORDER BY` of an indexed expression | `btree`, also as an index-only scan |
 | `doc @> '{...}'` | `gin` with `jsonb_ops` or `jsonb_path_ops` |
 | `doc ? 'key'` | `gin` with `jsonb_ops` only; `jsonb_path_ops` gives a sequential scan |
 | `tags @> ARRAY[...]`, `tags && ARRAY[...]` | `gin` with `array_ops` |
@@ -278,21 +295,19 @@ Which conditions the planner can answer from an index (checked with `EXPLAIN`):
 | `tsv @@ query` | `gin` with `tsvector_ops` |
 | `name LIKE '%abc%'`, `ILIKE`, `name % 'abc'` | `gin` with `gin_trgm_ops` |
 | `name ~ 'abc'` | None |
-| `ORDER BY v <-> q LIMIT k` | `hnsw` with the operator class of the same distance; a small table may still be scanned |
+| `ORDER BY v <-> q LIMIT k` | `hnsw` with the operator class of the same distance; a small table may still be scanned. `gist` and `spgist` for geometry, with `NULL`s last |
 
 ### HNSW parameters {#hnsw}
 
-The graph parameters are constants. `WITH (...)` and `SET hnsw.ef_search` are accepted and change nothing.
-
-| Parameter | Fixed value |
+| Parameter | How to set it |
 | --- | --- |
-| `m` | 16 (32 links on level 0) |
-| `ef_construction` | 64 |
-| `ef_search` | 64 |
-| Highest level | 12 |
+| `m` | `WITH (m = n)`, 2 to 100, default 16; twice as many links on level 0 |
+| `ef_construction` | `WITH (ef_construction = n)`, 4 to 1000, default 64, at least `2 * m` |
+| `ef_search` | `SET hnsw.ef_search = n`, 1 to 1000 |
+| Highest level | 12, fixed |
 | Level seed | Deterministic: the same inserts give the same graph |
 
-Inner product (`<#>`) has no index; it runs as an exact scan. For exact results with an indexed operator, `SET enable_indexscan = off`.
+For exact results with an indexed operator, `SET enable_indexscan = off`.
 
 ## Views {#views}
 
@@ -337,7 +352,7 @@ DROP VIEW org_total;                                 -- ERROR 2BP01
 | `CREATE TYPE name AS (field type, ...)` | Composite type; construct via `ROW(...)` or `'(...)'::name`, access `(col).field` |
 | `CREATE TYPE name AS RANGE (SUBTYPE = type [, ...])` | Custom range type (and associated multirange) |
 | `CREATE DOMAIN name AS type [DEFAULT expr] [NOT NULL] [CHECK (VALUE ...)]` | Enforced on casts, table columns, inserts, updates, and `ALTER DOMAIN` |
-| `ALTER TYPE name RENAME TO new` | Supported; `RENAME VALUE` is `42601` |
+| `ALTER TYPE name RENAME TO new`, `RENAME VALUE 'a' TO 'b'`, `ADD ATTRIBUTE` | Supported |
 | `DROP TYPE / DROP DOMAIN [IF EXISTS] name [CASCADE]` | In use: `2BP01`. **`CASCADE` drops the columns that use it** |
 | Value outside the enum list | `22P02` |
 
@@ -353,7 +368,7 @@ DROP VIEW org_total;                                 -- ERROR 2BP01
 | `btree_gist` | 1.7 | Scalar `=`/`<>` operators in `EXCLUDE USING gist` |
 | `uuid-ossp` | 1.1 | `uuid_nil`, `uuid_ns_*`, `uuid_generate_v1`, `v1mc`, `v3`, `v4`, `v5` |
 | `citext` | 1.6 | Case-insensitive `citext` type (`=`, `<`, `LIKE`, `~`, unique/hash/B-tree) |
-| `pgcrypto` | 1.3 | `digest`, `hmac`, `gen_random_bytes`, `gen_salt`, `crypt` (`bf`/`md5`/`xdes`/`sha256`/`sha512`), `pgp_sym_encrypt`/`decrypt` |
+| `pgcrypto` | 1.3 | `digest`, `hmac`, `gen_random_bytes`, `gen_salt`, `crypt` (`bf`, `md5`, `sha256crypt`, `sha512crypt`), PGP with passwords and with keys |
 | `hstore` | 1.8 | `hstore` key-value type, `->`, `?`, `@>`, `\|\|`, `-`, `hstore()`, `akeys`, `avals`, `skeys`, `svals`, `each`, `hstore_to_jsonb` |
 | `ltree` | 1.2 | `ltree` & `lquery` hierarchical label paths, `<@`, `@>`, `~`, `nlevel`, `subpath`, `subltree`, `lca`, `text2ltree` |
 | `file_fdw` | 1.0 | Foreign data wrapper for sandboxed CSV/text files |
@@ -386,7 +401,7 @@ DROP VIEW org_total;                                 -- ERROR 2BP01
 | Inside `PARTITION OF (...)` | `NOT NULL`, `DEFAULT`, `CHECK`; other constraints `0A000` |
 | Pruning | Yes, visible in `EXPLAIN` |
 
-Rejected on a partitioned table or a partition with `0A000`: `ADD`, `DROP`, `RENAME` and retype of columns, `SET NOT NULL`, `DROP CONSTRAINT`, `EXCLUDE`. `FOR EACH ROW` triggers on partitioned tables **are supported** (automatically inherited by existing and newly attached partitions). A foreign key cannot reference a partitioned table (`42809`); a partitioned table can reference others. `tableoid::regclass` shows the partition of a row. `SELECT ... FROM ONLY parent` still reads all partitions.
+Rejected on a partitioned table or a partition with `0A000`: `ADD`, `DROP`, `RENAME` and retype of columns, `SET NOT NULL`, `DROP CONSTRAINT`, `EXCLUDE`. `FOR EACH ROW` triggers on partitioned tables **are supported** (automatically inherited by existing and newly attached partitions). Foreign keys can reference partitioned tables and start from them. `tableoid::regclass` shows the partition of a row. `SELECT ... FROM ONLY parent` reads no partition.
 
 ```sql
 CREATE TABLE ev (id bigint, day date, kind text, PRIMARY KEY (id, day)) PARTITION BY RANGE (day);
@@ -417,7 +432,8 @@ Several actions can be separated by commas.
 | `DROP [COLUMN] [IF EXISTS] col [CASCADE]` | Supported; a view uses it: `2BP01`, and with `CASCADE` `0A000`. Drop the view first |
 | `ALTER [COLUMN] col [SET DATA] TYPE type [USING expr]` | Supported (with or without `USING expr`); a column read by a generated column is `0A000` |
 | `ALTER col SET DEFAULT expr`, `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL` | Supported |
-| `ADD [CONSTRAINT name] { PRIMARY KEY \| UNIQUE \| CHECK \| FOREIGN KEY \| EXCLUDE }` | Supported; `NOT VALID` for `CHECK` and `FOREIGN KEY`. Existing rows violate it: `23514`, `23505`, `23503` |
+| `ADD [CONSTRAINT name] { PRIMARY KEY \| UNIQUE \| CHECK \| NOT NULL col \| FOREIGN KEY \| EXCLUDE }` | Supported; `NOT VALID` for `CHECK`, `NOT NULL` and `FOREIGN KEY`. Existing rows violate it: `23514`, `23505`, `23502`, `23503` |
+| `VALIDATE CONSTRAINT name` | Supported |
 | `DROP CONSTRAINT [IF EXISTS] name`, `ALTER CONSTRAINT name [NOT] DEFERRABLE` | Supported |
 | `RENAME TO`, `RENAME [COLUMN] a TO b`, `RENAME CONSTRAINT a TO b` | Supported |
 | `OWNER TO role` | Supported |
@@ -425,10 +441,13 @@ Several actions can be separated by commas.
 | `ENABLE`, `DISABLE`, `ENABLE ALWAYS TRIGGER { name \| ALL \| USER }` | Supported; `ENABLE REPLICA` is `0A000` |
 | `ATTACH PARTITION`, `DETACH PARTITION` | Supported |
 | `SET SCHEMA`, `INHERIT parent`, `NO INHERIT parent` | Supported |
-| `VALIDATE CONSTRAINT`, `SET (option)`, `SET LOGGED`, `CLUSTER ON`, `REPLICA IDENTITY`, `ALTER col ADD GENERATED`, `DROP IDENTITY`, `DROP EXPRESSION` | `0A000` |
-| `ALTER col SET STATISTICS`, `SET STORAGE`, `ADD UNIQUE USING INDEX` | `42601` |
+| `ALTER col ADD GENERATED { ALWAYS \| BY DEFAULT } AS IDENTITY`, `SET GENERATED`, `RESTART`, `DROP IDENTITY [IF EXISTS]` | Supported; the column must be `NOT NULL` (`55000`) |
+| `ALTER col SET EXPRESSION AS (expr)`, `DROP EXPRESSION` | Supported; `DROP` only for `STORED` columns (`0A000`) |
+| `CLUSTER ON index`, `SET WITHOUT CLUSTER` | Supported |
+| `SET (option)`, `SET LOGGED`, `SET UNLOGGED`, `REPLICA IDENTITY`, `ALTER col SET STATISTICS`, `SET STORAGE`, `SET COMPRESSION` | `0A000` |
+| `ADD UNIQUE USING INDEX` | `42601` |
 
-A constraint added `NOT VALID` can never be validated in place. Drop it and add it without `NOT VALID`.
+A constraint added `NOT VALID` holds for new rows at once. `VALIDATE CONSTRAINT` checks the old ones later.
 
 ```sql
 CREATE TABLE a (id int PRIMARY KEY, n int);
@@ -438,7 +457,10 @@ SELECT * FROM a;                                      -- => 1|5|x
 ALTER TABLE a ADD COLUMN req int NOT NULL;            -- ERROR 23502
 ALTER TABLE a ADD CONSTRAINT small CHECK (n < 3);     -- ERROR 23514
 ALTER TABLE a ALTER n TYPE text USING n::text;        -- Rewrites existing rows using the USING expression
-ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
+UPDATE a SET n = '2';
+ALTER TABLE a ALTER n TYPE int USING n::int, ADD CONSTRAINT few CHECK (n < 2) NOT VALID;
+ALTER TABLE a VALIDATE CONSTRAINT few;                -- ERROR 23514
+ALTER TABLE a ALTER id ADD GENERATED BY DEFAULT AS IDENTITY;
 ```
 
 ## DROP and TRUNCATE {#drop-truncate}
@@ -496,7 +518,8 @@ COMMENT ON ROLE postgres IS 'x';                      -- ERROR 0A000
 | Your migration contains | Do this |
 | --- | --- |
 | `CREATE TEMP TABLE`, `CREATE TABLE AS` | Nothing: both work. `CREATE TABLE ... AS EXECUTE`, `SELECT ... INTO` and `WITH (...)` before `AS` do not |
-| `currval`, `lastval` | `INSERT ... RETURNING` |
-| `GENERATED ... AS IDENTITY` added with `ALTER COLUMN`, as `pg_dump` of PostgreSQL writes it | `0A000`: use `bigserial` or put the identity in `CREATE TABLE` |
+| `char(n)` columns | Nothing: `char(n)` is padded and compared as in PostgreSQL. Data from 0.6.2 and older: see [types](types-and-operators.md#typmod) |
+| `GENERATED ... AS IDENTITY` added with `ALTER COLUMN`, as `pg_dump` of PostgreSQL writes it | Nothing: it works |
+| `int PRIMARY KEY` without a default, filled by the database | Write `serial` or `GENERATED ... AS IDENTITY`. Up to 0.6.2 Bloodgres made up a number |
 | `CREATE PUBLICATION` | Not needed for `pgoutput` slots; see [replication-and-cdc.md](replication-and-cdc.md) |
 | Unknown extension (e.g. `postgis`) | Rejected `0A000`; use one of the 11 built-in extensions |

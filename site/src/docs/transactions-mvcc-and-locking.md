@@ -25,8 +25,8 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 | `ROLLBACK`, `ABORT` | Outside a transaction it succeeds silently |
 | `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` | Starts the next transaction with the same modes; outside a transaction `25P01` |
 | `SAVEPOINT name` | At most 128 per transaction (`54000`); outside a transaction `42601` |
-| `ROLLBACK TO [SAVEPOINT] name` | Also repairs a failed transaction. Unknown name: `42601` (PostgreSQL `3B001`) |
-| `RELEASE [SAVEPOINT] name` | Unknown name: `42601` |
+| `ROLLBACK TO [SAVEPOINT] name` | Also repairs a failed transaction. Unknown name: `3B001`. Another word behind `ROLLBACK` or `COMMIT`: `42601` |
+| `RELEASE [SAVEPOINT] name` | Unknown name: `3B001` |
 | `SET TRANSACTION ISOLATION LEVEL ...` | Before the first query, otherwise `25001` |
 | `SET TRANSACTION { READ ONLY \| READ WRITE }` | `READ ONLY` works at any time; `READ WRITE` only before the first query (`25001`) |
 | `SET SESSION CHARACTERISTICS AS TRANSACTION ...` | Default for the session; same as `default_transaction_isolation` and `default_transaction_read_only` |
@@ -195,9 +195,9 @@ COMMIT;
 | `pg_try_advisory_lock(key)`, `pg_try_advisory_xact_lock(key)` | Session, transaction | `true`, or `false` at once |
 | `pg_advisory_unlock(key)` | Session | `false` when not held. Locks are counted: unlock as often as you lock |
 | `pg_advisory_unlock_all()` | Session | `void` |
-| `pg_advisory_lock_shared`, `pg_advisory_unlock_shared` and the other shared forms | | Not supported: `0A000` |
+| `pg_advisory_lock_shared`, `pg_advisory_xact_lock_shared`, `pg_try_advisory_lock_shared`, `pg_try_advisory_xact_lock_shared`, `pg_advisory_unlock_shared` | As above | Several sessions can hold a shared lock; it waits for an exclusive one |
 
-`key` is one `bigint` or two `int` values, as a constant, a parameter or an expression such as `hashtext('job')`. The call must be the **whole statement**: `SELECT pg_try_advisory_lock(1) AS got` works; another column or a `WHERE` is `42601`, and an argument from a table is `42703`. The `_shared` variants are `0A000`. Closing the session frees its locks.
+`key` is one `bigint` or two `int` values, and any expression, such as `hashtext('job')` or a column. The functions work anywhere in a statement, also in `WHERE`. `pg_locks` shows the locks. Closing the session frees its locks.
 
 ## Deadlocks {#deadlocks}
 
@@ -209,10 +209,12 @@ A lock request that closes a cycle fails at once with `40P01`; `deadlock_timeout
 | --- | --- | --- |
 | `SET statement_timeout = '5s'` | `57014` | Default 0, off. Units `us`, `ms`, `s`, `min`, `h`, `d`; no unit means ms; negative `22023` |
 | `SET lock_timeout = '1s'` | `55P03` | Applies to each lock wait |
+| `SET idle_in_transaction_session_timeout = '1min'` | `25P03` | Ends the **session** (`FATAL`) when it waits for a statement in a transaction for so long |
+| `SET transaction_timeout = '5min'` | `25P04` | Ends the **session** (`FATAL`) when its transaction takes longer |
 | CancelRequest message | `57014` | With the process ID and key of BackendKeyData; see [wire protocol](wire-protocol-and-troubleshooting.md#cancel) |
 | Too much work | `54000` | [Hard limits](sql-syntax-and-dml.md#limits) |
 
-`idle_in_transaction_session_timeout` and `transaction_timeout` can be set and shown, but **they never end anything**. `SET deadlock_timeout` is accepted and does nothing; before a `SET`, `SHOW deadlock_timeout` fails with `42704`.
+`SET deadlock_timeout` is accepted and does nothing: a deadlock is found at once.
 
 ## Retry table {#retry}
 
