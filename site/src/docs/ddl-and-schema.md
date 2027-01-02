@@ -118,9 +118,9 @@ CREATE [ TEMP | TEMPORARY | UNLOGGED ] TABLE [ IF NOT EXISTS ] name [ (column_na
 
 Generated columns: `VIRTUAL` fails with `42601`; a non-immutable expression or a reference to another generated column with `42P17`; a column with both `DEFAULT` and `GENERATED` with `42601`; writing anything but `DEFAULT` to one with `428C9`.
 
-Identity columns: with `GENERATED ALWAYS`, an explicit value fails with `428C9` unless the `INSERT` says `OVERRIDING SYSTEM VALUE`. With `BY DEFAULT` an explicit value is stored. `OVERRIDING USER VALUE` [has no effect](sql-syntax-and-dml.md#insert).
+Identity columns: with `GENERATED ALWAYS`, an explicit value fails with `428C9` unless the `INSERT` says `OVERRIDING SYSTEM VALUE`. With `BY DEFAULT` an explicit value is stored. `OVERRIDING USER VALUE` [stores the next value of the sequence instead](sql-syntax-and-dml.md#insert).
 
-**WARNING:** two `serial` columns in one table share one counter. The first row of `CREATE TABLE t (a serial, b serial)` is `a = 1, b = 2`.
+Every `serial` and identity column has a sequence of its own. Only its default moves the sequence: a value given by `INSERT` or `COPY` does not. A plain `int PRIMARY KEY` has no default, so leaving it out fails with `23502`.
 
 ### Table constraints and automatic names {#table-constraints}
 
@@ -202,7 +202,7 @@ INSERT INTO booking VALUES (1, '[2026-01-01 10:30Z,2026-01-01 10:45Z)');  -- ERR
 | `ALTER SEQUENCE` | Supports `RESTART [WITH n]`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, `START`, `[NO] CYCLE`, `OWNER TO`, `OWNED BY`, `RENAME TO`, `SET SCHEMA` |
 | `DROP SEQUENCE s` while a column default uses it, or for the sequence of a `serial` or identity column | `2BP01` |
 
-The sequence of a `serial` or identity column is called `<table>_<column>_seq`. `nextval`, `setval`, `ALTER SEQUENCE ... RESTART`, `GRANT` and `SELECT` accept that name. `COMMENT ON SEQUENCE` and a default in another table do not (`42P01`), and `DROP SEQUENCE` is refused with `2BP01`.
+The sequence of a `serial` or identity column is called `<table>_<column>_seq`. It is a sequence like any other that belongs to its column (`OWNED BY`): `DROP SEQUENCE` is refused with `2BP01` and `SET SCHEMA` with `0A000`.
 
 Read the state of a sequence with `SELECT last_value, log_cnt, is_called FROM name`.
 
@@ -476,7 +476,6 @@ ALTER TABLE a VALIDATE CONSTRAINT small;              -- ERROR 0A000
 | Unknown index, type, constraint or extension | `42704` |
 | Unknown schema; database | `3F000`; `3D000` |
 | Unknown **function** | **No error**, nothing is stored. Check the argument types |
-| Sequence of a `serial` column | `42P01`; comment on the column |
 | Kind does not fit, such as `COMMENT ON VIEW` for a table | Accepted, stored for the table |
 
 ```sql

@@ -206,7 +206,7 @@ These gaps, and the empty relations, make some tools fail. Tested results: [driv
 | `search_path` | `"$user", public` | Text | Resolves unqualified object names across schemas in order (`CREATE SCHEMA` supported). An empty value forces schema-qualified output in `format_type` and `pg_get_expr` |
 | `timezone` | `UTC` | Text, not checked | Used only by `age()` of `timestamptz` values. **Output is always in UTC**; use `AT TIME ZONE` |
 | `client_encoding` | `UTF8` | Text, not checked | **No effect.** Always UTF-8 |
-| `standard_conforming_strings` | `on` | | No effect; always on |
+| `standard_conforming_strings` | `on` | | `off` makes a backslash in plain `'...'` strings an escape, as in `E'...'` |
 | `server_version` | `16.0` | Read-only, `SET` fails with `55P02` | |
 | `server_encoding` | `UTF8` | Same | |
 | `is_superuser` | `on` or `off` | Same | Whether the current role is a superuser |

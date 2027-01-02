@@ -209,10 +209,10 @@ SELECT 'Z' < 'a', 'Z' < 'a' COLLATE "C";                                  -- => 
 | Insert into a materialized view | `42809` |
 | No partition accepts the row | `23514` |
 | Explicit value for a `GENERATED ALWAYS AS IDENTITY` column | `428C9`; `OVERRIDING SYSTEM VALUE` allows it |
-| `OVERRIDING USER VALUE` | **Has no effect.** With `GENERATED ALWAYS` an explicit value is still `428C9`; with `BY DEFAULT` it is stored. PostgreSQL generates a value in both cases |
+| `OVERRIDING USER VALUE` | An explicit value for an identity column is ignored, and the sequence gives one |
 | Explicit value for a `serial` or `BY DEFAULT` identity column | Accepted; the sequence also moves on. PostgreSQL leaves the sequence alone |
 
-`EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden column `xmin` (as `int8`), but not `tableoid`.
+`EXCLUDED` holds the row proposed for insertion. `RETURNING` can also read the hidden columns `xmin`, `xmax`, `cmin` and `cmax` (as `int8`), but not `tableoid`.
 
 ### Hidden columns {#system-columns}
 
@@ -221,7 +221,7 @@ SELECT 'Z' < 'a', 'Z' < 'a' COLLATE "C";                                  -- => 
 | `tableoid` | In `SELECT` on tables, partitions and catalogs. `tableoid::regclass` gives the name; for a partitioned table it is the partition of the row. In `RETURNING` and in the `WHERE` of an `UPDATE` it fails with `42703` |
 | `xmin` | On tables, as `int8`. Not on catalogs |
 | `ctid` | Supported on tables (returns `(block,offset)` tuple identifier `tid`) |
-| `xmax`, `cmin`, `cmax` | Do not exist (`42703`) |
+| `xmax`, `cmin`, `cmax` | Supported, also in `RETURNING`: `RETURNING (xmax = 0) AS inserted` tells an insert from an update of `ON CONFLICT DO UPDATE`. A mark that a lock or a rolled back change would leave in PostgreSQL is shown as `0` |
 
 ```sql
 CREATE TABLE kv (k text PRIMARY KEY, v int NOT NULL DEFAULT 0, hits int NOT NULL DEFAULT 1);

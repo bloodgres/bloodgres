@@ -272,7 +272,6 @@ No error tells you about these. Check for them when you move an application from
 | `x::varchar(3)`, `timestamp(3)` | Not cut, not rounded |
 | Too many parameters in Bind | The extra values are ignored. Too few is `08P01` |
 | `SELECT * FROM t ORDER BY name` with a column declared `COLLATE "C"` | The collation of the column is ignored; write `ORDER BY t.name` |
-| `INSERT … OVERRIDING USER VALUE` | The value is stored, not replaced by a generated one |
 | `DROP … IF EXISTS`, `CREATE … IF NOT EXISTS` that skips | No notice |
 | `COMMENT ON FUNCTION f(int)` when there is no such function | Nothing is stored |
 | `SET idle_in_transaction_session_timeout`, `SET transaction_timeout` | Nothing is ever ended |

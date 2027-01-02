@@ -267,7 +267,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `set_config(name, value, is_local)` | `text` | |
 | `pg_backend_pid()` | `int4` | |
 | `pg_blocking_pids(pid)` | `int4[]` | |
-| `pg_sleep(seconds)` | `void` | Waits, and stops with `57014` at `statement_timeout`. Called for several rows, it waits **once** for the statement |
+| `pg_sleep(seconds)` | `void` | Waits, and stops with `57014` at `statement_timeout`. Each call waits, so one over several rows waits once per row |
 | `pg_typeof(any)` | `text` | The type name. `pg_typeof(1)` is `bigint` |
 | `pg_notify(channel, payload)` | `void` | See [LISTEN and NOTIFY](sql-syntax-and-dml.md#listen-notify) |
 | `pg_stat_reset()` | `void` | |

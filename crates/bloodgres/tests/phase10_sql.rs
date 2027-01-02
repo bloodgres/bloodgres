@@ -1587,7 +1587,7 @@ async fn test_plpgsql_cursors_out_inout_variadic_foreach_over_wire() {
     let closed_err = client
         .batch_execute("DO $$ DECLARE c REFCURSOR; x INT; BEGIN FETCH c INTO x; END; $$")
         .await
-        .expect_err("FETCH null unbound refcursor must fail 22004");
+        .expect_err("FETCH from a cursor variable that is null must fail 22004");
     assert_eq!(sqlstate(&closed_err), "22004");
 
     let dup_open_err = client
