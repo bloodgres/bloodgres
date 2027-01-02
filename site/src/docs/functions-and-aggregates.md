@@ -152,7 +152,7 @@ SELECT to_char(1234.5, '9999.99');                                           -- 
 | Signature | Returns | Notes |
 | --- | --- | --- |
 | `to_jsonb(any)` | `jsonb` | A row alias gives an object |
-| `row_to_json(row)` | `json` | Only a `FROM` alias: `SELECT row_to_json(t) FROM t`. `ROW(...)` is `0A000` |
+| `row_to_json(row)` | `json` | A `FROM` alias (`SELECT row_to_json(t) FROM t`), a composite value or `ROW(...)`, whose fields are `f1`, `f2`, … The second argument (line feeds) is `0A000` |
 | `jsonb_build_object(k, v, ...)`, `json_build_object(...)` | `jsonb` | Odd argument count: `22023`. The `json_` form also returns `jsonb` |
 | `jsonb_build_array(any, ...)`, `json_build_array(...)` | `jsonb` | |
 | `jsonb_set(doc, path, value [, create_missing])` | `jsonb` | `path` as `'{a,b,0}'` |

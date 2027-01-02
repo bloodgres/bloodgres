@@ -2,22 +2,37 @@ namespace bloodgres
 
 // Phase 6B: row constructors with SQL's three-valued comparisons, and whole-row JSON
 // (`to_jsonb(alias)`, `row_to_json(alias)`). A row exists only between these instructions, as a
-// `Val.Array(0u32, items)`: it is never stored or sent.
+// `Val.Array(0u32, items)`: it is never stored or sent. A row that is no side of a comparison is a value of type
+// record, which a column or parameter of a composite type takes.
 
 pub const ROW_DISTINCT: u8 = 1u8          // OP_ROW_CMP aux: IS DISTINCT FROM
 pub const ROW_NOT_DISTINCT: u8 = 2u8      // IS NOT DISTINCT FROM; other values are comparison opcodes
 
+pub const ROW_AS_VALUE: u8 = 1u8          // OP_MAKE_ROW aux: a value of type record, not one side of a comparison
+
 /// Is the cursor at a row comparison predicate (`ROW(...)` or `(a, b)` followed by `=`, `IN`, `IS DISTINCT`)?
 /// Returns false when followed by `::`, `.`, or `IS [NOT] NULL` so composite/row expressions parse normally.
+fn p_at_row(p: Parser) -> bool { row_close(p) != 0u64 }
+
+/// The same, and a comparison follows the row. Any other row is a value.
 @overflow(wrap)
-fn p_at_row(p: Parser) -> bool {
+fn p_at_compared_row(p: Parser) -> bool {
+    let after = row_close(p) + 1u64
+    if after == 1u64 || after >= p.toks.len() { return false }
+    p.toks[after].kind == TOK_SYM && is_cmp_sym(p.toks[after].text) || p_kw_at(p, after, "in") || p_kw_at(p, after, "is") ||
+        p_kw_at(p, after, "not") && p_kw_at(p, after + 1u64, "in")
+}
+
+/// Where the row that `p` is at closes, or 0.
+@overflow(wrap)
+fn row_close(p: Parser) -> u64 {
     let start = p.pos
     if p_is_kw(p, "row") && p_sym_at(p, p.pos + 1u64, "(") {
         start = p.pos + 1u64
-    } else if !p_is_sym(p, "(") { return false }
+    } else if !p_is_sym(p, "(") { return 0u64 }
     let i = start + 1u64
     while p_sym_at(p, i, "(") { i = i + 1u64 }
-    if p_kw_at(p, i, "select") || p_kw_at(p, i, "with") || p_kw_at(p, i, "values") { return false }
+    if p_kw_at(p, i, "select") || p_kw_at(p, i, "with") || p_kw_at(p, i, "values") { return 0u64 }
     let depth: u64 = 0u64
     let has_comma = start != p.pos
     let close: u64 = 0u64
@@ -30,12 +45,12 @@ fn p_at_row(p: Parser) -> bool {
         } else if depth == 1u64 && p_sym_at(p, i, ",") { has_comma = true }
         i = i + 1u64
     }
-    if !has_comma || close == 0u64 { return false }
+    if !has_comma || close == 0u64 { return 0u64 }
     let after = close + 1u64
-    if p_sym_at(p, after, "::") || p_sym_at(p, after, ".") { return false }
-    if p_kw_at(p, after, "is") && (p_kw_at(p, after + 1u64, "null") || (p_kw_at(p, after + 1u64, "not") && p_kw_at(p, after + 2u64, "null"))) { return false }
-    if p_kw_at(p, after, "isnull") || p_kw_at(p, after, "notnull") { return false }
-    true
+    if p_sym_at(p, after, "::") || p_sym_at(p, after, ".") { return 0u64 }
+    if p_kw_at(p, after, "is") && (p_kw_at(p, after + 1u64, "null") || (p_kw_at(p, after + 1u64, "not") && p_kw_at(p, after + 2u64, "null"))) { return 0u64 }
+    if p_kw_at(p, after, "isnull") || p_kw_at(p, after, "notnull") { return 0u64 }
+    close
 }
 
 /// Coerce a literal in place for a row element, including enum literals (which cannot emit a
@@ -249,6 +264,53 @@ fn compile_whole_row(mut p: Parser, pl: Planner, st: EngineState, mut prog: Expr
     emit_op(mut prog, OP_JSON_ROW, flags, count)
     p.pos = p.pos + 2u64
     true
+}
+
+/// Make the value on top, which is to become JSON, one that val_to_jsonb shows as PostgreSQL does: a timestamp or time
+/// without time zone as text, and one with rows in it as the document that `row_fn` makes. False if it was one.
+fn emit_json_ready(st: EngineState, mut prog: ExprProg, row_fn: u32) -> bool {
+    let of = domain_root_oid(st, prog.result_oid)
+    if of == OID_TIMESTAMP { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TS_ISO); return true }
+    if of == OID_TIME { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TIME_TEXT); return true }
+    let elem = array_elem_oid_st(st, of)
+    let item = if elem != 0u32 { domain_root_oid(st, elem) } else { of }
+    if item != OID_RECORD && user_type_kind(st, item) != 99u8 { return false }
+    emit_op(mut prog, OP_CALL_FN, 1u8, row_fn)
+    prog.result_oid = if row_fn == FN_ROW_TO_JSON { OID_JSON } else { OID_JSONB }
+    true
+}
+
+/// `v`, of type `oid` where that is known, as JSON with the fields of its rows in their order.
+@overflow(wrap)
+pub fn push_value_json(st: EngineState, v: Val, oid: u32, mut out: std.bytes.Bytes) fails { PgError } {
+    if out.len() > MAX_BUILT_TEXT { fail text_too_long() }
+    let root = domain_root_oid(st, oid)
+    if v is Val.Array(tag, items) {
+        let row = (tag & ARR_COMP_BIT) != 0u32
+        let ti = if row { find_comp_rel(st, tag & ARR_OID_MASK) } else { -1i64 }
+        out.push_str(if row { "{" } else { "[" })
+        let first = true
+        for i in 0u64..items.len() {
+            let of = if row { OID_UNSPECIFIED } else { array_elem_oid_st(st, root) }
+            let name = ""
+            if ti >= 0i64 && i < st.tables[ti.to_u64()].cols.len() {
+                of = st.tables[ti.to_u64()].cols[i].oid
+                if of == 0u32 { continue }
+                name = st.tables[ti.to_u64()].cols[i].name.clone()
+            } else if row { name = str_fmt1("f%", u64_str(i + 1u64)) }
+            if !first { out.push_str(",") }
+            first = false
+            if row { out.push_str(val_to_jsonb(Val.Text(move name))?); out.push_str(":") }
+            push_value_json(st, items[i], of, mut out)?
+        }
+        out.push_str(if row { "}" } else { "]" })
+        return
+    }
+    if val_is_null(v) { out.push_str("null"); return }
+    if root == OID_JSON { out.push_str(val_to_str(v)); return }
+    if v is Val.Timestamp(us) && root == OID_TIMESTAMP { out.push_str(val_to_jsonb(Val.Text(ts_plain_text(us, true)))?); return }
+    if v is Val.Timestamp(us) && root == OID_TIME { out.push_str(val_to_jsonb(Val.Text(time_of_day_text(us)))?); return }
+    out.push_str(val_to_jsonb(v)?)
 }
 
 /// The object for `pairs`, name before value. Only a row from a nullable outer-join side whose

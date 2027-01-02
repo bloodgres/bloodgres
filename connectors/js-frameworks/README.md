@@ -4,7 +4,7 @@ Bloodgres gives JS/TS backends two complementary ways to run PostgreSQL-compatib
 
 | Mode | Package / Runtime | Best For | Latency & Footprint |
 |---|---|---|---|
-| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~@WM@ MiB gz, 0 host imports, 11–14 µs PK lookup |
+| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~1.59 MiB gz, 0 host imports, 11–14 µs PK lookup |
 | **PG v3.0 Wire Server** | `bloodgres serve` + [`pg_wire_client.mjs`](./pg_wire_client.mjs) | Prisma Client, Drizzle (`node-postgres`), NestJS (`pg`), Express, Hono on Node, durable `--dir` storage, multi-process access | ~2 ms cold start, native `pgvector` HNSW, WAL group commit |
 
 ---

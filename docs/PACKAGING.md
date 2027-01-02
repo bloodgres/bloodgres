@@ -134,14 +134,14 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 | Artifact | Limit | Enforced by | Measured (x86-64 Linux, 0.7.0) |
 |---|---|---|---|
-| `libbloodgres.a` | < 10 MiB | `build-native.sh` | @AB@ bytes (@AM@ MiB, ELF-compacted; `.text` @TB@ B / @TM@ MiB) |
+| `libbloodgres.a` | < 10 MiB | `build-native.sh` | 6,673,178 bytes (6.36 MiB, ELF-compacted; `.text` 4,783,528 B / 4.56 MiB) |
 | Platform `.crate` and `.tar.gz` | < 10 MiB | `package-prebuilt.sh` | ~2.7 MB |
-| `bloodgres` CLI (stripped release) | — | `[profile.release]` `strip = "symbols"` | @CB@ bytes (@CM@ MiB) |
-| `bloodgres.oz.wasm`, gzipped | ≤ 1.60 MiB (`1677728` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | @WK@ KiB (@WM@ MiB / @WB@ B; `bloodgres.oz.wasm` @RB@ B / @RM@ MiB, 4 MiB stack, zero imports) |
+| `bloodgres` CLI (stripped release) | — | `[profile.release]` `strip = "symbols"` | 8,620,104 bytes (8.22 MiB) |
+| `bloodgres.oz.wasm`, gzipped | ≤ 1.60 MiB (`1677728` B) | CI `wasm-js` & `release` (`MAX_WASM_GZ_BYTES`) | 1,624.7 KiB (1.59 MiB / 1,663,662 B; `bloodgres.oz.wasm` 4,166,336 B / 3.97 MiB, 4 MiB stack, zero imports) |
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
 it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1677728`,
-1.60 MiB) covers all of Phases 0–18 and `v0.7.0` at ~1.9× smaller than PGlite with zero imports.
+1.60 MiB) covers all of Phases 0–18 and `v0.7.0` at ~1.8× smaller than PGlite with zero imports.
 
 ## Symbol hygiene
 
