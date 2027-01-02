@@ -41,13 +41,16 @@ mkdir -p "$root/blood/target" "$root/js/dist"
 # PL/pgSQL calls may nest 32 deep, and need more than 1 MiB of stack for that, which is what Blood
 # asks for. Running out of it loses the whole instance. Blood has no option for the size, but the
 # last one that wasm-ld is given counts. Pages of the stack that are never used are never committed.
+#
+# wasm-ld also compiles the module, from LLVM bitcode. Loop strength reduction keeps a pointer for every
+# array a loop reads, which costs 20 KB of gzip here and wins no time.
 stack_bytes=$((4 * 1024 * 1024))
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-wasm.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/wasm-ld" <<'EOF'
 #!/bin/sh
 # shellcheck disable=SC2086
-exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES" \
+exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES" --mllvm=-disable-lsr \
     ${BLOODGRES_WASM_TRAPS:+"$BLOODGRES_WASM_TRAPS"} $BLOODGRES_WASM_WRAPS
 EOF
 chmod +x "$tmp/wasm-ld"
@@ -79,10 +82,11 @@ const { exports } = new WebAssembly.Instance(new WebAssembly.Module(require("fs"
 if (exports.memory.buffer.byteLength <= Number(stack)) { console.error("error: the stack size was not applied"); process.exit(1) }
 ' "$raw" "$stack_bytes"
 
+# Flattening undoes the nesting and the locals that LLVM chose, and the passes after it find better ones.
 # Unlimited inlining of functions with one caller makes huge functions, which compress badly. The
 # stack is at the bottom of memory, so nothing else lives in the first 1 KiB. Every wasm-opt from
 # version 108 (Ubuntu 24.04) to 123 (CI) knows these options.
-wasm-opt -Oz --converge --one-caller-inline-max-function-size=50 \
+wasm-opt --flatten --rereloop -Oz -Oz --converge --one-caller-inline-max-function-size=10 \
     --low-memory-unused --zero-filled-memory \
     --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
     --enable-mutable-globals --enable-multivalue \
