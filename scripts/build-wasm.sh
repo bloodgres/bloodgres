@@ -46,10 +46,29 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-wasm.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/wasm-ld" <<'EOF'
 #!/bin/sh
-exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES"
+# shellcheck disable=SC2086
+exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES" \
+    ${BLOODGRES_WASM_TRAPS:+"$BLOODGRES_WASM_TRAPS"} $BLOODGRES_WASM_WRAPS
 EOF
 chmod +x "$tmp/wasm-ld"
 export BLOODGRES_REAL_WASM_LD="$BLOOD_WASM_LD" BLOODGRES_WASM_STACK_BYTES="$stack_bytes"
+export BLOODGRES_WASM_TRAPS="" BLOODGRES_WASM_WRAPS=""
+
+# Each of the 8,000 places that can trap passes its own two numbers, the function and the place, to
+# the trap. No host can see them but through __blood_last_trap_ptr, and they cost 40 KB of gzip: all
+# that differs between two traps of a function is these numbers. So every trap of a kind passes zeros,
+# which lets wasm-opt merge them. To get the numbers, build with BLOODGRES_WASM_TRAP_SITES=1.
+if [ "${BLOODGRES_WASM_TRAP_SITES:-0}" != 1 ]; then
+    for kind in bounds_check integer_overflow arena_out_of_memory utf8_boundary assertion_failed \
+        requires_violation division_by_zero; do
+        trap_fn="__blood_trap_${kind}_id"
+        echo "_Noreturn void __real_$trap_fn(unsigned, unsigned);"
+        echo "_Noreturn void __wrap_$trap_fn(unsigned fn, unsigned site) { __real_$trap_fn(0, 0); }"
+        BLOODGRES_WASM_WRAPS="$BLOODGRES_WASM_WRAPS --wrap=$trap_fn"
+    done >"$tmp/traps.c"
+    BLOODGRES_WASM_TRAPS="$tmp/traps.o"
+    clang --target=wasm32-unknown-unknown -Oz -ffreestanding -nostdlib -c "$tmp/traps.c" -o "$BLOODGRES_WASM_TRAPS"
+fi
 
 (cd "$root/blood" && BLOOD_WASM_LD="$tmp/wasm-ld" blood build bloodgres_wasm --release --opt z --lto full \
     --target wasm32-unknown --emit cdylib -o target/bloodgres.wasm)
