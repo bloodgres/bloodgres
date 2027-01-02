@@ -1399,6 +1399,24 @@ pub fn bp_table_get_row_cx(st: EngineState, mut cx: ExecCx, ti: u64, row_id: i64
     bp_leaf_find_row(st, page.view_of(), row_id, st.tables[ti].cols)?
 }
 
+/// What `snap` sees of the row of a paged table with this id, all of it or only the columns `keys`. A row
+/// in memory hides the one in the pages, whether it is seen or not.
+fn bp_visible_row(st: EngineState, snap: Snapshot, mut cx: ExecCx, ti: u64, row_id: i64, keys: Vec<u64>) -> Option<Vec<Val>> needs { std.sys.Fs } fails { PgError } {
+    let ov: view Vec<RowRecord> = st.tables[ti].rows
+    let width = st.tables[ti].cols.len()
+    let at = lower_bound_row_id(ov, row_id)
+    if at < ov.len() && ov[at].row_id == row_id {
+        while at < ov.len() && ov[at].row_id == row_id {
+            if visible_part(st, snap, ov[at], width, keys) is .Some(row) { return .Some(move row) }
+            at = at + 1u64
+        }
+        return .None
+    }
+    let .Some(cold) = bp_table_get_row_cx(st, mut cx, ti, row_id)? else { return .None }
+    if keys.len() == 0u64 && visible_version(st, snap, cold) == 0u64 { return .Some(move cold.cols) }
+    visible_part(st, snap, cold, width, keys)
+}
+
 pub fn bp_table_get_row_ro(st: EngineState, ti: u64, row_id: i64) -> Option<RowRecord> needs { std.sys.Fs } fails { PgError } {
     if !target_has_disk() { return .None }
     let idx = bp_table_idx(st.bufpool, st.tables[ti].oid)
@@ -2058,14 +2076,16 @@ fn bp_exists_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut et: i10_Ex
     if !target_has_disk() { return }
     let ti = et.inner_ti
     let filter = et.inner_filter.clone()
-    let keys = et.inner_cols.clone()
-    for ins in filter.code { if ins.op == OP_LOAD_COL && !keys.contains(ins.arg.to_u64()) { keys.push(ins.arg.to_u64()) } }
+    let keys: Vec<u64> = []
+    for prog in et.inner_keys { for ins in prog.code { if ins.op == OP_LOAD_COL && !keys.contains(ins.arg.to_u64()) { keys.push(ins.arg.to_u64()) } } }
+    for prog in [filter.clone(), et.residual.clone()] { for ins in prog.code { if ins.op == OP_LOAD_COL && !keys.contains(ins.arg.to_u64()) { keys.push(ins.arg.to_u64()) } } }
+    if keys.len() == 0u64 { keys.push(0u64) }
     let path = choose_access(st, env, mut cx, ti, filter)?
     let no_ids: Vec<i64> = []
     if path.kind != ACCESS_SCAN || secondary_candidate_ids(st, env, mut cx, ti, filter)? is .Some(_) {
         // What an index picks out is not much.
         for r in bp_read_table(st, env, mut cx, ti, path, keys, filter, 0u64, mut no_ids, 0u8)? {
-            if !i10_exists_add(st, mut et, r)? { return }
+            if !i10_exists_add(st, env, mut cx, mut et, r)? { return }
         }
         return
     }
@@ -2076,7 +2096,7 @@ fn bp_exists_scan(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut et: i10_Ex
     let more = true
     while more {
         more = bp_seq_next(st, env, mut cx, mut scan, filter, mut open_fd, mut batch)?
-        for r in batch { if !i10_exists_add(st, mut et, r)? { return } }
+        for r in batch { if !i10_exists_add(st, env, mut cx, mut et, r)? { return } }
         batch.truncate(0u64)
     }
 }
@@ -2373,34 +2393,21 @@ pub fn bp_ordered_scan(
     }
     ssi_note_read(st, env, mut cx, ti, filter)?
     let out: Vec<Vec<Val>> = []
-    let width = st.tables[ti].cols.len()
-    let ov: view Vec<RowRecord> = st.tables[ti].rows
 
     // Secondary index ordered scan.
     let ix: view IndexDef = st.indexes[path.at]
     let si: view SecondaryIndex = ix.sec_index
-    let cols = searchable_columns(st, ti, path.at) ?? []
+    let places = key_places(st, ti, path.at)
+    let width = st.tables[ti].cols.len()
     let walk = index_walk(ix, path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 }
-    while index_next_run(si, mut walk, path.run, path.desc) is .Some(next) {
-        let run = next
-        while index_step(si, mut run) is .Some(at) {
-            charge_steps(mut cx, 1u64)?
-            let erid = si.leaves[at.0].row_ids[at.1]
-            let ri = lower_bound_row_id(ov, erid)
-            if ri < ov.len() && ov[ri].row_id == erid {
-                while ri < ov.len() && ov[ri].row_id == erid {
-                    if visible_part(st, env.snap, ov[ri], width, keys) is .Some(row)
-                        && entry_is_current(st, si, cols, si.leaves[at.0].keys[at.1], row)?
-                        && eval_pred(filter, row, st, env, mut cx)?
-                    {
-                        out.push(move row)
-                        if want > 0u64 && out.len() >= want { return move out }
-                    }
-                    ri = ri + 1u64
-                }
-            } else if bp_table_get_row_cx(st, mut cx, ti, erid)? is .Some(cold) {
-                if visible_part(st, env.snap, cold, width, keys) is .Some(row)
-                    && entry_is_current(st, si, cols, si.leaves[at.0].keys[at.1], row)?
+    for part in null_runs(si, ix, path, walk) {
+        let w = part
+        while index_next_run(si, mut w, path.run, path.desc) is .Some(next) {
+            let run = next
+            while index_step(si, mut run) is .Some(at) {
+                charge_steps(mut cx, 1u64)?
+                if bp_visible_row(st, env.snap, mut cx, ti, si.leaves[at.0].row_ids[at.1], keys)? is .Some(row)
+                    && entry_is_row(st, env, mut cx, si, places, width, si.leaves[at.0].keys[at.1], row)?
                     && eval_pred(filter, row, st, env, mut cx)?
                 {
                     out.push(move row)
@@ -3401,39 +3408,30 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
     }
     expect_statement_end(p)?
 
-    // Expand partitioned parents to their leaf partitions and check concurrent DDL blockers.
-    if is_durable(st) {
-        let cb = checkpoint_blocker(st)
-        if cb != 0u64 {
-            if !begin_wait(mut st, 0u64, session_id, cb) { fail deadlock_error() }
-            return exec_would_block(cb)
-        }
-    }
+    // Partitioned parents stand for their leaf partitions. Whoever holds a lock that conflicts is waited for,
+    // or the table is left out.
     let ready_tis: Vec<u64> = []
     let ready_cols: Vec<Vec<u64>> = []
+    let ddl_by = if is_durable(st) { checkpoint_blocker(st) } else { 0u64 }
     for k in 0u64..tgt_tis.len() {
-        let ti = tgt_tis[k]
-        if st.tables[ti].relkind == REL_PARTITIONED_TABLE {
-            let leaves: Vec<u64> = []
+        let each: Vec<u64> = [tgt_tis[k]]
+        let parted = st.tables[tgt_tis[k]].relkind == REL_PARTITIONED_TABLE
+        if parted {
+            each = []
             let _oids: Vec<u32> = []
-            collect_part_tree(st, snap, ti, true, mut leaves, mut _oids)
-            for lti in leaves {
-                let holder = table_altered_by_other(st, lti, 0u64)
-                if holder != 0u64 {
-                    if opts.skip_locked { continue }
+            collect_part_tree(st, snap, tgt_tis[k], true, mut each, mut _oids)
+        }
+        for ti in each {
+            let holder = if ddl_by != 0u64 { ddl_by } else { vacuum_blocker(st, ti, opts.full) }
+            if holder != 0u64 {
+                if !opts.skip_locked {
                     if !begin_wait(mut st, 0u64, session_id, holder) { fail deadlock_error() }
                     return exec_would_block(holder)
                 }
-                ready_tis.push(lti); ready_cols.push([])
+                if !every && !parted { st.notices.push(report_fields("WARNING", SqlState.LockNotAvailable, "skipping vacuum of \"${st.tables[ti].name}\" --- lock not available")) }
+                continue
             }
-        } else {
-            let holder = table_altered_by_other(st, ti, 0u64)
-            if holder != 0u64 {
-                if opts.skip_locked { continue }
-                if !begin_wait(mut st, 0u64, session_id, holder) { fail deadlock_error() }
-                return exec_would_block(holder)
-            }
-            ready_tis.push(ti); ready_cols.push(tgt_cols[k].clone())
+            ready_tis.push(ti); ready_cols.push(if parted { [] } else { tgt_cols[k].clone() })
         }
     }
 
@@ -3543,6 +3541,17 @@ pub fn exec_vacuum(mut st: EngineState, toks: Vec<Token>, db_name: str, session_
     exec_tag_only("VACUUM")
 }
 
+/// An open transaction whose lock on table `ti` conflicts with that of a VACUUM: SHARE UPDATE EXCLUSIVE, or
+/// ACCESS EXCLUSIVE for FULL. What a transaction has written or locked counts as its ROW EXCLUSIVE or ROW SHARE.
+fn vacuum_blocker(st: EngineState, ti: u64, full: bool) -> u64 {
+    let oid = st.tables[ti].oid
+    let by = table_altered_by_other(st, ti, 0u64)
+    if by == 0u64 { by = check_table_lock(st, oid, 0u64, if full { TLOCK_ACCESS_EXCL } else { TLOCK_SHARE_UPDATE_EXCL }) }
+    if by == 0u64 && full { by = foreign_row_writer(st, ti, 0u64) }
+    if by == 0u64 && full { by = foreign_row_lock(st, oid, 0u64, LOCK_KEY_SHARE) }
+    by
+}
+
 /// Prune unreachable undo versions on `r`. Returns `(row_is_dead, pruned_undo_count)`.
 fn bp_prune_row(st: EngineState, mut r: RowRecord, oldest: u64) -> (bool, u64) {
     let pruned_undo: u64 = 0u64
@@ -3605,8 +3614,8 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
             continue
         }
         if r.xmax == 0u64 && r.xmin > 1u64 && r.xmin < oldest && is_xid_committed(st, r.xmin) {
+            if r.display_xmin == 0u64 { r.display_xmin = r.xmin }
             r.xmin = 1u64
-            r.display_xmin = 0u64
         }
         rows[write] = move r
         write = write + 1u64
@@ -3618,8 +3627,11 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
     shrink_rows(mut st.tables[ti].rows)
     st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti])
     if move fail_err is .Some(PgError { state, message }) { fail PgError { state, message: move message } }
-    st.tables[ti].dead_tuples = 0u64
-    st.tables[ti].autovac_blocked_xid = 0u64
+    // What an older snapshot may still see is dead all the same, and waits for the next pass.
+    let remain: u64 = 0u64
+    for row in st.tables[ti].rows { remain = remain + row.undo.len() + (if row.xmax != 0u64 { 1u64 } else { 0u64 }) }
+    st.tables[ti].dead_tuples = remain
+    st.tables[ti].autovac_blocked_xid = if remain > 0u64 { oldest } else { 0u64 }
 
     if !is_paged { return false }
 
@@ -3684,8 +3696,8 @@ priv fn vacuum_one_table(mut st: EngineState, ti: u64, opts: VacuumOpts, oldest:
                 let rid = std.bytes.load_u64_le(tup.view_of(), 0u64).to_i64()
                 let txmin = std.bytes.load_u64_le(tup.view_of(), 8u64)
                 if txmin > 1u64 && txmin < oldest {
+                    if std.bytes.load_u64_le(tup.view_of(), 16u64) == 0u64 { store_u64_le(mut tup, 16u64, txmin) }
                     store_u64_le(mut tup, 8u64, 1u64)
-                    store_u64_le(mut tup, 16u64, 0u64)
                 }
                 let fits = cur_pid != 0u64 && (bp_leaf_live_bytes(st.bufpool.data[cur_fi].view_of()) + tlen + PAGE_SLOT_BYTES <= fill_limit)
                 if !fits {
