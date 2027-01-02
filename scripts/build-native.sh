@@ -279,11 +279,14 @@ PYEOF
 #
 #   - Strings go into .rodata, each one once, and only if something refers to them. `ld -r` neither
 #     merges equal strings nor drops unused ones; most of .blood_blame is unused.
+#   - The location of a trap says numeric.blood:42 and not pkg/bloodgres/src/numeric.blood:42. There
+#     are ten thousand of them.
 #   - Distances within a section are final. Those relocations are applied and dropped.
 #   - Other relocations against a local symbol refer to its section instead, and the symbol goes.
 #
 # Exports, undefined symbols, AArch64 mapping symbols ($x/$d), and relocations that need their symbol
 # (TLS, GOT) stay as they are. Exits with 3 and a reason if the object holds anything unexpected.
+import re
 import struct
 import sys
 
@@ -318,6 +321,9 @@ AARCH64_ALIGNED_LDST = {
     R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
 }
 AARCH64_KEEPS_SYMBOL = {311, 312} | set(range(512, 574))  # GOT and TLS relocations
+
+LOCATION_DIR = b"pkg/bloodgres/src/"
+LOCATION = re.compile(LOCATION_DIR + rb"\w+\.blood:[0-9:]+\0")
 
 NAME, TYPE, FLAGS, ADDR, OFFSET, SIZE, LINK, INFO, ALIGN, ENTSIZE = range(10)
 
@@ -404,19 +410,25 @@ def main(path, out_path):
             unsupported("reference to outside of %s" % names[sec].decode())
         return piece_of[sec][value]
 
-    used = set()
+    used, keep_whole = set(), set()
     for _, target, entries in relas:
         if target in piece_of:
             unsupported("relocations in a string section")
         for _, info, addend in entries:
             sec = syms[info >> 32][3]
             if sec in piece_of:
-                used.add((sec, string_target(sec, info >> 32, addend, target)))
+                start = string_target(sec, info >> 32, addend, target)
+                used.add((sec, start))
+                # The tables of trap locations refer to them by their own symbols.
+                if secs[target][FLAGS] & SHF_EXEC or syms[info >> 32][1] & 15 == STT_SECTION:
+                    keep_whole.add((sec, start))
 
     # Append the strings in use to .rodata.
     moved, places = {}, {}
     for sec, start in sorted(used):
         text = cstr(body[sec], start) + b"\0"
+        if LOCATION.fullmatch(text) and (sec, start) not in keep_whole:
+            text = text[len(LOCATION_DIR):]
         if text not in places:
             places[text] = len(body[rodata])
             body[rodata].extend(text)
@@ -565,7 +577,21 @@ PYEOF
                 continue
             fi
 
+            # Once all code is in one section, no linker can leave out the functions that nothing uses.
             cur="$obj"
+            roots=$(nm -g "$obj" 2>/dev/null | awk 'NF == 3 { printf " -u %s", $3 }')
+            for tool in $linkers; do
+                [ -n "$roots" ] || break
+                # shellcheck disable=SC2086
+                if command -v "$tool" >/dev/null 2>&1 &&
+                    "$tool" -r --gc-sections $roots "$cur" -o "$tmp_dir/used.o" 2>/dev/null &&
+                    [ "$(nm -g "$tmp_dir/used.o" 2>/dev/null | awk 'NF == 3 { print $3 }')" = \
+                        "$(nm -g "$obj" | awk 'NF == 3 { print $3 }')" ]; then
+                    cur="$tmp_dir/used.o"
+                    break
+                fi
+                rm -f "$tmp_dir/used.o"
+            done
             for tool in $linkers; do
                 if command -v "$tool" >/dev/null 2>&1; then
                     if "$tool" -r --force-group-allocation -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null &&
@@ -585,7 +611,7 @@ PYEOF
                 fi
             done
             cp "$cur" "$dst"
-            rm -f "$tmp_dir/merged.o"
+            rm -f "$tmp_dir/used.o" "$tmp_dir/merged.o"
 
             for tool in $strippers; do
                 if command -v "$tool" >/dev/null 2>&1; then
