@@ -4,8 +4,9 @@ namespace bloodgres
 //
 // Conditions go where they save most: those on one relation filter it as it is read, and the others
 // join as soon as their relations are there, so that a comma join with an equality in WHERE is a
-// hash join as well. Three and more relations that are all inner-joined may be joined in another
-// order than written. Whatever is done, the rows come out in the order the written joins, read left
+// hash join as well. Three and more relations may be joined in another order than written, if none is
+// RIGHT or FULL joined; LEFT joined ones wait for what their conditions read. One that nobody asks for
+// and that has at most one row for each to its left is not read at all. Whatever is done, the rows come out in the order the written joins, read left
 // to right, would yield them, and WHERE is checked again at the end.
 
 const JOIN_HASH_PAIRS: u64 = 256u64         // fewer pairs of rows are compared one by one
@@ -25,6 +26,7 @@ struct JoinPlan {
     rows: Vec<f64>              // by relation: how many pass its filter
     joined: Vec<f64>            // by place in `order`: how many there are then
     moved: bool                 // `order` is not the written one; each row ends in its number then
+    gone: u64 = 0u64            // relations, as bits, whose columns are NULL for all that anybody sees
 }
 
 /// An AND-joined condition of WHERE (`on` < 0) or of the ON clause of a relation.
@@ -164,7 +166,81 @@ fn fnv_mix_u64(h: u64, u: u64) -> u64 {
     fnv_mix_u32(fnv_mix_u32(h, u & 4294967295u64), u >> 32u64)
 }
 
-/// Tag (0 = NULL, 1..6 = exact-hashable class, 255 = bail to nested loop) and 32-bit FNV-1a hash.
+const HKEY_INT: u8 = 1u8
+const HKEY_FLOAT: u8 = 10u8          // by the float8 value
+const HKEY_NUMERIC: u8 = 11u8        // by the decimal digits
+const HKEY_BYTES: u8 = 12u8
+const HKEY_NONE: u8 = 255u8
+
+/// All zeros are equal, and so are all NaNs. Round numbers differ in their high bits only, which
+/// are spread here, as FNV carries nothing down.
+@overflow(wrap)
+priv fn float_key_hash(x: f64, h: u64) -> u64 {
+    let u = if x == 0.0f64 { 0u64 } else if std.f64.is_nan(x) { 1u64 } else { std.f64.to_bits(x) }
+    u = (u ^ (u >> 32u64)) * 11400714819323198485u64
+    fnv_mix_u64(h, u ^ (u >> 29u64))
+}
+
+/// Hash of a canonical NUMERIC text, in which zeros before and after the number do not count.
+@overflow(wrap)
+priv fn numeric_key_hash(s: str, h: u64) -> (u8, u64) {
+    let n = s.len()
+    if n == 0u64 { return (HKEY_NONE, h) }
+    let i: u64 = if s.byte(0u64) == '-' { 1u64 } else { 0u64 }
+    let neg = i == 1u64
+    let point = n
+    for k in i..n {
+        if s.byte(k) == '.' { if point != n { return (HKEY_NONE, h) }; point = k }
+        else if s.byte(k) < '0' || s.byte(k) > '9' {
+            return if s == "NaN" { (HKEY_NUMERIC, fnv_mix_u32(h, 501u64)) } else if s == "Infinity" { (HKEY_NUMERIC, fnv_mix_u32(h, 502u64)) } else if s == "-Infinity" { (HKEY_NUMERIC, fnv_mix_u32(h, 503u64)) } else { (HKEY_NONE, h) }
+        }
+    }
+    while i < point && s.byte(i) == '0' { i = i + 1u64 }
+    let end = n
+    if point < n {
+        while end > point + 1u64 && s.byte(end - 1u64) == '0' { end = end - 1u64 }
+        if end == point + 1u64 { end = point }
+    }
+    let x = h
+    for k in i..end { x = fnv_mix_u32(x, s.byte(k).to_u64()) }
+    if neg && end > i { x = fnv_mix_u32(x, 504u64) }
+    (HKEY_NUMERIC, fnv_mix_u32(x, end - i))
+}
+
+/// The kind that numbers of two kinds are compared as, as `val_cmp` does, or HKEY_NONE.
+fn wider_kind(a: u8, b: u8) -> u8 {
+    if a == b || b == 0u8 { return a }
+    if a == 0u8 { return b }
+    for k in [a, b] { if k != HKEY_INT && k != HKEY_FLOAT && k != HKEY_NUMERIC { return HKEY_NONE } }
+    if a == HKEY_FLOAT || b == HKEY_FLOAT { HKEY_FLOAT } else { HKEY_NUMERIC }
+}
+
+/// `join_key_hash` of a value that is compared as one of `kind`: equal numbers have one hash, whatever
+/// their types are.
+fn join_key_hash_as(v: Val, kind: u8, h: u64) -> (u8, u64) {
+    let (tag, nh) = join_key_hash(v, h)
+    if tag == kind || tag == 0u8 || tag == HKEY_NONE { return (tag, nh) }
+    if wider_kind(tag, kind) != kind { return (HKEY_NONE, h) }
+    if kind == HKEY_FLOAT { return (kind, float_key_hash(val_as_f64(v), h)) }
+    numeric_key_hash(val_to_str(v), h)
+}
+
+/// Are two keys equal, as `=` finds? .None where that is not told here.
+fn key_equal(a: Val, b: Val) -> Option<bool> {
+    match a {
+        Val.Int(x) => if b is Val.Int(y) { .Some(x == y) } else if b is Val.Float(_) || b is Val.Numeric(_) { .Some(val_cmp(a, b) == 0i32) } else { .None },
+        Val.Text(x) => if b is Val.Text(y) { .Some(x == y) } else { .None },
+        Val.Float(_) | Val.Numeric(_) => if b is Val.Int(_) || b is Val.Float(_) || b is Val.Numeric(_) { .Some(val_cmp(a, b) == 0i32) } else { .None },
+        Val.Uuid(x) => if b is Val.Uuid(y) { .Some(x == y) } else { .None },
+        Val.Bytes(x) => if b is Val.Bytes(y) { .Some(x == y) } else { .None },
+        Val.Date(x) => if b is Val.Date(y) { .Some(x == y) } else { .None },
+        Val.Timestamp(x) => if b is Val.Timestamp(y) { .Some(x == y) } else { .None },
+        Val.Bool(x) => if b is Val.Bool(y) { .Some(x == y) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Tag (0 = NULL, 1..12 = exact-hashable class, 255 = bail to nested loop) and 32-bit FNV-1a hash.
 /// Enum values bail to nested loop so cross-enum comparisons always match `val_cmp` exactly.
 @overflow(wrap)
 fn join_key_hash(v: Val, h: u64) -> (u8, u64) {
@@ -197,6 +273,13 @@ fn join_key_hash(v: Val, h: u64) -> (u8, u64) {
             } else {
                 (255u8, h)
             }
+        },
+        Val.Float(x) => (HKEY_FLOAT, float_key_hash(x, h)),
+        Val.Numeric(s) => numeric_key_hash(s, h),
+        Val.Bytes(bs) => {
+            let x = h
+            for b in bs { x = fnv_mix_u32(x, b.to_u64()) }
+            (HKEY_BYTES, fnv_mix_u32(x, bs.len()))
         },
         _ => (255u8, h),
     }
@@ -322,6 +405,27 @@ fn join_estimate(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>
     (out, hashed)
 }
 
+/// Does nobody read a column of relation `i`, a LEFT joined table of which at most one row matches?
+@overflow(wrap)
+priv fn is_idle_join(core: CorePlan, i: u64, gone: u64, st: EngineState, snap: Snapshot) -> bool {
+    let item: view FromItem = core.from[i]
+    if item.src != SRC_TABLE || item.lock != 0u8 || is_multi_table(st, snap, item.index, item.only) { return false }
+    let t: view TableDef = st.tables[item.index]
+    if t.relkind != REL_TABLE { return false }
+    let keys: Vec<u64> = []
+    for (a, b) in equijoin_pairs(item.on, item.offset, item.width) {
+        if b >= t.cols.len() { continue }
+        // Two keys may be equal to one value of another type.
+        let of: view FromItem = core.from[item_of(core.from, a)]
+        if of.src != SRC_TABLE || a - of.offset >= st.tables[of.index].cols.len() { continue }
+        if i10_oids_join_compat(st.tables[of.index].cols[a - of.offset].oid, t.cols[b].oid) { keys.push(b) }
+    }
+    if keys.len() == 0u64 || !is_movable(item.on, 0u64, item.on.code.len()) { return false }
+    let .Some(used) = used_columns(core, gone | (1u64 << i)) else { return false }
+    for c in 0u64..item.width { if used[item.offset + c] { return false } }
+    i10_has_unique_key(st, snap, item.index, keys)
+}
+
 /// What joining in the given order costs, in rows handled, and the sizes of the results.
 @overflow(wrap)
 fn order_cost(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, rows: Vec<f64>, order: Vec<u64>) -> (f64, Vec<f64>) {
@@ -340,11 +444,11 @@ fn order_cost(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, r
 }
 
 /// The smallest relation first, then always the one that leaves the fewest rows, joined ones before
-/// those that share no condition.
+/// those that share no condition. Relation i comes after those in `need[i]`, and none of `padded` first.
 @overflow(wrap)
-fn greedy_order(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, rows: Vec<f64>) -> Vec<u64> {
+fn greedy_order(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>, rows: Vec<f64>, need: Vec<u64>, padded: u64) -> Vec<u64> {
     let first: u64 = 0u64
-    for i in 1u64..rows.len() { if rows[i] < rows[first] { first = i } }
+    for i in 1u64..rows.len() { if rows[i] < rows[first] && need[i] == 0u64 && (padded & (1u64 << i)) == 0u64 { first = i } }
     let order: Vec<u64> = [first]
     let placed = 1u64 << first
     let left = rows[first]
@@ -353,7 +457,7 @@ fn greedy_order(core: CorePlan, st: EngineState, xid: u64, terms: Vec<JoinTerm>,
         let best_out: f64 = 0.0f64
         let best_hashed = false
         for i in 0u64..rows.len() {
-            if (placed & (1u64 << i)) != 0u64 { continue }
+            if (placed & (1u64 << i)) != 0u64 || (need[i] & ~placed) != 0u64 { continue }
             let (out, hashed) = join_estimate(core, st, xid, terms, rows, left, placed, i)
             if best is .None || (hashed && !best_hashed) || (hashed == best_hashed && out < best_out) {
                 best = .Some(i)
@@ -389,13 +493,20 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
     let jcl = join_collapse_limit(st, cx)
     let max_reorder = if jcl < JOIN_REORDER_MAX { jcl } else { JOIN_REORDER_MAX }
     let free = n <= max_reorder
+    let padded: u64 = 0u64                  // the LEFT joined ones, as bits
+    let need: Vec<u64> = Vec.filled(n, 0u64)
     for i in 0u64..n {
         plan.order.push(i)
         plan.filters.push(empty_prog())
         plan.ons.push(from[i].on.clone())
         for c in 0u64..from[i].width { same.push(from[i].offset + c); own.push(c) }
-        if !is_inner(from[i].join) || reads_left(from[i]) { free = false }
+        if (!is_inner(from[i].join) && from[i].join != JOIN_LEFT) || reads_left(from[i]) { free = false }
+        if from[i].join == JOIN_LEFT && n <= 63u64 { padded = padded | (1u64 << i) }
     }
+    if padded != 0u64 { for k in 1u64..n {
+        let i = n - k
+        if (padded & (1u64 << i)) != 0u64 && is_idle_join(core, i, plan.gone, st, env.snap) { plan.gone = plan.gone | (1u64 << i) }
+    } }
 
     // Padded with NULLs by its own join (or, for all before it, by a RIGHT or FULL one), a relation must
     // be joined before WHERE looks at it.
@@ -405,7 +516,7 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
     for k in 0u64..n + 1u64 {
         let on = if k == 0u64 { -1i64 } else { (k - 1u64).to_i64() }
         let prog: view ExprProg = if k == 0u64 { core.where_prog } else { from[k - 1u64].on }
-        if prog.code.len() == 0u64 || n > 63u64 { continue }
+        if prog.code.len() == 0u64 || n > 63u64 || (k > 0u64 && (plan.gone & (1u64 << (k - 1u64))) != 0u64) { continue }
         for span in and_conjuncts(prog) {
             let (start, end) = span
             if !is_movable(prog, start, end) { if k > 0u64 { free = false }; continue }
@@ -414,28 +525,40 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
                 // The ON clause of an outer join decides about padding. Only what it asks of a relation
                 // that is not kept can be asked earlier.
                 if (from[k - 1u64].join == JOIN_LEFT) && items == (1u64 << (k - 1u64)) && !reads_left(from[k - 1u64]) { and_term(mut plan.filters[k - 1u64], prog, start, end, own) }
-                else { terms.push(JoinTerm { on, start, end, items }) }     // for the estimate
+                else {
+                    terms.push(JoinTerm { on, start, end, items })
+                    need[k - 1u64] = need[k - 1u64] | (items & ~(1u64 << (k - 1u64)))
+                }
                 continue
             }
             let last: u64 = 0u64
             for i in 0u64..n { if (items & (1u64 << i)) != 0u64 { last = i } }
             if last_right >= last && last_right > 0u64 { continue }
-            if last > 0u64 && !is_inner(from[last].join) { continue }
+            if last > 0u64 && !is_inner(from[last].join) {
+                // Asked where it was written, which is after the padding.
+                if k > 0u64 {
+                    terms.push(JoinTerm { on, start, end, items: items | (1u64 << (k - 1u64)) })
+                    need[k - 1u64] = need[k - 1u64] | (items & padded)
+                }
+                continue
+            }
             if items == 0u64 || items == (1u64 << last) {
                 if !reads_left(from[last]) { and_term(mut plan.filters[last], prog, start, end, own) }
                 else if k == 0u64 && last > 0u64 { and_term(mut plan.ons[last], prog, start, end, same) }
                 continue
             }
             terms.push(JoinTerm { on, start, end, items })
+            need[last] = need[last] | (items & padded)
             if on != last.to_i64() { and_term(mut plan.ons[last], prog, start, end, same) }
         }
     }
 
-    let by_key = free && n == 2u64 && reads_by_key(core, plan.ons[1u64], st)
+    let by_key = free && n == 2u64 && padded == 0u64 && reads_by_key(core, plan.ons[1u64], st)
     if !explained && !by_key && (!free || n < 3u64) { return move plan }     // the sizes would decide nothing
     for i in 0u64..n {
         let rows: f64 = 1000.0f64
-        if from[i].src == SRC_TABLE { rows = estimate_table_rows(st, xid, from[i].index) * filter_selectivity(st, env, mut cx, from[i].index, plan.filters[i])? }
+        if i < 64u64 && (plan.gone & (1u64 << i)) != 0u64 { rows = 1.0f64 }
+        else if from[i].src == SRC_TABLE { rows = estimate_table_rows(st, xid, from[i].index) * filter_selectivity(st, env, mut cx, from[i].index, plan.filters[i])? }
         else if from[i].src == SRC_VIRTUAL { rows = env.vrels[from[i].index].rows.len().to_f64() }
         else if from[i].src == SRC_CTE && from[i].index < cx.ctes.len() { rows = cx.ctes[from[i].index].len().to_f64() }
         plan.rows.push(if rows < 1.0f64 { 1.0f64 } else { rows })
@@ -449,11 +572,13 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
     if by_key { by_key = plan.rows[1u64] * 8.0f64 < plan.rows[0u64] }
     if !free || (n < 3u64 && !by_key) || written < JOIN_REORDER_MIN || (planner_flags(st, mut cx) & PLAN_NO_REORDER) != 0u8 { return move plan }
     let order: Vec<u64> = [1u64, 0u64]
-    if !by_key { order = greedy_order(core, st, xid, terms, plan.rows) }
+    if !by_key { order = greedy_order(core, st, xid, terms, plan.rows, need, padded) }
     let (cost, better) = order_cost(core, st, xid, terms, plan.rows, order)
-    // Putting the rows back in order must pay as well.
+    // Putting the rows back in order must pay as well: a pass for each relation, if anybody sees it.
     let last = better[n - 1u64]
-    if !by_key && cost + last * log2_rows(last) > 0.7f64 * written { return move plan }
+    let passes = log2_rows(last)
+    if passes > n.to_f64() { passes = n.to_f64() }
+    if !by_key && cost + (if order_matters(core) { last * passes } else { 0.0f64 }) > 0.7f64 * written { return move plan }
 
     plan.moved = true
     plan.joined = move better
@@ -466,8 +591,11 @@ fn plan_joins(core: CorePlan, explained: bool, st: EngineState, env: QueryEnv, m
         width = width + from[i].width + 1u64
         placed = placed | (1u64 << i)
         let on = empty_prog()
+        let pads = (padded & (1u64 << i)) != 0u64
         for t in terms {
-            if (t.items & (1u64 << i)) == 0u64 || (t.items & ~placed) != 0u64 { continue }
+            // An outer join goes by its own condition, all of it, and no other goes by that.
+            if t.on >= 0i64 && (padded & (1u64 << t.on.to_u64())) != 0u64 { if t.on != i.to_i64() { continue } }
+            else if pads || (t.items & (1u64 << i)) == 0u64 || (t.items & ~placed) != 0u64 { continue }
             let prog: view ExprProg = if t.on < 0i64 { core.where_prog } else { from[t.on.to_u64()].on }
             and_term(mut on, prog, t.start, t.end, place)
         }
@@ -582,6 +710,15 @@ fn filtered_source(item: FromItem, filter: ExprProg, keys: Vec<u64>, st: EngineS
     move out
 }
 
+/// Can it be told from the result in which order the rows of FROM came?
+fn order_matters(core: CorePlan) -> bool {
+    if !core.has_agg || core.group.len() > 0u64 || core.post.len() > 0u64 { return true }
+    for a in core.aggs {
+        if a.kind != AGG_COUNT_STAR && a.kind != AGG_COUNT && !(a.kind == AGG_SUM && (a.result_oid == OID_INT8 || a.result_oid == OID_NUMERIC)) { return true }
+    }
+    false
+}
+
 /// The joined relations of `core`, each row in the columns of the written order.
 @overflow(wrap)
 fn joined_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
@@ -592,6 +729,11 @@ fn joined_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
     let tail = if plan.moved { 1u64 } else { 0u64 }
     for p in 0u64..plan.order.len() {
         let i = plan.order[p]
+        if i < 64u64 && (plan.gone & (1u64 << i)) != 0u64 {
+            for r in 0u64..rows.len() { for _ in 0u64..from[i].width + tail { rows[r].push(Val.Null) } }
+            width = width + from[i].width + tail
+            continue
+        }
         let keys = if from[i].src == SRC_TABLE { needed_columns(core, st, i) } else { [] }
         rows = join_item(from[i], (i, p), plan.filters[i], plan.ons[p], keys, plan.moved, move rows, width, st, env, mut cx)?
         width = width + from[i].width + tail
@@ -605,11 +747,20 @@ fn joined_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx) -
         starts[i] = at
         at = at + from[i].width + 1u64
     }
-    let keys: Vec<SortKey> = []
-    for i in 0u64..from.len() { keys.push(SortKey { col: starts[i] + from[i].width, desc: false, nulls_first: false }) }
+    let order: Vec<u64> = Vec.with_capacity(rows.len())
+    for r in 0u64..rows.len() { order.push(r) }
+    if order_matters(core) { for p in 0u64..from.len() {
+        check_interrupt(cx.deadline_ns)?
+        let col = starts[from.len() - 1u64 - p] + from[from.len() - 1u64 - p].width
+        let most: u64 = 0u64
+        for r in rows { if r[col] is Val.Int(x) && x.to_u64() > most { most = x.to_u64() } }
+        let by = by_number(order.len(), most + 1u64) { k => if rows[order[k]][col] is Val.Int(x) { x.to_u64() } else { most + 1u64 } }
+        for k in 0u64..by.len() { by[k] = order[by[k]] }
+        order = move by
+    } }
     check_interrupt(cx.deadline_ns)?
     let out: Vec<Vec<Val>> = Vec.with_capacity(rows.len())
-    for r in sort_indices(rows, keys) {
+    for r in order {
         tick_cx(mut cx)?
         let row: Vec<Val> = Vec.with_capacity(width)
         for i in 0u64..from.len() { for c in 0u64..from[i].width { row.push(std.mem.replace(mut rows[r][starts[i] + c], Val.Null)) } }
@@ -670,9 +821,10 @@ fn join_too_large() -> PgError { pg_err(SqlState.ProgramLimitExceeded, "join res
 const HASH_NULL: u64 = 18446744073709551615u64      // the others have 32 bits
 
 /// Hashes of the join keys of `rows`, HASH_NULL for a key with a NULL, which equals nothing. All keys
-/// of a pair must be of one kind that is equal exactly when its hash input is; otherwise .None.
+/// of a pair must be of one kind that is equal exactly when its hash input is, or numbers; otherwise
+/// .None. If `kinds` got wider on the way, hashes made before are `stale`.
 @overflow(wrap)
-fn join_hashes(st: EngineState, rows: Vec<Vec<Val>>, cols: Vec<u64>, seed: u64, mut kinds: Vec<u8>, mut cx: ExecCx) -> Option<Vec<u64>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+fn join_hashes(st: EngineState, rows: Vec<Vec<Val>>, cols: Vec<u64>, seed: u64, mut kinds: Vec<u8>, mut stale: bool, mut cx: ExecCx) -> Option<Vec<u64>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let out: Vec<u64> = Vec.with_capacity(rows.len())
     charge_steps(mut cx, rows.len())?
     for row in rows {
@@ -683,12 +835,22 @@ fn join_hashes(st: EngineState, rows: Vec<Vec<Val>>, cols: Vec<u64>, seed: u64, 
             let held = if is_toast(row[cols[k]]) { detoast_val(st, row[cols[k]])? } else { Val.Null }
             let key: view Val = if is_toast(row[cols[k]]) { held } else { row[cols[k]] }
             if key is Val.Text(s) && s.len() >= 64u64 { charge_steps(mut cx, s.len() / 64u64)? }
+            if key is Val.Bytes(s) && s.len() >= 64u64 { charge_steps(mut cx, s.len() / 64u64)? }
             let (tag, nh) = join_key_hash(key, h)
+            if tag == HKEY_NONE { return .None }
+            if tag == 0u8 { any_null = true; continue }
+            if kinds[k] != tag {
+                let wide = wider_kind(kinds[k], tag)
+                if wide == HKEY_NONE { return .None }
+                if kinds[k] != 0u8 && kinds[k] != wide { stale = true }
+                kinds[k] = wide
+                if tag != wide {
+                    let (t2, wh) = join_key_hash_as(key, wide, h)
+                    if t2 == HKEY_NONE { return .None }
+                    nh = wh
+                }
+            }
             h = nh
-            if tag == 255u8 { return .None }
-            if tag == 0u8 { any_null = true }
-            else if kinds[k] == 0u8 { kinds[k] = tag }
-            else if kinds[k] != tag { return .None }
         }
         out.push(if any_null { HASH_NULL } else { fnv_mix_u32(h, seed) })
     }
@@ -739,8 +901,16 @@ fn hash_matches(
     seed = fnv_mix_u64(seed, st.stmt_seq)
 
     let kinds = Vec.filled(lcols.len(), 0u8)
-    let .Some(rhashes) = join_hashes(st, if computed { rkeys } else { right }, rcols, seed, mut kinds, mut cx)? else { return .None }
-    let .Some(lhashes) = join_hashes(st, if computed { lkeys } else { left }, lcols, seed, mut kinds, mut cx)? else { return .None }
+    let lhashes: Vec<u64> = []
+    let rhashes: Vec<u64> = []
+    let stale = true
+    while stale {           // at most twice more: int, numeric, float8
+        stale = false
+        let .Some(rh) = join_hashes(st, if computed { rkeys } else { right }, rcols, seed, mut kinds, mut stale, mut cx)? else { return .None }
+        let .Some(lh) = join_hashes(st, if computed { lkeys } else { left }, lcols, seed, mut kinds, mut stale, mut cx)? else { return .None }
+        rhashes = move rh
+        lhashes = move lh
+    }
     let keep = (join == JOIN_LEFT || join == JOIN_FULL, join == JOIN_RIGHT || join == JOIN_FULL)
     if spill_hash_matches(mut left, lhashes, mut right, rhashes, keep, on, st, env, mut cx, mut of)? is .Some(found) { return .Some(move found) }
     let build_left = left.len() < right.len()
@@ -748,23 +918,32 @@ fn hash_matches(
     let probes: view Vec<u64> = if build_left { rhashes } else { lhashes }
 
     let nbuckets: u64 = 32u64
-    while nbuckets < built.len() * 2u64 && nbuckets < 262144u64 { nbuckets = nbuckets * 2u64 }
+    while nbuckets < built.len() * 2u64 && nbuckets < 4194304u64 { nbuckets = nbuckets * 2u64 }
     let mask = nbuckets - 1u64
+    // Low bits spread numbers in a row perfectly. High ones are folded in if the low ones do not vary.
+    let vary: u64 = 0u64
+    for i in 0u64..built.len() { if built[i] != HASH_NULL { vary = vary | (built[i] ^ built[0u64]) } }
+    let fold: u64 = if built.len() > 0u64 && built[0u64] != HASH_NULL && (vary & mask) == mask { 63u64 } else { 15u64 }
     // The rows of a bucket, + 1, in ascending order.
     let heads = Vec.filled(nbuckets, 0u64)
     let nexts = Vec.filled(built.len(), 0u64)
     for n in 0u64..built.len() {
         tick_cx(mut cx)?
         let i = built.len() - 1u64 - n
-        if built[i] != HASH_NULL { nexts[i] = heads[built[i] & mask]; heads[built[i] & mask] = i + 1u64 }
+        if built[i] == HASH_NULL { continue }
+        let slot = (built[i] ^ (built[i] >> fold)) & mask
+        nexts[i] = heads[slot]
+        heads[slot] = i + 1u64
     }
 
+    // Keys are compared where they are. If `on` asks for nothing else, that settles it.
+    let only_keys = !computed && and_conjuncts(on).len() == lcols.len()
     let out: Vec<Vec<Val>> = []
     for i in 0u64..probes.len() {
         tick_cx(mut cx)?
         let h = probes[i]
         if h == HASH_NULL { continue }
-        let b = heads[h & mask]
+        let b = heads[(h ^ (h >> fold)) & mask]
         while b != 0u64 {
             charge_steps(mut cx, 1u64)?
             let at = b - 1u64
@@ -772,8 +951,17 @@ fn hash_matches(
             if built[at] != h { continue }
             let li = if build_left { at } else { i }
             let ri = if build_left { i } else { at }
+            let differ = false
+            let sure = only_keys
+            for k in 0u64..lcols.len() {
+                match key_equal(if computed { lkeys[li][0u64] } else { left[li][lcols[k]] }, if computed { rkeys[ri][0u64] } else { right[ri][rcols[k]] }) {
+                    .Some(same) => if !same { differ = true; break },
+                    .None => { sure = false },
+                }
+            }
+            if differ { continue }
             let joined = concat_rows(left[li], right[ri])
-            if eval_pred(on, joined, st, env, mut cx)? {
+            if sure || eval_pred(on, joined, st, env, mut cx)? {
                 of.push((li, ri))
                 out.push(move joined)
                 if out.len() > MAX_JOIN_ROWS { fail join_too_large() }
@@ -781,6 +969,33 @@ fn hash_matches(
         }
     }
     .Some(move out)
+}
+
+/// The places `0..n` by their numbers, those of one number in order. Numbers from `limit` on come last.
+@overflow(wrap)
+fn by_number(n: u64, limit: u64, number: (u64) -> u64) -> Vec<u64> {
+    let sorted = true
+    for i in 1u64..n { if number(i) < number(i - 1u64) { sorted = false; break } }
+    if sorted {
+        let all: Vec<u64> = Vec.with_capacity(n)
+        for i in 0u64..n { all.push(i) }
+        return move all
+    }
+    if limit > n * 8u64 + 1024u64 { return merge_order(n) { a, b => number(a) < number(b) } }
+    let starts = Vec.filled(limit + 2u64, 0u64)
+    for i in 0u64..n {
+        let k = number(i)
+        starts[(if k < limit { k } else { limit }) + 1u64] += 1u64
+    }
+    for k in 1u64..starts.len() { starts[k] += starts[k - 1u64] }
+    let out = Vec.filled(n, 0u64)
+    for i in 0u64..n {
+        let k = number(i)
+        if k > limit { k = limit }
+        out[starts[k]] = i
+        starts[k] += 1u64
+    }
+    move out
 }
 
 /// `left JOIN right ON on`: the matches of each left row in the order of `right`, padded where the kind
@@ -820,7 +1035,7 @@ fn join_rows(
     }
     if is_inner(join) && how != HOW_BUILD_LEFT { return move matches }
 
-    let order = merge_order(of.len()) { a, b => of[a].0 < of[b].0 }
+    let order = by_number(of.len(), left.len()) { k => of[k].0 }
     let out: Vec<Vec<Val>> = Vec.with_capacity(matches.len())
     let next: u64 = 0u64
     for li in 0u64..left.len() {
@@ -873,6 +1088,11 @@ fn input_rows(core: CorePlan, st: EngineState, env: QueryEnv, mut cx: ExecCx, ma
     if core.from.len() == 0u64 { rows.push(Vec.new()) } else { rows = joined_rows(core, st, env, mut cx)? }
     if core.where_prog.code.len() > 0u64 {
         let kept: Vec<Vec<Val>> = Vec.new()
+        if rows.len() >= ROW_TESTS_MIN && i10_joined_tests(st, cx, core.where_prog, core.input_width) is .Some(found) {
+            let tests = move found
+            for r in move rows { if row_passes(st, env, mut cx, mut tests, core.where_prog, r)? { kept.push(move r) } }
+            return move kept
+        }
         for r in move rows {
             if eval_pred(core.where_prog, r, st, env, mut cx)? { kept.push(move r) }
         }

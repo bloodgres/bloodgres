@@ -51,6 +51,9 @@ pub struct SecondaryIndex {
     pub key_coll_specs: u64 = 0u64      // copied from IndexDef for collation-aware B-tree order
     pub pattern_ops: bool = false       // true for *_pattern_ops (C binary text order)
     pub key_opts: Vec<u8> = []          // ORD_DESC | ORD_NULLS_FIRST of each key; empty: none has any
+    pub reads: Vec<u64> = []            // the columns an entry is made of (valid while table.alters == reads_alters); empty: not known
+    pub reads_alters: u64 = 0u64
+    pub moved: Vec<(i64, u32)> = []     // rows that an UPDATE gave another box, with the leaves they had and have
 }
 
 // The direction of a btree key, as in pg_index.indoption.
@@ -744,12 +747,19 @@ pub fn index_expressions(st: EngineState, ix: IndexDef, t: TableDef) -> Vec<(u64
 }
 
 /// Has `prog` the same value for a row whatever the settings of the session? Of what CREATE INDEX accepts
-/// that is certain for JSON access, casts, lower() and upper() between types whose text no setting changes.
+/// that is certain for JSON access, casts, lower() and upper() between types whose text no setting changes, and
+/// for sums and products of whole numbers and NUMERIC.
 priv fn index_expr_searchable(prog: ExprProg, cols: Vec<ColumnDef>) -> bool {
+    let exact = true
+    for ins in prog.code {
+        if ins.op == OP_LOAD_COL && ins.arg.to_u64() < cols.len() && !is_int_oid(cols[ins.arg.to_u64()].oid) && cols[ins.arg.to_u64()].oid != OID_NUMERIC { exact = false }
+        if ins.op == OP_PUSH_CONST { match prog.consts[ins.arg.to_u64()] { Val.Int(_) | Val.Numeric(_) => {}, _ => exact = false } }
+    }
     for ins in prog.code {
         let ok = if ins.op == OP_LOAD_COL { ins.arg.to_u64() < cols.len() && sidx_plain_type(cols[ins.arg.to_u64()].oid) }
             else if ins.op == OP_CAST { sidx_plain_type(ins.arg) }
             else if ins.op == OP_CALL_FN { ins.arg == FN_LOWER || ins.arg == FN_UPPER }
+            else if ins.op == OP_ADD || ins.op == OP_SUB || ins.op == OP_MUL || ins.op == OP_NEG { exact }
             else { ins.op == OP_PUSH_CONST || ins.op == OP_JSON_GET || ins.op == OP_MAKE_ARRAY }
         if !ok { return false }
     }
@@ -977,21 +987,26 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
     }
     r = 0u64
     let added_old: u64 = 0u64
+    let oldest = bp_oldest_active_xid(st)
     // Even with `live_only`, a row that an open transaction has written keeps its last committed version:
     // everybody else still sees that, and it is all there is if the transaction rolls back.
     while (!live_only || st.active_xids.len() > 0u64) && r < st.tables[t].rows.len() {
         if !suppress { tick_interrupt(mut ticks, deadline)? }
         if live_only && !is_xid_active(st, st.tables[t].rows[r].xmin) && !is_xid_active(st, st.tables[t].rows[r].xmax) { r += 1u64; continue }
         let row_id = st.tables[t].rows[r].row_id
-        if st.tables[t].rows[r].xmax != 0u64 {
+        // What was deleted or replaced before the first transaction began that is still open, nobody sees.
+        let gone = st.tables[t].rows[r].xmax != 0u64 && st.tables[t].rows[r].xmax < oldest
+        let by = st.tables[t].rows[r].xmin
+        if st.tables[t].rows[r].xmax != 0u64 && !gone {
             added_old += 1u64
             sidx_add_old(mut st, index_idx, plan, row_id, t, r, -1i64)?
         }
         // From the newest on.
         let open = is_xid_active(st, st.tables[t].rows[r].xmin)
         let u = st.tables[t].rows[r].undo.len()
-        while u > 0u64 && (!live_only || open) {
+        while u > 0u64 && !gone && by >= oldest && (!live_only || open) {
             u -= 1u64
+            by = st.tables[t].rows[r].undo[u].xmin
             added_old += 1u64
             sidx_add_old(mut st, index_idx, plan, row_id, t, r, u.to_i64())?
             open = is_xid_active(st, st.tables[t].rows[r].undo[u].xmin)
@@ -1004,6 +1019,13 @@ priv fn sidx_fill(mut st: EngineState, index_idx: u64, live_only: bool) needs { 
         st.indexes[index_idx].sec_index.i10_col_idxs = plan.cols.clone()
         st.indexes[index_idx].sec_index.i10_table_alters = st.tables[t].alters
     }
+    let used = Vec.filled(st.tables[t].cols.len(), false)
+    let known = true
+    for c in plan.cols { if c >= 0i64 && c.to_u64() < used.len() { used[c.to_u64()] = true } }
+    for prog in plan.progs { known = known && mark_columns(prog, mut used) }
+    for prog in plan.filter { known = known && mark_columns(prog, mut used) }
+    if known { for c in 0u64..used.len() { if used[c] { st.indexes[index_idx].sec_index.reads.push(c) } } }
+    st.indexes[index_idx].sec_index.reads_alters = st.tables[t].alters
     st.indexes[index_idx].sec_index.built = true
 }
 
@@ -1213,11 +1235,14 @@ pub fn index_update_row_tx(mut st: EngineState, mut tx: TxnState, table_idx: u64
 
 priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx: u64, row_id: i64, vals: Vec<Val>, is_update: bool, record_undo: bool) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let keys: Vec<(u64, Vec<Val>)> = []
+    // The row as it is before its UPDATE. When the log is replayed it is the new one already.
+    let old_at: i64 = if is_update && record_undo { sidx_live_row(st.tables[table_idx].rows, row_id) } else { -1i64 }
     for i in 0u64..st.indexes.len() {
         if st.indexes[i].table_oid != st.tables[table_idx].oid || !st.indexes[i].sec_index.built { continue }
         // Only the transaction dropping an index can write to its table, and a rollback that brings
         // the index back takes these rows away again.
         if st.indexes[i].dropped_xid != 0u64 { continue }
+        if old_at >= 0i64 && sidx_unchanged(st.indexes[i].sec_index, st.tables[table_idx], st.tables[table_idx].rows[old_at.to_u64()].cols, vals) { continue }
         if i10_fast_key(st, st.tables[table_idx], st.indexes[i].sec_index, vals)? is .Some(fkey) {
             keys.push((i, move fkey))
             continue
@@ -1274,8 +1299,13 @@ priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx:
             if is_update { st.indexes[i].sec_index.stale += 1u64 }
         } else if sidx_uses_rtree(st.indexes[i]) {
             let rt = std.mem.replace(mut st.indexes[i].sec_index.rtree, RTreeIndex {})
+            let was = if old_at >= 0i64 && st.indexes[i].sec_index.reads.len() == 1u64 { sidx_box_leaf(st, rt, st.tables[table_idx].rows[old_at.to_u64()].cols, st.indexes[i].sec_index.reads[0u64], row_id) } else { -1i64 }
             let lid = rt_add_row(st, mut rt, key[0u64], row_id)
             st.indexes[i].sec_index.rtree = move rt
+            if was >= 0i64 {
+                st.indexes[i].sec_index.moved.push((row_id, was.to_u64().to_u32()))
+                if lid >= 0i64 { st.indexes[i].sec_index.moved.push((row_id, lid.to_u64().to_u32())) }
+            }
             if lid >= 0i64 && track {
                 push_index_undo(mut tx, IndexUndoRec { index_oid: ix_oid, build_id: b_id, kind: 3u8, row_id, node_id: lid.to_u32() })
             }
@@ -1302,6 +1332,137 @@ priv fn index_insert_row_inner(mut st: EngineState, mut tx: TxnState, table_idx:
             if is_update && hnsw_row_nodes(st.indexes[i].sec_index.hnsw, row_id) > now { st.indexes[i].sec_index.stale += 1u64 }
         }
     }
+}
+
+/// Position of the version of a row that is not deleted, or -1.
+@overflow(wrap)
+priv fn sidx_live_row(rows: Vec<RowRecord>, row_id: i64) -> i64 {
+    let r = sidx_row_start(rows, row_id)
+    while r < rows.len() && rows[r].row_id == row_id {
+        if rows[r].xmax == 0u64 { return r.to_i64() }
+        r += 1u64
+    }
+    -1i64
+}
+
+/// Has a row the same entry in an index before and after an UPDATE? The one it has serves then.
+priv fn sidx_unchanged(si: SecondaryIndex, t: TableDef, old: Vec<Val>, new: Vec<Val>) -> bool {
+    if si.reads.len() == 0u64 || t.alters != si.reads_alters { return false }
+    for c in si.reads {
+        if c >= old.len() || c >= new.len() || !sidx_same_val(old[c], new[c]) { return false }
+    }
+    true
+}
+
+/// Are two values the same to the last bit? False also where that takes more than a look.
+@overflow(wrap)
+priv fn sidx_same_val(a: Val, b: Val) -> bool {
+    match a {
+        Val.Null => b is Val.Null,
+        Val.Int(x) => b is Val.Int(y) && x == y,
+        Val.Text(x) => b is Val.Text(y) && x == y,
+        Val.Bool(x) => b is Val.Bool(y) && x == y,
+        Val.Uuid(x) => b is Val.Uuid(y) && x == y,
+        Val.Timestamp(x) => b is Val.Timestamp(y) && x == y,
+        Val.Date(x) => b is Val.Date(y) && x == y,
+        Val.Numeric(x) => b is Val.Numeric(y) && x == y,
+        Val.Float(x) => b is Val.Float(y) && std.f64.to_bits(x) == std.f64.to_bits(y),
+        Val.Jsonb(x) => b is Val.Jsonb(y) && x == y,
+        Val.Bytes(x) => b is Val.Bytes(y) && x == y,
+        Val.Enum(o, x) => b is Val.Enum(p, y) && o == p && x == y,
+        Val.Range(o, x) => b is Val.Range(p, y) && o == p && x == y,
+        Val.Inet(o, x) => b is Val.Inet(p, y) && o == p && x == y,
+        Val.Vector(x) => b is Val.Vector(y) && same_floats(x.view_of(), y.view_of()),
+        Val.Toast(o, x) => b is Val.Toast(p, y) && o == p && x == y,
+        Val.Array(o, x) => {
+            if b is Val.Array(p, y) && o == p && x.len() == y.len() {
+                for i in 0u64..x.len() { if !sidx_same_val(x[i], y[i]) { return false } }
+                true
+            } else { false }
+        },
+        _ => false,
+    }
+}
+
+/// The leaf of an R-tree with the box of column `col` of a row, or -1. Empty ranges have none of their own.
+@overflow(wrap)
+priv fn sidx_box_leaf(st: EngineState, rt: RTreeIndex, vals: Vec<Val>, col: u64, row_id: i64) -> i64 needs { std.sys.Fs } {
+    let held = if col < vals.len() && is_toast(vals[col]) { detoast_val(st, vals[col]) catch { PgError { .. } => return -1i64 } } else { Val.Null }
+    if col >= vals.len() || rt.root == RT_NIL { return -1i64 }
+    let (tag, x0, y0, x1, y1) = if is_toast(vals[col]) { rt_val_box(st, rt.kind, rt.col_oid, held) } else { rt_val_box(st, rt.kind, rt.col_oid, vals[col]) }
+    if tag != 1u8 { return -1i64 }
+    let todo: Vec<u32> = [rt.root]
+    while todo.len() > 0u64 {
+        let at = todo.pop() catch { NotFound => return -1i64 }
+        let edge = rt.nmeta[at.to_u64() * 2u64]
+        while edge != RT_NIL {
+            let e = edge.to_u64() * 2u64
+            let to = rt.cedges[e].to_u64()
+            let b = to * 4u64
+            if rt.n_is_leaf[at.to_u64()] != 0u8 {
+                if rt.lrids[to] == row_id && rt.ldead[to] == 0u8 && rt.lbox[b] == x0 && rt.lbox[b + 1u64] == y0 && rt.lbox[b + 2u64] == x1 && rt.lbox[b + 3u64] == y1 { return to.to_i64() }
+            } else if rt.nbox[b] <= x0 && rt.nbox[b + 1u64] <= y0 && rt.nbox[b + 2u64] >= x1 && rt.nbox[b + 3u64] >= y1 { todo.push(rt.cedges[e]) }
+            edge = rt.cedges[e + 1u64]
+        }
+    }
+    -1i64
+}
+
+/// Take the leaves out of R-tree index `i` that rows have left behind, now that no transaction may still look
+/// for them or roll back. A row keeps the last leaf with the box it has.
+@overflow(wrap)
+priv fn sidx_drop_moved(mut st: EngineState, i: u64) needs { std.sys.Fs } {
+    let moved = std.mem.take(mut st.indexes[i].sec_index.moved)
+    let ti = sidx_table_of(st, st.indexes[i].table_oid)
+    if moved.len() == 0u64 || ti < 0i64 || st.indexes[i].sec_index.reads.len() != 1u64 || st.tables[ti.to_u64()].alters != st.indexes[i].sec_index.reads_alters { return }
+    let t = ti.to_u64()
+    let col = st.indexes[i].sec_index.reads[0u64]
+    let order = merge_order(moved.len()) { a, b => moved[a].0 < moved[b].0 }
+    let from: u64 = 0u64
+    while from < order.len() {
+        let rid = moved[order[from]].0
+        let to = from
+        while to < order.len() && moved[order[to]].0 == rid { to += 1u64 }
+        let r = sidx_row_start(st.tables[t].rows, rid)
+        let waits = false
+        let here = false
+        while r < st.tables[t].rows.len() && st.tables[t].rows[r].row_id == rid {
+            here = true
+            if is_xid_active(st, st.tables[t].rows[r].xmin) || is_xid_active(st, st.tables[t].rows[r].xmax) { waits = true }
+            r += 1u64
+        }
+        let keep: i64 = -1i64
+        let at = sidx_live_row(st.tables[t].rows, rid)
+        let cold: Option<RowRecord> = if here || !table_is_paged(st, t) { .None } else { bp_table_get_row_mut(mut st, t, rid) catch { PgError { .. } => { waits = true; .None } } }
+        if at >= 0i64 { keep = sidx_moved_leaf(st, i, moved, order, from, to, st.tables[t].rows[at.to_u64()].cols, col) }
+        else if cold is .Some(row) { keep = sidx_moved_leaf(st, i, moved, order, from, to, row.cols, col) }
+        for k in from..to {
+            let (_, leaf) = moved[order[k]]
+            if waits { st.indexes[i].sec_index.moved.push((rid, leaf)); continue }
+            if leaf.to_u64().to_i64() == keep || keep == -2i64 { continue }
+            if rt_mark_dead(mut st.indexes[i].sec_index.rtree, leaf) && st.indexes[i].sec_index.stale > 0u64 { st.indexes[i].sec_index.stale -= 1u64 }
+        }
+        from = to
+    }
+}
+
+/// The last of the leaves moved[order[from..to]] with the box of a row: -1 if the row has no box, -2 if it has
+/// one that none of them has.
+@overflow(wrap)
+priv fn sidx_moved_leaf(st: EngineState, i: u64, moved: Vec<(i64, u32)>, order: Vec<u64>, from: u64, to: u64, vals: Vec<Val>, col: u64) -> i64 needs { std.sys.Fs } {
+    let rt: view RTreeIndex = st.indexes[i].sec_index.rtree
+    let v = if col < vals.len() && is_toast(vals[col]) { detoast_val(st, vals[col]) catch { PgError { .. } => return -2i64 } } else if col < vals.len() { vals[col].clone() } else { Val.Null }
+    let (tag, x0, y0, x1, y1) = rt_val_box(st, rt.kind, rt.col_oid, v)
+    if tag == 0u8 { return -1i64 }
+    let k = to
+    while k > from {
+        k -= 1u64
+        let leaf = moved[order[k]].1.to_u64()
+        let b = leaf * 4u64
+        if leaf >= rt.ldead.len() || rt.ldead[leaf] == 1u8 || (rt.ldead[leaf] == 2u8) != (tag == 2u8) { continue }
+        if tag == 2u8 || (rt.lbox[b] == x0 && rt.lbox[b + 1u64] == y0 && rt.lbox[b + 2u64] == x1 && rt.lbox[b + 3u64] == y1) { return leaf.to_i64() }
+    }
+    -2i64
 }
 
 /// index_insert_row_tx for several rows of a table, `ids` their row ids.
@@ -2125,6 +2286,7 @@ priv fn same_floats(a: [f32], b: [f32]) -> bool {
 /// Clean index `i` if enough of it is outdated. Returns how many entries that removed.
 priv fn sidx_vacuum_one(mut st: EngineState, i: u64) -> u64 needs { std.sys.Fs, QueryWatch } {
     if !st.indexes[i].sec_index.built { return 0u64 }
+    if st.indexes[i].sec_index.moved.len() > 0u64 { sidx_drop_moved(mut st, i) }
     let held = sidx_held_count(st.indexes[i].sec_index)
     let stale = st.indexes[i].sec_index.stale
     let gin = sidx_is_gin(st.indexes[i].method)
