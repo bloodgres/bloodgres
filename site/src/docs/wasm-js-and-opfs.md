@@ -54,7 +54,7 @@ npm install ./js               # in your project, give the full path
 | Entry points | `@bloodgres/bloodgres`, `@bloodgres/bloodgres/opfs`, `@bloodgres/bloodgres/wire` |
 | Module format | ES modules only; `require()` of CommonJS is not provided |
 | Dependencies | None |
-| WASM file | `dist/bloodgres.oz.wasm`, 3.97 MiB (4,166,336 bytes); 1,624.7 KiB (1.59 MiB / 1,663,662 bytes) with gzip; 4 MiB stack; imports nothing |
+| WASM file | `dist/bloodgres.oz.wasm`, 3.98 MiB (4,169,848 bytes); 1,625.3 KiB (1.59 MiB / 1,664,285 bytes) with gzip; 4 MiB stack; imports nothing |
 | Where the file is searched | Beside the module, through `import.meta.url` |
 
 A bundler may move the module away from the WASM file. Then pass `wasmUrl`, `wasmBytes` or `wasmModule`.
