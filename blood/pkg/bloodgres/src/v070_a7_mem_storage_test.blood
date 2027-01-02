@@ -1,0 +1,480 @@
+namespace bloodgres
+
+// v0.7.0, agent 7: memory given back to the system, files that shrink, and scans and rollbacks that
+// follow PostgreSQL 18.7 (#29, #30).
+
+const A7_PATH: str = "/data/a7"
+const A7_DB: str = "/data/a7/db.bg"
+const A7_WAL: str = "/data/a7/wal.bg"
+const A7_PAGES: str = "/data/a7/pages.bg"
+const A7_TOAST: str = "/data/a7/toast.bg"
+
+priv fn a7_open() -> EngineState needs { std.sys.Fs } fails { PgError } { engine_state_open(A7_PATH.clone())? }
+
+priv fn a7_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)?.len() } else { 0u64 } } catch { _ => 0u64 }
+}
+
+priv fn a7_index(st: EngineState, name: str) -> u64 {
+    for i in 0u64..st.indexes.len() { if st.indexes[i].name == name { return i } }
+    std.u64.MAX
+}
+
+priv fn a7_table(st: EngineState, name: str) -> u64 {
+    for i in 0u64..st.tables.len() { if st.tables[i].name == name { return i } }
+    std.u64.MAX
+}
+
+// --- ROLLBACK and the count of stale index entries --------------------------------------------
+
+test "a7: ROLLBACK leaves the count of stale index entries as it was" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "CREATE TABLE s (id BIGINT PRIMARY KEY, k INT NOT NULL, v INT)",
+        "CREATE INDEX s_k ON s (k)",
+        "INSERT INTO s SELECT g, g::int, 0 FROM generate_series(1, 400) g",
+    ])?
+    // An open reader keeps the vacuum of the indexes from hiding a count that leaks.
+    let reader: Option<TxnState> = .None
+    p1_ok(mut st, mut reader, ["BEGIN ISOLATION LEVEL REPEATABLE READ", "SELECT count(*) FROM s"])?
+    let ix = a7_index(st, "s_k")
+    let before = st.indexes[ix].sec_index.stale
+    for round in 0u64..5u64 {
+        for dml in [
+            "INSERT INTO s SELECT g, g::int, 0 FROM generate_series(1001, 1100) g",
+            "UPDATE s SET v = v + 1 WHERE id <= 100",
+            "UPDATE s SET k = k + 5000 WHERE id <= 100",
+            "DELETE FROM s WHERE id <= 100",
+        ] {
+            p1_ok(mut st, mut tx, ["BEGIN", dml.clone(), "ROLLBACK"])?
+            assert st.indexes[ix].sec_index.stale == before
+            assert st.indexes[ix].sec_index.entries == 400u64
+            p1_ok(mut st, mut tx, ["BEGIN", "SAVEPOINT a", dml.clone(), "ROLLBACK TO a", "COMMIT"])?
+            assert st.indexes[ix].sec_index.stale == before
+            assert st.indexes[ix].sec_index.entries == 400u64
+        }
+        // All of it in one transaction, rows written more than once included.
+        p1_ok(mut st, mut tx, [
+            "BEGIN",
+            "INSERT INTO s SELECT g, g::int, 0 FROM generate_series(1001, 1050) g",
+            "UPDATE s SET k = k + 7000 WHERE id > 1000 OR id <= 50",
+            "DELETE FROM s WHERE id > 1025 OR id <= 25",
+            "ROLLBACK",
+        ])?
+        assert st.indexes[ix].sec_index.stale <= before
+    }
+    // What is committed stays counted.
+    p1_ok(mut st, mut tx, ["DELETE FROM s WHERE id <= 10"])?
+    assert st.indexes[ix].sec_index.stale == before + 10u64
+    p1_eq(mut st, mut tx, "SELECT count(*) FROM s WHERE k BETWEEN 1 AND 20", "10")?
+    p1_eq(mut st, mut tx, "SELECT count(*), sum(k) FROM s", "390|80145")?
+} }
+
+// --- Correlated EXISTS --------------------------------------------------------------------------
+
+test "a7: EXISTS over 16 rows and more compares by the collation" { provide { std.sys.MemFs } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, [
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)",
+        "CREATE TABLE lo (id INT PRIMARY KEY, t TEXT COLLATE ci)",
+        "CREATE TABLE up (id INT PRIMARY KEY, t TEXT COLLATE ci)",
+    ])?
+    for n in [10u64, 20u64, 300u64] {
+        p1_ok(mut st, mut tx, [
+            "TRUNCATE lo, up",
+            "INSERT INTO lo SELECT g, 'name' || g FROM generate_series(1, ${n}) g",
+            "INSERT INTO up SELECT g, 'NAME' || g FROM generate_series(1, ${n / 2u64}) g",
+        ])?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM lo WHERE EXISTS (SELECT 1 FROM up WHERE up.t = lo.t)", "${n / 2u64}")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM lo WHERE NOT EXISTS (SELECT 1 FROM up WHERE up.t = lo.t)", "${n - n / 2u64}")?
+    }
+} }
+
+test "a7: EXISTS on paged tables agrees with the join, and reads the inner table once" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    let fill = "x".repeat(700u64)
+    p1_ok(mut st, mut tx, [
+        "SET shared_buffers = '128kB'",
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, k INT, body TEXT)",
+        "CREATE TABLE i (id BIGINT PRIMARY KEY, k INT, flag BOOL, body TEXT)",
+        "INSERT INTO o SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g::int END, '${fill}' FROM generate_series(1, 600) g",
+        "INSERT INTO i SELECT g, (g * 3)::int, g % 2 = 0, '${fill}' FROM generate_series(1, 400) g",
+        "CHECKPOINT",
+    ])?
+    assert table_is_paged(st, a7_table(st, "o")) && table_is_paged(st, a7_table(st, "i"))
+    // Rows of the overlay, rows that hide colder ones, and rows that are gone.
+    p1_ok(mut st, mut tx, [
+        "DELETE FROM i WHERE id <= 20",
+        "UPDATE i SET k = 1 WHERE id = 30",
+        "UPDATE i SET k = NULL WHERE id = 31",
+        "INSERT INTO i VALUES (5001, 2, true, 'new'), (5002, 2, false, 'new')",
+        "DELETE FROM o WHERE id = 3",
+        "INSERT INTO o VALUES (5001, 2, 'new')",
+    ])?
+    for cond in ["", " AND i.flag", " AND i.id > 100", " AND i.id = 30"] {
+        let want = p1_col(t_run(mut st, mut tx, P1_DB, "SELECT count(DISTINCT o.id) FROM o JOIN i ON i.k = o.k${cond}")?)
+        let none = p1_col(t_run(mut st, mut tx, P1_DB, "SELECT count(*) - ${want} FROM o")?)
+        let t0 = st.stmt_seq
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k${cond})", want)?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM o WHERE NOT EXISTS (SELECT 1 FROM i WHERE i.k = o.k${cond})", none)?
+        // As rows, which is another way to read the table.
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM (SELECT o.id, o.body FROM o WHERE EXISTS (SELECT 1 FROM i WHERE i.k = o.k${cond}) OFFSET 0) q", want)?
+        assert t0 < st.stmt_seq
+    }
+} }
+
+priv fn p1_col(r: ExecOutput) -> str { if r.rows.len() == 1u64 { val_to_str(r.rows[0u64][0u64]) } else { "${r.rows.len()} rows" } }
+
+// --- Files that shrink -------------------------------------------------------------------------
+
+/// Text that compression does not shorten.
+@overflow(wrap)
+priv fn a7_noise(len: u64, seed: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let x = seed * 7919u64 + 1u64
+    for _ in 0u64..len {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        let v = ((x >> 33u64) & 31u64).to_u8()
+        out.push_byte(if v < 10u8 { 48u8 + v } else { 87u8 + v })
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn a7_sizes(what: str) needs { std.sys.Fs } { let _ = dbg("${what}: toast.bg ${a7_size(A7_TOAST)}, pages.bg ${a7_size(A7_PAGES)}, db.bg ${a7_size(A7_DB)}") }
+
+test "a7: toast.bg shrinks after DROP TABLE, VACUUM, VACUUM FULL and DROP DATABASE" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["CREATE TABLE a (id INT PRIMARY KEY, b TEXT)", "CREATE TABLE k (id INT PRIMARY KEY, b TEXT)", "CREATE DATABASE other"])?
+    let ox: Option<TxnState> = .None
+    let _ = t_run(mut st, mut ox, "other", "CREATE TABLE o (id INT PRIMARY KEY, b TEXT)")?
+    for i in 1u64..=40u64 {
+        p1_ok(mut st, mut tx, ["INSERT INTO a VALUES (${i}, '${a7_noise(20000u64, i)}')"])?
+        if i <= 10u64 {
+            p1_ok(mut st, mut tx, ["INSERT INTO k VALUES (${i}, '${a7_noise(20000u64, 100u64 + i)}')"])?
+            let _ = t_run(mut st, mut ox, "other", "INSERT INTO o VALUES (${i}, '${a7_noise(40000u64, 200u64 + i)}')")?
+        }
+    }
+    let sum = p1_col(t_run(mut st, mut tx, P1_DB, "SELECT md5(string_agg(b, ',' ORDER BY id)) FROM k")?)
+    a7_sizes("full")
+    assert a7_size(A7_TOAST) > 1400000u64
+
+    // A reader that began before the DROP still sees the table; its values go once it is done.
+    p1_ok(mut st, mut tx, ["DROP TABLE a"])?
+    a7_sizes("a dropped")
+    assert a7_size(A7_TOAST) < 700000u64
+    p1_eq(mut st, mut tx, "SELECT md5(string_agg(b, ',' ORDER BY id)) FROM k", sum)?
+
+    p1_ok(mut st, mut tx, ["DROP DATABASE other"])?
+    a7_sizes("other dropped")
+    assert a7_size(A7_TOAST) < 250000u64
+
+    // One row of many: too little for the log's own checkpoint, and VACUUM FULL takes it out all the same.
+    p1_ok(mut st, mut tx, ["DELETE FROM k WHERE id = 1", "VACUUM FULL k"])?
+    a7_sizes("one row less")
+    assert a7_size(A7_TOAST) < 190000u64
+    p1_ok(mut st, mut tx, ["DELETE FROM k WHERE id <= 6", "VACUUM"])?
+    a7_sizes("half the rows less")
+    assert a7_size(A7_TOAST) < 90000u64
+    assert st.toast_spots.len() == 4u64
+    let last = p1_col(t_run(mut st, mut tx, P1_DB, "SELECT md5(string_agg(b, ',' ORDER BY id)) FROM k")?)
+    let back = a7_open()?
+    let bx: Option<TxnState> = .None
+    p1_eq(mut back, mut bx, "SELECT md5(string_agg(b, ',' ORDER BY id)) FROM k", last)?
+    p1_eq(mut back, mut bx, "SELECT min(id), count(*) FROM k", "7|4")?
+} }
+
+test "a7: pages.bg shrinks when one of several paged tables is dropped" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    let fill = "y".repeat(700u64)
+    p1_ok(mut st, mut tx, [
+        "SET shared_buffers = '128kB'",
+        "CREATE TABLE big (id BIGINT PRIMARY KEY, b TEXT)",
+        "CREATE TABLE keep (id BIGINT PRIMARY KEY, n INT, b TEXT)",
+        "CREATE INDEX keep_n ON keep (n)",
+        "INSERT INTO big SELECT g, '${fill}' FROM generate_series(1, 2000) g",
+        "INSERT INTO keep SELECT g, (g % 7)::int, '${fill}' FROM generate_series(1, 400) g",
+        "CHECKPOINT",
+    ])?
+    a7_sizes("full")
+    assert table_is_paged(st, a7_table(st, "big")) && table_is_paged(st, a7_table(st, "keep"))
+    let before = a7_size(A7_PAGES)
+    assert before > 1600000u64
+    p1_ok(mut st, mut tx, ["UPDATE keep SET n = 100 WHERE id = 5", "DELETE FROM keep WHERE id = 6", "DROP TABLE big"])?
+    a7_sizes("big dropped")
+    assert a7_size(A7_PAGES) < before / 3u64
+    assert a7_size(A7_PAGES) == st.bufpool.total_pages * PAGE_SIZE
+    for round in 0u64..2u64 {
+        p1_eq(mut st, mut tx, "SELECT count(*), sum(id), min(length(b)) FROM keep", "399|80194|700")?
+        p1_eq(mut st, mut tx, "SELECT id FROM keep WHERE n = 100", "5")?
+        p1_eq(mut st, mut tx, "SELECT count(*) FROM keep WHERE n = 3", "57")?
+        if round == 0u64 { p1_ok(mut st, mut tx, ["CHECKPOINT"])? }
+    }
+    // The file is used further, and by another engine.
+    p1_ok(mut st, mut tx, ["INSERT INTO keep SELECT g, 9, '${fill}' FROM generate_series(1001, 1400) g", "CHECKPOINT"])?
+    let back = a7_open()?
+    let bx: Option<TxnState> = .None
+    p1_eq(mut back, mut bx, "SELECT count(*), count(DISTINCT id) FROM keep", "799|799")?
+    // With the last paged table the file goes, too.
+    p1_ok(mut back, mut bx, ["DROP TABLE keep"])?
+    assert a7_size(A7_PAGES) == 0u64
+    assert back.bufpool.file < 0i32
+} }
+
+test "a7: small tables that come and go cause no checkpoint" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["CREATE TABLE k (id INT PRIMARY KEY, b TEXT)", "INSERT INTO k VALUES (1, '${a7_noise(200000u64, 3u64)}')", "CHECKPOINT"])?
+    let writes = st.bufpool.db_writes
+    for i in 0u64..30u64 {
+        p1_ok(mut st, mut tx, ["CREATE TABLE tmp (id INT PRIMARY KEY, b TEXT)", "INSERT INTO tmp VALUES (1, '${a7_noise(3000u64, i)}')", "DROP TABLE tmp"])?
+    }
+    // What they leave in toast.bg adds up, and is worth one or two of them.
+    assert st.bufpool.db_writes - writes <= 2u64
+} }
+
+/// Cut the power at every fourth disk operation, from `part`, of a DROP TABLE that shrinks both files.
+fn a7_cut_drop(part: u64) fails { PgError, std.sys.IoError } {
+    let edges: u64 = 1u64
+    let cuts: u64 = 0u64
+    let at: u64 = 0u64
+    while at <= edges {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let st = a7_open()?
+            let tx: Option<TxnState> = .None
+            let fill = "z".repeat(800u64)
+            p1_ok(mut st, mut tx, [
+                "SET shared_buffers = '128kB'",
+                "CREATE TABLE gone (id BIGINT PRIMARY KEY, b TEXT)",
+                "CREATE TABLE keep (id BIGINT PRIMARY KEY, b TEXT)",
+                "CREATE TABLE tk (id INT PRIMARY KEY, b TEXT)",
+                "CREATE TABLE tg (id INT PRIMARY KEY, b TEXT)",
+                "INSERT INTO gone SELECT g, '${fill}' FROM generate_series(1, 260) g",
+                "INSERT INTO keep SELECT g, '${fill}' FROM generate_series(1, 180) g",
+                "INSERT INTO tk VALUES (1, '${a7_noise(9000u64, 5u64)}')",
+                "INSERT INTO tg VALUES (1, '${a7_noise(150000u64, 6u64)}')",
+                "CHECKPOINT",
+                "DELETE FROM keep WHERE id = 7",
+            ])?
+            assert table_is_paged(st, a7_table(st, "gone")) && table_is_paged(st, a7_table(st, "keep"))
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at, before: at % 2u64 == 0u64 })?
+            let ok = t_state(mut st, mut tx, P1_DB, "DROP TABLE gone, tg") == "ok"
+            let more = ok && t_state(mut st, mut tx, P1_DB, "INSERT INTO keep VALUES (900, 'after')") == "ok"
+            if at == 0u64 {
+                assert more
+                assert a7_size(A7_TOAST) < 20000u64 && a7_size(A7_PAGES) < 300000u64
+                edges = pt_cut_state()?.0
+            } else {
+                if pt_cut_state()?.1 { cuts = cuts + 1u64 }
+                let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: at * 31u64 + 5u64 })?
+            }
+            let back = a7_open()?
+            let bx: Option<TxnState> = .None
+            let left = p1_col(t_run(mut back, mut bx, P1_DB, "SELECT count(*) FROM pg_class WHERE relname IN ('gone', 'tg')")?)
+            assert left == "0" || (!ok && left == "2")
+            if left == "2" { p1_eq(mut back, mut bx, "SELECT (SELECT count(*) FROM gone), (SELECT length(b) FROM tg)", "260|150000")? }
+            p1_eq(mut back, mut bx, "SELECT count(*), sum(length(b)) FROM keep WHERE id <= 180", "179|143200")?
+            let after = p1_col(t_run(mut back, mut bx, P1_DB, "SELECT count(*) FROM keep WHERE id = 900")?)
+            assert after == "1" || !more
+            p1_eq(mut back, mut bx, "SELECT b = '${a7_noise(9000u64, 5u64)}' FROM tk", "t")?
+            // What recovery found can be worked with, and written again.
+            p1_ok(mut back, mut bx, ["INSERT INTO keep SELECT g, '${fill}' FROM generate_series(1001, 1100) g", "CHECKPOINT", "VACUUM FULL"])?
+            let again = a7_open()?
+            let ax: Option<TxnState> = .None
+            p1_eq(mut again, mut ax, "SELECT count(*) FROM keep WHERE id > 1000 OR id <= 180", "279")?
+        }
+        at = if at == 0u64 { part } else { at + 4u64 }
+    }
+    assert cuts >= 5u64
+}
+
+test "a7: power cut at disk operations 1, 5, ... of a DROP TABLE" { a7_cut_drop(1u64)? }
+test "a7: power cut at disk operations 2, 6, ... of a DROP TABLE" { a7_cut_drop(2u64)? }
+test "a7: power cut at disk operations 3, 7, ... of a DROP TABLE" { a7_cut_drop(3u64)? }
+test "a7: power cut at disk operations 4, 8, ... of a DROP TABLE" { a7_cut_drop(4u64)? }
+
+// --- Checkpoints, memory ------------------------------------------------------------------------
+
+test "a7: the log of a large database may grow longer, within limits" {
+    assert checkpoint_after(0u64) == CHECKPOINT_WAL_BYTES
+    assert checkpoint_after(CHECKPOINT_WAL_BYTES + 1u64) == CHECKPOINT_WAL_BYTES + 1u64
+    assert checkpoint_after(std.u64.MAX) == CHECKPOINT_WAL_MAX
+}
+
+test "a7: the ring of recent frames is for those who may ask for them" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    // Without group commit there is one client, and the ring is as it was.
+    p1_ok(mut st, mut tx, ["CREATE TABLE r (id INT PRIMARY KEY)", "INSERT INTO r VALUES (1)"])?
+    assert wal_ring_wanted(st) && st.wal_ring.len() > 0u64
+    // A server that nobody follows needs none. The log itself has the frames, so a standby that comes now
+    // misses nothing.
+    st.group_commit = true
+    assert !wal_ring_wanted(st)
+    wal_ring_drop(mut st)
+    assert st.wal_ring.len() == 0u64 && st.wal_ring_bytes == 0u64
+    assert engine_wal_read_since(st, 0u64)?.len() > 0u64
+    st.group_commit = false
+    p1_ok(mut st, mut tx, ["SELECT pg_create_physical_replication_slot('s')"])?
+    let from = st.wal_lsn
+    p1_ok(mut st, mut tx, ["INSERT INTO r VALUES (2)", "INSERT INTO r VALUES (3)"])?
+    st.group_commit = true
+    assert wal_ring_wanted(st)
+    assert st.wal_ring.len() >= 2u64
+    assert engine_wal_read_since(st, from)?.len() > 0u64
+} }
+
+// --- Sorts of an engine in memory ---------------------------------------------------------------
+
+const A7_SORT: str = "SELECT string_agg(k::text, ',') FROM (SELECT k FROM s ORDER BY b, k OFFSET 1990) q"
+
+/// What sorting, DISTINCT and GROUP BY of a table give, and how many files the sort took.
+fn a7_sorted(mut st: EngineState, mem: str) -> (str, bool) needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let _ = t_run(mut st, mut tx, P1_DB, "SET work_mem = '${mem}'")?
+    let out = p1_col(t_run(mut st, mut tx, P1_DB, A7_SORT)?)
+    out.push("/")
+    out.push(p1_col(t_run(mut st, mut tx, P1_DB, "SELECT md5(string_agg(k::text || b, ',')) FROM (SELECT k, b FROM s ORDER BY b DESC, k) q")?))
+    out.push("/")
+    out.push(p1_col(t_run(mut st, mut tx, P1_DB, "SELECT md5(string_agg(b, ',')) FROM (SELECT DISTINCT b FROM s) q")?))
+    out.push("/")
+    out.push(p1_col(t_run(mut st, mut tx, P1_DB, "SELECT md5(string_agg(b || n, ',')) FROM (SELECT b, count(*) n FROM s GROUP BY b) q")?))
+    let plan = t_dump(t_run(mut st, mut tx, P1_DB, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT k FROM s ORDER BY b, k")?.rows)
+    (out, plan.contains("external merge"))
+}
+
+fn a7_sort_table() -> EngineState needs { std.sys.Fs } fails { PgError } {
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["CREATE TABLE s (k INT, b TEXT)", "INSERT INTO s SELECT g, md5((g % 700)::text) FROM generate_series(1, 2000) g"])?
+    move st
+}
+
+test "a7: an engine in memory sorts through files if work_mem is small, and leaves none" { provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    let st = a7_sort_table()?
+    let (plain, spilled) = a7_sorted(mut st, "4MB")?
+    assert !spilled
+    let (small, through) = a7_sorted(mut st, "64kB")?
+    assert through && small == plain
+    assert std.sys.Fs.list("/tmp")?.len() == 0u64
+    // Nor does a statement that fails.
+    let tx: Option<TxnState> = .None
+    assert t_state(mut st, mut tx, P1_DB, "SELECT 1 / (k - 2000) FROM (SELECT k FROM s ORDER BY b, k) q ORDER BY 1") == "22012"
+    assert std.sys.Fs.list("/tmp")?.len() == 0u64
+} }
+
+test "a7: an engine in memory that can make no files sorts in memory" { provide { std.sys.MemFs } {
+    std.sys.Fs.write("/tmp", [1u8])?
+    let st = a7_sort_table()?
+    let (plain, _) = a7_sorted(mut st, "4MB")?
+    let (small, through) = a7_sorted(mut st, "64kB")?
+    assert !through && small == plain
+} }
+
+// --- A sort that reads its table ----------------------------------------------------------------
+
+/// What `spill_scan_sort` makes of a query, and the runs and files it took; .None if it leaves it alone.
+fn a7_scan_sort(st: EngineState, sql: str) -> Option<(str, u64, u64)> needs { std.sys.Fs } fails { PgError } {
+    let p = Parser { toks: lex_sql(sql)?, pos: 0u64 }
+    let pl = planner_new(st, engine_take_snapshot_in(st, 0u64, P1_DB), [], false)
+    let plan = parse_query(mut p, mut pl, st)?
+    let cx = exec_cx_for(st)
+    provide { QueryWatch.None } {
+        let bounds = eval_limit_bounds(plan, st, pl.env, mut cx)?
+        let .Some(rows) = spill_scan_sort(plan, st, pl.env, mut cx, bounds)? else { return .None }
+        .Some((t_dump(rows), cx.sort_runs, cx.spill_files))
+    }
+}
+
+/// Each query gives the same as with memory for all rows. Returns the most runs that one of them took.
+fn a7_sorts_agree(mut st: EngineState, sqls: Vec<str>) -> u64 needs { std.sys.Fs } fails { PgError } {
+    let tx: Option<TxnState> = .None
+    let runs: u64 = 0u64
+    for sql in sqls {
+        let _ = t_run(mut st, mut tx, P1_DB, "SET work_mem = '64MB'")?
+        let want = t_dump(t_run(mut st, mut tx, P1_DB, sql)?.rows)
+        let _ = t_run(mut st, mut tx, P1_DB, "SET work_mem = '64kB'")?
+        let .Some((got, took, _)) = a7_scan_sort(st, sql)? else { dbg("not taken: ${sql}"); assert false; return 0u64 }
+        if got != want { dbg("differs: ${sql}") }
+        assert got == want
+        if took > runs { runs = took }
+    }
+    runs
+}
+
+fn a7_sort_sqls() -> Vec<str> { [
+    "SELECT id, k, s FROM big ORDER BY k, s DESC",
+    "SELECT id FROM big ORDER BY k",
+    "SELECT id, upper(s) AS u FROM big ORDER BY u DESC, k NULLS FIRST OFFSET 2480",
+    "SELECT s FROM big ORDER BY k DESC NULLS LAST, pad, id OFFSET 1000 LIMIT 700",
+    "SELECT id, k FROM big ORDER BY k LIMIT 9",
+    "SELECT id, (SELECT max(n) FROM few WHERE few.n <= big.k) AS m FROM big WHERE k % 3 <> 1 ORDER BY m, id DESC OFFSET 100 LIMIT 300",
+    "SELECT id FROM big WHERE id % 2 = 0 ORDER BY k OFFSET 5000",
+    "SELECT id FROM big ORDER BY array[k, id] LIMIT 2000",
+    "SELECT id, CASE WHEN id = 2222 THEN array[[[[1]]]] END AS a FROM big ORDER BY s, id",
+] }
+
+const A7_BIG: [str; 6] = [
+    "CREATE TABLE few (n INT)",
+    "INSERT INTO few SELECT g * 10 FROM generate_series(1, 9) g",
+    "CREATE TABLE big (id BIGINT PRIMARY KEY, k INT, s TEXT, pad TEXT)",
+    "INSERT INTO big SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE (g * 7919) % 97 END, md5((g % 800)::text), repeat('p', 200) || g FROM generate_series(1, 2500) g",
+    "UPDATE big SET k = 200, s = 'later' WHERE id % 31 = 0",
+    "DELETE FROM big WHERE id % 29 = 0",
+]
+
+test "a7: a sort reads its table row by row and gives what the sort in memory gives" { provide { std.sys.MemFs } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    let st = engine_state_new(":memory:")
+    let tx: Option<TxnState> = .None
+    for sql in A7_BIG { p1_ok(mut st, mut tx, [sql.clone()])? }
+    assert a7_sorts_agree(mut st, a7_sort_sqls())? > 4u64
+    assert std.sys.Fs.list("/tmp")?.len() == 0u64
+    // Few rows of many need no file, and a small table, an index or a group are for others.
+    let .Some((_, runs, files)) = a7_scan_sort(st, "SELECT id, k FROM big ORDER BY k LIMIT 9")? else { assert false; return }
+    assert runs == 0u64 && files == 0u64
+    for sql in ["SELECT n FROM few ORDER BY n", "SELECT id FROM big WHERE id < 50 ORDER BY k", "SELECT k FROM big GROUP BY k ORDER BY k", "SELECT DISTINCT k FROM big ORDER BY k", "SELECT id FROM big"] {
+        if a7_scan_sort(st, sql)? is .Some(_) { dbg("taken: ${sql}"); assert false }
+    }
+} }
+
+test "a7: a sort reads a paged table with changes that are not in its pages yet" { provide { std.sys.MemFs } {
+    let st = a7_open()?
+    let tx: Option<TxnState> = .None
+    p1_ok(mut st, mut tx, ["SET shared_buffers = '128kB'"])?
+    for i in 0u64..4u64 { p1_ok(mut st, mut tx, [A7_BIG[i].clone()])? }
+    p1_ok(mut st, mut tx, ["CHECKPOINT"])?
+    assert table_is_paged(st, a7_table(st, "big"))
+    p1_ok(mut st, mut tx, [A7_BIG[4u64].clone(), A7_BIG[5u64].clone(), "INSERT INTO big SELECT g, g % 5, 'new', 'n' FROM generate_series(2600, 2650) g"])?
+    assert a7_sorts_agree(mut st, a7_sort_sqls())? > 4u64
+    assert std.sys.Fs.list("${A7_PATH}/tmp")?.len() == 0u64
+} }
+
+test "a7: a row that no file can hold brings a sort back to memory" { provide { std.sys.MemFs, QueryWatch.None } {
+    let st = a7_open()?
+    let cx = exec_cx_for(st)
+    let s = spill_sort_new([SortKey { col: 0u64, desc: false, nulls_first: false }], 65536u64)
+    let deep = Val.Int(1i64)
+    for _ in 0u64..12u64 { deep = Val.Array(OID_INT4, [move deep]) }
+    for i in 0u64..6000u64 {
+        let last = if i == 4000u64 { deep.clone() } else { Val.Int(i.to_i64()) }
+        spill_take(st, mut cx, mut s, [Val.Int((i * 7919u64 % 64u64).to_i64()), move last], std.u64.MAX)?
+        if i == 3999u64 { assert s.spans.len() > 2u64 }
+    }
+    assert s.spans.len() == 0u64 && s.batch.len() == 6000u64
+    spill_drop(s.files)
+    // Rows that are equal are still in the order in which they came.
+    sort_rows(mut s.batch, s.keys)
+    let last: i64 = -1i64
+    for i in 0u64..s.batch.len() {
+        if i > 0u64 && val_as_i64(s.batch[i][0u64]) != val_as_i64(s.batch[i - 1u64][0u64]) { last = -1i64 }
+        let n = if s.batch[i][1u64] is Val.Int(n) { n } else { 4000i64 }
+        assert n > last
+        last = n
+    }
+} }

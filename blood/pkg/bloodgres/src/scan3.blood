@@ -23,6 +23,8 @@ struct i10_LikeTest {
     caseless: bool
 }
 
+const EXISTS_KEYS_MAX: u64 = 200000u64      // distinct keys in the set of a correlated EXISTS
+
 /// Lazy hash set for a correlated `[NOT] EXISTS (SELECT ... FROM inner WHERE inner.k = outer.k [AND ...])`.
 /// Prepared cheaply during `row_tests` and materialized on the first row that reaches this conjunct.
 struct i10_ExistsTest {
@@ -154,7 +156,7 @@ fn i10_prepare_exists_test(st: EngineState, outer_ti: u64, filter: ExprProg, sta
     let inner_ti = inner.from[0u64].index
     let inner_t: view TableDef = st.tables[inner_ti]
     let outer_t: view TableDef = st.tables[outer_ti]
-    if inner_t.relkind != REL_TABLE || may_have_inherit_kids(st, inner_ti, inner.from[0u64].only) || table_is_paged(st, inner_ti) || inner.where_prog.code.len() == 0u64 || inner.where_prog.subs.len() > 0u64 { return .None }
+    if inner_t.relkind != REL_TABLE || may_have_inherit_kids(st, inner_ti, inner.from[0u64].only) || inner.where_prog.code.len() == 0u64 || inner.where_prog.subs.len() > 0u64 { return .None }
     for tp in inner.targets {
         if tp.code.len() != 1u64 || (tp.code[0u64].op != OP_PUSH_CONST && tp.code[0u64].op != OP_LOAD_COL) { return .None }
     }
@@ -166,6 +168,8 @@ fn i10_prepare_exists_test(st: EngineState, outer_ti: u64, filter: ExprProg, sta
     for c in 0u64..inner_t.cols.len() { id_place.push(c) }
     for (s, e) in and_conjuncts(inner.where_prog) {
         if e - s == 3u64 && inner.where_prog.code[e - 1u64].op == OP_EQ {
+            // Keys are compared byte by byte, which is not equality under such a collation.
+            if coll_is_nondet(instr_coll_spec(inner.where_prog.code[e - 1u64].aux)) { return .None }
             let i0 = inner.where_prog.code[s]
             let i1 = inner.where_prog.code[s + 1u64]
             let ic = std.u64.MAX
@@ -203,75 +207,77 @@ fn i10_prepare_exists_test(st: EngineState, outer_ti: u64, filter: ExprProg, sta
 }
 
 /// Materialize the hash semi-join set on the first row that actually reaches this EXISTS conjunct.
-@overflow(wrap)
 priv fn i10_materialize_exists(st: EngineState, env: QueryEnv, mut cx: ExecCx, mut et: i10_ExistsTest) needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let path = choose_access(st, env, mut cx, et.inner_ti, et.inner_filter)?
-    let scan = row_scan_start(st, env, mut cx, et.inner_ti, path, et.inner_filter)?
     et.seed = fnv_mix_u64(fnv_mix_u64(2166136261u64, st.wal_salt ^ st.wal_seed), st.stmt_seq ^ st.next_xid)
     et.heads = Vec.filled(64u64, 0u64)
+    if table_is_paged(st, et.inner_ti) {
+        bp_exists_scan(st, env, mut cx, mut et)?
+        et.built = !et.failed
+        return
+    }
+    let path = choose_access(st, env, mut cx, et.inner_ti, et.inner_filter)?
+    let scan = row_scan_start(st, env, mut cx, et.inner_ti, path, et.inner_filter)?
     while row_scan_next(st, env, mut cx, mut scan, et.inner_filter)? is .Some((ri, ver)) {
         let row: view RowRecord = st.tables[et.inner_ti].rows[ri]
         let cols: view Vec<Val> = if ver == 0u64 { row.cols } else { row.undo[ver - 1u64].cols }
-        let h: u64 = 14695981039346656037u64
-        let bad = false
-        let key: Vec<Val> = Vec.with_capacity(et.inner_cols.len())
-        for ic in et.inner_cols {
-            if ic >= cols.len() || val_is_null(cols[ic]) { bad = true; break }
-            let v = if is_toast(cols[ic]) { detoast_val(st, cols[ic])? } else { cols[ic].clone() }
-            let (tag, nh) = join_key_hash(v, h)
-            if tag == 255u8 {
-                row_scan_stop(mut cx, mut scan)?
-                et.failed = true
-                et.heads = []
-                et.keys = []
-                et.hashes = []
-                et.next = []
-                return
-            }
-            h = nh
-            key.push(move v)
-        }
-        if bad { continue }
-        h = fnv_mix_u32(h, et.seed)
-        let b = (h ^ (h >> 15u64)) & (et.heads.len() - 1u64)
-        let g = et.heads[b]
-        let found = false
-        while g != 0u64 {
-            let idx = g - 1u64
-            if et.hashes[idx] == h {
-                let eq = true
-                for k in 0u64..key.len() { if !same_value(et.keys[idx][k], key[k]) { eq = false; break } }
-                if eq { found = true; break }
-            }
-            g = et.next[idx]
-        }
-        if found { continue }
-        if et.keys.len() >= 200000u64 {
-            row_scan_stop(mut cx, mut scan)?
-            et.failed = true
-            et.heads = []
-            et.keys = []
-            et.hashes = []
-            et.next = []
-            return
-        }
-        if et.keys.len() >= et.heads.len() {
-            let nsz = et.heads.len() * 4u64
-            et.heads = Vec.filled(nsz, 0u64)
-            for i in 0u64..et.keys.len() {
-                let nb = (et.hashes[i] ^ (et.hashes[i] >> 15u64)) & (nsz - 1u64)
-                et.next[i] = et.heads[nb]
-                et.heads[nb] = i + 1u64
-            }
-            b = (h ^ (h >> 15u64)) & (nsz - 1u64)
-        }
-        let ni = et.keys.len()
-        et.keys.push(move key)
-        et.hashes.push(h)
-        et.next.push(et.heads[b])
-        et.heads[b] = ni + 1u64
+        if !i10_exists_add(st, mut et, cols)? { row_scan_stop(mut cx, mut scan)?; return }
     }
     et.built = true
+}
+
+/// Give up on the hash set: the subquery runs for each row, as written.
+priv fn i10_exists_give_up(mut et: i10_ExistsTest) -> bool {
+    et.failed = true
+    et.heads = []
+    et.keys = []
+    et.hashes = []
+    et.next = []
+    false
+}
+
+/// Put the key of a row of the inner table into the set. False once the set has been given up.
+@overflow(wrap)
+fn i10_exists_add(st: EngineState, mut et: i10_ExistsTest, cols: Vec<Val>) -> bool needs { std.sys.Fs } fails { PgError } {
+    let h: u64 = 14695981039346656037u64
+    let key: Vec<Val> = Vec.with_capacity(et.inner_cols.len())
+    for ic in et.inner_cols {
+        if ic >= cols.len() || val_is_null(cols[ic]) { return true }
+        let v = if is_toast(cols[ic]) { detoast_val(st, cols[ic])? } else { cols[ic].clone() }
+        let (tag, nh) = join_key_hash(v, h)
+        if tag == 255u8 { return i10_exists_give_up(mut et) }
+        h = nh
+        key.push(move v)
+    }
+    h = fnv_mix_u32(h, et.seed)
+    let b = (h ^ (h >> 15u64)) & (et.heads.len() - 1u64)
+    let g = et.heads[b]
+    while g != 0u64 {
+        let idx = g - 1u64
+        if et.hashes[idx] == h {
+            let eq = true
+            for k in 0u64..key.len() { if !same_value(et.keys[idx][k], key[k]) { eq = false; break } }
+            if eq { return true }
+        }
+        g = et.next[idx]
+    }
+    // Reading a paged table once per row costs far more than the memory for its keys.
+    if et.keys.len() >= (if table_is_paged(st, et.inner_ti) { EXISTS_KEYS_MAX * 10u64 } else { EXISTS_KEYS_MAX }) { return i10_exists_give_up(mut et) }
+    if et.keys.len() >= et.heads.len() {
+        let nsz = et.heads.len() * 4u64
+        et.heads = Vec.filled(nsz, 0u64)
+        for i in 0u64..et.keys.len() {
+            let nb = (et.hashes[i] ^ (et.hashes[i] >> 15u64)) & (nsz - 1u64)
+            et.next[i] = et.heads[nb]
+            et.heads[nb] = i + 1u64
+        }
+        b = (h ^ (h >> 15u64)) & (nsz - 1u64)
+    }
+    let ni = et.keys.len()
+    et.keys.push(move key)
+    et.hashes.push(h)
+    et.next.push(et.heads[b])
+    et.heads[b] = ni + 1u64
+    true
 }
 
 @overflow(wrap)
