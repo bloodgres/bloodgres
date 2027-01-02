@@ -193,7 +193,7 @@ SELECT '$12.34'::money + '$0.66'::money; -- => $13.00
 | `%` | Sign of the dividend; zero divisor `22012` |
 | `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=` | All numeric types mix |
 | `^`, `\|/`, `@` | Rejected `42601`. Use `power(a, b)`, `power(x, 0.5)`, `abs(x)` |
-| `&`, `\|`, `#`, `<<`, `>>` on integers | Rejected `42883`. They work on `bit` and `varbit` |
+| `&`, `\|`, `#`, `<<`, `>>` on integers | Bitwise AND, OR, XOR and shifts; the result has the wider type of the two, and of a shift that of the left side |
 | `~x` on integers | Bitwise NOT: `~1` is `-2` |
 
 ```sql
@@ -201,7 +201,7 @@ SELECT 7 / 2, -7 / 2, -7 % 3;   -- => 3|-3|-1
 SELECT 1.0 / 3;                 -- => 0.33333333333333333333
 SELECT 1 / 0;                   -- ERROR 22012
 SELECT 2 ^ 3;                   -- ERROR 42601
-SELECT 6 & 3;                   -- ERROR 42883
+SELECT 6 & 3, 6 | 3, 6 # 3, 1 << 4;  -- => 2|7|5|16
 SELECT ~1;                      -- => -2
 SELECT 1 = true;                -- ERROR 42883
 SELECT 2.5::float8::int;        -- => 3

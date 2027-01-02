@@ -28,18 +28,18 @@ sources: crates/bloodgres/Cargo.toml, crates/bloodgres/src/lib.rs, crates/bloodg
 
 ## Add the crate {#cargo}
 
-Rust 1.88 or later. **crates.io still has `0.5.0`**, so `bloodgres = "0.6.2"` does not resolve there ([packaging state](c-abi-and-connectors.md#packaging)). Take `0.6.2` from the Git tag and supply the engine from one of these places:
+Rust 1.88 or later. **crates.io still has `0.5.0`**, so `bloodgres = "0.7.0"` does not resolve there ([packaging state](c-abi-and-connectors.md#packaging)). Take `0.7.0` from the Git tag and supply the engine from one of these places:
 
 | Way | What you need |
 | --- | --- |
-| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.6.2.tar.gz` from GitHub Releases. No Blood compiler. [Targets](c-abi-and-connectors.md#platforms) |
+| Variable `BLOODGRES_PREBUILT_DIR` | Unpacked `bloodgres-lib-<target>-0.7.0.tar.gz` from GitHub Releases. No Blood compiler. [Targets](c-abi-and-connectors.md#platforms) |
 | Variable `BLOODGRES_LIB_DIR` | Absolute path of a directory with `libbloodgres.a` (or `.dylib` / `.dll`) |
 | Feature `from-source` | Git checkout + Blood `0.0.23` on `PATH`, Clang 16 or later; Linux or Apple arm64 |
-| Version `0.5.0` from crates.io | Nothing extra on `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`. An older engine: this reference describes `0.6.2` |
+| Version `0.5.0` from crates.io | Nothing extra on `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`. An older engine: this reference describes `0.7.0` |
 
 ```toml Cargo.toml
 [dependencies]
-bloodgres = { git = "https://github.com/bloodgres/bloodgres", tag = "v0.6.2" }
+bloodgres = { git = "https://github.com/bloodgres/bloodgres", tag = "v0.7.0" }
 tokio = { version = "1", features = ["full"] }
 tokio-postgres = "0.7"
 ```
@@ -439,7 +439,7 @@ Safe helpers in `bloodgres::ffi`: `abi_version() -> u32` (returns 1) and `trigge
 
 ## CLI {#cli}
 
-Download it for Linux from the [release](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) (`bloodgres-cli-<target>-0.6.2.tar.gz`, glibc 2.34 or later), or build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `--flag value` or `--flag=value`.
+Download it for Linux from the [release](https://github.com/bloodgres/bloodgres/releases/tag/v0.7.0) (`bloodgres-cli-<target>-0.7.0.tar.gz`; the one for `linux-gnu` needs glibc 2.34 or later, the one for `linux-musl` is static and runs on any Linux), or build it with `cargo build --release -p bloodgres --bin bloodgres`. Flags take `--flag value` or `--flag=value`.
 
 | Rule | Value |
 | --- | --- |
@@ -447,7 +447,7 @@ Download it for Linux from the [release](https://github.com/bloodgres/bloodgres/
 | Any error | Exit code 1, one line on standard error: `bloodgres: MESSAGE` |
 | No subcommand, or an unknown one | Prints the help, exit code 1 |
 | `--help`, `-h` | Prints the help |
-| `--version`, `-V` | Prints `bloodgres 0.6.2` |
+| `--version`, `-V` | Prints `bloodgres 0.7.0` |
 | Largest image or SQL file | 256 MiB |
 | Symbolic links | Not followed for databases, images and archives |
 

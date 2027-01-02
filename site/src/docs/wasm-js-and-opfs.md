@@ -24,19 +24,19 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 
 ## Install {#install}
 
-The package contains the prebuilt `dist/bloodgres.oz.wasm`. **npm and JSR still have version `0.5.0`** ([packaging state](c-abi-and-connectors.md#packaging)); this page describes `0.6.2`, which you get from a checkout of the tag as shown below.
+The package contains the prebuilt `dist/bloodgres.oz.wasm`. **npm and JSR still have version `0.5.0`** ([packaging state](c-abi-and-connectors.md#packaging)); this page describes `0.7.0`, which you get from a checkout of the tag as shown below.
 
 ```sh
 npm install @bloodgres/bloodgres          # 0.5.0: Node 18+, bundlers, browsers
 deno add jsr:@bloodgres/bloodgres         # 0.5.0: Deno / JSR
 ```
 
-For `0.6.2`, take the repository and put the WebAssembly file of the release beside the JavaScript files:
+For `0.7.0`, take the repository and put the WebAssembly file of the release beside the JavaScript files:
 
 ```sh
-git clone --branch v0.6.2 https://github.com/bloodgres/bloodgres
+git clone --branch v0.7.0 https://github.com/bloodgres/bloodgres
 curl -L -o bloodgres/js/dist/bloodgres.oz.wasm \
-  https://github.com/bloodgres/bloodgres/releases/download/v0.6.2/bloodgres.oz.wasm
+  https://github.com/bloodgres/bloodgres/releases/download/v0.7.0/bloodgres.oz.wasm
 npm install ./bloodgres/js
 ```
 

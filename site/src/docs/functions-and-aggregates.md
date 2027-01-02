@@ -280,7 +280,7 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | --- | --- | --- |
 | `version()` | `text` | `PostgreSQL 16.0 (Bloodgres 0.7.0)` |
 | `current_database()`, `current_catalog` | `text` | |
-| `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text` | First existing schema on `search_path`; e.g. `public` / `{pg_catalog,public}` |
+| `current_schema`, `current_schema()`, `current_schemas(boolean)` | `text`, `name[]` | First existing schema on `search_path`; e.g. `public` / `{pg_catalog,public}` |
 | `current_user`, `current_role`, `user`, `session_user` | `text` | |
 | `current_setting(name [, missing_ok])` | `text` | Unknown name: `42704`, or `NULL` with `true` |
 | `pg_client_encoding()`, `getdatabaseencoding()` | `name` | |
@@ -324,6 +324,8 @@ SELECT to_tsquery('quick fox');                                        -- ERROR 
 | `pg_get_triggerdef(oid [, pretty])` | The `CREATE TRIGGER` |
 | `pg_get_expr(expr, relation_oid [, pretty])` | A default, a policy or the bounds of a partition |
 | `pg_get_partkeydef(oid)` | The partition key, such as `RANGE (day)` |
+| `pg_get_partition_constraintdef(oid)` | What the rows of a partition must be, as an expression; `NULL` for another table |
+| `pg_partition_ancestors(regclass)`, `pg_partition_tree(regclass)` | In `FROM`: the tables a partition belongs to, itself first; a table with all its partitions, as `relid`, `parentrelid`, `isleaf`, `level` |
 | `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)` | Arguments with defaults, arguments without them, result type |
 | `pg_get_functiondef(oid)` | The `CREATE OR REPLACE FUNCTION` |
 | `pg_get_serial_sequence(table, column)` | `<schema>.<table>_<column>_seq` with the real schema of the table, or `NULL` |
@@ -476,7 +478,7 @@ These common PostgreSQL functions fail with `42883`, or with `42601` where they 
 | `stddev`, `variance`, `corr`, `covar_pop`, `bit_and`, `bit_or`, `any_value` | `sum(x*x)` arithmetic, or application code |
 | `pg_get_keywords`, `pg_input_is_valid`, `pg_input_error_info` | None |
 | `to_regrole`, `to_regoper`, `to_regcollation`, `to_regtypemod` | A query on the catalog |
-| `pg_opclass_is_visible`, `pg_operator_is_visible`, `pg_ts_config_is_visible`, `pg_tablespace_location`, `pg_partition_ancestors` | None |
+| `pg_describe_object`, `pg_identify_object`, `ts_token_type` | None |
 | `pg_cancel_backend`, `pg_terminate_backend` | The protocol's CancelRequest |
 | `inet_server_addr`, `inet_client_addr`, `pg_wal_lsn_diff`, `pg_my_temp_schema`, `normalize` | None |
 | `enum_range`, `enum_first`, `enum_last` | `pg_enum` |

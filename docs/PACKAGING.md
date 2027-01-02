@@ -4,7 +4,7 @@ Bloodgres is written in Blood, but building a Rust program against it need not i
 compiler: `bloodgres-sys` links an already built native library. `cargo build` never downloads
 one.
 
-> **`v0.6.2` is released** on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.6.2) and the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.6.2`). The manifests in this repository say `0.6.2` for every package, but [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres), [JSR](https://jsr.io/@bloodgres/bloodgres), and [PyPI](https://pypi.org/project/bloodgres/) still serve `0.5.0`. So `bloodgres = "0.6.2"` does not resolve from crates.io: use the tag as a Git dependency together with a [prebuilt package](#prebuilt-packages), or [`from-source`](#from-source).
+> **`v0.7.0` is released** on [GitHub Releases](https://github.com/bloodgres/bloodgres/releases/tag/v0.7.0) and the [Go module proxy](https://pkg.go.dev/github.com/bloodgres/bloodgres/connectors/go) (`connectors/go/v0.7.0`). The manifests in this repository say `0.7.0` for every package, but [crates.io](https://crates.io/crates/bloodgres) (`bloodgres`, `bloodgres-sys`, and 5 `bloodgres-lib-*` prebuilt crates), [npm](https://www.npmjs.com/package/@bloodgres/bloodgres), [JSR](https://jsr.io/@bloodgres/bloodgres), and [PyPI](https://pypi.org/project/bloodgres/) still serve `0.5.0`. So `bloodgres = "0.7.0"` does not resolve from crates.io: use the tag as a Git dependency together with a [prebuilt package](#prebuilt-packages), or [`from-source`](#from-source).
 
 ## Supplying the native library
 
@@ -39,7 +39,7 @@ release's `SHA256SUMS.txt`, unpack it and point at it:
 
 ```sh
 sha256sum --ignore-missing -c SHA256SUMS.txt
-tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.6.2.tar.gz
+tar -xzf bloodgres-lib-x86_64-unknown-linux-gnu-0.7.0.tar.gz
 export BLOODGRES_PREBUILT_DIR="$PWD/bloodgres-lib-x86_64-unknown-linux-gnu"
 ```
 
@@ -51,7 +51,7 @@ It takes effect when `bloodgres-sys` depends on it.
 With a released library and the crate from the same tag, no Blood compiler is needed:
 
 ```toml
-bloodgres = { git = "https://github.com/bloodgres/bloodgres", tag = "v0.6.2" }
+bloodgres = { git = "https://github.com/bloodgres/bloodgres", tag = "v0.7.0" }
 ```
 
 ### Platform crates
@@ -96,19 +96,20 @@ needs `lld`.
 
 | Target | Library | Linked as | Status |
 |---|---|---|---|
-| `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified; in the `v0.6.2` release, with the CLI |
-| `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Built in release CI; in the `v0.6.2` release, with the CLI |
-| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; in the `v0.6.2` release (experimental) |
-| `aarch64-unknown-linux-musl` | `.a` | static | Built in release CI; in the `v0.6.2` release (experimental) |
-| `aarch64-apple-darwin` | `.a` | static | Verified in CI; **not in the `v0.6.2` release** (crates.io has `0.5.0`) |
-| `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental; not in the `v0.6.2` release |
-| `x86_64-pc-windows-msvc` | `.dll` | dynamic | Built in release CI; in the `v0.6.2` release (experimental) |
+| `x86_64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Verified; in the `v0.7.0` release, with the CLI |
+| `aarch64-unknown-linux-gnu` | `.a` | static, plus `pthread`, `dl`, `m` | Built in release CI; in the `v0.7.0` release, with the CLI |
+| `x86_64-unknown-linux-musl` | `.a` | static | Verified on Alpine; in the `v0.7.0` release, with a static CLI for any Linux |
+| `aarch64-unknown-linux-musl` | `.a` | static | Built and tested in release CI; in the `v0.7.0` release, with a static CLI |
+| `aarch64-apple-darwin` | `.a` | static | Verified in CI. A release job of its own adds it to the release after the other files |
+| `x86_64-apple-darwin` | `.dylib` | dynamic | Experimental; added by the same job if it can be built |
+| `x86_64-pc-windows-msvc` | `.dll` | dynamic | Built in release CI; in the `v0.7.0` release (experimental) |
 
 Requirements of the built code, from Blood's own platform support:
 
 - **glibc:** the static library works with glibc 2.27 or newer when your program is linked on that
-  system. The `bloodgres` CLI in the `v0.6.2` release was linked on a newer system and needs
-  **glibc 2.34** or newer on both architectures.
+  system. The `bloodgres` CLI for `linux-gnu` in the release is linked on a newer system and needs
+  **glibc 2.34** or newer on both architectures. The one for `linux-musl` is static and needs no
+  glibc at all.
 - **Linux x86-64:** glibc or musl, and an x86-64-v3 CPU (Intel Haswell, AMD Zen or
   newer). Older CPUs fail with an illegal instruction.
 - **Linux arm64:** Armv8.2 with dot product (for example AWS Graviton2, Raspberry Pi 5).
@@ -140,7 +141,7 @@ The freestanding WebAssembly module is not a Cargo target. `scripts/build-wasm.s
 
 crates.io's 10 MiB limit applies to the compressed `.crate`. Holding the uncompressed archive to
 it as well leaves a wide margin. The WebAssembly gzipped budget (`MAX_WASM_GZ_BYTES=1677728`,
-1.60 MiB) covers all of Phases 0–18 and `v0.6.2` at ~2× smaller than PGlite with zero imports.
+1.60 MiB) covers all of Phases 0–18 and `v0.7.0` at ~2× smaller than PGlite with zero imports.
 
 ## Symbol hygiene
 

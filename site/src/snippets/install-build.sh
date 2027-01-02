@@ -9,4 +9,4 @@ cargo build --release --bin bloodgres    # -> target/release/bloodgres
 export PATH="$PWD/target/release:$PATH"
 
 bloodgres --version
-#  bloodgres 0.6.2
+#  bloodgres 0.7.0
