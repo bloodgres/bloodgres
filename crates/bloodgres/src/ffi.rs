@@ -46,6 +46,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Output buffer a response is sent in, piece by piece, if the engine hands it out in pieces. An
 /// engine that hands out only whole responses asks for more, and gets what it asks for.
 pub(crate) const RESPONSE_CHUNK_BYTES: usize = 1024 * 1024;
+/// What `needed` holds on the way into a feed to say that the caller takes a response in pieces: as
+/// long as a buffer of [`RESPONSE_CHUNK_BYTES`] or more comes back full, it asks again. Without that an
+/// engine must not hand out a part, since other callers would take it for the whole.
+const TAKES_PIECES: u64 = u64::MAX;
 /// Maximum consecutive `BLOODGRES_BUF_SMALL` retries in [`Session::feed`] when concurrent
 /// async notifications arrive while draining a growing response buffer.
 const MAX_BUF_SMALL_RETRIES: u32 = 16;
@@ -1324,7 +1328,7 @@ impl Session {
         if out.len() < at + 4096 {
             out.resize(at + 4096, 0);
         }
-        let mut needed: u64 = 0;
+        let mut needed = TAKES_PIECES;
         let room = &mut out[at..];
         // SAFETY: both slices are valid for their lengths during the call.
         let mut status = unsafe {
@@ -1349,7 +1353,7 @@ impl Session {
             }
             retries += 1;
             grow_response(out, at, needed)?;
-            needed = 0;
+            needed = TAKES_PIECES;
             let room = &mut out[at..];
             // Drain buffered response without re-feeding `input`
             let empty: [u8; 0] = [];
