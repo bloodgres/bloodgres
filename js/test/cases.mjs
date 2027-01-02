@@ -799,9 +799,9 @@ export function cases({ Bloodgres, BloodgresSession, BloodgresSnapshot, Bloodgre
            ORDER BY c.relname`,
         ),
         [
-          ["events", "r", 1, [1]],
-          ["regions", "l", 1, [1]],
-          ["shards", "h", 1, [1]],
+          ["events", "r", 1, "1"],
+          ["regions", "l", 1, "1"],
+          ["shards", "h", 1, "1"],
         ],
       );
       assert.deepEqual(

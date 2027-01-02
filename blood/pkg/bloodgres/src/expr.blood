@@ -16,11 +16,17 @@ pub struct ScopeCol {
     pub hidden: bool = false // xmin: no part of `*` or `rel.*`
     pub nullable_join: bool = false // true when this relation sits on the nullable side of an outer join
     pub coll_oid: u32 = 0u32 // column COLLATE OID (0 = database default)
+    pub virt: Vec<Token> = []   // of a virtual generated column: see virtual_toks
+    pub from_rel: u32 = 0u32    // what RowDescription says of it: the table or view, the number there, and the type modifier
+    pub from_att: i16 = 0i16
+    pub typmod: i32 = -1i32
+    pub scalar_fn: bool = false // the one value of a function in FROM, which its alias means too
 }
 
 pub struct Scope {
     pub cols: Vec<ScopeCol>
     pub first: Vec<u64> = []    // the columns USING merged, which `*` shows first
+    pub order: Vec<u64> = []    // if there are any, all the columns `*` shows, in that order (of MERGE)
 }
 
 pub struct CteBinding {
@@ -57,6 +63,14 @@ pub struct AggSpec {
     pub result_oid: u32
 }
 
+/// The aggregates so far of a query around the one being planned.
+pub struct AggLevel {
+    pub level: u64          // the place of its scope
+    pub allowed: bool
+    pub in_from: bool       // its FROM is being planned
+    pub aggs: Vec<AggSpec>
+}
+
 pub struct Planner {
     pub env: QueryEnv
     pub scopes: Vec<Scope>
@@ -81,6 +95,9 @@ pub struct Planner {
     pub caller: u32 = ROLE_POSTGRES // who runs the functions, even those in a view of somebody else
     pub guarding: Vec<u32> = []     // tables whose policies are being planned (row_security)
     pub next_sub_cache_id: u64 = 1u64
+    pub in_from: bool = false
+    pub agg_stack: Vec<AggLevel> = []   // of the queries around this one, the innermost last
+    pub in_merge: bool = false      // in the RETURNING list of MERGE, where merge_action() is known
 }
 
 pub fn planner_new(st: EngineState, snap: Snapshot, params: Vec<Val>, describe: bool) -> Planner {
@@ -132,7 +149,15 @@ pub fn scope_of_columns(rel: str, cols: Vec<ColumnDef>) -> Scope {
         scope_push_col(mut s, rel, c.name, c.oid, false)
         let last = s.cols.len() - 1u64
         s.cols[last].coll_oid = c.collation_oid
+        s.cols[last].virt = virtual_toks(cols, last)
     }
+    move s
+}
+
+/// scope_of_columns of a table whose columns are returned to the client.
+pub fn scope_of_table(rel: str, t: TableDef) -> Scope {
+    let s = scope_of_columns(rel, t.cols)
+    for i in 0u64..t.cols.len() { s.cols[i].from_rel = t.oid; s.cols[i].from_att = attnum_of(t, i); s.cols[i].typmod = t.cols[i].typmod }
     move s
 }
 
@@ -287,13 +312,13 @@ fn coerce_literal(mut prog: ExprProg, start: u64, end: u64, oid: u32) fails { Pg
     if elem != 0u32 {
         let ci = prog.code[start].arg.to_u64()
         if prog.consts[ci] is Val.Text(s) {
-            prog.consts[ci] = Val.Array(elem, parse_pg_array_text(elem, s)?)
+            prog.consts[ci] = literal_in(prog, prog.consts[ci], oid)?
         }
         return
     }
-    if !(oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID || oid == OID_TID || oid == OID_FLOAT4 || oid == OID_FLOAT8 || oid == OID_BOOL || oid == OID_UUID || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ || oid == OID_DATE || oid == OID_TIME || oid == OID_NUMERIC || oid == OID_JSONB || oid == OID_INTERVAL || is_range_oid(oid) || is_net_oid(oid) || is_extra_type_oid(oid) || is_geom_oid(oid) || is_contrib17_oid(oid)) { return }
+    if !(oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 || oid == OID_OID || oid == OID_TID || oid == OID_FLOAT4 || oid == OID_FLOAT8 || oid == OID_BOOL || oid == OID_BYTEA || oid == OID_UUID || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ || oid == OID_DATE || oid == OID_TIME || oid == OID_NUMERIC || oid == OID_JSONB || oid == OID_INTERVAL || is_range_oid(oid) || is_net_oid(oid) || is_extra_type_oid(oid) || is_geom_oid(oid) || is_contrib17_oid(oid)) { return }
     let ci = prog.code[start].arg.to_u64()
-    let v = val_coerce(prog.consts[ci], oid)?
+    let v = literal_in(prog, prog.consts[ci], oid)?
     prog.consts[ci] = move v
 }
 
@@ -343,7 +368,7 @@ pub fn require_bool_expr(mut pl: Planner, mut prog: ExprProg, start: u64, end: u
         return
     }
     if oid == OID_BOOL || oid == OID_UNSPECIFIED { return }
-    fail pg_err(SqlState.DatatypeMismatch, "argument of ${clause} must be type boolean, not type ${pg_type_display_name(oid)}")
+    fail pg_err_of2(SqlState.DatatypeMismatch, "argument of % must be type boolean, not type %", clause, pg_type_display_name(oid))
 }
 
 /// Scalar column type of a 1-column subquery, keeping OID_UNSPECIFIED for bare `SELECT NULL`.
@@ -362,14 +387,15 @@ fn cmp_types_compatible_st(st: EngineState, a: u32, b: u32) -> bool {
     if ra == OID_POINT || rb == OID_POINT || ra == OID_POLYGON || rb == OID_POLYGON { return false }
     if ra == rb { return true }
     if is_bit_oid(ra) && is_bit_oid(rb) { return true }
-    if is_num_family_oid(ra) && is_num_family_oid(rb) { return true }
-    if (is_text_oid(ra) || ra == OID_CITEXT) && (is_text_oid(rb) || rb == OID_CITEXT) { return true }
+    if (is_num_family_oid(ra) || is_reg_oid(ra)) && (is_num_family_oid(rb) || is_reg_oid(rb)) { return true }
+    if (is_string_oid(ra) || ra == OID_CITEXT) && (is_string_oid(rb) || rb == OID_CITEXT) { return true }
     let a_dt = ra == OID_DATE || ra == OID_TIMESTAMP || ra == OID_TIMESTAMPTZ
     let b_dt = rb == OID_DATE || rb == OID_TIMESTAMP || rb == OID_TIMESTAMPTZ
     if a_dt && b_dt { return true }
     if (ra == OID_JSON || ra == OID_JSONB) && (rb == OID_JSON || rb == OID_JSONB) { return true }
     if is_net_oid(ra) && is_net_oid(rb) { return true }
     if user_type_kind(st, ra) == 101u8 && user_type_kind(st, rb) == 101u8 { return true }
+    if ra == OID_RECORD && user_type_kind(st, rb) == 99u8 || rb == OID_RECORD && user_type_kind(st, ra) == 99u8 { return true }
     let ea = array_elem_oid_st(st, ra)
     let eb = array_elem_oid_st(st, rb)
     if ea != 0u32 && eb != 0u32 { return cmp_types_compatible_st(st, ea, eb) }
@@ -380,8 +406,81 @@ fn cmp_types_compatible_st(st: EngineState, a: u32, b: u32) -> bool {
 fn check_cmp_types(st: EngineState, l_untyped: bool, r_untyped: bool, lhs_oid: u32, rhs_oid: u32, sym: str) fails { PgError } {
     if l_untyped || r_untyped { return }
     if !cmp_types_compatible_st(st, lhs_oid, rhs_oid) {
-        fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs_oid)} ${sym} ${pg_type_display_name(rhs_oid)}")
+        fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs_oid), sym, pg_type_display_name(rhs_oid))
     }
+}
+
+/// Kinds of types of which one value can become another without being told to; 0 for all others.
+fn type_group(st: EngineState, oid: u32) -> u8 {
+    let o = domain_root_oid(st, oid)
+    if is_num_family_oid(o) { return 1u8 }
+    if is_string_oid(o) || o == OID_CITEXT { return 2u8 }
+    if o == OID_DATE || o == OID_TIMESTAMP || o == OID_TIMESTAMPTZ { return 3u8 }
+    for g in [(OID_TIME, 4u8), (OID_TIMETZ, 4u8), (OID_INTERVAL, 5u8), (OID_BOOL, 6u8), (OID_UUID, 7u8), (OID_JSON, 8u8), (OID_JSONB, 9u8), (OID_BYTEA, 10u8)] { if g.0 == o { return g.1 } }
+    if array_elem_oid(o) != 0u32 { 11u8 } else { 0u8 }
+}
+
+/// Where a type stands among those of its group that widen to one another.
+fn widening_rank(oid: u32) -> u8 {
+    let at: u8 = 0u8
+    for o in [OID_DATE, OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_INT2, OID_INT4, OID_OID, OID_INT8, OID_NUMERIC, OID_FLOAT4, OID_FLOAT8] { if o == oid { return at }; at += 1u8 }
+    0u8
+}
+
+/// The type PostgreSQL gives `[start, end)`: a whole number within integer, and arithmetic on such, is a bigint only here.
+fn pg_operand_oid(prog: ExprProg, x: Operand) -> u32 {
+    if x.oid != OID_INT8 { return x.oid }
+    for i in x.start..x.end {
+        let ins = prog.code[i]
+        if ins.op == OP_PUSH_CONST && prog.consts[ins.arg.to_u64()] is Val.Int(n) && n >= -2147483648i64 && n <= 2147483648i64 { continue }
+        if ins.aux == 0u8 && (ins.op == OP_NEG || ins.op == OP_MOD || (ins.op >= OP_ADD && ins.op <= OP_DIV)) { continue }
+        return x.oid
+    }
+    OID_INT4
+}
+
+/// The one type of values of the types `oids`, as select_common_type of PostgreSQL finds it, or 42804.
+/// Unspecified ones do not count, and true is for the integer of a literal, a bigint if there are no others.
+fn pick_type(st: EngineState, oids: Vec<(u32, bool)>, what: str) -> u32 fails { PgError } {
+    let best = OID_UNSPECIFIED
+    let literal = true
+    for (of, lit) in oids {
+        if of == OID_UNSPECIFIED { continue }
+        if !lit { literal = false }
+        if best == OID_UNSPECIFIED { best = of; continue }
+        let a = type_group(st, best)
+        let b = type_group(st, of)
+        if a != 0u8 && b != 0u8 && a != b { fail pg_err_of3(SqlState.DatatypeMismatch, "% types % and % cannot be matched", what, pg_type_display_name(best), pg_type_display_name(of)) }
+        if a == 2u8 && b == 2u8 && best == OID_BPCHAR && of == OID_TEXT { best = of }
+        if a == b && (a == 1u8 || a == 3u8) && widening_rank(domain_root_oid(st, of)) > widening_rank(domain_root_oid(st, best)) { best = of }
+    }
+    if best == OID_INT4 && literal { OID_INT8 } else { best }
+}
+
+/// pick_type of the values `ops`, where those with no type of their own take it. True if the others must still be cast.
+fn common_type(mut pl: Planner, st: EngineState, mut prog: ExprProg, ops: Vec<Operand>, what: str) -> (u32, bool) fails { PgError } {
+    let oids: Vec<(u32, bool)> = Vec.with_capacity(ops.len())
+    for x in ops {
+        let of = if operand_untyped(prog, x.start, x.end, x.oid) { OID_UNSPECIFIED } else { pg_operand_oid(prog, x) }
+        oids.push((of, of != x.oid))
+    }
+    let best = pick_type(st, oids, what)?
+    if best == OID_UNSPECIFIED { return (best, false) }
+    let group = type_group(st, best)
+    let cast = false
+    for x in ops {
+        let end = x.end
+        infer_param(mut pl, mut prog, x.start, end, best)
+        if operand_untyped(prog, x.start, end, x.oid) {
+            if !is_user_type(best) { coerce_literal(mut prog, x.start, end, best)? }
+        } else if x.oid != OID_UNSPECIFIED && x.oid != best && (group == 1u8 || group == 3u8 || group == 2u8 && (best == OID_BPCHAR || x.oid == OID_BPCHAR)) && !(is_int_oid(x.oid) && is_int_oid(best)) {
+            if end - x.start == 1u64 && prog.code[x.start].op == OP_PUSH_CONST {
+                let at = prog.code[x.start].arg.to_u64()
+                prog.consts[at] = eval_cast(prog.consts[at], best)?
+            } else { cast = true }
+        }
+    }
+    (best, cast)
 }
 
 /// Count one more level of nesting; the caller takes it off `pl.nesting` when the level ends.
@@ -440,7 +539,7 @@ fn compile_not(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPr
 @overflow(wrap)
 fn compile_is(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
     let start = prog.code.len()
-    if p_at_row(p) { compile_row_predicate(mut p, mut pl, st, mut prog)? }
+    if p_at_compared_row(p) { if p_row_meets_query(p) { compile_row_query(mut p, mut pl, st, mut prog)? } else { compile_row_predicate(mut p, mut pl, st, mut prog)? } }
     else { compile_cmp(mut p, mut pl, st, mut prog)? }
     while true {
         if p_eat_kw(mut p, "isnull") {
@@ -449,7 +548,8 @@ fn compile_is(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPro
             emit_op(mut prog, OP_IS_NOT_NULL, 0u8, 0u32)
         } else if p_eat_kw(mut p, "is") {
             let neg = p_eat_kw(mut p, "not")
-            if p_eat_kw(mut p, "null") {
+            if p_is_kw(p, "unknown") { require_bool_expr(mut pl, mut prog, start, prog.code.len(), "IS UNKNOWN")? }
+            if p_eat_kw(mut p, "null") || p_eat_kw(mut p, "unknown") {
                 emit_op(mut prog, if neg { OP_IS_NOT_NULL } else { OP_IS_NULL }, 0u8, 0u32)
             } else if p_is_kw(p, "true") || p_is_kw(p, "false") {
                 require_bool_expr(mut pl, mut prog, start, prog.code.len(), "IS TRUE")?
@@ -475,6 +575,7 @@ fn compile_is(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPro
                 infer_param(mut pl, mut prog, start, mid, rhs_oid)
                 coerce_literal(mut prog, mid, end, lhs_oid)?
                 coerce_literal(mut prog, start, mid, rhs_oid)?
+                let _ = align_operands(st, mut prog, start, mid, lhs_oid, rhs_oid)?
                 emit_op(mut prog, OP_DISTINCT, d_aux, 0u32)
                 prog.coll_oid = 0u32; prog.coll_deriv = 0u8
             } else {
@@ -486,6 +587,90 @@ fn compile_is(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPro
         prog.result_oid = OID_BOOL
     }
 }
+
+/// p_at_query, which has yet to learn of TABLE.
+fn p_at_subquery(p: Parser) -> bool {
+    let i = p.pos
+    while p_sym_at(p, i, "(") { i += 1u64 }
+    p_at_query(p) || (p_kw_at(p, i, "table") && i + 1u64 < p.toks.len() && p.toks[i + 1u64].kind == TOK_IDENT)
+}
+
+/// Is the cursor at a row compared with a query, or with ANY or ALL of something?
+@overflow(wrap)
+fn p_row_meets_query(p: Parser) -> bool {
+    let at = if p_is_kw(p, "row") { p.pos + 1u64 } else { p.pos }
+    let depth: u64 = 0u64
+    while at < p.toks.len() && p.toks[at].kind != TOK_EOF {
+        if p_sym_at(p, at, "(") { depth += 1u64 }
+        if p_sym_at(p, at, ")") { depth -= 1u64; if depth == 0u64 { break } }
+        at += 1u64
+    }
+    if at + 2u64 >= p.toks.len() || p.toks[at + 1u64].kind != TOK_SYM || !is_cmp_sym(p.toks[at + 1u64].text) { return false }
+    let after = Parser { toks: [], pos: 0u64 }
+    for i in at + 2u64..p.toks.len() { after.toks.push(p.toks[i].clone()); if after.toks.len() > 64u64 { break } }
+    if p_is_kw(after, "any") || p_is_kw(after, "some") || p_is_kw(after, "all") { return p_sym_at(after, 1u64, "(") }
+    p_is_sym(after, "(") && p_is_subquery_paren(after)
+}
+
+pub const ROW_SUB_ONE: u8 = 64u8    // OP_ROW_SUB: the query has one row, rather than any number of them
+
+/// `row op (query)` and `row op ANY | ALL (query or array)`.
+@overflow(wrap)
+fn compile_row_query(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
+    let lhs: Vec<Operand> = []
+    compile_row(mut p, mut pl, st, mut prog, [], mut lhs)?
+    let op = sym_to_cmp_op(p_peek(p).text)
+    p.pos += 1u64
+    let all = p_eat_kw(mut p, "all")
+    let one = !all && !p_eat_kw(mut p, "any") && !p_eat_kw(mut p, "some")
+    p_require_sym(mut p, "(")?
+    if all { op = negate_cmp_op(op) }
+    if one || p_at_subquery(p) {
+        let sub = plan_nested(mut p, mut pl, st)?
+        if sub.cols.len() != lhs.len() { fail pg_err(SqlState.SyntaxError, if sub.cols.len() > lhs.len() { "subquery has too many columns" } else { "subquery has too few columns" }) }
+        for i in 0u64..lhs.len() {
+            infer_param(mut pl, mut prog, lhs[i].start, lhs[i].end, sub.cols[i].type_oid)
+            coerce_row_literal(st, pl.env.snap, mut prog, lhs[i].start, lhs[i].end, sub.cols[i].type_oid)?
+            check_cmp_types(st, operand_untyped(prog, lhs[i].start, lhs[i].end, lhs[i].oid), false, lhs[i].oid, sub.cols[i].type_oid, "=")?
+        }
+        prog.subs.push(move sub)
+        emit_op(mut prog, OP_ROW_SUB, if one { op | ROW_SUB_ONE } else { op }, (prog.subs.len() - 1u64).to_u32())
+    } else {
+        compile_or(mut p, mut pl, st, mut prog)?
+        emit_op(mut prog, OP_ROW_ANY_ARRAY, op, 0u32)
+    }
+    p_require_sym(mut p, ")")?
+    if all { emit_op(mut prog, OP_NOT, 0u8, 0u32) }
+    prog.result_oid = OID_BOOL
+}
+
+/// `ANY | ALL (patterns)` after LIKE, ILIKE or a regular expression operator of these `flags`.
+@overflow(wrap)
+fn compile_like_any(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, flags: u8) fails { PgError } {
+    let all = p_is_kw(p, "all")
+    p.pos += 2u64
+    let mid = prog.code.len()
+    infer_param(mut pl, mut prog, start, mid, OID_TEXT)
+    if p_at_subquery(p) {
+        let sub = plan_nested(mut p, mut pl, st)?
+        if sub.cols.len() != 1u64 { fail pg_err(SqlState.SyntaxError, "subquery has too many columns") }
+        prog.subs.push(move sub)
+        emit_op(mut prog, OP_ARRAY_SUB, 0u8, (prog.subs.len() - 1u64).to_u32())
+    } else {
+        compile_or(mut p, mut pl, st, mut prog)?
+        infer_param(mut pl, mut prog, mid, prog.code.len(), OID_TEXT_ARR)
+        coerce_literal(mut prog, mid, prog.code.len(), OID_TEXT_ARR)?
+    }
+    p_require_sym(mut p, ")")?
+    // x LIKE ALL (p)  ==  NOT (x NOT LIKE ANY (p))
+    emit_const(mut prog, Val.Int((if all { flags ^ LIKE_NEGATE } else { flags }).to_i64()))
+    emit_op(mut prog, OP_CALL_FN, 3u8, FN_LIKE_ANY)
+    if all { emit_op(mut prog, OP_NOT, 0u8, 0u32) }
+    prog.result_oid = OID_BOOL
+    prog.coll_oid = 0u32; prog.coll_deriv = 0u8
+}
+
+fn p_at_quantifier(p: Parser) -> bool { (p_is_kw(p, "any") || p_is_kw(p, "some") || p_is_kw(p, "all")) && p_sym_at(p, p.pos + 1u64, "(") }
 
 pub fn is_cmp_sym(s: str) -> bool {
     text_is(s, "=") || text_is(s, "!=") || text_is(s, "<") || text_is(s, "<=") || text_is(s, ">") || text_is(s, ">=")
@@ -522,6 +707,7 @@ fn compile_cmp(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPr
     }
     if text_is(sym, "~") || text_is(sym, "~*") || text_is(sym, "!~") || text_is(sym, "!~*") {
         let aux: u8 = (if sym.byte(0u64) == 33u8 { LIKE_NEGATE } else { 0u8 }) | (if sym.byte(sym.len() - 1u64) == 42u8 { LIKE_CASELESS } else { 0u8 })
+        if p_at_quantifier(p) { compile_like_any(mut p, mut pl, st, mut prog, start, aux | LIKE_REGEX)?; return }
         let lo = prog.coll_oid; let ld = prog.coll_deriv
         let mid = prog.code.len()
         let lhs = Operand { start, end: mid, oid: prog.result_oid }
@@ -546,7 +732,7 @@ fn compile_cmp(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPr
     if (quant_any || quant_all) && p_sym_at(p, p.pos + 1u64, "(") {
         p.pos = p.pos + 2u64
         let eff = if quant_all { negate_cmp_op(op) } else { op }
-        if p_at_query(p) {
+        if p_at_subquery(p) {
             let sub = plan_nested(mut p, mut pl, st)?
             if sub.cols.len() != 1u64 { fail pg_err(SqlState.SyntaxError, "subquery must return only one column") }
             let sub_oid = subquery_scalar_oid(sub)
@@ -597,6 +783,9 @@ fn compile_cmp(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprPr
     infer_param(mut pl, mut prog, start, mid, rhs_oid)
     coerce_literal(mut prog, mid, end, lhs_oid)?
     coerce_literal(mut prog, start, mid, rhs_oid)?
+    let _ = align_operands(st, mut prog, start, mid, lhs_oid, rhs_oid)?
+    // The fields of a row take the types of the composite value it is compared with.
+    if rhs_oid == OID_RECORD && lhs_oid != OID_RECORD && !l_u { emit_op(mut prog, OP_CAST, 0u8, domain_root_oid(st, lhs_oid)) }
     emit_op(mut prog, op, pack_coll_aux(sp), 0u32)
     prog.result_oid = OID_BOOL
     prog.coll_oid = 0u32; prog.coll_deriv = 0u8
@@ -618,7 +807,7 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
     let l_u = operand_untyped(prog, start, mid, lhs_oid)
     if p_eat_kw(mut p, "in") {
         if !p_eat_sym(mut p, "(") { fail pg_err(SqlState.SyntaxError, "expected '(' after IN") }
-        if p_at_query(p) {
+        if p_at_subquery(p) {
             let sub = plan_nested(mut p, mut pl, st)?
             if sub.cols.len() != 1u64 { fail pg_err(SqlState.SyntaxError, "subquery has too many columns") }
             let sub_oid = subquery_scalar_oid(sub)
@@ -644,9 +833,11 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
                 }
                 infer_param(mut pl, mut prog, s, prog.code.len(), lhs_oid)
                 coerce_literal(mut prog, s, prog.code.len(), lhs_oid)?
+                if !l_u && !r_u && align_operands(st, mut prog, start, s, lhs_oid, prog.result_oid)? > 0u64 { lhs_oid = OID_TIMESTAMPTZ }
                 count = count + 1u32
                 if !p_eat_sym(mut p, ",") { break }
             }
+            if count == 0u32 { fail pg_err(SqlState.SyntaxError, "syntax error at or near \")\"") }
             let sp = collation_spec_of(st, cur_co)
             emit_op(mut prog, OP_IN_LIST, pack_coll_aux(sp), count)
         }
@@ -659,12 +850,13 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
     let caseless = p_is_kw(p, "ilike")
     if p_eat_kw(mut p, "like") || p_eat_kw(mut p, "ilike") {
         let lhs_ci = domain_root_oid(st, lhs_oid) == OID_CITEXT
+        if p_at_quantifier(p) { compile_like_any(mut p, mut pl, st, mut prog, start, (if negated { LIKE_NEGATE } else { 0u8 }) | (if caseless || lhs_ci { LIKE_CASELESS } else { 0u8 }))?; return }
         infer_param(mut pl, mut prog, start, mid, OID_TEXT)
         prog.coll_oid = 0u32; prog.coll_deriv = 0u8
         compile_other(mut p, mut pl, st, mut prog)?
         if lhs_ci || domain_root_oid(st, prog.result_oid) == OID_CITEXT { caseless = true }
         let (co, _) = resolve_cmp_coll(st, lo_c, ld_c, prog.coll_oid, prog.coll_deriv)?
-        if coll_is_nondet(collation_spec_of(st, co)) { fail pg_err(SqlState.FeatureNotSupported, "nondeterministic collations are not supported for LIKE") }
+        let like_spec = collation_spec_of(st, co)
         infer_param(mut pl, mut prog, mid, prog.code.len(), OID_TEXT)
         let has_escape: u32 = 0u32
         if p_eat_kw(mut p, "escape") {
@@ -672,7 +864,7 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
             has_escape = 1u32
         }
         let flags = (if negated { LIKE_NEGATE } else { 0u8 }) | (if caseless { LIKE_CASELESS } else { 0u8 })
-        emit_op(mut prog, OP_LIKE, flags, has_escape)
+        if coll_is_nondet(like_spec) { emit_nd_like(mut prog, has_escape == 1u32, negated, caseless, like_spec)? } else { emit_op(mut prog, OP_LIKE, flags, has_escape) }
         prog.result_oid = OID_BOOL
         prog.coll_oid = 0u32; prog.coll_deriv = 0u8
         return
@@ -716,6 +908,7 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         infer_param(mut pl, mut prog, mid, low_end, lhs_oid)
         infer_param(mut pl, mut prog, start, mid, lo_oid)
         coerce_literal(mut prog, mid, low_end, lhs_oid)?
+        let _ = align_operands(st, mut prog, start, mid, lhs_oid, lo_oid)?
         emit_op(mut prog, OP_GE, pack_coll_aux(sp1), 0u32)
         if !p_eat_kw(mut p, "and") { fail pg_err(SqlState.SyntaxError, "expected AND in BETWEEN") }
         append_code_copy(mut prog, start, mid)
@@ -728,6 +921,7 @@ fn compile_range(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         check_cmp_types(st, l_u, hi_u, lhs_oid, prog.result_oid, "<=")?
         infer_param(mut pl, mut prog, hs, prog.code.len(), lhs_oid)
         coerce_literal(mut prog, hs, prog.code.len(), lhs_oid)?
+        let _ = align_operands(st, mut prog, hs - (mid - start), hs, lhs_oid, prog.result_oid)?
         emit_op(mut prog, OP_LE, pack_coll_aux(sp2), 0u32)
         emit_op(mut prog, OP_AND, 0u8, 0u32)
         if negated { emit_op(mut prog, OP_NOT, 0u8, 0u32) }
@@ -756,6 +950,7 @@ fn other_operator(p: Parser) -> (u8, u8) {
     if text_is(t.text, "?|") { return (OP_JSON_HAS_KEY, 1u8) }
     if text_is(t.text, "?&") { return (OP_JSON_HAS_KEY, 2u8) }
     if text_is(t.text, "@@") { return (OP_TS_MATCH, 0u8) }
+    if text_is(t.text, "@?") { return (OP_TS_MATCH, 2u8) }
     if text_is(t.text, "~") { return (OP_REGEX, 0u8) }
     if text_is(t.text, "~*") { return (OP_REGEX, LIKE_CASELESS) }
     if text_is(t.text, "!~") { return (OP_REGEX, LIKE_NEGATE) }
@@ -789,6 +984,7 @@ fn compile_other(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         if op == 0u8 { break }
         let sym = p.toks[p.pos].text.clone()
         p.pos = p.pos + 1u64
+        if op == OP_REGEX && p_at_quantifier(p) { compile_like_any(mut p, mut pl, st, mut prog, start, aux | LIKE_REGEX)?; continue }
         let mid = prog.code.len()
         let lhs = Operand { start, end: mid, oid: prog.result_oid }
         let lo_c = prog.coll_oid; let ld_c = prog.coll_deriv
@@ -811,6 +1007,9 @@ struct Operand {
     oid: u32
 }
 
+/// Is it a type whose values are texts here, or char(n)?
+fn is_string_oid(oid: u32) -> bool { is_text_oid(oid) || oid == OID_BPCHAR }
+
 fn is_text_oid(oid: u32) -> bool {
     oid == OID_TEXT || oid == OID_VARCHAR || oid == OID_NAME || oid == OID_CHAR
 }
@@ -823,7 +1022,7 @@ fn operand_as(mut pl: Planner, mut prog: ExprProg, x: Operand, want: u32) -> boo
         coerce_literal(mut prog, x.start, x.end, want)?
         return true
     }
-    x.oid == OID_UNSPECIFIED || x.oid == want || (want == OID_TEXT && (is_text_oid(x.oid) || x.oid == OID_CITEXT))
+    x.oid == OID_UNSPECIFIED || x.oid == want || (want == OID_TEXT && (is_string_oid(x.oid) || x.oid == OID_CITEXT))
 }
 
 fn looks_like_range_literal(prog: ExprProg, start: u64, end: u64) -> bool {
@@ -836,12 +1035,50 @@ fn looks_like_range_literal(prog: ExprProg, start: u64, end: u64) -> bool {
     false
 }
 
+/// The type of a whole number in an operator: a constant is no wider than it has to be.
+fn int_operand_oid(prog: ExprProg, x: Operand) -> u32 {
+    if x.oid == OID_INT8 && x.end - x.start == 1u64 && prog.code[x.start].op == OP_PUSH_CONST {
+        if prog.consts[prog.code[x.start].arg.to_u64()] is Val.Int(n) { if n >= -2147483648i64 && n <= 2147483647i64 { return OID_INT4 } }
+    }
+    x.oid
+}
+
+/// smallint, integer or bigint, and not an OID.
+fn is_integer_oid(oid: u32) -> bool { oid == OID_INT2 || oid == OID_INT4 || oid == OID_INT8 }
+
+/// `&`, `|`, `#`, `<<` or `>>` of whole numbers, when they are ones; an untyped operand becomes one beside the other. The
+/// distance of a shift may be a bigint, which PostgreSQL refuses: sums of constants are ones here.
+fn emit_int_bits(mut pl: Planner, mut prog: ExprProg, aux: u8, lhs: Operand, rhs: Operand) -> bool fails { PgError } {
+    let shift = aux == RN_NET_LT || aux == RN_NET_GT
+    let l = int_operand_oid(prog, lhs)
+    let r = int_operand_oid(prog, rhs)
+    if !is_integer_oid(l) && !is_integer_oid(r) { return false }
+    if !is_integer_oid(l) && !operand_as(mut pl, mut prog, lhs, if shift { OID_INT4 } else { r })? { return false }
+    if !is_integer_oid(r) && !operand_as(mut pl, mut prog, rhs, if shift { OID_INT4 } else { l })? { return false }
+    let out = if !is_integer_oid(l) { if shift { OID_INT4 } else { r } } else if shift || !is_integer_oid(r) || l == r { l } else if l == OID_INT8 || r == OID_INT8 { OID_INT8 } else { OID_INT4 }
+    let eop: u8 = if aux == EX_BIT_AND { EX_INT_AND } else if aux == EX_BIT_OR { EX_INT_OR } else if aux == EX_BIT_XOR { EX_INT_XOR }
+        else if aux == RN_NET_GT { if out == OID_INT8 { EX_INT_SHR8 } else { EX_INT_SHR } }
+        else if out == OID_INT8 { EX_INT_SHL8 } else if out == OID_INT2 { EX_INT_SHL2 } else { EX_INT_SHL4 }
+    emit_op(mut prog, OP_RANGE_NET, eop, 0u32)
+    prog.result_oid = out
+    true
+}
+
 fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, aux: u8, sym: str, lhs_in: Operand, rhs_in: Operand) fails { PgError } {
     let lhs = Operand { start: lhs_in.start, end: lhs_in.end, oid: domain_root_oid(st, lhs_in.oid) }
     let rhs = Operand { start: rhs_in.start, end: rhs_in.end, oid: domain_root_oid(st, rhs_in.oid) }
     let flag = aux
     let out: u32 = OID_BOOL
     let typed = true
+    if op == OP_TS_MATCH && (aux == 2u8 || lhs.oid == OID_JSONB) {
+        // jsonb @? path, jsonb @@ path: the silent jsonb_path_exists() and jsonb_path_match().
+        if !operand_as(mut pl, mut prog, lhs, OID_JSONB)? || !operand_as(mut pl, mut prog, rhs, OID_TEXT)? { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
+        emit_const(mut prog, Val.Jsonb("{}"))
+        emit_const(mut prog, Val.Bool(true))
+        emit_op(mut prog, OP_CALL_FN, 4u8, if aux == 2u8 { FN_JP_EXISTS } else { FN_JP_MATCH })
+        prog.result_oid = OID_BOOL
+        return
+    }
     // 2D Geometry operators take priority when either side is a geometric OID.
     if is_geom_oid(lhs.oid) || is_geom_oid(rhs.oid) {
         let gop: u8 = if op == OP_L2_DIST { GM_DIST }
@@ -858,12 +1095,14 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
             let loid = if is_geom_oid(lhs.oid) { lhs.oid } else { rhs.oid }
             let roid = if is_geom_oid(rhs.oid) { rhs.oid } else { lhs.oid }
             let ok = operand_as(mut pl, mut prog, lhs, loid)? && operand_as(mut pl, mut prog, rhs, roid)?
-            if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+            if !ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
             emit_op(mut prog, OP_RANGE_NET, gop, 0u32)
             prog.result_oid = if gop == GM_DIST { OID_FLOAT8 } else if gop == GM_INTERSECT { if loid == OID_BOX && roid == OID_BOX { OID_BOX } else { OID_POINT } } else { OID_BOOL }
             return
         }
     }
+    // The same of whole numbers.
+    if op == OP_RANGE_NET && (aux == EX_BIT_AND || aux == EX_BIT_OR || aux == EX_BIT_XOR || aux == RN_NET_LT || aux == RN_NET_GT) && emit_int_bits(mut pl, mut prog, aux, lhs, rhs)? { return }
     // Bit / varbit / macaddr / macaddr8 operators: &, |, #, <<, >>, ||
     if is_bit_oid(lhs.oid) || is_bit_oid(rhs.oid) {
         if op == OP_CONCAT || (op == OP_RANGE_NET && (aux == EX_BIT_AND || aux == EX_BIT_OR || aux == EX_BIT_XOR || aux == RN_NET_LT || aux == RN_NET_GT)) {
@@ -874,7 +1113,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
             } else {
                 (is_bit_oid(lhs.oid) || operand_as(mut pl, mut prog, lhs, bt)?) && (is_bit_oid(rhs.oid) || operand_as(mut pl, mut prog, rhs, bt)?)
             }
-            if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+            if !ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
             emit_op(mut prog, OP_RANGE_NET, eop, 0u32)
             prog.result_oid = if eop == EX_BIT_SHL || eop == EX_BIT_SHR { lhs.oid } else { bt }
             return
@@ -883,7 +1122,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
     if (is_mac_oid(lhs.oid) || is_mac_oid(rhs.oid)) && op == OP_RANGE_NET && (aux == EX_BIT_AND || aux == EX_BIT_OR) {
         let mt = if is_mac_oid(lhs.oid) { lhs.oid } else { rhs.oid }
         let ok = operand_as(mut pl, mut prog, lhs, mt)? && operand_as(mut pl, mut prog, rhs, mt)?
-        if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+        if !ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
         emit_op(mut prog, OP_RANGE_NET, if aux == EX_BIT_AND { EX_MAC_AND } else { EX_MAC_OR }, 0u32)
         prog.result_oid = mt
         return
@@ -891,7 +1130,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
     // Phase 17C: hstore `#=` (populate record)
     if op == OP_RANGE_NET && aux == HS_POPULATE {
         if user_type_kind(st, lhs.oid) != 99u8 || !operand_as(mut pl, mut prog, rhs, OID_HSTORE)? {
-            fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+            fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
         }
         emit_op(mut prog, OP_RANGE_NET, HS_POPULATE, 0u32)
         prog.result_oid = lhs.oid
@@ -908,7 +1147,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
                 return
             }
             if !operand_as(mut pl, mut prog, rhs, OID_TEXT)? {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+                fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
             }
             emit_op(mut prog, OP_RANGE_NET, HS_GET, 0u32)
             prog.result_oid = OID_TEXT
@@ -917,14 +1156,14 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         if op == OP_JSON_HAS_KEY && lhs.oid == OID_HSTORE {
             let ok = if aux == 0u8 { operand_as(mut pl, mut prog, rhs, OID_TEXT)? }
                 else { let re = array_elem_oid(rhs.oid); (re != 0u32 && (is_text_oid(re) || re == OID_CITEXT)) || operand_as(mut pl, mut prog, rhs, OID_TEXT_ARR)? }
-            if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+            if !ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
             emit_op(mut prog, OP_RANGE_NET, if aux == 0u8 { HS_EXIST } else if aux == 1u8 { HS_EXISTS_ANY } else { HS_EXISTS_ALL }, 0u32)
             prog.result_oid = OID_BOOL
             return
         }
         if op == OP_JSON_CONTAINS && (aux == 0u8 || aux == 1u8) {
             if !operand_as(mut pl, mut prog, lhs, OID_HSTORE)? || !operand_as(mut pl, mut prog, rhs, OID_HSTORE)? {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+                fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
             }
             emit_op(mut prog, OP_RANGE_NET, if aux == 0u8 { HS_CONTAINS } else { HS_CONTAINED }, 0u32)
             prog.result_oid = OID_BOOL
@@ -932,7 +1171,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         }
         if op == OP_CONCAT && !hs_has_text {
             if !operand_as(mut pl, mut prog, lhs, OID_HSTORE)? || !operand_as(mut pl, mut prog, rhs, OID_HSTORE)? {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+                fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
             }
             emit_op(mut prog, OP_RANGE_NET, HS_CONCAT, 0u32)
             prog.result_oid = OID_HSTORE
@@ -945,7 +1184,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         let lt_has_text = (is_text_oid(lhs.oid) && !is_single_text_const(prog, lhs.start, lhs.end)) || (is_text_oid(rhs.oid) && !is_single_text_const(prog, rhs.start, rhs.end))
         if op == OP_CONCAT && !lt_has_text && (lhs.oid == OID_LTREE || rhs.oid == OID_LTREE) {
             if !operand_as(mut pl, mut prog, lhs, OID_LTREE)? || !operand_as(mut pl, mut prog, rhs, OID_LTREE)? {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+                fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
             }
             emit_op(mut prog, OP_RANGE_NET, LT_CONCAT, 0u32)
             prog.result_oid = OID_LTREE
@@ -954,7 +1193,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         if op == OP_JSON_CONTAINS && (aux == 0u8 || aux == 1u8) && (lhs.oid == OID_LTREE || rhs.oid == OID_LTREE || lhs.oid == OID_LTREE_ARR || rhs.oid == OID_LTREE_ARR) {
             let l_ok = if lhs.oid == OID_LTREE_ARR { true } else { operand_as(mut pl, mut prog, lhs, OID_LTREE)? }
             let r_ok = if rhs.oid == OID_LTREE_ARR { true } else { operand_as(mut pl, mut prog, rhs, OID_LTREE)? }
-            if !l_ok || !r_ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+            if !l_ok || !r_ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
             emit_op(mut prog, OP_RANGE_NET, if aux == 0u8 { LT_ANCESTOR } else { LT_DESCENDANT }, 0u32)
             prog.result_oid = OID_BOOL
             return
@@ -964,7 +1203,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
                 else if lhs.oid == OID_LQUERY { rhs.oid == OID_LTREE_ARR || operand_as(mut pl, mut prog, rhs, OID_LTREE)? }
                 else if rhs.oid == OID_LQUERY { lhs.oid == OID_LTREE_ARR || operand_as(mut pl, mut prog, lhs, OID_LTREE)? }
                 else { operand_as(mut pl, mut prog, lhs, OID_LQUERY)? }
-            if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+            if !ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
             emit_op(mut prog, OP_RANGE_NET, LT_MATCH, 0u32)
             prog.result_oid = OID_BOOL
             return
@@ -972,7 +1211,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         if op == OP_JSON_HAS_KEY && aux == 0u8 {
             let ok = if lhs.oid == OID_LQUERY_ARR { operand_as(mut pl, mut prog, rhs, OID_LTREE)? }
                 else { operand_as(mut pl, mut prog, lhs, OID_LTREE)? && operand_as(mut pl, mut prog, rhs, OID_LQUERY_ARR)? }
-            if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}") }
+            if !ok { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid)) }
             emit_op(mut prog, OP_RANGE_NET, LT_MATCH_ANY, 0u32)
             prog.result_oid = OID_BOOL
             return
@@ -1023,10 +1262,15 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
             typed = operand_as(mut pl, mut prog, lhs, OID_JSONB)? && operand_as(mut pl, mut prog, rhs, OID_JSONB)?
             flag = 3u8
             out = OID_JSONB
+        } else if !has_text && (lhs.oid == OID_BYTEA || rhs.oid == OID_BYTEA) {
+            typed = operand_as(mut pl, mut prog, lhs, OID_BYTEA)? && operand_as(mut pl, mut prog, rhs, OID_BYTEA)?
+            if lhs.oid != rhs.oid { emit_op(mut prog, OP_CAST, if lhs.oid == OID_BYTEA { 0u8 } else { 1u8 }, OID_BYTEA) }
+            out = OID_BYTEA
         } else {
             infer_param(mut pl, mut prog, lhs.start, lhs.end, OID_TEXT)
             infer_param(mut pl, mut prog, rhs.start, rhs.end, OID_TEXT)
             out = OID_TEXT
+            if emit_typed_concat(mut prog, lhs.oid, rhs.oid) { prog.result_oid = OID_TEXT; return }
         }
     } else if op == OP_COSINE_DIST || op == OP_L2_DIST || op == OP_INNER_PRODUCT {
         if op == OP_L2_DIST && (is_text_oid(lhs.oid) || is_text_oid(rhs.oid)) && lhs.oid != OID_VECTOR && rhs.oid != OID_VECTOR {
@@ -1049,11 +1293,11 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         let settled = pl.describe
         if !settled { settled = true; for i in lhs.start..lhs.end { if prog.code[i].op == OP_LOAD_PARAM { settled = false } } }
         if op == OP_JSON_GET && typed && settled && text_is(l_name, "unknown") {
-            fail pg_err(custom_state("42725"), "operator is not unique: unknown ${sym} ${r_name}")
+            fail pg_err_of2(custom_state("42725"), "operator is not unique: unknown % %", sym, r_name)
         }
         if op == OP_JSON_GET && doc == OID_JSON { flag = aux | JSON_RAW }
         else { typed = typed && operand_as(mut pl, mut prog, Operand { start: lhs.start, end: lhs.end, oid: doc }, OID_JSONB)? }
-        if !typed { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${l_name} ${sym} ${r_name}") }
+        if !typed { fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", l_name, sym, r_name) }
         out = if op == OP_JSON_DEL { OID_JSONB } else if (aux & JSON_AS_TEXT) != 0u8 { OID_TEXT } else if doc == OID_JSON { OID_JSON } else { OID_JSONB }
     } else if op == OP_JSON_GET {
         let doc = json_doc_oid(pl, prog, lhs)
@@ -1070,7 +1314,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
             let l_ok = l_net || operand_as(mut pl, mut prog, lhs, OID_INET)?
             let r_ok = r_net || operand_as(mut pl, mut prog, rhs, OID_INET)?
             if !(l_ok && r_ok) {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+                fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
             }
             emit_op(mut prog, OP_RANGE_NET, RN_NET_OVERLAPS, 0u32)
             prog.result_oid = OID_BOOL
@@ -1097,7 +1341,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
                 }
             }
             if !typed {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+                fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
             }
             emit_op(mut prog, OP_RANGE_NET, rn_op, 0u32)
             prog.result_oid = OID_BOOL
@@ -1136,7 +1380,7 @@ fn finish_other(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, au
         typed = operand_as(mut pl, mut prog, vector, OID_TSVECTOR)? && operand_as(mut pl, mut prog, query, OID_TSQUERY)?
     }
     if !typed {
-        fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs.oid)} ${sym} ${pg_type_display_name(rhs.oid)}")
+        fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs.oid), sym, pg_type_display_name(rhs.oid))
     }
     emit_op(mut prog, op, flag, 0u32)
     prog.result_oid = out
@@ -1213,7 +1457,7 @@ fn compile_json_path_call(mut p: Parser, mut pl: Planner, st: EngineState, mut p
         if ok && packed { ok = json_path_operand(mut pl, mut prog, args[1u64])? }
         else { for i in 1u64..args.len() { ok = ok && operand_as(mut pl, mut prog, args[i], OID_TEXT)? } }
     }
-    if !ok { fail pg_err(SqlState.UndefinedFunction, "function ${name}(${types}) does not exist") }
+    if !ok { fail pg_err_of2(SqlState.UndefinedFunction, "function %(%) does not exist", name, types) }
     if !packed {
         emit_op(mut prog, OP_MAKE_ARRAY, 0u8, (args.len() - 1u64).to_u32())
         emit_op(mut prog, OP_CAST, 0u8, OID_TEXT_ARR)
@@ -1237,6 +1481,81 @@ fn range_elem_compat(elem_oid: u32, sub: u32) -> bool {
     if sub == OID_NUMERIC { return elem_oid == OID_NUMERIC || is_int_oid(elem_oid) }
     if sub == OID_TIMESTAMPTZ { return elem_oid == OID_TIMESTAMPTZ || elem_oid == OID_TIMESTAMP || elem_oid == OID_DATE }
     elem_oid == sub
+}
+
+/// Does a value of type `from` become one of type `to` where a function takes that?
+fn takes_type(from: u32, to: u32) -> bool {
+    if from == to { return true }
+    if to == OID_TEXT || to == OID_REGCLASS { return is_string_oid(from) || (to == OID_REGCLASS && is_int_oid(from)) }
+    if to == OID_OID || to == OID_REGTYPE { return is_int_oid(from) || is_text_oid(from) || is_reg_oid(from) || from == OID_OID }
+    is_num_family_oid(from) && is_num_family_oid(to) && widening_rank(from) < widening_rank(to) && from != OID_OID
+}
+
+// OID_REGCLASS (2205) is defined in types.blood
+
+/// The call of a function of FN70, after its '('.
+@overflow(wrap)
+fn compile_fn70(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, name: str) fails { PgError } {
+    let args: Vec<Operand> = []
+    while !p_is_sym(p, ")") && !p_at_end(p) {
+        if p_peek(p).kind == TOK_IDENT && p_sym_at(p, p.pos + 1u64, "=>") {
+            // Of the jsonb_path_ functions, in their order; what is left out has its default.
+            let arg = ascii_lower(p_peek(p).text)
+            let at: u64 = if text_is(arg, "target") { 0u64 } else if text_is(arg, "path") { 1u64 } else if text_is(arg, "vars") { 2u64 } else if text_is(arg, "silent") { 3u64 } else { 4u64 }
+            if at == 3u64 && args.len() == 2u64 {
+                emit_const(mut prog, Val.Jsonb("{}"))
+                args.push(Operand { start: prog.code.len() - 1u64, end: prog.code.len(), oid: OID_JSONB })
+            }
+            if !name.starts_with("jsonb_path") || at != args.len() { fail pg_err_of(SqlState.FeatureNotSupported, "named arguments are not supported for function '%'", name) }
+            p.pos = p.pos + 2u64
+        }
+        let start = prog.code.len()
+        prog.coll_oid = 0u32; prog.coll_deriv = 0u8
+        compile_or(mut p, mut pl, st, mut prog)?
+        args.push(Operand { start, end: prog.code.len(), oid: domain_root_oid(st, prog.result_oid) })
+        if args.len() > MAX_CALL_ARGS { fail too_many_args() }
+        if !p_eat_sym(mut p, ",") { break }
+    }
+    if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing function call") }
+    let oids: Vec<u32> = []
+    for a in args { oids.push(if operand_untyped(prog, a.start, a.end, a.oid) { OID_UNSPECIFIED } else { pg_operand_oid(prog, a) }) }
+    // Of those that take the arguments, the one that most of them fit as they are.
+    let best: u64 = FN70.len()
+    let most: i64 = -1i64
+    let tied = false
+    for i in 0u64..FN70.len() {
+        let f = FN70[i]
+        if f.0 != name || oids.len() < f.3 || oids.len() > fn70_args(f.4) { continue }
+        let same: i64 = 0i64
+        let fits = true
+        for k in 0u64..oids.len() {
+            if oids[k] == OID_UNSPECIFIED { continue }
+            if oids[k] == f.4[k] { same += 1i64 } else if !takes_type(oids[k], f.4[k]) { fits = false }
+        }
+        if !fits || same < most { continue }
+        tied = same == most
+        if !tied { best = i; most = same }
+    }
+    if best == FN70.len() { fail no_such_function(name, oids) }
+    if tied {
+        let e = no_such_function(name, oids)
+        fail PgError { state: custom_state("42725"), message: with_field(err_text(e.message).replace("does not exist", "is not unique"), F_HINT, "Could not choose a best candidate function. You might need to add explicit type casts.") }
+    }
+    let f = FN70[best]
+    for k in 0u64..oids.len() {
+        if oids[k] != OID_UNSPECIFIED { continue }
+        let want = if f.4[k] == OID_REGCLASS { OID_TEXT } else { f.4[k] }
+        let literal = is_single_text_const(prog, args[k].start, args[k].end)
+        infer_param(mut pl, mut prog, args[k].start, args[k].end, want)
+        if !literal { continue }
+        let at = prog.code[args[k].start].arg.to_u64()
+        if f.1 == FN_PG_BASETYPE { prog.consts[at] = Val.Int(regtype_of(st, pl.env.snap, val_to_str(prog.consts[at]))?.to_i64()) }
+        else { prog.consts[at] = val_coerce(prog.consts[at], want)? }
+    }
+    if f.1 == FN_MERGE_ACTION && !pl.in_merge { fail pg_err(SqlState.SyntaxError, "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command") }
+    emit_op(mut prog, OP_CALL_FN, oids.len().to_u8(), if pl.describe && fn70_volatile(f.1) { FN_NOT_CONSTANT } else { f.1 })
+    prog.result_oid = f.2
+    prog.coll_oid = 0u32; prog.coll_deriv = 0u8
 }
 
 fn compile_add(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
@@ -1278,7 +1597,7 @@ fn finish_arith(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, st
         let rop = Operand { start: mid, end, oid: rhs_oid }
         let re = array_elem_oid(rhs_oid)
         let ok = rhs_oid == OID_HSTORE || (re != 0u32 && (is_text_oid(re) || re == OID_CITEXT)) || operand_as(mut pl, mut prog, rop, OID_TEXT)?
-        if !ok { fail pg_err(SqlState.UndefinedFunction, "operator does not exist: hstore - ${pg_type_display_name(rhs_oid)}") }
+        if !ok { fail pg_err_of(SqlState.UndefinedFunction, "operator does not exist: hstore - %", pg_type_display_name(rhs_oid)) }
         emit_op(mut prog, OP_RANGE_NET, HS_DELETE, 0u32)
         prog.result_oid = OID_HSTORE
         return
@@ -1322,7 +1641,7 @@ fn finish_arith(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, st
         let r_ok = r_rm || operand_as(mut pl, mut prog, Operand { start: mid, end, oid: rhs_oid }, roid)?
         if !(l_ok && r_ok) {
             let sym = if op == OP_ADD { "+" } else if op == OP_SUB { "-" } else { "*" }
-            fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(lhs_oid)} ${sym} ${pg_type_display_name(rhs_oid)}")
+            fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(lhs_oid), sym, pg_type_display_name(rhs_oid))
         }
         let rn_op = if op == OP_ADD { RN_UNION } else if op == OP_MUL { RN_INTERSECT } else { RN_DIFF }
         emit_op(mut prog, OP_RANGE_NET, rn_op, 0u32)
@@ -1333,7 +1652,7 @@ fn finish_arith(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, st
         // jsonb - key, - keys[], - index
         if array_elem_oid(rhs_oid) == 0u32 && !is_int_oid(rhs_oid) {
             if !operand_as(mut pl, mut prog, Operand { start: mid, end, oid: rhs_oid }, OID_TEXT)? {
-                fail pg_err(SqlState.UndefinedFunction, "operator does not exist: jsonb - ${pg_type_display_name(rhs_oid)}")
+                fail pg_err_of(SqlState.UndefinedFunction, "operator does not exist: jsonb - %", pg_type_display_name(rhs_oid))
             }
         }
         emit_op(mut prog, OP_JSON_DEL, 0u8, 0u32)
@@ -1364,17 +1683,12 @@ fn finish_arith(mut pl: Planner, st: EngineState, mut prog: ExprProg, op: u8, st
     }
     let eff_l = if l_untyped { l_want } else { lhs_oid }
     let eff_r = if r_untyped { r_want } else { rhs_oid }
-    let temporal = temporal_result_oid(op, eff_l, eff_r)
-    if temporal != 0u32 {
-        emit_op(mut prog, op, 0u8, 0u32)
-        prog.result_oid = temporal
-        return
-    }
+    if emit_temporal(mut prog, op, eff_l, eff_r)? { return }
     let bad_l = eff_l != OID_UNSPECIFIED && !is_num_family_oid(eff_l)
     let bad_r = eff_r != OID_UNSPECIFIED && !is_num_family_oid(eff_r)
     if bad_l || bad_r {
         let sym = if op == OP_ADD { "+" } else if op == OP_SUB { "-" } else if op == OP_MUL { "*" } else if op == OP_DIV { "/" } else { "%" }
-        fail pg_err(SqlState.UndefinedFunction, "operator does not exist: ${pg_type_display_name(eff_l)} ${sym} ${pg_type_display_name(eff_r)}")
+        fail pg_err_of3(SqlState.UndefinedFunction, "operator does not exist: % % %", pg_type_display_name(eff_l), sym, pg_type_display_name(eff_r))
     }
     let small_l = lhs_oid == OID_INT4 || lhs_oid == OID_INT2
     let small_r = rhs_oid == OID_INT4 || rhs_oid == OID_INT2
@@ -1425,20 +1739,16 @@ fn compile_unary(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
     }
     let start = prog.code.len()
     compile_primary(mut p, mut pl, st, mut prog)?
-    while p_is_kw(p, "at") && p_kw_at(p, p.pos + 1u64, "time") && p_kw_at(p, p.pos + 2u64, "zone") {
-        p.pos = p.pos + 3u64
+    while p_is_kw(p, "at") && (p_kw_at(p, p.pos + 1u64, "local") || (p_kw_at(p, p.pos + 1u64, "time") && p_kw_at(p, p.pos + 2u64, "zone"))) {
+        let local = p_kw_at(p, p.pos + 1u64, "local")
+        p.pos = p.pos + (if local { 2u64 } else { 3u64 })
         let mid = prog.code.len()
-        let of = if operand_untyped(prog, start, mid, prog.result_oid) { OID_TIMESTAMPTZ } else { prog.result_oid }
-        if of != OID_TIMESTAMP && of != OID_TIMESTAMPTZ && of != OID_DATE {
-            fail pg_err(SqlState.FeatureNotSupported, "AT TIME ZONE is only supported on timestamps and dates")
-        }
-        infer_param(mut pl, mut prog, start, mid, OID_TIMESTAMPTZ)
-        coerce_literal(mut prog, start, mid, OID_TIMESTAMPTZ)?
-        compile_primary(mut p, mut pl, st, mut prog)?
-        infer_param(mut pl, mut prog, mid, prog.code.len(), OID_TEXT)
-        // A timestamp without time zone is local time there; the others are moments shown there.
-        emit_op(mut prog, OP_AT_TZ, if of == OID_TIMESTAMP { 1u8 } else { 0u8 }, 0u32)
-        prog.result_oid = if of == OID_TIMESTAMP { OID_TIMESTAMPTZ } else { OID_TIMESTAMP }
+        let of = prog.result_oid
+        if local {
+            emit_const(mut prog, Val.Text("timezone"))
+            emit_op(mut prog, OP_CALL_FN, 1u8, FN_CURRENT_SETTING)
+        } else { compile_primary(mut p, mut pl, st, mut prog)? }
+        emit_at_zone(mut pl, st, mut prog, start, mid, of)?
     }
     prefix.reverse()
     for op in prefix {
@@ -1454,7 +1764,7 @@ fn compile_primary(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Ex
     let t = p_peek(p)
     if t.kind == TOK_SYM && text_is(t.text, "(") {
         p.pos = p.pos + 1u64
-        if p_at_query(p) {
+        if p_at_subquery(p) {
             let sub = plan_nested(mut p, mut pl, st)?
             if sub.cols.len() != 1u64 { fail pg_err(SqlState.SyntaxError, "subquery must return only one column") }
             let oid = sub.cols[0u64].type_oid
@@ -1463,16 +1773,13 @@ fn compile_primary(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Ex
             emit_op(mut prog, OP_SCALAR_SUB, 0u8, (prog.subs.len() - 1u64).to_u32())
             prog.result_oid = oid
         } else {
-            compile_or(mut p, mut pl, st, mut prog)?
-            if p_is_sym(p, ",") {
-                let count: u32 = 1u32
-                while p_eat_sym(mut p, ",") {
-                    compile_or(mut p, mut pl, st, mut prog)?
-                    count += 1u32
-                }
+            let fields: Vec<u32> = []
+            if p_at_rel_star(p) { compile_row_field(mut p, mut pl, st, mut prog, mut fields)? } else { compile_or(mut p, mut pl, st, mut prog)? }
+            if p_is_sym(p, ",") || fields.len() > 0u64 {
+                if fields.len() == 0u64 { row_field_done(mut prog, mut fields) }
+                while p_eat_sym(mut p, ",") { compile_row_field(mut p, mut pl, st, mut prog, mut fields)? }
                 if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')'") }
-                emit_op(mut prog, OP_MAKE_ROW, 0u8, count)
-                prog.result_oid = OID_RECORD
+                make_record(mut prog, move fields)
             } else {
                 if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')'") }
             }
@@ -1487,6 +1794,7 @@ fn compile_primary(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Ex
         prog.result_oid = OID_NUMERIC
     } else if t.kind == TOK_STRING {
         p.pos = p.pos + 1u64
+        note_zone(st, mut prog, t.text)
         if t.num == 10i64 {
             let bits = parse_extra_text(OID_BIT, t.text)?
             emit_const(mut prog, Val.Range(OID_BIT, move bits))
@@ -1543,15 +1851,13 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         if text_is(lo, "position") && next_paren { p.pos = p.pos + 2u64; compile_position_call(mut p, mut pl, st, mut prog)?; return }
         if text_is(lo, "row") && next_paren {
             p.pos = p.pos + 2u64
-            let count: u32 = 0u32
+            let fields: Vec<u32> = []
             while !p_is_sym(p, ")") && !p_at_end(p) {
-                compile_or(mut p, mut pl, st, mut prog)?
-                count += 1u32
+                compile_row_field(mut p, mut pl, st, mut prog, mut fields)?
                 if !p_eat_sym(mut p, ",") { break }
             }
             if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing ROW()") }
-            emit_op(mut prog, OP_MAKE_ROW, 0u8, count)
-            prog.result_oid = OID_RECORD
+            make_record(mut prog, move fields)
             return
         }
         if (text_is(lo, "exists") || text_is(lo, "array")) && next_paren {
@@ -1566,8 +1872,15 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
             prog.result_oid = oid
             return
         }
+        if next_paren && lo.starts_with("json_") && (text_is(lo, "json_exists") || text_is(lo, "json_value") || text_is(lo, "json_query")) {
+            p.pos += 2u64
+            compile_sqljson(mut p, mut pl, st, mut prog, if text_is(lo, "json_exists") { 0i64 } else if text_is(lo, "json_value") { 1i64 } else { 2i64 })?
+            return
+        }
         if text_is(lo, "array") && p_sym_at(p, p.pos + 1u64, "[") { p.pos = p.pos + 2u64; compile_array(mut p, mut pl, st, mut prog)?; return }
-        if !next_paren && compile_typed_literal(mut p, mut prog, lo)? { return }
+        if (!next_paren || precise_literal_at(p, lo)) && compile_typed_literal(mut p, st, mut prog, lo)? { return }
+        if text_is(lo, "timezone") && next_paren && functions_in_schema(st, pl.env.snap, "public", lo).len() == 0u64 { compile_timezone_call(mut p, mut pl, st, mut prog)?; return }
+        if next_paren && compile_precise_now(mut p, pl.describe, mut prog, lo) { return }
         if !next_paren && (text_is(lo, "current_date") || text_is(lo, "current_time") || text_is(lo, "localtime") || text_is(lo, "localtimestamp") || text_is(lo, "current_timestamp") || text_is(lo, "current_user") || text_is(lo, "session_user") || text_is(lo, "current_role") || text_is(lo, "user") || text_is(lo, "current_schema") || text_is(lo, "current_catalog")) {
             p.pos = p.pos + 1u64
             let fn_id = resolve_builtin_fn(lo)
@@ -1580,6 +1893,16 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
             fail pg_err_of(SqlState.SyntaxError, "syntax error at or near '%'", t.text)
         }
     }
+    if literal_behind_type(p) {
+        let start = prog.code.len()
+        let raw = if text_is(lo, "pg_catalog") && p_sym_at(p, p.pos + 1u64, ".") { ascii_lower(p.toks[p.pos + 2u64].text) } else { lo.clone() }
+        let (oid, _, typmod) = parse_cast_type(mut p, pl, st)?
+        note_zone(st, mut prog, p.toks[p.pos].text)
+        emit_const(mut prog, Val.Text(p.toks[p.pos].text.clone()))
+        p.pos = p.pos + 1u64
+        apply_cast(mut pl, st, mut prog, start, raw, oid, false, typmod)?
+        return
+    }
     // Schema-qualified function call: `schema.fn(...)`
     if p_sym_at(p, p.pos + 1u64, ".") && p.pos + 3u64 < p.toks.len() && p.toks[p.pos + 2u64].kind == TOK_IDENT && p_sym_at(p, p.pos + 3u64, "(") {
         let qschema = lo
@@ -1587,7 +1910,9 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         let fname = ascii_lower(p_peek(p).text)
         let windowed = p_call_has_over(p, p.pos + 1u64)
         p.pos = p.pos + 2u64
-        if text_is(qschema, "pg_catalog") {
+        if text_is(qschema, "information_schema") && text_is(fname, "_pg_expandarray") {
+            compile_target_srf(mut p, mut pl, st, mut prog, SRF_EXPAND_ARRAY)?
+        } else if text_is(qschema, "pg_catalog") {
             let agg = agg_kind(fname)
             if windowed { compile_window(mut p, mut pl, st, mut prog, fname)? }
             else if srf_kind(fname) != 0u8 { compile_target_srf(mut p, mut pl, st, mut prog, srf_kind(fname))? }
@@ -1597,7 +1922,7 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
             // Extension functions installed in `public` (vector/unaccent/pg_trgm).
             compile_function(mut p, mut pl, st, mut prog, fname)?
         } else {
-            compile_user_call(mut p, mut pl, st, mut prog, "${qschema}.${fname}")?
+            compile_user_call(mut p, mut pl, st, mut prog, str_fmt2("%.%", qschema, fname))?
         }
         return
     }
@@ -1606,13 +1931,15 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
         p.pos = p.pos + 2u64
         if !windowed {
             if search_path_user_schema_before_builtin(st, pl.env.snap, lo) is .Some(shadow) {
-                compile_user_call(mut p, mut pl, st, mut prog, "${shadow}.${lo}")?
+                compile_user_call(mut p, mut pl, st, mut prog, str_fmt2("%.%", shadow, lo))?
                 return
             }
         }
         let agg = agg_kind(lo)
         if windowed {
             compile_window(mut p, mut pl, st, mut prog, lo)?
+        } else if text_is(lo, "jsonb_path_query") || text_is(lo, "jsonb_path_query_tz") {
+            compile_target_srf(mut p, mut pl, st, mut prog, if text_is(lo, "jsonb_path_query") { SRF_JP_QUERY } else { SRF_JP_QUERY | 128u8 })?
         } else if srf_kind_in(st, pl.env.snap, lo) != 0u8 {
             compile_target_srf(mut p, mut pl, st, mut prog, srf_kind_in(st, pl.env.snap, lo))?
         } else if agg != 0u8 {
@@ -1646,24 +1973,73 @@ fn compile_ident(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: Expr
     let cref = match move found {
         .Ok(c) => c,
         .Err(PgError { state, message }) => {
-            if state != SqlState.AmbiguousColumn && compile_variable(mut pl, mut prog, ascii_lower(qual), ascii_lower(name))? { return }
+            if state == SqlState.UndefinedColumn && parts.len() <= 2u64 && emit_mark(pl, mut prog, ascii_lower(qual), ascii_lower(name))? { return }
+            if state != SqlState.AmbiguousColumn && compile_variable(mut pl, st, mut prog, ascii_lower(qual), ascii_lower(name))? { return }
             fail PgError { state, message: move message }
         },
     }
     let clevel = pl.scopes.len() - 1u64 - cref.depth
+    if pl.scopes[clevel].cols[cref.idx].hidden && text_is(name, "xmin") {
+        let _ = emit_mark(pl, mut prog, ascii_lower(qual), "xmin")?
+        return
+    }
     emit_scope_col(mut prog, pl.scopes[clevel].cols, cref.depth, cref.idx, qual.len() == 0u64)?
+    expand_virtual(pl, st, mut prog, clevel, cref.idx, pl.scopes[clevel].cols[cref.idx].virt)?
     prog.result_oid = cref.oid
     let sc_coll = pl.scopes[clevel].cols[cref.idx].coll_oid
-    if is_text_oid(domain_root_oid(st, cref.oid)) { prog.coll_oid = sc_coll; prog.coll_deriv = 2u8 }
+    if is_string_oid(domain_root_oid(st, cref.oid)) { prog.coll_oid = if sc_coll == 0u32 && cref.oid == OID_NAME { 950u32 } else { sc_coll }; prog.coll_deriv = 2u8 }
     while field_from < parts.len() {
         emit_comp_field_get(st, mut prog, parts[field_from])?
         field_from += 1u64
     }
 }
 
+/// `[rel.]xmin`, xmax, cmin or cmax of a table whose rows come with a header. False if there is no such table.
+fn emit_mark(pl: Planner, mut prog: ExprProg, rel: str, name: str) -> bool fails { PgError } {
+    let place = mark_place(name)
+    if place == 0u32 && !text_is(name, "xmin") { return false }
+    let at = resolve_column(pl, rel, "xmin") catch {
+        PgError { state, message } => {
+            if state != SqlState.AmbiguousColumn { return false }
+            fail pg_err_of(state, "column reference \"%\" is ambiguous", name)
+        },
+    }
+    let cols: view Vec<ScopeCol> = pl.scopes[pl.scopes.len() - 1u64 - at.depth].cols
+    if !cols[at.idx].hidden { return false }
+    emit_scope_col(mut prog, cols, at.depth, at.idx, false)?
+    emit_op(mut prog, OP_FIELD_GET, 0u8, place)
+    if place == 0u32 {
+        emit_scope_col(mut prog, cols, at.depth, at.idx, false)?
+        emit_op(mut prog, OP_CALL_FN, 2u8, FN_COALESCE)
+    }
+    prog.result_oid = OID_INT8
+    true
+}
+
 /// Emit `OP_FIELD_GET` for attribute `fname` on the composite expression at the top of `prog`.
 fn emit_comp_field_get(st: EngineState, mut prog: ExprProg, fname: str) fails { PgError } {
     let coid = domain_root_oid(st, prog.result_oid)
+    if coid == OID_KEY_PART || coid == OID_CLASS_PART {
+        let n = lowers_to(fname, "n")
+        if !n && !lowers_to(fname, "x") { fail pg_err_of(SqlState.UndefinedColumn, "could not identify column \"%\" in record data type", fname) }
+        emit_op(mut prog, OP_FIELD_GET, 0u8, if n { 1u32 } else { 0u32 })
+        prog.result_oid = if n { OID_INT4 } else if coid == OID_KEY_PART { OID_INT2 } else { OID_OID }
+        return
+    }
+    if coid == OID_RECORD {
+        let n = prog.code.len()
+        let k: u64 = 0u64
+        if n > 0u64 && prog.code[n - 1u64].op == OP_MAKE_ROW && prog.code[n - 1u64].aux == ROW_AS_VALUE {
+            for i in 0u64..prog.row_oids.len() { if lowers_to(fname, str_fmt1("f%", u64_str(i + 1u64))) { k = i + 1u64 } }
+        }
+        if k == 0u64 { fail pg_err_of(SqlState.UndefinedColumn, "could not identify column \"%\" in record data type", fname) }
+        let oid = prog.row_oids[k - 1u64]
+        emit_op(mut prog, OP_FIELD_GET, 0u8, (k - 1u64).to_u32())
+        if oid == OID_TIMESTAMP || oid == OID_TIME { emit_op(mut prog, OP_CAST, 0u8, oid) }
+        prog.result_oid = if oid == OID_UNSPECIFIED { OID_TEXT } else { oid }
+        prog.coll_oid = 0u32; prog.coll_deriv = 0u8
+        return
+    }
     let rti = find_comp_rel(st, coid)
     if rti < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column \"%\" not found in data type", fname) }
     let cols: view Vec<ColumnDef> = st.tables[rti.to_u64()].cols
@@ -1680,22 +2056,80 @@ fn emit_comp_field_get(st: EngineState, mut prog: ExprProg, fname: str) fails { 
     fail pg_err_of(SqlState.UndefinedColumn, "column \"%\" not found in composite type", fname)
 }
 
+/// Does `type '...'`, where the type may have a schema and a modifier, start here?
+@overflow(wrap)
+fn literal_behind_type(p: Parser) -> bool {
+    if p.toks[p.pos].kind != TOK_IDENT { return false }
+    let at = p.pos + 1u64
+    if p_sym_at(p, at, ".") && at + 1u64 < p.toks.len() && p.toks[at + 1u64].kind == TOK_IDENT { at += 2u64 }
+    else if p_kw_at(p, at, "varying") || p_kw_at(p, at, "precision") { at += 1u64 }
+    if p_sym_at(p, at, "(") {
+        at += 1u64
+        while at < p.toks.len() && (p.toks[at].kind == TOK_INT || p_sym_at(p, at, ",") || p_sym_at(p, at, "-")) { at += 1u64 }
+        if !p_sym_at(p, at, ")") { return false }
+        at += 1u64
+    }
+    at < p.toks.len() && p.toks[at].kind == TOK_STRING
+}
+
+/// `timezone(zone, value)`: what `value AT TIME ZONE zone` is.
+fn compile_timezone_call(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
+    p.pos = p.pos + 2u64
+    let start = prog.code.len()
+    compile_or(mut p, mut pl, st, mut prog)?
+    let mid = prog.code.len()
+    let zoned = p_eat_sym(mut p, ",")
+    if zoned { compile_or(mut p, mut pl, st, mut prog)? }
+    if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing function call") }
+    if !zoned {
+        // timezone(value) is of PostgreSQL 17 and later: AT LOCAL.
+        let of = prog.result_oid
+        emit_const(mut prog, Val.Text("timezone"))
+        emit_op(mut prog, OP_CALL_FN, 1u8, FN_CURRENT_SETTING)
+        emit_at_zone(mut pl, st, mut prog, start, mid, of)?
+        return
+    }
+    let of = prog.result_oid
+    let width = prog.code.len() - mid
+    swap_code_ranges(mut prog, start, mid)
+    emit_at_zone(mut pl, st, mut prog, start, start + width, of)?
+}
+
+/// AT TIME ZONE of the value of type `of` in `[start, mid)` and the zone behind it.
+fn emit_at_zone(mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, mid: u64, oid: u32) fails { PgError } {
+    let of = if operand_untyped(prog, start, mid, oid) { OID_TIMESTAMPTZ } else { domain_root_oid(st, oid) }
+    let timed = of == OID_TIME || of == OID_TIMETZ
+    if !timed && of != OID_TIMESTAMP && of != OID_TIMESTAMPTZ && of != OID_DATE {
+        fail no_such_call("pg_catalog.timezone", [OID_UNSPECIFIED, of])
+    }
+    if !timed {
+        infer_param(mut pl, mut prog, start, mid, OID_TIMESTAMPTZ)
+        coerce_literal(mut prog, start, mid, OID_TIMESTAMPTZ)?
+    }
+    infer_param(mut pl, mut prog, mid, prog.code.len(), OID_TEXT)
+    // A timestamp without time zone is local time there; the others are moments shown there.
+    emit_op(mut prog, OP_AT_TZ, if of == OID_TIMESTAMP { 1u8 } else if of == OID_TIME { 2u8 } else { 0u8 }, 0u32)
+    prog.result_oid = if timed { OID_TIMETZ } else if of == OID_TIMESTAMP { OID_TIMESTAMPTZ } else { OID_TIMESTAMP }
+}
+
 /// `INTERVAL '...'`, `DATE '...'`, `TIMESTAMP [WITH TIME ZONE] '...'`, `TIMESTAMPTZ '...'` and
 /// `TIME '...'`. False, with nothing consumed, when the keyword does not start such a literal.
 @overflow(wrap)
-fn compile_typed_literal(mut p: Parser, mut prog: ExprProg, lo: str) -> bool fails { PgError } {
-    let oid: u32 = if text_is(lo, "interval") { OID_INTERVAL } else if text_is(lo, "date") { OID_DATE } else if text_is(lo, "timestamp") { OID_TIMESTAMP } else if text_is(lo, "timestamptz") { OID_TIMESTAMPTZ } else if text_is(lo, "time") { OID_TIME }
+fn compile_typed_literal(mut p: Parser, st: EngineState, mut prog: ExprProg, lo: str) -> bool fails { PgError } {
+    let oid: u32 = if text_is(lo, "interval") { OID_INTERVAL } else if text_is(lo, "date") { OID_DATE } else if text_is(lo, "timestamp") { OID_TIMESTAMP } else if text_is(lo, "timestamptz") { OID_TIMESTAMPTZ } else if text_is(lo, "time") { OID_TIME } else if text_is(lo, "timetz") { OID_TIMETZ }
+        else if text_is(lo, "jsonb") { OID_JSONB } else if text_is(lo, "json") { OID_JSON }
         else if text_is(lo, "money") { OID_MONEY } else if text_is(lo, "bit") { OID_BIT } else if text_is(lo, "varbit") { OID_VARBIT } else if text_is(lo, "macaddr") { OID_MACADDR } else if text_is(lo, "macaddr8") { OID_MACADDR8 }
         else if text_is(lo, "point") { OID_POINT } else if text_is(lo, "lseg") { OID_LSEG } else if text_is(lo, "path") { OID_PATH } else if text_is(lo, "box") { OID_BOX } else if text_is(lo, "polygon") { OID_POLYGON } else if text_is(lo, "line") { OID_LINE } else if text_is(lo, "circle") { OID_CIRCLE }
         else { return false }
-    let at = p.pos + 1u64
-    if (oid == OID_TIMESTAMP || oid == OID_TIME) && (p_kw_at(p, at, "with") || p_kw_at(p, at, "without")) && p_kw_at(p, at + 1u64, "time") && p_kw_at(p, at + 2u64, "zone") {
-        if oid == OID_TIMESTAMP && p_kw_at(p, at, "with") { oid = OID_TIMESTAMPTZ }
-        at = at + 3u64
-    }
+    let from = p.pos
+    p.pos = from + 1u64
+    let typmod = type_tail(mut p, lo, mut oid)?
+    let at = p.pos
+    p.pos = from
     if at >= p.toks.len() || p.toks[at].kind != TOK_STRING { return false }
     let text = p.toks[at].text.clone()
     p.pos = at + 1u64
+    note_zone(st, mut prog, text)
     if oid == OID_INTERVAL {
         // `INTERVAL '1' DAY`: the unit follows the quoted number.
         let unit = p.toks[p.pos]
@@ -1704,15 +2138,16 @@ fn compile_typed_literal(mut p: Parser, mut prog: ExprProg, lo: str) -> bool fai
             if text_is(u, "year") || text_is(u, "month") || text_is(u, "day") || text_is(u, "hour") || text_is(u, "minute") || text_is(u, "second") {
                 p.pos = p.pos + 1u64
                 if p_is_kw(p, "to") { fail pg_err(SqlState.FeatureNotSupported, "interval field ranges are not supported") }
-                text = "${text} ${u}"
+                text = str_fmt2("% %", text, u)
             }
         }
         emit_const(mut prog, coerce_interval(Val.Text(move text))?)
     } else if oid == OID_TIME {
         emit_const(mut prog, val_coerce(Val.Text(move text), OID_TIME)?)
     } else {
-        emit_const(mut prog, val_coerce(Val.Text(move text), oid)?)
+        emit_const(mut prog, literal_in(prog, Val.Text(move text), oid)?)
     }
+    if typmod >= 0i32 { emit_op(mut prog, OP_TYPMOD, 0u8, typmod.to_u32()) }
     prog.result_oid = oid
     true
 }
@@ -1732,7 +2167,7 @@ fn compile_case(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprP
         subj_co = prog.coll_oid; subj_cd = prog.coll_deriv
     }
     let end_jumps: Vec<u64> = Vec.new()
-    let result_oid: u32 = OID_UNSPECIFIED
+    let ops: Vec<Operand> = []
     while p_eat_kw(mut p, "when") {
         if simple {
             emit_op(mut prog, OP_DUP, 0u8, 0u32)
@@ -1753,26 +2188,46 @@ fn compile_case(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprP
         let skip_at = prog.code.len()
         emit_op(mut prog, OP_JUMP_IF_NOT_TRUE, 0u8, 0u32)
         if simple { emit_op(mut prog, OP_POP, 0u8, 0u32) }
+        let from = prog.code.len()
         compile_or(mut p, mut pl, st, mut prog)?
-        if result_oid == OID_UNSPECIFIED { result_oid = prog.result_oid }
+        ops.push(Operand { start: from, end: prog.code.len(), oid: prog.result_oid })
         end_jumps.push(prog.code.len())
         emit_op(mut prog, OP_JUMP, 0u8, 0u32)
         patch_jump(mut prog, skip_at)
     }
     if simple { emit_op(mut prog, OP_POP, 0u8, 0u32) }
     if p_eat_kw(mut p, "else") {
+        let from = prog.code.len()
         compile_or(mut p, mut pl, st, mut prog)?
-        if result_oid == OID_UNSPECIFIED { result_oid = prog.result_oid }
+        // PostgreSQL looks at it first.
+        ops.push(Operand { start: from, end: prog.code.len(), oid: prog.result_oid })
+        let last = ops.len() - 1u64
+        ops.swap(0u64, last)
     } else {
         emit_const(mut prog, Val.Null)
     }
     if !p_eat_kw(mut p, "end") { fail pg_err(SqlState.SyntaxError, "expected END closing CASE") }
     for at in end_jumps { patch_jump(mut prog, at) }
-    prog.result_oid = result_oid
+    let (oid, cast) = common_type(mut pl, st, mut prog, ops, "CASE")?
+    if cast { emit_op(mut prog, OP_CAST, 0u8, oid) }
+    prog.result_oid = oid
 }
 
 /// Parse a type name in a cast, returning `(oid, is_array, numeric typmod or -1)`.
-fn parse_cast_type(mut p: Parser, pl: Planner, st: EngineState) -> (u32, bool, i32) fails { PgError } {
+fn parse_cast_type(mut p: Parser, pl: Planner, st: EngineState) -> (u32, bool, i32) fails { PgError } { parse_type_in(mut p, pl.env.snap, st)? }
+
+/// The OID that `name`::regtype means.
+pub fn regtype_of(st: EngineState, snap: Snapshot, name: str) -> u32 fails { PgError } {
+    if name == "-" { return 0u32 }
+    let n = parse_i64_or(name, -1i64)
+    if n >= 0i64 && n <= 4294967295i64 { return n.to_u32() }
+    let p = Parser { toks: lex_sql(name)?, pos: 0u64 }
+    let (oid, is_array, _) = parse_type_in(mut p, snap, st)?
+    expect_statement_end(p)?
+    if is_array { elem_to_array_oid_st(st, oid) } else { oid }
+}
+
+fn parse_type_in(mut p: Parser, snap: Snapshot, st: EngineState) -> (u32, bool, i32) fails { PgError } {
     let schema = ""
     let raw = p_expect_ident(mut p)?
     let lo = ascii_lower(raw)
@@ -1783,7 +2238,9 @@ fn parse_cast_type(mut p: Parser, pl: Planner, st: EngineState) -> (u32, bool, i
     }
     let builtin_ok = schema.len() == 0u64 || text_is(schema, "pg_catalog") || (text_is(schema, "public") && text_is(lo, "vector"))
     let (oid, _) = if builtin_ok { resolve_sql_type(lo) } else { (OID_TEXT, false) }
-    if builtin_ok && text_is(lo, "float") {
+    if builtin_ok && text_is(lo, "jsonpath") {
+        oid = OID_TEXT
+    } else if builtin_ok && text_is(lo, "float") {
         oid = OID_FLOAT8
     } else if builtin_ok && text_is(lo, "regnamespace") {
         oid = OID_OID
@@ -1794,21 +2251,21 @@ fn parse_cast_type(mut p: Parser, pl: Planner, st: EngineState) -> (u32, bool, i
     } else if builtin_ok && text_is(lo, "bit") && p_eat_kw(mut p, "varying") {
         oid = OID_VARBIT
     } else if !builtin_ok || (oid == OID_TEXT && !is_text_type_name(lo)) {
-        let c17 = if schema.len() == 0u64 || text_is(schema, "public") { contrib17_resolve_type(st, pl.env.snap, lo) } else { 0u32 }
+        let c17 = if schema.len() == 0u64 || text_is(schema, "public") { contrib17_resolve_type(st, snap, lo) } else { 0u32 }
         if c17 != 0u32 {
             oid = c17
         } else {
-            let qraw = if schema.len() > 0u64 { "${schema}.${raw}" } else { raw.clone() }
-            let at = find_user_type(st, pl.env.snap, qraw)
+            let qraw = if schema.len() > 0u64 { str_fmt2("%.%", schema, raw) } else { raw.clone() }
+            let at = find_user_type(st, snap, qraw)
             if at < 0i64 {
-                let qlo = if schema.len() > 0u64 { "${schema}.${lo}" } else { lo.clone() }
-                at = find_user_type(st, pl.env.snap, qlo)
+                let qlo = if schema.len() > 0u64 { str_fmt2("%.%", schema, lo) } else { lo.clone() }
+                at = find_user_type(st, snap, qlo)
             }
             if at < 0i64 { fail pg_err_of(SqlState.UndefinedObject, "type '%' does not exist", qraw) }
             oid = st.types[at.to_u64()].oid
         }
     }
-    let typmod: i32 = -1i32
+    let typmod = if builtin_ok { type_tail(mut p, lo, mut oid)? } else { -1i32 }
     if p_eat_sym(mut p, "(") {
         if oid == OID_NUMERIC { typmod = numeric_typmod(p)? }
         else if p.toks[p.pos].kind == TOK_INT {
@@ -1843,14 +2300,10 @@ fn parse_cast_type(mut p: Parser, pl: Planner, st: EngineState) -> (u32, bool, i
 fn apply_cast(mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, raw_type: str, oid: u32, is_array: bool, typmod: i32) fails { PgError } {
     if is_array {
         let arr = elem_to_array_oid_st(st, oid)
-        if arr == 0u32 || (typmod >= 0i32 && !is_bit_oid(oid)) { fail pg_err(SqlState.FeatureNotSupported, "arrays of this type are not supported") }
-        if prog.result_oid == OID_INT2VECTOR && arr == OID_INT2_ARR {
-            emit_op(mut prog, OP_CALL_FN, 1u8, FN_INT2VEC_TO_ARR)
-            prog.result_oid = arr
-            return
-        }
+        if arr == 0u32 || (typmod >= 0i32 && oid == OID_NUMERIC) { fail pg_err(SqlState.FeatureNotSupported, "arrays of this type are not supported") }
         infer_param(mut pl, mut prog, start, prog.code.len(), arr)
         emit_op(mut prog, OP_CAST, 0u8, arr)
+        if typmod >= 0i32 && !is_bit_oid(oid) { emit_op(mut prog, OP_TYPMOD, 0u8, typmod.to_u32()) }
         prog.result_oid = arr
         return
     }
@@ -1858,13 +2311,13 @@ fn apply_cast(mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, 
         if is_single_text_const(prog, start, prog.code.len()) {
             let ci = prog.code[start].arg.to_u64()
             let name = val_to_str(prog.consts[ci])
-            let found = regclass_of(st, pl.env.snap, name)
+            let found = if is_number_text(name) { val_as_i64(val_coerce(Val.Text(name.clone()), OID_OID)?).to_u32() } else { regclass_of(st, pl.env.snap, name) }
             // The sequence of a serial column has a name but no relation of its own.
             if found == 0u32 && serial_sequence_table(st, pl.env.snap, name) >= 0i64 {
                 prog.result_oid = OID_TEXT
                 return
             }
-            if found == 0u32 { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
+            if found == 0u32 && !text_is(name, "0") { fail pg_err_of(SqlState.UndefinedTable, "relation '%' does not exist", name) }
             prog.consts[ci] = Val.Int(found.to_i64())
         } else {
             infer_param(mut pl, mut prog, start, prog.code.len(), OID_TEXT)
@@ -1873,6 +2326,7 @@ fn apply_cast(mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, 
         prog.result_oid = OID_OID
         return
     }
+    if compile_reg_cast(mut pl, st, mut prog, start, raw_type)? { return }
     if text_is(raw_type, "regnamespace") {
         let text = prog.result_oid == OID_TEXT || prog.result_oid == OID_VARCHAR || prog.result_oid == OID_UNSPECIFIED || prog.result_oid == OID_NAME
         let constant = start + 1u64 == prog.code.len() && prog.code[start].op == OP_PUSH_CONST
@@ -1886,6 +2340,17 @@ fn apply_cast(mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, 
         prog.result_oid = if text { OID_OID } else { OID_TEXT }
         return
     }
+    if text_is(raw_type, "regtype") && !is_int_oid(prog.result_oid) {
+        if is_single_text_const(prog, start, prog.code.len()) {
+            let ci = prog.code[start].arg.to_u64()
+            prog.consts[ci] = Val.Int(regtype_of(st, pl.env.snap, val_to_str(prog.consts[ci]))?.to_i64())
+        } else {
+            infer_param(mut pl, mut prog, start, prog.code.len(), OID_TEXT)
+            emit_op(mut prog, OP_CALL_FN, 1u8, FN_REGTYPE)
+        }
+        prog.result_oid = OID_OID
+        return
+    }
     if text_is(raw_type, "regproc") || text_is(raw_type, "regprocedure") || text_is(raw_type, "regoperator") {
         if is_int_oid(prog.result_oid) || prog.result_oid == OID_OID {
             emit_op(mut prog, OP_CALL_FN, 1u8, FN_REGPROC_NAME)
@@ -1893,24 +2358,37 @@ fn apply_cast(mut pl: Planner, st: EngineState, mut prog: ExprProg, start: u64, 
         prog.result_oid = OID_TEXT
         return
     }
+    let from = type_group(st, prog.result_oid)
+    if from == 1u8 && type_group(st, oid) >= 3u8 && type_group(st, oid) != 6u8 && !(oid == OID_BYTEA && is_int_oid(domain_root_oid(st, prog.result_oid))) { fail pg_err_of2(custom_state("42846"), "cannot cast type % to %", pg_type_display_name(pg_operand_oid(prog, Operand { start, end: prog.code.len(), oid: prog.result_oid })), pg_type_display_name(oid)) }
     infer_param(mut pl, mut prog, start, prog.code.len(), oid)
     // The text of a timestamp or time without time zone has no zone.
     if prog.result_oid == OID_TIMESTAMP && is_text_oid(oid) { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TS_TEXT) }
     else if prog.result_oid == OID_TIME && is_text_oid(oid) { emit_op(mut prog, OP_CALL_FN, 1u8, FN_TIME_TEXT) }
     else if prog.result_oid == OID_FLOAT4 && is_text_oid(oid) { emit_op(mut prog, OP_CALL_FN, 1u8, FN_FLOAT4_TEXT) }
     let src_oid = prog.result_oid
-    emit_op(mut prog, OP_CAST, 0u8, oid)
+    if oid == OID_TIMESTAMPTZ || oid == OID_TIMETZ { coerce_literal(mut prog, start, prog.code.len(), oid)? }
+    if operand_untyped(prog, start, prog.code.len(), src_oid) || !emit_cast_from(mut prog, domain_root_oid(st, src_oid), oid) { emit_op(mut prog, OP_CAST, 0u8, oid) }
     let eff_mod = if oid == OID_BIT && typmod < 0i32 && !is_array { 1i32 } else { typmod }
     if eff_mod >= 0i32 {
         let aux: u8 = if is_bit_oid(oid) && (src_oid == OID_INT2 || src_oid == OID_INT4) { 1u8 } else if is_bit_oid(oid) && src_oid == OID_INT8 { 2u8 } else { 0u8 }
         emit_op(mut prog, OP_TYPMOD, aux, eff_mod.to_u32())
     }
     prog.result_oid = oid
+    if oid == OID_NAME { prog.coll_oid = 950u32; prog.coll_deriv = 2u8 }
+}
+
+/// A regtype is its OID too, but made text, or a column of the select list as it is, it is a name.
+fn show_regtype(p: Parser, pl: Planner, mut prog: ExprProg, start: u64) {
+    let alone = start == 0u64 && pl.post_allowed && pl.scopes.len() == 1u64 && (p_is_sym(p, ",") || p_is_kw(p, "as") || p_is_kw(p, "from") || p_at_end(p) || p_is_sym(p, ";"))
+    if !alone && !(p_is_sym(p, "::") && !cast_is_number(p)) && !p_is_sym(p, "||") { return }
+    emit_op(mut prog, OP_CALL_FN, 1u8, FN_REGTYPE_NAME)
+    prog.result_oid = OID_TEXT
 }
 
 /// Is the cursor at a cast to a type that holds an OID?
 fn cast_is_number(p: Parser) -> bool {
-    for ty in ["oid", "int8", "bigint", "int4", "integer", "int"] { if p_kw_at(p, p.pos + 1u64, ty) { return true } }
+    let at = p.pos + (if p_kw_at(p, p.pos + 1u64, "pg_catalog") && p_sym_at(p, p.pos + 2u64, ".") { 3u64 } else { 1u64 })
+    for ty in ["oid", "int8", "bigint", "int4", "integer", "int"] { if p_kw_at(p, at, ty) { return true } }
     false
 }
 
@@ -1932,7 +2410,7 @@ fn compile_postfix_casts(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
             }
         } else if p_eat_sym(mut p, "[") {
             let base = prog.result_oid
-            if base == OID_JSONB || base == OID_JSON || base == OID_NAME || base == OID_INT2VECTOR {
+            if base == OID_JSONB || base == OID_JSON || base == OID_NAME || vector_elem_oid(base) != 0u32 {
                 let at = prog.code.len()
                 compile_or(mut p, mut pl, st, mut prog)?
                 let index_oid = prog.result_oid
@@ -1946,12 +2424,12 @@ fn compile_postfix_casts(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
                     infer_param(mut pl, mut prog, at, prog.code.len(), OID_INT4)
                     coerce_literal(mut prog, at, prog.code.len(), OID_INT4)?
                     emit_op(mut prog, OP_SUBSCRIPT, if base == OID_NAME { 1u8 } else { 2u8 }, 0u32)
-                    prog.result_oid = if base == OID_NAME { OID_CHAR } else { OID_INT2 }
+                    prog.result_oid = if base == OID_NAME { OID_CHAR } else { vector_elem_oid(base) }
                 }
             } else {
                 let elem = array_elem_oid_st(st, domain_root_oid(st, base))
                 if elem == 0u32 {
-                    fail pg_err(SqlState.WrongObjectType, "cannot subscript type ${pg_type_display_name(base)} because it does not support subscripting")
+                    fail pg_err_of(SqlState.WrongObjectType, "cannot subscript type % because it does not support subscripting", pg_type_display_name(base))
                 }
                 // Look ahead across all consecutive `[...]` brackets to see whether any bracket is a slice.
                 let any_slice = false
@@ -2027,13 +2505,14 @@ fn compile_postfix_casts(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
                     prog.result_oid = elem
                 }
             }
-        } else if p_eat_sym(mut p, ".") {
+        } else if p_is_sym(p, ".") && !p_sym_at(p, p.pos + 1u64, "*") {
+            p.pos = p.pos + 1u64
             let fname = p_expect_ident(mut p)?
             emit_comp_field_get(st, mut prog, fname)?
         } else if p_eat_kw(mut p, "collate") {
             let coid = resolve_collation_oid(st, pl.env.snap, p_parse_qualified_name(mut p)?)?
             let root = domain_root_oid(st, prog.result_oid)
-            if root != OID_UNSPECIFIED && !is_text_oid(root) {
+            if root != OID_UNSPECIFIED && !is_text_oid(root) && !is_text_oid(array_elem_oid_st(st, root)) {
                 fail pg_err(SqlState.DatatypeMismatch, "collations are not supported by type")
             }
             prog.coll_oid = coid
@@ -2064,8 +2543,10 @@ fn compile_position_call(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
     let sub_oid = prog.result_oid
     let sub_end = prog.code.len()
     if !p_eat_kw(mut p, "in") { fail pg_err(SqlState.SyntaxError, "expected IN in POSITION") }
+    let (sub_co, sub_cd) = (prog.coll_oid, prog.coll_deriv)
     prog.coll_oid = 0u32; prog.coll_deriv = 0u8
     compile_other(mut p, mut pl, st, mut prog)?
+    merge_arg_coll(mut prog, sub_co, sub_cd)?
     let str_oid = prog.result_oid
     let str_end = prog.code.len()
     if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing POSITION") }
@@ -2073,13 +2554,13 @@ fn compile_position_call(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
     let str_r = domain_root_oid(st, str_oid)
     let sub_u = operand_untyped(prog, start, sub_end, sub_oid)
     let str_u = operand_untyped(prog, sub_end, str_end, str_oid)
-    let ok_text = (sub_r == OID_UNSPECIFIED || is_text_oid(sub_r) || sub_r == OID_CITEXT)
-        && (str_r == OID_UNSPECIFIED || is_text_oid(str_r) || str_r == OID_CITEXT)
+    let ok_text = (sub_r == OID_UNSPECIFIED || is_string_oid(sub_r) || sub_r == OID_CITEXT)
+        && (str_r == OID_UNSPECIFIED || is_string_oid(str_r) || str_r == OID_CITEXT)
     let ok_bit = (is_bit_oid(sub_r) || sub_u || sub_r == OID_UNSPECIFIED)
         && (is_bit_oid(str_r) || str_u || str_r == OID_UNSPECIFIED)
         && (is_bit_oid(sub_r) || is_bit_oid(str_r))
     if !ok_text && !ok_bit {
-        fail pg_err(SqlState.UndefinedFunction, "function pg_catalog.position(${pg_type_display_name(str_oid)}, ${pg_type_display_name(sub_oid)}) does not exist")
+        fail pg_err_of2(SqlState.UndefinedFunction, "function pg_catalog.position(%, %) does not exist", pg_type_display_name(str_oid), pg_type_display_name(sub_oid))
     }
     let want = if ok_bit { if is_bit_oid(str_r) { str_r } else { sub_r } } else { OID_TEXT }
     infer_param(mut pl, mut prog, start, sub_end, want)
@@ -2089,7 +2570,9 @@ fn compile_position_call(mut p: Parser, mut pl: Planner, st: EngineState, mut pr
         coerce_literal(mut prog, sub_end, str_end, want)?
     }
     swap_code_ranges(mut prog, start, sub_end)
-    emit_op(mut prog, OP_CALL_FN, 2u8, FN_STRPOS)
+    let pos_args: u64 = 2u64
+    let pos_fn = fn18_adapt(st, mut prog, FN_STRPOS, "position", [prog.result_oid], mut pos_args)?
+    emit_op(mut prog, OP_CALL_FN, pos_args.to_u8(), pos_fn)
     prog.result_oid = OID_INT4
     prog.coll_oid = 0u32; prog.coll_deriv = 0u8
     pl.nesting = pl.nesting - 1u64
@@ -2113,6 +2596,7 @@ fn compile_array_inner(mut p: Parser, mut pl: Planner, st: EngineState, mut prog
     if depth > ARR_MAX_DIM { fail pg_err(SqlState.ProgramLimitExceeded, "number of array dimensions exceeds the maximum allowed (6)") }
     let count: u32 = 0u32
     let elem: u32 = OID_UNSPECIFIED
+    let ops: Vec<Operand> = []
     while !p_is_sym(p, "]") && p.toks[p.pos].kind != TOK_EOF {
         let s = prog.code.len()
         let of: u32 = OID_UNSPECIFIED
@@ -2124,6 +2608,7 @@ fn compile_array_inner(mut p: Parser, mut pl: Planner, st: EngineState, mut prog
             let sub_e = array_elem_oid(of)
             if sub_e != 0u32 { of = sub_e }
         }
+        ops.push(Operand { start: s, end: prog.code.len(), oid: of })
         // The first typed element decides, except that a fraction among integers widens them, and
         // so does an integer the element type cannot hold.
         if elem == OID_UNSPECIFIED || (is_int_oid(elem) && (of == OID_NUMERIC || of == OID_FLOAT8 || of == OID_FLOAT4)) { elem = of }
@@ -2132,7 +2617,9 @@ fn compile_array_inner(mut p: Parser, mut pl: Planner, st: EngineState, mut prog
         if !p_eat_sym(mut p, ",") { break }
     }
     if !p_eat_sym(mut p, "]") { fail pg_err(SqlState.SyntaxError, "expected ']' closing ARRAY") }
-    emit_op(mut prog, OP_MAKE_ARRAY, 0u8, count)
+    let (of, _) = common_type(mut pl, st, mut prog, ops, "ARRAY")?
+    if type_group(st, of) == 1u8 && !is_int_oid(of) || type_group(st, of) == 3u8 { elem = of }
+    emit_op(mut prog, OP_MAKE_ARRAY, if elem == OID_RECORD { ROW_AS_VALUE } else { 0u8 }, count)
     elem
 }
 
@@ -2140,7 +2627,7 @@ fn compile_array_inner(mut p: Parser, mut pl: Planner, st: EngineState, mut prog
 fn compile_array(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg) fails { PgError } {
     let elem = compile_array_inner(mut p, mut pl, st, mut prog, 1u64)?
     let arr_oid = array_oid_of_st(st, elem)
-    emit_op(mut prog, OP_CAST, 0u8, arr_oid)
+    if elem != OID_RECORD { emit_op(mut prog, OP_CAST, 0u8, arr_oid) }
     prog.result_oid = arr_oid
 }
 
@@ -2152,6 +2639,7 @@ fn compile_builtin_only(mut p: Parser, mut pl: Planner, st: EngineState, mut pro
     }
     let fn_id = resolve_builtin_fn(name)
     if fn_id >= FN17_FIRST && fn_id <= FN17_LAST && !fn17_ext_installed(st, pl.env.snap, fn_id) { fn_id = 0u32 }
+    if is_fn_a6(fn_id) && !fn_a6_installed(st, pl.env.snap, fn_id) { fn_id = 0u32 }
     if fn_id == 0u32 { fail pg_err_of(SqlState.UndefinedFunction, "function pg_catalog.%(...) does not exist", name) }
     compile_function(mut p, mut pl, st, mut prog, name)?
 }
@@ -2159,19 +2647,15 @@ fn compile_builtin_only(mut p: Parser, mut pl: Planner, st: EngineState, mut pro
 @overflow(wrap)
 fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, name: str) fails { PgError } {
     if text_is(name, "pg_typeof") {
+        let at = prog.code.len()
         compile_or(mut p, mut pl, st, mut prog)?
-        let aoid = prog.result_oid
         if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing pg_typeof") }
-        let tname = if aoid == OID_UNSPECIFIED { "unknown" }
-            else if is_user_type(aoid) { udt_name_of(st, pl.env.snap, aoid) }
-            else { pg_type_display_name(aoid) }
-        emit_const(mut prog, Val.Text(move tname))
-        emit_op(mut prog, OP_CALL_FN, 2u8, FN_PG_TYPEOF)
-        prog.result_oid = OID_TEXT
+        emit_pg_typeof(mut prog, at)
         return
     }
     let fn_id = if text_is(name, "position") { FN_STRPOS } else { resolve_builtin_fn(name) }
     if fn_id >= FN17_FIRST && fn_id <= FN17_LAST && !fn17_ext_installed(st, pl.env.snap, fn_id) { fn_id = 0u32 }
+    if is_fn_a6(fn_id) && !fn_a6_installed(st, pl.env.snap, fn_id) { fn_id = 0u32 }
     if fn_id == 0u32 {
         let uti = find_user_type(st, pl.env.snap, name)
         if uti >= 0i64 {
@@ -2197,19 +2681,30 @@ fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: E
         compile_user_call(mut p, mut pl, st, mut prog, name)?
         return
     }
+    if is_fn70(fn_id) { compile_fn70(mut p, mut pl, st, mut prog, name)?; return }
     if fn_id >= FN_JSONB_EXTRACT_PATH && fn_id <= FN_JSONB_DELETE_PATH {
         compile_json_path_call(mut p, mut pl, st, mut prog, name, fn_id)?
         return
     }
-    if (fn_id == FN_TO_JSONB || fn_id == FN_ROW_TO_JSON) && compile_whole_row(mut p, pl, mut prog, fn_id == FN_ROW_TO_JSON) {
+    if (fn_id == FN_TO_JSONB || fn_id == FN_ROW_TO_JSON) && compile_whole_row(mut p, pl, st, mut prog, fn_id == FN_ROW_TO_JSON)? {
         prog.result_oid = if fn_id == FN_ROW_TO_JSON { OID_JSON } else { OID_JSONB }
         return
     }
-    if fn_id == FN_ROW_TO_JSON { fail pg_err(SqlState.FeatureNotSupported, "row_to_json is only supported on a table's row") }
+    if fn_id == FN_ROW_TO_JSON {
+        compile_or(mut p, mut pl, st, mut prog)?
+        let of = domain_root_oid(st, prog.result_oid)
+        if of != OID_RECORD && user_type_kind(st, of) != 99u8 { fail pg_err_of(SqlState.UndefinedFunction, "function row_to_json(%) does not exist", pg_type_display_name(prog.result_oid)) }
+        if p_is_sym(p, ",") { fail pg_err(SqlState.FeatureNotSupported, "row_to_json with line feeds is not supported") }
+        p_require_sym(mut p, ")")?
+        emit_op(mut prog, OP_CALL_FN, 1u8, FN_ROW_TO_JSON)
+        prog.result_oid = OID_JSON
+        return
+    }
     let argc: u64 = 0u64
     let first_oid: u32 = OID_UNSPECIFIED
     let arg_oids: Vec<u32> = []
     let starts: Vec<u64> = []
+    let ops: Vec<Operand> = []
     if fn_id == FN_EXTRACT && !p_is_sym(p, ")") && p_kw_at(p, p.pos + 1u64, "from") {
         // extract(field FROM value)
         emit_const(mut prog, Val.Text(p.toks[p.pos].text.clone()))
@@ -2243,22 +2738,25 @@ fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: E
             fail pg_err_of(SqlState.FeatureNotSupported, "named arguments are not supported for function '%'", name)
         }
         let s = prog.code.len()
+        let (arg_co, arg_cd) = (prog.coll_oid, prog.coll_deriv)
+        prog.coll_oid = 0u32; prog.coll_deriv = 0u8
         compile_or(mut p, mut pl, st, mut prog)?
+        merge_arg_coll(mut prog, arg_co, arg_cd)?
         if fn_id == FN_PG_COLUMN_SIZE && prog.code.len() == s + 1u64 && prog.code[s].op == OP_LOAD_COL {
             // A column is measured as it is stored (vm.blood).
             prog.code[s] = Instr { op: OP_LOAD_COL, aux: 1u8, arg: prog.code[s].arg }
         }
         if first_oid == OID_UNSPECIFIED { first_oid = prog.result_oid }
+        ops.push(Operand { start: s, end: prog.code.len(), oid: prog.result_oid })
         arg_oids.push(prog.result_oid)
         // JSON shows a timestamp or time without time zone without one, and embeds JSON values raw.
-        if prog.result_oid == OID_TIMESTAMP && (fn_id == FN_TO_JSONB || fn_id == FN_JSONB_BUILD_OBJECT || fn_id == FN_JSONB_BUILD_ARRAY) {
-            emit_op(mut prog, OP_CALL_FN, 1u8, FN_TS_ISO)
-        } else if prog.result_oid == OID_TIME && (fn_id == FN_TO_JSONB || fn_id == FN_JSONB_BUILD_OBJECT || fn_id == FN_JSONB_BUILD_ARRAY) {
-            emit_op(mut prog, OP_CALL_FN, 1u8, FN_TIME_TEXT)
+        if (fn_id == FN_TO_JSONB || fn_id == FN_JSONB_BUILD_OBJECT || fn_id == FN_JSONB_BUILD_ARRAY) && emit_json_ready(st, mut prog, FN_ROW_TO_JSONB) {
         } else if prog.result_oid == OID_JSON && (fn_id == FN_JSONB_BUILD_ARRAY || (fn_id == FN_JSONB_BUILD_OBJECT && argc % 2u64 == 1u64)) {
             emit_op(mut prog, OP_CAST, 0u8, OID_JSONB)
         }
-        if fn_id == FN_MAKE_INTERVAL {
+        if fn_id == FN_COALESCE || fn_id == FN_GREATEST || fn_id == FN_LEAST {
+            // common_type settles them all.
+        } else if fn_id == FN_MAKE_INTERVAL {
             // Whole numbers of every unit but seconds.
             infer_param(mut pl, mut prog, s, prog.code.len(), if mi_slot == 6i64 { OID_FLOAT8 } else { OID_INT4 })
         } else if has_overloads(fn_id) {
@@ -2281,11 +2779,16 @@ fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: E
         if !p_eat_sym(mut p, ",") { break }
     }
     if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing function call") }
+    let cast = false
+    if fn_id == FN_COALESCE || fn_id == FN_GREATEST || fn_id == FN_LEAST {
+        let (oid, unlike) = common_type(mut pl, st, mut prog, ops, if fn_id == FN_COALESCE { "COALESCE" } else if fn_id == FN_GREATEST { "GREATEST" } else { "LEAST" })?
+        first_oid = oid; cast = unlike
+    }
     if has_overloads(fn_id) { argc = settle_overload(mut pl, mut prog, name, mut fn_id, starts, arg_oids.clone())? }
     if argc > MAX_CALL_ARGS { fail too_many_args() }
     let (lo, hi) = builtin_arity(fn_id)
     if argc < lo || argc > hi {
-        fail pg_err(SqlState.UndefinedFunction, "function ${name} does not accept ${argc} arguments")
+        fail pg_err_of2(SqlState.UndefinedFunction, "function % does not accept % arguments", name, u64_str(argc))
     }
     if fn_id == FN_PG_COLUMN_SIZE {
         emit_const(mut prog, Val.Int(oid_typlen(first_oid).to_i64()))
@@ -2301,6 +2804,7 @@ fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: E
             argc = 3u64
         }
     }
+    fn_id = fn18_adapt(st, mut prog, fn_id, name, arg_oids, mut argc)?
     emit_op(mut prog, OP_CALL_FN, argc.to_u8(), if pl.describe && (fn5c_volatile(fn_id) || fn_id == FN_AGE_TODAY) { FN_NOT_CONSTANT } else { fn_id })
     let ret = if text_is(name, "position") {
         OID_INT4
@@ -2314,6 +2818,7 @@ fn compile_function(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: E
     } else {
         builtin_return_oid(fn_id)
     }
+    if cast { emit_op(mut prog, OP_CAST, 0u8, first_oid) }
     if fn_id == FN_ARRAY_REMOVE { emit_op(mut prog, OP_CAST, 0u8, ret) }
     // abs(-32768::int2) does not fit its own type.
     if fn_id == FN_ABS && int_mode(domain_root_oid(st, first_oid)) != 0u8 { emit_op(mut prog, OP_CAST, 0u8, domain_root_oid(st, first_oid)) }
@@ -2330,12 +2835,12 @@ fn size_fn_param(prog: ExprProg, start: u64, fn_id: u32, argi: u64) -> u32 fails
     let name = if untyped { "unknown" } else { pg_type_display_name(oid) }
     if fn_id == FN_SIZE_PRETTY {
         // Both bigint and numeric would take a smaller integer or a literal, and neither is better.
-        if untyped || oid == OID_INT2 || oid == OID_INT4 { fail pg_err(custom_state("42725"), "function pg_size_pretty(${name}) is not unique") }
-        if !is_int_oid(oid) && oid != OID_NUMERIC { fail pg_err(SqlState.UndefinedFunction, "function pg_size_pretty(${name}) does not exist") }
+        if untyped || oid == OID_INT2 || oid == OID_INT4 { fail pg_err_of(custom_state("42725"), "function pg_size_pretty(%) is not unique", name) }
+        if !is_int_oid(oid) && oid != OID_NUMERIC { fail pg_err_of(SqlState.UndefinedFunction, "function pg_size_pretty(%) does not exist", name) }
         return OID_UNSPECIFIED
     }
     let named = fn_id == FN_SIZE_BYTES || argi == 1u64
-    if !untyped && !is_text_oid(oid) && (named || !is_int_oid(oid)) { fail pg_err(SqlState.UndefinedFunction, "function with an argument of type ${name} does not exist") }
+    if !untyped && !is_text_oid(oid) && (named || (!is_int_oid(oid) && oid != OID_REGCLASS)) { fail pg_err_of(SqlState.UndefinedFunction, "function with an argument of type % does not exist", name) }
     OID_TEXT
 }
 
@@ -2345,6 +2850,8 @@ fn infer_function_arg(mut pl: Planner, mut prog: ExprProg, start: u64, fn_id: u3
         prog.result_oid
     } else if is_fn10(fn_id) {
         fn10_arg_oid(fn_id, argi)
+    } else if is_fn18(fn_id) {
+        fn18_arg_oid(fn_id, argi)
     } else if fn_id == FN_LOWER || fn_id == FN_UPPER || fn_id == FN_LENGTH || fn_id == FN_STRPOS || fn_id == FN_TO_REGCLASS || fn_id == FN_REPLACE || fn_id == FN_CONCAT || fn_id == FN_QUOTE_IDENT || (fn_id >= FN_TO_TSVECTOR && fn_id <= FN_WEBSEARCH_TO_TSQUERY) {
         if (fn_id == FN_LENGTH || fn_id == FN_STRPOS) && is_bit_oid(prog.result_oid) { prog.result_oid } else { OID_TEXT }
     } else if fn_id == FN_JSONB_TYPEOF || fn_id == FN_JSONB_ARRAY_LENGTH {
@@ -2411,7 +2918,7 @@ pub fn agg_result_oid(kind: u8, arg_oid: u32) -> u32 {
         return OID_FLOAT8
     }
     if kind == AGG_BOOL_AND || kind == AGG_BOOL_OR { return OID_BOOL }
-    if kind == AGG_STRING { return OID_TEXT }
+    if kind == AGG_STRING { return if arg_oid == OID_BYTEA { OID_BYTEA } else { OID_TEXT } }
     if kind == AGG_JSONB { return OID_JSONB }
     if kind == AGG_JSON { return OID_JSON }
     arg_oid
@@ -2446,7 +2953,7 @@ fn compile_ordered_set(mut p: Parser, mut pl: Planner, st: EngineState, mut spec
     if !p_eat_sym(mut p, ")") { fail pg_err(SqlState.SyntaxError, "expected ')' closing aggregate") }
     let types = ""
     for d in direct { types.push(if types.len() > 0u64 { ", " } else { "" }); types.push(if d.result_oid == OID_UNSPECIFIED { "unknown" } else { pg_type_display_name(d.result_oid) }) }
-    if !p_is_kw(p, "within") { fail pg_err(SqlState.UndefinedFunction, "function ${name}(${types}) does not exist") }
+    if !p_is_kw(p, "within") { fail pg_err_of2(SqlState.UndefinedFunction, "function %(%) does not exist", name, types) }
     p.pos = p.pos + 1u64
     p_require_kw(mut p, "group")?
     p_require_sym(mut p, "(")?
@@ -2461,7 +2968,7 @@ fn compile_ordered_set(mut p: Parser, mut pl: Planner, st: EngineState, mut spec
     let root = domain_root_oid(st, x.result_oid)
     let end = x.code.len()
     let untyped = x.result_oid == OID_UNSPECIFIED || operand_untyped(x, 0u64, end, x.result_oid)
-    let missing = pg_err(SqlState.UndefinedFunction, "function ${name}(${types}${if types.len() > 0u64 { ", " } else { "" }}${if untyped { "unknown" } else { pg_type_display_name(x.result_oid) }}) does not exist")
+    let missing = pg_err(SqlState.UndefinedFunction, str_fmt4("function %(%%%) does not exist", name, types, if types.len() > 0u64 { ", " } else { "" }, if untyped { "unknown" } else { pg_type_display_name(x.result_oid) }))
     if keys != 1u64 || direct.len() != (if spec.kind == AGG_MODE { 0u64 } else { 1u64 }) { fail move missing }
     spec.result_oid = x.result_oid
     if spec.kind == AGG_PCT_CONT {
@@ -2491,11 +2998,38 @@ fn compile_ordered_set(mut p: Parser, mut pl: Planner, st: EngineState, mut spec
     }
 }
 
-fn compile_aggregate(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, kind: u8) fails { PgError } {
-    if !pl.agg_allowed {
-        fail pg_err(SqlState.GroupingError, "aggregate functions are not allowed here")
+/// How many queries out the aggregate belongs: to the innermost one whose columns it reads, or this one if none.
+fn agg_depth(pl: Planner, spec: AggSpec) -> u64 {
+    for d in 0u64..pl.scopes.len() {
+        let read: Vec<u64> = []
+        for e in spec.args { collect_prog_loads(e, d, 0u64, std.u64.MAX, mut read) }
+        for e in spec.order { collect_prog_loads(e, d, 0u64, std.u64.MAX, mut read) }
+        collect_prog_loads(spec.filter, d, 0u64, std.u64.MAX, mut read)
+        if read.len() > 0u64 { return d }
     }
-    pl.agg_allowed = false
+    0u64
+}
+
+/// Make the programs of `spec` ones of the query `depth` levels out.
+fn lift_aggregate(mut spec: AggSpec, depth: u64) fails { PgError } {
+    for e in mut spec.args { lift_prog(mut e, depth)? }
+    for e in mut spec.order { lift_prog(mut e, depth)? }
+    lift_prog(mut spec.filter, depth)?
+}
+
+fn lift_prog(mut prog: ExprProg, depth: u64) fails { PgError } {
+    if prog.subs.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "an aggregate of an outer query cannot have a subquery in it") }
+    for i in 0u64..prog.code.len() {
+        let ins = prog.code[i]
+        if ins.op != OP_LOAD_OUTER { continue }
+        let left = ins.aux.to_u64() - depth
+        prog.code[i] = Instr { op: if left == 0u64 { OP_LOAD_COL } else { OP_LOAD_OUTER }, aux: left.to_u8(), arg: ins.arg }
+    }
+}
+
+fn compile_aggregate(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: ExprProg, kind: u8) fails { PgError } {
+    // Whether it may be here is known once its arguments tell of which query it is.
+    let allowed = std.mem.replace(mut pl.agg_allowed, false)
     let spec = AggSpec {
         kind,
         distinct: false,
@@ -2516,10 +3050,9 @@ fn compile_aggregate(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: 
         spec.distinct = p_eat_kw(mut p, "distinct")
         if !spec.distinct { let _ = p_eat_kw(mut p, "all") }
         while !p_is_sym(p, ")") && !p_is_kw(p, "order") && p.toks[p.pos].kind != TOK_EOF {
-            let arg = compile_expr(mut p, mut pl, st)?
+            let arg = if p_at_rel_star(p) { compile_row_star(mut p, mut pl, st)? } else { compile_expr(mut p, mut pl, st)? }
             if spec.args.len() == 0u64 { arg_oid = arg.result_oid }
-            if (kind == AGG_JSONB || kind == AGG_JSON) && arg.result_oid == OID_TIMESTAMP { emit_op(mut arg, OP_CALL_FN, 1u8, FN_TS_ISO) }
-            else if (kind == AGG_JSONB || kind == AGG_JSON) && arg.result_oid == OID_TIME { emit_op(mut arg, OP_CALL_FN, 1u8, FN_TIME_TEXT) }
+            if kind == AGG_JSONB || kind == AGG_JSON { let _ = emit_json_ready(st, mut arg, FN_ROW_TO_JSON) }
             spec.args.push(move arg)
             if !p_eat_sym(mut p, ",") { break }
         }
@@ -2553,10 +3086,30 @@ fn compile_aggregate(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: 
     pl.post_allowed = outer_post_allowed
     if kind < AGG_PCT_CONT { spec.result_oid = plain_agg_oid(st, spec, arg_oid)? }
     let out_oid = spec.result_oid
+    pl.agg_allowed = allowed
+    let depth = agg_depth(pl, spec)
+    if depth > 0u64 {
+        let at = pl.scopes.len() - 1u64 - depth
+        // A view counts its scopes from 0 again, so the last one of a level is meant.
+        let k = pl.agg_stack.len()
+        while k > 0u64 {
+            k -= 1u64
+            if pl.agg_stack[k].level != at { continue }
+            // Of a FROM it is none that PostgreSQL would take, but here it has always been one of this query.
+            if pl.agg_stack[k].in_from && allowed { depth = 0u64; break }
+            if !pl.agg_stack[k].allowed { break }
+            lift_aggregate(mut spec, depth)?
+            let slot = pl.scopes[at].cols.len() + pl.agg_stack[k].aggs.len()
+            pl.agg_stack[k].aggs.push(move spec)
+            emit_op(mut prog, OP_LOAD_OUTER, depth.to_u8(), slot.to_u32())
+            prog.result_oid = out_oid
+            return
+        }
+    }
+    if !allowed || depth > 0u64 { fail pg_err(SqlState.GroupingError, "aggregate functions are not allowed here") }
     // Aggregate values are appended to the group's representative row.
     let slot = current_width(pl) + pl.aggs.len()
     pl.aggs.push(move spec)
-    pl.agg_allowed = true
     emit_op(mut prog, OP_LOAD_COL, 0u8, slot.to_u32())
     prog.result_oid = out_oid
 }
@@ -2566,7 +3119,8 @@ fn compile_aggregate(mut p: Parser, mut pl: Planner, st: EngineState, mut prog: 
 pub fn plan_nested(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan fails { PgError } {
     enter_nesting(mut pl)?
     let outer_allowed = pl.agg_allowed
-    let outer_aggs = std.mem.take(mut pl.aggs)
+    pl.agg_stack.push(AggLevel { level: if pl.scopes.len() > 0u64 { pl.scopes.len() - 1u64 } else { 0u64 }, allowed: outer_allowed, in_from: pl.in_from, aggs: std.mem.take(mut pl.aggs) })
+    pl.in_from = false
     let outer_post = std.mem.take(mut pl.post)
     let outer_post_allowed = std.mem.replace(mut pl.post_allowed, false)
     let outer_in_agg = std.mem.replace(mut pl.in_agg, false)
@@ -2579,7 +3133,9 @@ pub fn plan_nested(mut p: Parser, mut pl: Planner, st: EngineState) -> QueryPlan
     pl.post = move outer_post
     pl.post_allowed = outer_post_allowed
     pl.in_agg = outer_in_agg
-    pl.aggs = move outer_aggs
+    let around = pl.agg_stack.pop() catch { NotFound => AggLevel { level: 0u64, allowed: false, in_from: false, aggs: [] } }
+    pl.in_from = around.in_from
+    pl.aggs = std.mem.take(mut around.aggs)
     pl.agg_allowed = outer_allowed
     pl.nesting = pl.nesting - 1u64
     move plan

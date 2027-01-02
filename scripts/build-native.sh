@@ -57,23 +57,77 @@ text_bytes() {
     fi
 }
 
+# The names of the global symbols that the members of a Mach-O archive define.
+macho_globals() {
+    nm -g -U "$1" 2>/dev/null | awk 'NF == 3 { print $3 }' | sort
+}
+
+# Drop the names of local symbols from the members of a Mach-O archive with the `strip -x` of
+# macOS, which keeps global symbols and relocations. The archive is replaced only if the new one
+# defines the same globals, links and is smaller; whatever goes wrong before that leaves it as it was.
+compact_macho_archive() {
+    local archive=$1 abs_archive tmp_dir before after
+    abs_archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
+    before=$(wc -c <"$abs_archive" | tr -d ' ')
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-compact.XXXXXX")
+    if strip_macho_members "$abs_archive" "$tmp_dir" && [ "$(wc -c <"$tmp_dir/new.a")" -lt "$before" ]; then
+        cat "$tmp_dir/new.a" >"$abs_archive"
+        # The index may not be older than the file.
+        ranlib "$abs_archive"
+        after=$(wc -c <"$abs_archive" | tr -d ' ')
+        echo "compact : $before -> $after bytes (Mach-O, local symbols stripped)"
+    else
+        echo "compact : Mach-O archive left as it was" >&2
+    fi
+    rm -rf "$tmp_dir"
+}
+
+# Write archive $1 without local symbols to $2/new.a. In a subshell, and each step is checked:
+# `set -e` does nothing in what an `if` calls.
+strip_macho_members() (
+    abs_archive=$1 tmp_dir=$2
+    skip() { echo "compact : Mach-O: $*" >&2; exit 1; }
+    mkdir "$tmp_dir/members" && cd "$tmp_dir/members" || skip "no directory for the members"
+    ar t "$abs_archive" | grep -v '^__\.SYMDEF' >"$tmp_dir/names" || skip "ar lists no members"
+    # Two members of one name would overwrite each other here.
+    [ -z "$(sort "$tmp_dir/names" | uniq -d)" ] || skip "two members have the same name"
+    ar x "$abs_archive" || skip "ar cannot extract the members"
+    set --
+    while IFS= read -r member; do
+        dst="$tmp_dir/members/$member"
+        chmod u+rw "$dst" && strip -x "$dst" || skip "strip refuses $member"
+        nm -g -U "$dst" >/dev/null || skip "nm cannot read the stripped $member"
+        set -- "$@" "$member"
+    done <"$tmp_dir/names"
+    ar rcs "$tmp_dir/new.a" "$@" && ranlib "$tmp_dir/new.a" || skip "ar or ranlib fails"
+    macho_globals "$abs_archive" >"$tmp_dir/globals.old" && macho_globals "$tmp_dir/new.a" >"$tmp_dir/globals.new" || skip "nm fails"
+    [ -s "$tmp_dir/globals.old" ] && cmp -s "$tmp_dir/globals.old" "$tmp_dir/globals.new" || skip "the global symbols are not the same"
+    # A relocation whose local symbol is gone shows in no list of symbols, but no linker takes it. It is
+    # given the members, from which it learns the architecture, and not the archive.
+    ld -r -o "$tmp_dir/linked.o" "$@" >"$tmp_dir/ld.log" 2>&1 || skip "the stripped members do not link: $(head -3 "$tmp_dir/ld.log")"
+)
+
 # Compact Linux/ELF static archives by merging `.text.*`, `.rodata.__blood_*`, `.rodata..*` /
 # `.rodata.qconst_*`, and `.data.rel.ro.*` micro-sections with `ld -r --force-group-allocation`
 # (dissolving ~2,100 STB_LOCAL COMDAT groups that cannot deduplicate outside this archive),
 # and stripping unneeded local symbols and `.llvm_addrsig`. On x86-64, compact_elf.py then merges
 # strings and applies the relocations within a section, which are most of them; elsewhere, or if it
 # meets something it does not know, only the names of local symbols go. Exports and undefined
-# symbols stay as they are, and so do the strings in trap messages. Skips Mach-O and degrades
-# gracefully on cross-targets whose arch the host linker cannot process.
+# symbols stay as they are, and so do the strings in trap messages. Mach-O archives go to
+# compact_macho_archive. Degrades gracefully on cross-targets whose arch the host linker cannot process.
 compact_archive() {
     local archive=$1 abs_archive before after saved tmp_dir members member
     [ -f "$archive" ] || return 0
     case "$TARGET" in
-        *darwin* | *windows*) return 0 ;;
+        *windows*) return 0 ;;
+        "" | *darwin*)
+            if [ "$(uname -s)" = Darwin ]; then
+                compact_macho_archive "$archive"
+                return 0
+            fi
+            [ -z "$TARGET" ] || return 0
+            ;;
     esac
-    if [ -z "$TARGET" ] && [ "$(uname -s)" = Darwin ]; then
-        return 0
-    fi
 
     local archiver=""
     if command -v ar >/dev/null 2>&1; then
@@ -225,11 +279,14 @@ PYEOF
 #
 #   - Strings go into .rodata, each one once, and only if something refers to them. `ld -r` neither
 #     merges equal strings nor drops unused ones; most of .blood_blame is unused.
+#   - The location of a trap says numeric.blood:42 and not pkg/bloodgres/src/numeric.blood:42. There
+#     are ten thousand of them.
 #   - Distances within a section are final. Those relocations are applied and dropped.
 #   - Other relocations against a local symbol refer to its section instead, and the symbol goes.
 #
 # Exports, undefined symbols, AArch64 mapping symbols ($x/$d), and relocations that need their symbol
 # (TLS, GOT) stay as they are. Exits with 3 and a reason if the object holds anything unexpected.
+import re
 import struct
 import sys
 
@@ -264,6 +321,9 @@ AARCH64_ALIGNED_LDST = {
     R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC,
 }
 AARCH64_KEEPS_SYMBOL = {311, 312} | set(range(512, 574))  # GOT and TLS relocations
+
+LOCATION_DIR = b"pkg/bloodgres/src/"
+LOCATION = re.compile(LOCATION_DIR + rb"\w+\.blood:[0-9:]+\0")
 
 NAME, TYPE, FLAGS, ADDR, OFFSET, SIZE, LINK, INFO, ALIGN, ENTSIZE = range(10)
 
@@ -350,19 +410,25 @@ def main(path, out_path):
             unsupported("reference to outside of %s" % names[sec].decode())
         return piece_of[sec][value]
 
-    used = set()
+    used, keep_whole = set(), set()
     for _, target, entries in relas:
         if target in piece_of:
             unsupported("relocations in a string section")
         for _, info, addend in entries:
             sec = syms[info >> 32][3]
             if sec in piece_of:
-                used.add((sec, string_target(sec, info >> 32, addend, target)))
+                start = string_target(sec, info >> 32, addend, target)
+                used.add((sec, start))
+                # The tables of trap locations refer to them by their own symbols.
+                if secs[target][FLAGS] & SHF_EXEC or syms[info >> 32][1] & 15 == STT_SECTION:
+                    keep_whole.add((sec, start))
 
     # Append the strings in use to .rodata.
     moved, places = {}, {}
     for sec, start in sorted(used):
         text = cstr(body[sec], start) + b"\0"
+        if LOCATION.fullmatch(text) and (sec, start) not in keep_whole:
+            text = text[len(LOCATION_DIR):]
         if text not in places:
             places[text] = len(body[rodata])
             body[rodata].extend(text)
@@ -511,7 +577,21 @@ PYEOF
                 continue
             fi
 
+            # Once all code is in one section, no linker can leave out the functions that nothing uses.
             cur="$obj"
+            roots=$(nm -g "$obj" 2>/dev/null | awk 'NF == 3 { printf " -u %s", $3 }')
+            for tool in $linkers; do
+                [ -n "$roots" ] || break
+                # shellcheck disable=SC2086
+                if command -v "$tool" >/dev/null 2>&1 &&
+                    "$tool" -r --gc-sections $roots "$cur" -o "$tmp_dir/used.o" 2>/dev/null &&
+                    [ "$(nm -g "$tmp_dir/used.o" 2>/dev/null | awk 'NF == 3 { print $3 }')" = \
+                        "$(nm -g "$obj" | awk 'NF == 3 { print $3 }')" ]; then
+                    cur="$tmp_dir/used.o"
+                    break
+                fi
+                rm -f "$tmp_dir/used.o"
+            done
             for tool in $linkers; do
                 if command -v "$tool" >/dev/null 2>&1; then
                     if "$tool" -r --force-group-allocation -T "$tmp_dir/merge_rodata.lds" "$cur" -o "$tmp_dir/merged.o" 2>/dev/null &&
@@ -531,7 +611,7 @@ PYEOF
                 fi
             done
             cp "$cur" "$dst"
-            rm -f "$tmp_dir/merged.o"
+            rm -f "$tmp_dir/used.o" "$tmp_dir/merged.o"
 
             for tool in $strippers; do
                 if command -v "$tool" >/dev/null 2>&1; then

@@ -47,6 +47,85 @@ pub struct MergePlan {
     pub checks: Vec<ExprProg>
     pub guards: Vec<ExprProg>
     pub only: bool = false      // the partitions of the target are left alone
+    pub view: Vec<QueryPlan> = []   // of a view with INSTEAD OF triggers, which is the target itself: its rows
+    pub sys: u8 = 0u8           // RETURNING also reads SYS_CTID and SYS_TABLEOID, in columns behind the source,
+    pub old_new: bool = false   // and then the target's columns as OLD and again as NEW (merge_return)
+}
+
+/// The target of a MERGE that names a view: what its columns are of the table below it.
+struct MergeTarget {
+    ti: u64
+    vti: i64 = -1i64            // the view, or -1
+    cols: Vec<i64> = []         // for each column of the view that of the table, or -1 for an expression
+    filter: ExprProg
+}
+
+fn not_mergeable(name: str, why: str) -> PgError {
+    PgError { state: custom_state("55000"), message: with_field(with_field(str_fmt1("cannot merge into view \"%\"", name), F_DETAIL, why), F_HINT, "To enable merging into the view, provide INSTEAD OF triggers for its actions.") }
+}
+
+/// What a MERGE into the view `plan` changes: one table, without anything that hides which row is which.
+fn view_target(st: EngineState, name: str, plan: QueryPlan) -> MergeTarget fails { PgError } {
+    let plain = plan.ctes.len() == 0u64 && plan.limit.code.len() + plan.offset.code.len() == 0u64 && plan.body.op == SET_LEAF && plan.body.core.len() == 1u64
+    if !plain { fail not_mergeable(name, "Views containing WITH, LIMIT, OFFSET, UNION, INTERSECT, or EXCEPT are not automatically updatable.") }
+    let core: view CorePlan = plan.body.core[0u64]
+    if core.has_agg || core.distinct != DISTINCT_NONE || core.post.len() > 0u64 { fail not_mergeable(name, "Views containing GROUP BY, HAVING, DISTINCT, or functions over several rows are not automatically updatable.") }
+    if core.from.len() != 1u64 || core.const_rows.len() > 0u64 { fail not_mergeable(name, "Views that do not select from a single table or view are not automatically updatable.") }
+    let item: view FromItem = core.from[0u64]
+    let t = MergeTarget { ti: item.index, filter: core.where_prog.clone() }
+    let below: Vec<i64> = []
+    if item.src == SRC_SUB && !item.guarded && !item.paren_join && item.sub.len() == 1u64 {
+        t = view_target(st, name, item.sub[0u64])?
+        below = t.cols.clone()
+        if core.where_prog.subs.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "MERGE into a view over a view is not supported when its WHERE has a subquery") }
+        let place: Vec<u64> = []
+        for c in below { place.push(if c >= 0i64 { c.to_u64() } else { std.u64.MAX }) }
+        for ins in core.where_prog.code { if ins.op == OP_LOAD_COL && place[ins.arg.to_u64()] == std.u64.MAX { fail pg_err(SqlState.FeatureNotSupported, "MERGE into a view that filters by an expression of another view is not supported") } }
+        if core.where_prog.code.len() > 0u64 { and_term(mut t.filter, core.where_prog, 0u64, core.where_prog.code.len(), place) }
+    } else if item.src == SRC_TABLE {
+        for c in 0u64..st.tables[item.index].cols.len() { below.push(c.to_i64()) }
+    } else { fail if item.guarded { pg_err(SqlState.FeatureNotSupported, "MERGE into a view over a table with row-level security is not supported") } else { not_mergeable(name, "Views that do not select from a single table or view are not automatically updatable.") } }
+    t.cols = []
+    for i in 0u64..core.cols.len() {
+        let code: view Vec<Instr> = core.targets[i].code
+        t.cols.push(if code.len() == 1u64 && code[0u64].op == OP_LOAD_COL && code[0u64].arg.to_u64() < below.len() { below[code[0u64].arg.to_u64()] } else { -1i64 })
+    }
+    move t
+}
+
+/// The column of the table that a SET or INSERT of a MERGE names.
+fn merge_col(st: EngineState, t: MergeTarget, name: str) -> u64 fails { PgError } {
+    let at: view TableDef = st.tables[if t.vti >= 0i64 { t.vti.to_u64() } else { t.ti }]
+    let ci = find_col_idx(at.cols, name)
+    if ci < 0i64 { fail pg_err_of2(SqlState.UndefinedColumn, "column \"%\" of relation \"%\" does not exist", name, at.name) }
+    if t.vti < 0i64 { return ci.to_u64() }
+    if t.cols[ci.to_u64()] < 0i64 { fail pg_err_detail(SqlState.FeatureNotSupported, str_fmt2("cannot merge into column \"%\" of view \"%\"", name, at.name), "View columns that are not columns of their base relation are not updatable.") }
+    t.cols[ci.to_u64()].to_u64()
+}
+
+/// Write the names that `SET` at the cursor gives columns as those of the table, and give back what was there.
+@overflow(wrap)
+fn rename_set_columns(mut p: Parser, st: EngineState, t: MergeTarget) -> Vec<(u64, str)> fails { PgError } {
+    let was: Vec<(u64, str)> = []
+    let at = p.pos
+    let depth: u64 = 0u64
+    let cases: u64 = 0u64
+    let target = true
+    while at < p.toks.len() && p.toks[at].kind != TOK_EOF {
+        if p_sym_at(p, at, "(") { depth = depth + 1u64 }
+        else if p_sym_at(p, at, ")") { if depth == 0u64 { break }; depth = depth - 1u64 }
+        else if target && p.toks[at].kind == TOK_IDENT {
+            if p_sym_at(p, at + 1u64, ".") { fail PgError { state: SqlState.UndefinedColumn, message: with_field(str_fmt2("column \"%\" of relation \"%\" does not exist", p.toks[at].text, st.tables[t.vti.to_u64()].name), F_HINT, "SET target columns cannot be qualified with the relation name.") } }
+            let to = merge_col(st, t, p.toks[at].text)?
+            was.push((at, std.mem.replace(mut p.toks[at].text, st.tables[t.ti].cols[to].name.clone())))
+        } else if target && p_sym_at(p, at, "=") { target = false }
+        else if depth == 0u64 && p_sym_at(p, at, ",") { target = true }
+        else if p_kw_at(p, at, "case") { cases = cases + 1u64 }
+        else if cases > 0u64 && p_kw_at(p, at, "end") { cases = cases - 1u64 }
+        else if depth == 0u64 && cases == 0u64 && (p_kw_at(p, at, "when") || p_kw_at(p, at, "returning") || p_sym_at(p, at, ";")) { break }
+        at = at + 1u64
+    }
+    move was
 }
 
 @overflow(wrap)
@@ -64,38 +143,37 @@ fn check_merge_source(source: Vec<FromItem>, target_width: u64) fails { PgError 
 }
 
 @overflow(wrap)
-fn parse_merge_insert(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, mut w: MergeWhen) fails { PgError } {
-    if p_is_sym(p, "(") {
+fn parse_merge_insert(mut p: Parser, mut pl: Planner, st: EngineState, t: MergeTarget, mut w: MergeWhen) fails { PgError } {
+    let ti = t.ti
+    let listed = p_is_sym(p, "(")
+    if listed {
         p.pos = p.pos + 1u64
         while !p_is_sym(p, ")") && !p_at_end(p) {
             let cn = p_expect_ident(mut p)?
-            let ci = find_col_idx(st.tables[ti].cols, cn)
-            if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", cn) }
-            if w.insert_targets.contains(ci.to_u64()) { fail pg_err_of(SqlState.SyntaxError, "column '%' specified more than once", cn) }
-            w.insert_targets.push(ci.to_u64())
+            let ci = merge_col(st, t, cn)?
+            if w.insert_targets.contains(ci) { fail pg_err_of(custom_state("42701"), "column \"%\" specified more than once", cn) }
+            w.insert_targets.push(ci)
             if !p_eat_sym(mut p, ",") { break }
         }
         p_require_sym(mut p, ")")?
     } else {
-        for ci in 0u64..st.tables[ti].cols.len() { w.insert_targets.push(ci) }
+        if t.vti < 0i64 { for ci in 0u64..st.tables[ti].cols.len() { w.insert_targets.push(ci) } }
+        else { for c in st.tables[t.vti.to_u64()].cols { w.insert_targets.push(if t.cols[w.insert_targets.len()] < 0i64 { std.u64.MAX } else { t.cols[w.insert_targets.len()].to_u64() }) } }
     }
+    let overriding_user = p_is_kw(p, "overriding") && p_kw_at(p, p.pos + 1u64, "user")
     let overriding_system = false
     if p_eat_kw(mut p, "overriding") {
         overriding_system = p_eat_kw(mut p, "system")
         if !overriding_system { p_require_kw(mut p, "user")? }
         p_require_kw(mut p, "value")?
     }
-    if p_eat_kw(mut p, "default") {
+    if !listed && p_eat_kw(mut p, "default") {
         p_require_kw(mut p, "values")?
         w.default_values = true
         w.insert_targets = Vec.new()
         return
     }
-    if !p_eat_kw(mut p, "values") {
-        w.default_values = true
-        w.insert_targets = Vec.new()
-        return
-    }
+    if !p_eat_kw(mut p, "values") { fail pg_err_of(SqlState.SyntaxError, "syntax error at or near \"%\"", p_peek(p).text) }
     p_require_sym(mut p, "(")?
     let vi: u64 = 0u64
     while !p_is_sym(p, ")") && !p_at_end(p) {
@@ -105,6 +183,14 @@ fn parse_merge_insert(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, 
             let expr = compile_expr(mut p, mut pl, st)?
             if vi < w.insert_targets.len() {
                 let dest = w.insert_targets[vi]
+                if dest == std.u64.MAX { let _ = merge_col(st, t, st.tables[t.vti.to_u64()].cols[vi].name)? }
+                // The value given to an identity column is the one not taken.
+                if overriding_user && st.tables[ti].cols[dest].identity != 0u8 {
+                    w.insert_values.push(empty_prog())
+                    vi = vi + 1u64
+                    if !p_eat_sym(mut p, ",") { break }
+                    continue
+                }
                 if st.tables[ti].cols[dest].generated_toks.len() > 0u64 {
                     fail generated_error(st.tables[ti].cols[dest], true)
                 }
@@ -112,6 +198,7 @@ fn parse_merge_insert(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, 
                     fail generated_error(st.tables[ti].cols[dest], true)
                 }
                 infer_param(mut pl, mut expr, 0u64, expr.code.len(), st.tables[ti].cols[dest].oid)
+                assign_typed(st, mut expr, st.tables[ti].cols[dest].oid)
             }
             w.insert_values.push(move expr)
         }
@@ -119,13 +206,14 @@ fn parse_merge_insert(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, 
         if !p_eat_sym(mut p, ",") { break }
     }
     p_require_sym(mut p, ")")?
+    if !listed && w.insert_values.len() < w.insert_targets.len() { w.insert_targets.truncate(w.insert_values.len()) }
     if w.insert_values.len() != w.insert_targets.len() {
         fail pg_err(SqlState.SyntaxError, if w.insert_values.len() > w.insert_targets.len() { "INSERT has more expressions than target columns" } else { "INSERT has more target columns than expressions" })
     }
 }
 
 @overflow(wrap)
-fn parse_merge_when(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, level: u64, target_width: u64) -> MergeWhen fails { PgError } {
+fn parse_merge_when(mut p: Parser, mut pl: Planner, st: EngineState, t: MergeTarget, level: u64, target_width: u64) -> MergeWhen fails { PgError } {
     let kind = if p_eat_kw(mut p, "matched") {
         MERGE_WHEN_MATCHED
     } else {
@@ -169,7 +257,10 @@ fn parse_merge_when(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, le
         if p_eat_kw(mut p, "update") {
             p_require_kw(mut p, "set")?
             w.action = MERGE_ACT_UPDATE
-            parse_assignments(mut p, mut pl, st, ti, mut w.assigns)?
+            // The statement may be kept and planned again, so the names go back.
+            let was = if t.vti >= 0i64 { rename_set_columns(mut p, st, t)? } else { [] }
+            parse_assignments(mut p, mut pl, st, t.ti, mut w.assigns)?
+            for w in was { p.toks[w.0].text = w.1.clone() }
         } else if p_eat_kw(mut p, "delete") {
             w.action = MERGE_ACT_DELETE
         } else {
@@ -178,7 +269,7 @@ fn parse_merge_when(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, le
     } else {
         p_require_kw(mut p, "insert")?
         w.action = MERGE_ACT_INSERT
-        parse_merge_insert(mut p, mut pl, st, ti, mut w)?
+        parse_merge_insert(mut p, mut pl, st, t, mut w)?
     }
     for i in mask_lo..mask_hi { pl.scopes[level].cols[i] = saved[i - mask_lo].clone() }
     move w
@@ -188,19 +279,50 @@ fn parse_merge_when(mut p: Parser, mut pl: Planner, st: EngineState, ti: u64, le
 pub fn plan_merge(mut p: Parser, mut pl: Planner, st: EngineState) -> MergePlan fails { PgError } {
     p.pos = p.pos + 1u64
     p_require_kw(mut p, "into")?
-    let (ti, only) = dml_target_ex(mut p, mut pl, st, 0u8)?
+    let target = MergeTarget { ti: 0u64, filter: empty_prog() }
+    let only = false
+    let rows_of: Vec<QueryPlan> = []
+    let named = if p_is_kw(p, "only") { p.pos + 1u64 } else { p.pos }
+    let peek = Parser { toks: [], pos: 0u64 }
+    for i in named..p.toks.len() { if i > named + 5u64 { break }; peek.toks.push(p.toks[i].clone()) }
+    let vti = if peek.toks.len() > 0u64 && p_peek(peek).kind == TOK_IDENT { find_rel(st, pl.env.snap, p_parse_qualified_name(mut peek)?) } else { -1i64 }
+    if vti >= 0i64 && st.tables[vti.to_u64()].relkind == REL_VIEW {
+        p.pos = named + peek.pos
+        target = merge_view_target(mut pl, st, vti.to_u64(), mut rows_of)?
+    } else {
+        let (ti, alone) = dml_target_ex(mut p, mut pl, st, 0u8)?
+        target.ti = ti
+        only = alone
+    }
+    let ti = target.ti
+    let shown: view TableDef = st.tables[if target.vti >= 0i64 { target.vti.to_u64() } else { ti }]
     if table_has_any_rule(st, pl.env.snap, st.tables[ti].oid) {
         fail pg_err(SqlState.FeatureNotSupported, "MERGE is not supported for relations with rules")
     }
-    let alias = dml_alias(mut p, st.tables[ti].name)?
+    let alias = dml_alias(mut p, shown.name)?
 
     let scope = scope_new()
-    for col in st.tables[ti].cols { scope_push_col(mut scope, alias, col.name, col.oid, false) }
+    scope = scope_of_table(alias, st.tables[ti])
     pl.scopes.push(move scope)
     let level = pl.scopes.len() - 1u64
     let checks = compile_checks(mut pl, st, ti)?
-    let with_xmin = push_xmin(mut pl.scopes[level], p.toks, alias)
+    let with_xmin = rows_of.len() == 0u64 && push_header(mut pl.scopes[level], p.toks, alias)
     let target_width = current_width(pl)
+    // Of a view only its own columns are known, by its names.
+    let star: Vec<u64> = []
+    if target.vti >= 0i64 {
+        for c in mut pl.scopes[level].cols { if !c.hidden { c.rel = ""; c.name = ""; c.hidden = true; c.qualified_only = true } }
+        for i in 0u64..target.cols.len() {
+            let name = shown.cols[i].name.clone()
+            if target.cols[i] < 0i64 {
+                for t in p.toks { if t.kind == TOK_IDENT && lowers_to(name, ascii_lower(t.text)) { fail pg_err_of2(SqlState.FeatureNotSupported, "MERGE cannot read or change column \"%\" of view \"%\", which is an expression", name, shown.name) } }
+                continue
+            }
+            let c = target.cols[i].to_u64()
+            star.push(c)
+            pl.scopes[level].cols[c] = ScopeCol { rel: ascii_lower(alias), name: ascii_lower(name), label: name.clone(), oid: st.tables[ti].cols[c].oid, qualified_only: false, coll_oid: st.tables[ti].cols[c].collation_oid, virt: virtual_toks(st.tables[ti].cols, c) }
+        }
+    } else { for i in 0u64..target_width { star.push(i) } }
 
     p_require_kw(mut p, "using")?
     let source: Vec<FromItem> = Vec.new()
@@ -208,13 +330,16 @@ pub fn plan_merge(mut p: Parser, mut pl: Planner, st: EngineState) -> MergePlan 
     parse_from_item(mut p, mut pl, st, mut source, JOIN_CROSS)?
     pl.from_floor = 0u64
     check_merge_source(source, target_width)?
+    for i in target_width..current_width(pl) {
+        if pl.scopes[level].cols[i].rel.len() > 0u64 && pl.scopes[level].cols[i].rel == ascii_lower(alias) { fail pg_err_detail(custom_state("42712"), str_fmt1("name \"%\" specified more than once", alias), "The name is used both as MERGE target table and data source.") }
+    }
 
     p_require_kw(mut p, "on")?
     let on_prog = compile_bool_expr(mut p, mut pl, st, "MERGE ON")?
 
     let whens: Vec<MergeWhen> = Vec.new()
     while p_eat_kw(mut p, "when") {
-        whens.push(parse_merge_when(mut p, mut pl, st, ti, level, target_width)?)
+        whens.push(parse_merge_when(mut p, mut pl, st, target, level, target_width)?)
     }
     if whens.len() == 0u64 {
         fail pg_err(SqlState.SyntaxError, "MERGE must contain at least one WHEN clause")
@@ -222,7 +347,54 @@ pub fn plan_merge(mut p: Parser, mut pl: Planner, st: EngineState) -> MergePlan 
 
     let returning: Vec<ExprProg> = Vec.new()
     let ret_cols: Vec<ColDesc> = Vec.new()
-    parse_returning(mut p, mut pl, st, mut returning, mut ret_cols)?
+    let sys: u8 = 0u8
+    let old_new = false
+    if p_eat_kw(mut p, "returning") {
+        // `*` shows the source first. A row that only the target has has no source row.
+        let order = pl.scopes[level].first.clone()
+        for i in target_width..current_width(pl) {
+            if !order.contains(i) { order.push(i) }
+            for w in whens { if w.kind == MERGE_WHEN_NOT_MATCHED_SOURCE { pl.scopes[level].cols[i].nullable_join = true } }
+        }
+        for i in star { order.push(i) }
+        let ReturningAliases { old, new } = parse_returning_aliases(mut p, pl.scopes[level])?
+        let wanted: [bool; 4] = [false, false, false, false]
+        for i in p.pos..p.toks.len() {
+            if p.toks[i].kind != TOK_IDENT { continue }
+            let w = ascii_lower(p.toks[i].text)
+            if text_is(w, "ctid") { wanted[0u64] = true }
+            if text_is(w, "tableoid") { wanted[1u64] = true }
+            if w == old && p_sym_at(p, i + 1u64, ".") { wanted[2u64] = true }
+            if w == new && p_sym_at(p, i + 1u64, ".") { wanted[2u64] = true }
+        }
+        for c in pl.scopes[level].cols { if c.rel == old || c.rel == new { wanted[2u64] = false } }
+        let rel = ascii_lower(alias)
+        if wanted[0u64] && rows_of.len() == 0u64 { sys = SYS_CTID; pl.scopes[level].cols.push(ScopeCol { rel: rel.clone(), name: "ctid", label: "ctid", oid: OID_TID, qualified_only: false, hidden: true }) }
+        if wanted[1u64] { sys = sys | SYS_TABLEOID; pl.scopes[level].cols.push(ScopeCol { rel: move rel, name: "tableoid", label: "tableoid", oid: OID_OID, qualified_only: false, hidden: true }) }
+        if wanted[2u64] {
+            old_new = true
+            for of in [old, new] {
+                for i in 0u64..st.tables[ti].cols.len() {
+                    let c = pl.scopes[level].cols[i].clone()
+                    if !c.hidden { c.rel = of.clone() }
+                    c.qualified_only = true
+                    c.nullable_join = true
+                    pl.scopes[level].cols.push(move c)
+                }
+            }
+            // `old.*` and `new.*` show the columns as the view has them, like `t.*`.
+            let base = current_width(pl) - 2u64 * st.tables[ti].cols.len()
+            for k in 0u64..2u64 { for i in star { if i < st.tables[ti].cols.len() { order.push(base + k * st.tables[ti].cols.len() + i) } } }
+        }
+        pl.scopes[level].order = move order
+        pl.in_merge = true
+        while true {
+            parse_target(mut p, mut pl, st, mut returning, mut ret_cols)?
+            if !p_eat_sym(mut p, ",") { break }
+        }
+        pl.in_merge = false
+    }
+    let full_width = current_width(pl)
     let _ = try pl.scopes.pop()
     let want = PRIV_SELECT
     let read_cols: Vec<u64> = []
@@ -233,6 +405,11 @@ pub fn plan_merge(mut p: Parser, mut pl: Planner, st: EngineState) -> MergePlan 
     let has_del = false
     collect_prog_loads(on_prog, 0u64, 0u64, target_width, mut read_cols)
     for r in returning { collect_prog_loads(r, 0u64, 0u64, target_width, mut read_cols) }
+    // OLD and NEW show the columns of the target again, which takes the same right.
+    if old_new {
+        let n = st.tables[ti].cols.len()
+        for r in returning { for k in 1u64..3u64 { collect_prog_loads(r, 0u64, full_width - k * n, full_width - (k - 1u64) * n, mut read_cols) } }
+    }
     for w in whens {
         collect_prog_loads(w.cond, 0u64, 0u64, target_width, mut read_cols)
         if w.action == MERGE_ACT_INSERT {
@@ -248,12 +425,23 @@ pub fn plan_merge(mut p: Parser, mut pl: Planner, st: EngineState) -> MergePlan 
             want = want | PRIV_DELETE; has_del = true
         }
     }
+    let caller = pl.env.snap.role
+    if target.vti >= 0i64 && !pl.describe && rows_of.len() == 0u64 {
+        // The caller needs its rights on the view, whose owner needs them on the table.
+        for (right, cols, needed) in [(PRIV_SELECT, read_cols.clone(), true), (PRIV_INSERT, ins_cols.clone(), has_ins), (PRIV_UPDATE, upd_cols.clone(), has_upd)] {
+            let seen: Vec<u64> = []
+            for i in 0u64..target.cols.len() { if target.cols[i] >= 0i64 && cols.contains(target.cols[i].to_u64()) { seen.push(i) } }
+            if needed { need_cols(st, pl.env.snap, target.vti.to_u64(), right, seen)? }
+        }
+        if has_del { need_table(pl, st, target.vti.to_u64(), PRIV_DELETE)? }
+        pl.env.snap.role = owner_of(st, pl.env.snap, SEC_RELATION, shown.oid)
+    }
     if !pl.describe {
         need_cols(st, pl.env.snap, ti, PRIV_SELECT, read_cols)?
         if has_ins { need_cols(st, pl.env.snap, ti, PRIV_INSERT, ins_cols)? }
         if has_upd { need_cols(st, pl.env.snap, ti, PRIV_UPDATE, upd_cols)? }
         if has_del { need_table(pl, st, ti, PRIV_DELETE)? }
-        if pl.env.snap.role != ROLE_POSTGRES {
+        if caller != ROLE_POSTGRES {
             for fi in 0u64..source.len() {
                 let item: view FromItem = source[fi]
                 if item.priv_ti < 0i64 && !item.paren_join { continue }
@@ -267,13 +455,32 @@ pub fn plan_merge(mut p: Parser, mut pl: Planner, st: EngineState) -> MergePlan 
                     for e in w.insert_values { collect_prog_loads(e, 0u64, lo, hi, mut used) }
                     for a in w.assigns { collect_prog_loads(a.prog, 0u64, lo, hi, mut used) }
                 }
-                check_from_item_privs(st, pl.env.snap, item, used)?
+                let as_caller = pl.env.snap.clone()
+                as_caller.role = caller
+                check_from_item_privs(st, as_caller, item, used)?
             }
         }
     }
+    if rows_of.len() > 0u64 {
+        for (ev, needed) in [(ON_INSERT, has_ins), (ON_UPDATE, has_upd), (ON_DELETE, has_del)] {
+            let what = if ev == ON_INSERT { "INSERT" } else if ev == ON_UPDATE { "UPDATE" } else { "DELETE" }
+            if needed && trigger_set(st, pl.env.snap, ti, ev, []).instead_row.len() == 0u64 { fail not_mergeable(shown.name, str_fmt1("The view has no INSTEAD OF % trigger.", what)) }
+        }
+        return MergePlan { ti, view: move rows_of, sys, old_new, guards: [], with_xmin, source: move source, on_prog: move on_prog, whens: move whens, returning: move returning, ret_cols: move ret_cols, checks: [] }
+    }
     let shown = if returning.len() > 0u64 { PRIV_SELECT } else { 0u32 }
     let guards = target_guards(mut pl, st, ti, 0u32, [[PRIV_SELECT, 0u32], [want & PRIV_INSERT, shown], [want & PRIV_UPDATE, PRIV_SELECT], [0u32, 0u32], [want & PRIV_UPDATE, 0u32], [want & PRIV_DELETE, 0u32]])?
-    MergePlan { ti, only, guards: move guards, with_xmin, source: move source, on_prog: move on_prog, whens: move whens, returning: move returning, ret_cols: move ret_cols, checks: move checks }
+    pl.env.snap.role = caller
+    if target.filter.code.len() > 0u64 && !pl.describe {
+        // The rows the view leaves out are not there.
+        while guards.len() < 6u64 { guards.push(empty_prog()) }
+        let place: Vec<u64> = []
+        for i in 0u64..st.tables[ti].cols.len() { place.push(i) }
+        let seen = target.filter.clone()
+        if guards[GUARD_SEEN].code.len() > 0u64 { fail pg_err(SqlState.FeatureNotSupported, "MERGE into a view over a table with row-level security is not supported") }
+        guards[GUARD_SEEN] = move seen
+    }
+    MergePlan { ti, only, sys, old_new, guards: move guards, with_xmin, source: move source, on_prog: move on_prog, whens: move whens, returning: move returning, ret_cols: move ret_cols, checks: move checks }
 }
 
 struct MergeWork {
@@ -283,6 +490,7 @@ struct MergeWork {
     orig_first_xmin: u64
     pre_cols: Vec<Val>
     pre_xmin: i64
+    pre_header: Val = Val.Null      // for a statement that names xmin and the like
 }
 
 struct MergeRt {
@@ -294,11 +502,12 @@ struct MergeRt {
     any_br: bool
 }
 
-@overflow(wrap)
-fn build_merge_joined(cols: Vec<Val>, with_xmin: bool, xmin: i64, src_full: Vec<Val>, target_width: u64) -> Vec<Val> {
+fn build_merge_joined(cols: Vec<Val>, with_xmin: bool, xmin: i64, src_full: Vec<Val>, target_width: u64) -> Vec<Val> { merge_joined(cols, with_xmin, Val.Int(xmin), src_full, target_width) }
+
+fn merge_joined(cols: Vec<Val>, with_xmin: bool, head: Val, src_full: Vec<Val>, target_width: u64) -> Vec<Val> {
     let out: Vec<Val> = Vec.with_capacity(src_full.len())
     for v in cols { out.push(v.clone()) }
-    if with_xmin { out.push(Val.Int(xmin)) }
+    if with_xmin { out.push(head.clone()) }
     for i in target_width..src_full.len() { out.push(src_full[i].clone()) }
     move out
 }
@@ -320,10 +529,6 @@ fn build_merge_insert_row(mut st: EngineState, ti: u64, w: MergeWhen, src_row: V
     }
     for c in 0u64..ncols {
         if !supplied[c] { row[c] = column_default(mut st, ti, c, env, mut cx)? }
-    }
-    let pk = st.tables[ti].pk_col
-    if pk >= 0i32 && val_is_null(row[pk.to_u64()]) && !supplied[pk.to_u64()] {
-        row[pk.to_u64()] = coerce_to_column(st, Val.Int(next_sequence_value(mut st, ti)?), st.tables[ti].cols[pk.to_u64()])?
     }
     move row
 }
@@ -416,11 +621,12 @@ fn merge_scan_work(st: EngineState, tx: TxnState, plan: MergePlan, sources: Vec<
                     if guarded && !eval_pred(plan.guards[GUARD_SEEN], cur, st, env, mut cx)? { continue }
                     let xmin = seen_xmin(st, tx.snapshot, row)
                     let first_xmin = if row.undo.len() > 0u64 { row.undo[0u64].xmin } else { row.xmin }
-                    let joined = build_merge_joined(cur, plan.with_xmin, xmin, sources[k], target_width)
+                    let head = if plan.with_xmin { header_of(st, tx.snapshot, row) } else { Val.Null }
+                    let joined = merge_joined(cur, plan.with_xmin, head, sources[k], target_width)
                     if eval_pred(plan.on_prog, joined, st, env, mut cx)? {
                         any_hit = true
                         if by_src && !matched_ids.contains(row.row_id) { matched_ids.push(row.row_id) }
-                        work.push(MergeWork { src_idx: k, matched: true, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin })
+                        work.push(MergeWork { src_idx: k, matched: true, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin, pre_header: move head })
                     }
                 }
             }
@@ -436,7 +642,7 @@ fn merge_scan_work(st: EngineState, tx: TxnState, plan: MergePlan, sources: Vec<
                     if guarded && !eval_pred(plan.guards[GUARD_SEEN], cur, st, env, mut cx)? { continue }
                     let xmin = seen_xmin(st, tx.snapshot, row)
                     let first_xmin = if row.undo.len() > 0u64 { row.undo[0u64].xmin } else { row.xmin }
-                    work.push(MergeWork { src_idx: std.u64.MAX, matched: false, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin })
+                    work.push(MergeWork { src_idx: std.u64.MAX, matched: false, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin, pre_header: if plan.with_xmin { header_of(st, tx.snapshot, row) } else { Val.Null } })
                 }
             }
         }
@@ -460,11 +666,12 @@ fn merge_scan_work(st: EngineState, tx: TxnState, plan: MergePlan, sources: Vec<
                 if plan.guards.len() > 0u64 && !eval_pred(plan.guards[GUARD_SEEN], cur, st, env, mut cx)? { continue }
                 let xmin = seen_xmin(st, tx.snapshot, row)
                 let first_xmin = if row.undo.len() > 0u64 { row.undo[0u64].xmin } else { row.xmin }
-                let joined = build_merge_joined(cur, plan.with_xmin, xmin, sources[k], target_width)
+                let head = if plan.with_xmin { header_of(st, tx.snapshot, row) } else { Val.Null }
+                let joined = merge_joined(cur, plan.with_xmin, head, sources[k], target_width)
                 if eval_pred(plan.on_prog, joined, st, env, mut cx)? {
                     any_hit = true
                     if by_src && !matched_ids.contains(row.row_id) { matched_ids.push(row.row_id) }
-                    work.push(MergeWork { src_idx: k, matched: true, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin })
+                    work.push(MergeWork { src_idx: k, matched: true, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin, pre_header: move head })
                 }
             }
         }
@@ -483,7 +690,7 @@ fn merge_scan_work(st: EngineState, tx: TxnState, plan: MergePlan, sources: Vec<
                 if guarded && !eval_pred(plan.guards[GUARD_SEEN], cur, st, env, mut cx)? { continue }
                 let xmin = seen_xmin(st, tx.snapshot, row)
                 let first_xmin = if row.undo.len() > 0u64 { row.undo[0u64].xmin } else { row.xmin }
-                work.push(MergeWork { src_idx: std.u64.MAX, matched: false, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin })
+                work.push(MergeWork { src_idx: std.u64.MAX, matched: false, orig_row_id: row.row_id, orig_first_xmin: first_xmin, pre_cols: move cur, pre_xmin: xmin, pre_header: if plan.with_xmin { header_of(st, tx.snapshot, row) } else { Val.Null } })
             }
         }
     }
@@ -516,15 +723,14 @@ fn merge_not_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, mut
                 let .Some(left) = fire_before_row(mut st, mut tx, rt.ins_br, ti, ON_INSERT, .None, .Some(move row), 0i64)? else { return 0u64 }
                 row = move left
             }
-            advance_sequence(mut st, ti, row)?
             let wait = merge_check_row(st, tx, plan, mut row, .None, env, mut cx)?
             if wait != 0u64 { return wait }
-            if plan.returning.len() > 0u64 {
-                let shown = build_merge_joined(row, plan.with_xmin, tx_display_xmin(tx).to_i64(), src_row, rt.target_width)
-                run.ret_rows.push(project_row(plan.returning, shown, st, env, mut cx)?)
-            }
             if run.record { run.changes.push(RowChange { ti, old: .None, new: .Some(row.clone()), part_id: run.cur_part_id }) }
             let id = store_row(mut st, mut tx, ti, row.clone())?
+            if plan.returning.len() > 0u64 {
+                let shown = merge_joined(row, plan.with_xmin, new_header(tx, false), src_row, rt.target_width)
+                merge_return(plan, "INSERT", ti, id, [], row, move shown, st, env, mut cx, mut run)?
+            }
             run.done.push(RowUndo { ti, at: own_row_at(st.tables[ti].rows, id, tx.xid), prior: .None })
             note_use(mut cx, st.tables[ti].oid, COUNT_INSERT, 1u64)
             run.affected = run.affected + 1u64
@@ -548,7 +754,11 @@ fn merge_apply_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, m
         }
         if st.tables[ti].rows[ri].xmax == tx.xid { return 0u64 }
         if run.record { run.changes.push(RowChange { ti, old: .Some(cur_cols.clone()), new: .None, old_xmin: cur_xmin, part_id: run.cur_part_id }) }
-        if plan.returning.len() > 0u64 { run.ret_rows.push(project_row(plan.returning, joined, st, env, mut cx)?) }
+        if plan.returning.len() > 0u64 {
+            let shown = joined.clone()
+            if plan.with_xmin { shown[cur_cols.len()] = header(cur_xmin, tx_display_xmin(tx).to_i64(), tx.cid) }
+            merge_return(plan, "DELETE", ti, orig_row_id, cur_cols, [], move shown, st, env, mut cx, mut run)?
+        }
         journaled_delete(mut st, mut tx, ti, ri, mut run.done)
         note_use(mut cx, st.tables[ti].oid, COUNT_DELETE, 1u64)
         rt.touched.push(orig_row_id)
@@ -578,8 +788,8 @@ fn merge_apply_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, m
     let wait = merge_check_row(st, tx, plan, mut next, .Some(ri), env, mut cx)?
     if wait != 0u64 { return wait }
     if plan.returning.len() > 0u64 {
-        let shown = build_merge_joined(next, plan.with_xmin, tx_display_xmin(tx).to_i64(), src_row, rt.target_width)
-        run.ret_rows.push(project_row(plan.returning, shown, st, env, mut cx)?)
+        let shown = merge_joined(next, plan.with_xmin, new_header(tx, false), src_row, rt.target_width)
+        merge_return(plan, "UPDATE", ti, orig_row_id, cur_cols, next, move shown, st, env, mut cx, mut run)?
     }
     if run.record { run.changes.push(RowChange { ti, old: .Some(cur_cols.clone()), new: .Some(next.clone()), cols: move assigned, old_xmin: cur_xmin, part_id: run.cur_part_id }) }
     journaled_rewrite(mut st, mut tx, ti, ri, move next, changed, mut run.done)?
@@ -594,11 +804,12 @@ fn merge_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, mut rt:
     let ti = plan.ti
     let cur_cols = item.pre_cols.clone()
     let cur_xmin = item.pre_xmin
+    let cur_header = item.pre_header.clone()
     let locked = false
     let held_mode: u8 = 0u8
     let ri: u64 = 0u64
     while true {
-        let joined = build_merge_joined(cur_cols, plan.with_xmin, cur_xmin, src_row, rt.target_width)
+        let joined = merge_joined(cur_cols, plan.with_xmin, cur_header, src_row, rt.target_width)
         let picked: i64 = -1i64
         for wi in 0u64..plan.whens.len() {
             if plan.whens[wi].kind == want_kind && eval_pred(plan.whens[wi].cond, joined, st, env, mut cx)? {
@@ -641,9 +852,10 @@ fn merge_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, mut rt:
                     if foreign_del { return 0u64 }
                     cur_cols = st.tables[ti].rows[ri].cols.clone()
                     cur_xmin = (if st.tables[ti].rows[ri].display_xmin != 0u64 { st.tables[ti].rows[ri].display_xmin } else { st.tables[ti].rows[ri].xmin }).to_i64()
+                    cur_header = header_of(st, tx.snapshot, st.tables[ti].rows[ri])
                     if plan.guards.len() > 0u64 && !eval_pred(plan.guards[GUARD_SEEN], cur_cols, st, env, mut cx)? { return 0u64 }
                     for s in sources {
-                        let epq_j = build_merge_joined(cur_cols, plan.with_xmin, cur_xmin, s, rt.target_width)
+                        let epq_j = merge_joined(cur_cols, plan.with_xmin, cur_header, s, rt.target_width)
                         if eval_pred(plan.on_prog, epq_j, st, env, mut cx)? { return 0u64 }
                     }
                     continue
@@ -653,7 +865,8 @@ fn merge_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, mut rt:
                 }
                 cur_cols = st.tables[ti].rows[ri].cols.clone()
                 cur_xmin = (if st.tables[ti].rows[ri].display_xmin != 0u64 { st.tables[ti].rows[ri].display_xmin } else { st.tables[ti].rows[ri].xmin }).to_i64()
-                let epq_j = build_merge_joined(cur_cols, plan.with_xmin, cur_xmin, src_row, rt.target_width)
+                cur_header = header_of(st, tx.snapshot, st.tables[ti].rows[ri])
+                let epq_j = merge_joined(cur_cols, plan.with_xmin, cur_header, src_row, rt.target_width)
                 if !(plan.guards.len() == 0u64 || eval_pred(plan.guards[GUARD_SEEN], cur_cols, st, env, mut cx)?) || !eval_pred(plan.on_prog, epq_j, st, env, mut cx)? {
                     return merge_not_matched(mut st, mut tx, plan, mut rt, src_row, env, mut cx, mut run)?
                 }
@@ -665,9 +878,101 @@ fn merge_matched(mut st: EngineState, mut tx: TxnState, plan: MergePlan, mut rt:
     0u64
 }
 
+/// Add the RETURNING row of a row that MERGE has changed in table `ti`, where it is `row_id`. `joined` is the row
+/// with that of the source; there is no `old` of an inserted one and no `new` of a deleted one.
+pub fn merge_return(plan: MergePlan, action: str, ti: u64, row_id: i64, old: Vec<Val>, new: Vec<Val>, move joined: Vec<Val>, st: EngineState, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let pk = st.tables[ti].pk_col
+    if (plan.sys & SYS_CTID) != 0u8 { joined.push(row_id_to_tid(if pk >= 0i32 && new.len() > 0u64 { val_as_i64(new[pk.to_u64()]) } else { row_id })) }
+    if (plan.sys & SYS_TABLEOID) != 0u8 { joined.push(Val.Int(st.tables[ti].oid.to_i64())) }
+    if plan.old_new {
+        for i in 0u64..st.tables[ti].cols.len() { joined.push(if i < old.len() { old[i].clone() } else { Val.Null }) }
+        for i in 0u64..st.tables[ti].cols.len() { joined.push(if i < new.len() { new[i].clone() } else { Val.Null }) }
+    }
+    cx.merge_action = action.clone()
+    run.ret_rows.push(project_row(plan.returning, joined, st, env, mut cx)?)
+}
+
+/// What the view `vti` is as the target of a MERGE: with INSTEAD OF triggers itself, whose rows `rows_of` then makes.
+fn merge_view_target(mut pl: Planner, st: EngineState, vti: u64, mut rows_of: Vec<QueryPlan>) -> MergeTarget fails { PgError } {
+    refuse_altered_table(mut pl, st, vti)?
+    pl.deps.push(st.tables[vti].oid)
+    let plan = plan_view(mut pl, st, vti)?
+    for ev in [ON_INSERT, ON_UPDATE, ON_DELETE] {
+        if rows_of.len() == 0u64 && trigger_set(st, pl.env.snap, vti, ev, []).instead_row.len() > 0u64 { rows_of.push(move plan); return MergeTarget { ti: vti, filter: empty_prog() } }
+    }
+    let t = view_target(st, st.tables[vti].name, plan)?
+    t.vti = vti.to_i64()
+    refuse_altered_table(mut pl, st, t.ti)?
+    refuse_table_lock(mut pl, st, t.ti, TLOCK_ROW_EXCLUSIVE)?
+    move t
+}
+
+/// MERGE into a view whose INSTEAD OF triggers do the work.
+@overflow(wrap)
+fn run_view_merge(mut st: EngineState, mut tx: TxnState, plan: MergePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let ti = plan.ti
+    let _ = merge_prep_triggers(mut st, mut tx, plan, mut run)?
+    if !run.fired { run.fired = true; guard_statement(mut st, mut tx)? }
+    let width = st.tables[ti].cols.len()
+    cx.outer.push([])
+    let found = try run_query(plan.view[0u64], st, env, mut cx, 0u64)
+    let _ = try cx.outer.pop()
+    let rows = move found?
+    let sources = join_from(plan.source, [null_row(width)], width, st, env, mut cx)?
+    flush_gucs(mut st, mut cx)
+    // Which rows meet is settled before the first trigger runs.
+    let work: Vec<(u64, u64)> = []
+    let met = Vec.filled(rows.len(), false)
+    for k in 0u64..sources.len() {
+        let any = false
+        for r in 0u64..rows.len() {
+            charge_steps(mut cx, 1u64)?
+            if eval_pred(plan.on_prog, build_merge_joined(rows[r], false, 0i64, sources[k], width), st, env, mut cx)? { any = true; met[r] = true; work.push((k, r)) }
+        }
+        if !any { work.push((k, std.u64.MAX)) }
+    }
+    if merge_has_by_source(plan) { for r in 0u64..rows.len() { if !met[r] { work.push((std.u64.MAX, r)) } } }
+    let none = null_row(width + from_items_width(plan.source))
+    for (k, r) in work {
+        tick_cx(mut cx)?
+        let kind = if r == std.u64.MAX { MERGE_WHEN_NOT_MATCHED_TARGET } else if k == std.u64.MAX { MERGE_WHEN_NOT_MATCHED_SOURCE } else { MERGE_WHEN_MATCHED }
+        let src = if k == std.u64.MAX { none.clone() } else { sources[k].clone() }
+        let joined = if r == std.u64.MAX { src.clone() } else { build_merge_joined(rows[r], false, 0i64, src, width) }
+        for w in plan.whens {
+            if w.kind != kind || !eval_pred(w.cond, joined, st, env, mut cx)? { continue }
+            if w.action == MERGE_ACT_NOTHING { break }
+            let old: Option<Vec<Val>> = if r == std.u64.MAX { .None } else { .Some(rows[r].clone()) }
+            let new: Option<Vec<Val>> = .None
+            let cols: Vec<u64> = []
+            if w.action == MERGE_ACT_INSERT {
+                let row = null_row(width)
+                for i in 0u64..w.insert_targets.len() { if w.insert_values[i].code.len() > 0u64 { row[w.insert_targets[i]] = coerce_to_column(st, eval_prog(w.insert_values[i], joined, st, env, mut cx)?, st.tables[ti].cols[w.insert_targets[i]])? } }
+                new = .Some(move row)
+            } else if w.action == MERGE_ACT_UPDATE {
+                let row = rows[r].clone()
+                let row_vals: Vec<Val> = []
+                for a in w.assigns { cols.push(a.col_idx); row[a.col_idx] = eval_set_assign(mut st, ti, a.col_idx, a, joined, mut row_vals, false, env, mut cx)? }
+                new = .Some(move row)
+            }
+            let ev = if w.action == MERGE_ACT_INSERT { ON_INSERT } else if w.action == MERGE_ACT_UPDATE { ON_UPDATE } else { ON_DELETE }
+            flush_gucs(mut st, mut cx)
+            let .Some(left) = fire_before_row(mut st, mut tx, trigger_set(st, tx.snapshot, ti, ev, cols).instead_row, ti, ev, old, new, 0i64)? else { break }
+            run.affected = run.affected + 1u64
+            if plan.returning.len() > 0u64 {
+                let was = if r == std.u64.MAX { [] } else { rows[r].clone() }
+                let shown = if ev == ON_DELETE { joined.clone() } else { build_merge_joined(left, false, 0i64, src, width) }
+                merge_return(plan, if ev == ON_INSERT { "INSERT" } else if ev == ON_UPDATE { "UPDATE" } else { "DELETE" }, ti, 0i64, was, if ev == ON_DELETE { [] } else { left }, move shown, st, env, mut cx, mut run)?
+            }
+            break
+        }
+    }
+    0u64
+}
+
 /// Execute a planned MERGE INTO statement. Returns 0, or the XID to wait for.
 @overflow(wrap)
 pub fn run_merge(mut st: EngineState, mut tx: TxnState, plan: MergePlan, env: QueryEnv, mut cx: ExecCx, mut run: DmlRun) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    if plan.view.len() > 0u64 { return run_view_merge(mut st, mut tx, plan, env, mut cx, mut run)? }
     if st.tables[plan.ti].relkind == REL_PARTITIONED_TABLE {
         return run_partitioned_merge(mut st, mut tx, plan, env, mut cx, mut run)?
     }
@@ -677,7 +982,7 @@ pub fn run_merge(mut st: EngineState, mut tx: TxnState, plan: MergePlan, env: Qu
     let sources = join_from(plan.source, move seed, rt.target_width, st, env, mut cx)?
     flush_sequences(mut st, mut cx)
     let work = merge_scan_work(st, tx, plan, sources, rt.target_width, env, mut cx)?
-    let empty_src = null_row(from_items_width(plan.source))
+    let empty_src = null_row(rt.target_width + from_items_width(plan.source))
     for item in work {
         tick_cx(mut cx)?
         let wait = if item.src_idx == std.u64.MAX {
@@ -716,7 +1021,7 @@ fn split_matview_with_data(toks: Vec<Token>, start: u64) -> (u64, bool) {
 @overflow(wrap)
 fn run_matview_plan(mut st: EngineState, plan: QueryPlan, env: QueryEnv, cols: Vec<ColumnDef>, mv_name: str) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if plan.cols.len() != cols.len() {
-        fail pg_err(SqlState.DatatypeMismatch, "materialized view \"${mv_name}\" query returned ${plan.cols.len()} columns, expected ${cols.len()}")
+        fail pg_err_of3(SqlState.DatatypeMismatch, "materialized view \"%\" query returned % columns, expected %", mv_name, u64_str(plan.cols.len()), u64_str(cols.len()))
     }
     let cx = exec_cx_for(st)
     cx.allow_sub_cache = true
@@ -725,7 +1030,7 @@ fn run_matview_plan(mut st: EngineState, plan: QueryPlan, env: QueryEnv, cols: V
     let mat_rows: Vec<Vec<Val>> = Vec.with_capacity(raw.len())
     for r in raw {
         if r.len() != cols.len() {
-            fail pg_err(SqlState.DataCorrupted, "materialized view \"${mv_name}\" row column count mismatch")
+            fail pg_err_of(SqlState.DataCorrupted, "materialized view \"%\" row column count mismatch", mv_name)
         }
         let coerced: Vec<Val> = Vec.with_capacity(cols.len())
         for ci in 0u64..cols.len() { coerced.push(coerce_to_column(st, r[ci], cols[ci])?) }
@@ -788,15 +1093,14 @@ pub fn create_materialized_view(mut st: EngineState, mut tx: TxnState, mut p: Pa
         for other in cols {
             if other.name == label { fail pg_err_of(SqlState.SyntaxError, "column '%' specified more than once", label) }
         }
-        cols.push(ColumnDef { name: move label, oid: plan.cols[c].type_oid, typmod: -1i32, not_null: false, is_pk: false, auto_inc: false, default_val: Val.Null })
+        cols.push(ColumnDef { name: move label, oid: plan.cols[c].type_oid, typmod: plan.cols[c].typmod, not_null: false, is_pk: false, auto_inc: false, default_val: Val.Null })
     }
     let mat_rows: Vec<Vec<Val>> = if with_data { run_matview_plan(mut st, plan, pl.env, cols, name)? } else { Vec.new() }
     ensure_ddl_backup(mut st, mut tx)
     let rel = new_relation_in(mut st, mut tx, move schema, move name, REL_MATVIEW, move cols, -1i32, 0u32)?
-    rel.view_toks = bound_body(st, tx.snapshot, move body, pl.deps)
+    rel.view_toks = pin_literals(st, tx.snapshot, "", [], true, bound_body(st, tx.snapshot, move body, pl.deps))
     rel.view_deps = move pl.deps
     rel.populated = with_data
-    rel.prior_populated = with_data
     if with_data {
         let (recs, rid) = build_matview_recs(mut st, mut tx, column_oids(rel.cols), move mat_rows)
         rel.rows = move recs

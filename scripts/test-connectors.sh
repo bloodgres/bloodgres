@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
-# Run all live-testable Phase 8 Bloodgres connector verification suites:
-#   1. C11 in-process C ABI (-std=c11 -Wall -Wextra -Werror)
-#   2. C++20 in-process C ABI (-std=c++20 -Wall -Wextra -Werror + CMake/CTest)
-#   3. Python 3 zero-dependency PG v3.0 wire connector (unittest)
-#   4. Java 11+ & Spring Boot connector (javac --release 11 + java)
-#   5. Node 18+ PG v3.0 wire connector (node --test)
+# Run the live test suites of the Bloodgres connectors:
+#   c       C11 in-process C ABI (-std=c11 -Wall -Wextra -Werror)
+#   cpp     C++20 in-process C ABI (-std=c++20 -Wall -Wextra -Werror + CMake/CTest)
+#   python  Python 3 zero-dependency PG v3.0 wire connector (unittest)
+#   java    Java 11+ & Spring Boot connector (mvnw test, JUnit 5)
+#   node    Node 18+ PG v3.0 wire connector (node --test)
+#   go      Go 1.22+ connector (go vet + go test -race)
+#   kotlin  Kotlin/JVM connector (gradlew build, JUnit 5; JDK 11 to 22)
 #
 # Usage:
-#   scripts/test-connectors.sh
+#   scripts/test-connectors.sh [SUITE...]      (default: all of them)
+#
+# The Maven and Gradle wrappers download their pinned tool on first use. A missing compiler or
+# runtime is an error, never a skipped suite.
 #
 # Environment overrides:
 #   BLOODGRES_LIB_DIR  Directory containing libbloodgres.a and include/bloodgres.h
-#                      (default: <repo>/blood/target)
+#                      (default: <repo>/blood/target; only for c and cpp)
 #   BLOODGRES_BIN      Path to the compiled bloodgres CLI binary
 #                      (default: <repo>/target/release/bloodgres)
 #   CC                 C compiler (default: cc)
@@ -21,18 +26,34 @@
 # outputs on exit via trap.
 set -euo pipefail
 
-if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
-    exit 0
-fi
-if [ $# -gt 0 ]; then
-    echo "test-connectors: error: unknown argument: $1" >&2
-    exit 1
-fi
-
 die() {
     echo "test-connectors: error: $*" >&2
     exit 1
+}
+
+usage() {
+    awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"
+}
+
+ALL_SUITES="c cpp python java node go kotlin"
+SUITES=""
+for arg in "$@"; do
+    case "$arg" in
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        c | cpp | python | java | node | go | kotlin) SUITES="$SUITES $arg" ;;
+        *) die "unknown suite: $arg (known: $ALL_SUITES)" ;;
+    esac
+done
+[ -n "$SUITES" ] || SUITES=$ALL_SUITES
+
+wants() {
+    case " $SUITES " in
+        *" $1 "*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 require_cmd() {
@@ -56,10 +77,12 @@ BLOODGRES_BIN="${BLOODGRES_BIN:-$ROOT/target/release/bloodgres}"
 CC="${CC:-cc}"
 CXX="${CXX:-c++}"
 
-[ -d "$BLOODGRES_LIB_DIR" ] || die "BLOODGRES_LIB_DIR does not exist: $BLOODGRES_LIB_DIR"
-BLOODGRES_LIB_DIR="$(abs_dir "$BLOODGRES_LIB_DIR")"
-[ -f "$BLOODGRES_LIB_DIR/libbloodgres.a" ] || die "missing static library: $BLOODGRES_LIB_DIR/libbloodgres.a"
-[ -f "$BLOODGRES_LIB_DIR/include/bloodgres.h" ] || die "missing C header: $BLOODGRES_LIB_DIR/include/bloodgres.h"
+if wants c || wants cpp; then
+    [ -d "$BLOODGRES_LIB_DIR" ] || die "BLOODGRES_LIB_DIR does not exist: $BLOODGRES_LIB_DIR"
+    BLOODGRES_LIB_DIR="$(abs_dir "$BLOODGRES_LIB_DIR")"
+    [ -f "$BLOODGRES_LIB_DIR/libbloodgres.a" ] || die "missing static library: $BLOODGRES_LIB_DIR/libbloodgres.a"
+    [ -f "$BLOODGRES_LIB_DIR/include/bloodgres.h" ] || die "missing C header: $BLOODGRES_LIB_DIR/include/bloodgres.h"
+fi
 
 [ -f "$BLOODGRES_BIN" ] || die "missing bloodgres binary: $BLOODGRES_BIN"
 [ -x "$BLOODGRES_BIN" ] || die "bloodgres binary is not executable: $BLOODGRES_BIN"
@@ -87,81 +110,91 @@ else
     LINK_LIBS=(-lpthread -ldl -lm)
 fi
 
-echo "=== Bloodgres Phase 8 Connector Verification ==="
+echo "=== Bloodgres connector suites: ${SUITES# } ==="
 echo "BLOODGRES_LIB_DIR : $BLOODGRES_LIB_DIR"
 echo "BLOODGRES_BIN     : $BLOODGRES_BIN"
 
-# 1. C11 strict ISO
-echo ""
-echo "--- [1/5] C11 connector (-std=c11 -Wall -Wextra -Werror) ---"
-require_cmd "$CC"
-mkdir -p "$WORK_DIR/c11"
-"$CC" -std=c11 -O2 -Wall -Wextra -Werror \
-    -I"$ROOT/connectors/c" \
-    -I"$BLOODGRES_LIB_DIR/include" \
-    -o "$WORK_DIR/c11/example" \
-    "$ROOT/connectors/c/example.c" \
-    "$BLOODGRES_LIB_DIR/libbloodgres.a" \
-    "${LINK_LIBS[@]}"
-"$WORK_DIR/c11/example"
+test_c() {
+    require_cmd "$CC"
+    mkdir -p "$WORK_DIR/c11"
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror \
+        -I"$ROOT/connectors/c" \
+        -I"$BLOODGRES_LIB_DIR/include" \
+        -o "$WORK_DIR/c11/example" \
+        "$ROOT/connectors/c/example.c" \
+        "$BLOODGRES_LIB_DIR/libbloodgres.a" \
+        "${LINK_LIBS[@]}"
+    "$WORK_DIR/c11/example"
+}
 
-# 2. C++20 (+ CMake/CTest if cmake exists)
-echo ""
-echo "--- [2/5] C++20 connector (-std=c++20 -Wall -Wextra -Werror + CMake/CTest) ---"
-require_cmd "$CXX"
-mkdir -p "$WORK_DIR/cpp20"
-"$CXX" -std=c++20 -O2 -Wall -Wextra -Werror \
-    -I"$ROOT/connectors/cpp" \
-    -I"$BLOODGRES_LIB_DIR/include" \
-    -o "$WORK_DIR/cpp20/example" \
-    "$ROOT/connectors/cpp/example.cpp" \
-    "$BLOODGRES_LIB_DIR/libbloodgres.a" \
-    "${LINK_LIBS[@]}"
-"$WORK_DIR/cpp20/example"
+test_cpp() {
+    require_cmd "$CXX"
+    mkdir -p "$WORK_DIR/cpp20"
+    "$CXX" -std=c++20 -O2 -Wall -Wextra -Werror \
+        -I"$ROOT/connectors/cpp" \
+        -I"$BLOODGRES_LIB_DIR/include" \
+        -o "$WORK_DIR/cpp20/example" \
+        "$ROOT/connectors/cpp/example.cpp" \
+        "$BLOODGRES_LIB_DIR/libbloodgres.a" \
+        "${LINK_LIBS[@]}"
+    "$WORK_DIR/cpp20/example"
 
-if command -v cmake >/dev/null 2>&1; then
-    echo "--- [2/5] C++20 CMake/CTest build ---"
-    cmake -S "$ROOT/connectors/cpp" -B "$WORK_DIR/cpp-cmake" \
-        -DBLOODGRES_LIB_DIR="$BLOODGRES_LIB_DIR" \
-        -DBUILD_TESTING=ON
-    cmake --build "$WORK_DIR/cpp-cmake"
-    if command -v ctest >/dev/null 2>&1; then
-        ctest --test-dir "$WORK_DIR/cpp-cmake" --output-on-failure
+    if command -v cmake >/dev/null 2>&1; then
+        echo "--- cpp: CMake/CTest build ---"
+        cmake -S "$ROOT/connectors/cpp" -B "$WORK_DIR/cpp-cmake" \
+            -DBLOODGRES_LIB_DIR="$BLOODGRES_LIB_DIR" \
+            -DBUILD_TESTING=ON
+        cmake --build "$WORK_DIR/cpp-cmake"
+        if command -v ctest >/dev/null 2>&1; then
+            ctest --test-dir "$WORK_DIR/cpp-cmake" --output-on-failure
+        else
+            "$WORK_DIR/cpp-cmake/bloodgres_cpp_example"
+        fi
     else
-        "$WORK_DIR/cpp-cmake/bloodgres_cpp_example"
+        echo "note: cmake not found; skipping CMake/CTest sub-check"
     fi
-else
-    echo "note: cmake not found; skipping CMake/CTest sub-check"
-fi
+}
 
-# 3. Python 3 unittest
-echo ""
-echo "--- [3/5] Python 3 connector (unittest) ---"
-require_cmd python3
-(
+test_python() {
+    require_cmd python3
     cd "$ROOT/connectors/python"
     PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
-)
+}
 
-# 4. Java 11 javac --release 11 + java
-echo ""
-echo "--- [4/5] Java 11 connector (javac --release 11 + java) ---"
-require_cmd javac
-require_cmd java
-mkdir -p "$WORK_DIR/java-classes"
-JAVA_FILES=()
-while IFS= read -r java_file; do
-    JAVA_FILES+=("$java_file")
-done < <(find "$ROOT/connectors/java/src" -name '*.java' | sort)
-[ "${#JAVA_FILES[@]}" -gt 0 ] || die "no Java source files found under $ROOT/connectors/java/src"
-javac --release 11 -d "$WORK_DIR/java-classes" "${JAVA_FILES[@]}"
-java -cp "$WORK_DIR/java-classes" dev.bloodgres.BloodgresServerTest
+test_java() {
+    require_cmd javac
+    # Without unzip, mvnw takes the .tar.gz instead, which does not have the pinned checksum.
+    require_cmd unzip
+    cd "$ROOT/connectors/java"
+    ./mvnw --batch-mode --no-transfer-progress test
+}
 
-# 5. Node 18 PG-wire node --test
-echo ""
-echo "--- [5/5] Node 18 PG-wire connector (node --test) ---"
-require_cmd node
-node --test "$ROOT/connectors/js-frameworks/test_pg_wire.mjs"
+test_node() {
+    require_cmd node
+    node --test "$ROOT/connectors/js-frameworks/test_pg_wire.mjs"
+}
+
+test_go() {
+    require_cmd go
+    cd "$ROOT/connectors/go"
+    go vet ./...
+    # The race detector needs cgo and so a C compiler. -count=1: a cached pass proves nothing.
+    CGO_ENABLED=1 go test -race -count=1 -v ./...
+}
+
+test_kotlin() {
+    require_cmd java
+    cd "$ROOT/connectors/kotlin"
+    # cleanTest: otherwise Gradle does not repeat tests whose Kotlin sources have not changed.
+    ./gradlew --no-daemon --console=plain cleanTest build
+}
+
+for suite in $SUITES; do
+    echo ""
+    echo "--- $suite ---"
+    # A subshell, for the directory changes. Not in a condition, which would turn off `set -e`.
+    ("test_$suite")
+done
 
 echo ""
-echo "=== ALL 5 CONNECTOR SUITES PASSED ==="
+echo "=== CONNECTOR SUITES PASSED: ${SUITES# } ==="

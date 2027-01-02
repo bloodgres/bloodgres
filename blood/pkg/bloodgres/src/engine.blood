@@ -135,6 +135,7 @@ pub linear struct SessionBox {
     pub shard: u64 = 0u64           // which that is
     pub logged_in: bool = false     // and the cluster knows as whom
     pub rng_key: Vec<u8> = []       // secret for the engine's `rng_key`, if it has none yet
+    pub sent: u64 = 0u64            // of session.tx_buf, by earlier turns
 }
 
 fn drop_engine_box(move eb: EngineBox) {
@@ -652,6 +653,11 @@ pub fn session_close_handle(session_raw: u64) -> bool needs { std.sys.Fs, std.sy
 /// 2000-01-01, where PostgreSQL's timestamps start, in Unix microseconds.
 const PG_EPOCH_UNIX_US: i64 = 946684800000000i64
 
+/// A caller that sets `needed` to TAKES_PARTS before the call, and has a buffer of this size or more, gets a
+/// longer response in parts: FEED_OK with a full buffer, until there is no more. Others get BUF_SMALL.
+const RESPONSE_PART_BYTES: u64 = 1048576u64
+const TAKES_PARTS: u64 = std.u64.MAX
+
 /// Feed incoming PG v3.0 wire bytes into `session_raw`, copying ready backend frames into `out`.
 /// Returns: 1=OK, 2=NEED_MORE, 3=BUF_SMALL (sets `needed`), 4=WOULD_BLOCK, 5=TERMINATED, -2=NOT_FOUND.
 pub fn session_feed_handle(session_raw: u64, input: [u8], mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
@@ -786,13 +792,7 @@ fn note_wants(mut want: ClusterWant, mut st: EngineState, status: i32, at_ns: u6
 /// The session's database is gone: tell the client, as pg_terminate_backend does.
 fn end_of_database(mut sess: Session, mut st: EngineState) -> i32 needs { std.sys.Fs, QueryWatch } {
     if sess.terminated { return FEED_TERMINATED }
-    if move std.mem.take(mut sess.active_txn) is .Some(tx) { engine_rollback_txn_watched(mut st, move tx) }
-    end_session(mut st, sess.id)
-    st.cl.kicked.retain { p => p != sess.id }
-    sess.rx_buf.clear()
-    write_error_response(mut sess.tx_buf, custom_state("57P01"), "terminating connection due to administrator command")
-    sess.terminated = true
-    FEED_TERMINATED
+    end_by_force(mut sess, mut st, custom_state("57P01"), "terminating connection due to administrator command")
 }
 
 /// What the states of other databases have to tell. Each is locked by itself, and none of this session's.
@@ -808,7 +808,7 @@ fn look_around(sb: SessionBox) -> ClusterView {
 
 /// Find the state with the database a client names in its StartupMessage, the first `len` bytes received.
 /// False if that database is being dropped, and it must be asked again.
-fn take_seat(mut sb: SessionBox, len: u64) -> bool needs { std.sys.Fs } {
+fn take_seat(mut sb: SessionBox, len: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !target_has_disk() {
         sb.seated = true
         return true
@@ -820,7 +820,13 @@ fn take_seat(mut sb: SessionBox, len: u64) -> bool needs { std.sys.Fs } {
     if db.len() == 0u64 { db = sb.session.database.clone() }
     let pid = sb.session.id
     let seat = std.sync.Shared.with_mutex(sb.cluster) { mut r => cluster_seat(mut r, pid, db) }
-    if seat is Seating.Split { seat = std.sync.Shared.with_mutex(sb.engine) { mut st => cluster_seat_new(mut st, sb.cluster, sb.cluster_ver, pid, user, db) } }
+    if seat is Seating.Split {
+        let tok = cancel_token_none()
+        seat = provide { QueryWatch.Active(false, tok) } {
+            std.sync.Shared.with_mutex(sb.engine) { mut st => cluster_seat_new(mut st, sb.cluster, sb.cluster_ver, pid, user, db) }
+        }
+        release_cancel_token(move tok)
+    }
     if seat is Seating.Later { return false }
     if seat is Seating.Shard(id) {
         match move share_shard(sb.cluster, id) {
@@ -854,6 +860,7 @@ fn session_alone(mut sb: SessionBox, now: i64) -> Turn needs { std.sys.Clock, st
 }
 
 fn session_turn(session_raw: u64, input: [u8], cancel: bool, mut out: [u8], mut needed: u64) -> i32 needs { std.sys.Clock, std.sys.Fs } {
+    let parts = needed == TAKES_PARTS
     let now = std.sys.Clock.wall().ns / 1000i64 - PG_EPOCH_UNIX_US
     let res = std.hot.try_with_box_mut<SessionBox, (i32, u64)>(session_raw) { mut sb =>
         // Pre-startup loop: enforce the 64 KiB frame limit immediately once 4 bytes arrive, and
@@ -861,6 +868,11 @@ fn session_turn(session_raw: u64, input: [u8], cancel: bool, mut out: [u8], mut 
         // locking EngineState.
         let feed_in = input
         let need_run = true
+        if sb.sent > 0u64 && !cancel {
+            // The rest of a response goes first. What came meanwhile waits.
+            if feed_in.len() > 0u64 { sb.session.rx_buf.push_bytes(feed_in); feed_in = [] }
+            need_run = false
+        }
         if !cancel && !sb.session.started && !sb.session.terminated {
             if feed_in.len() > 0u64 {
                 sb.session.rx_buf.push_bytes(feed_in)
@@ -936,19 +948,26 @@ fn session_turn(session_raw: u64, input: [u8], cancel: bool, mut out: [u8], mut 
         if status == FEED_WOULD_BLOCK {
             return (FEED_WOULD_BLOCK, 0u64)
         }
-        let avail = sb.session.tx_buf.len()
+        let avail = sb.session.tx_buf.len() - sb.sent
         if avail == 0u64 {
             return (status, 0u64)
         }
-        if avail > out.len() {
+        let part = parts && avail > out.len() && out.len() >= RESPONSE_PART_BYTES
+        if avail > out.len() && !part {
             return (3i32, avail) // ABI_BUF_SMALL
         }
+        let n = if part { out.len() } else { avail }
         let src = sb.session.tx_buf.view_of()
         let i: u64 = 0u64
-        while i < avail {
-            out[i] = src[i]
+        while i < n {
+            out[i] = src[sb.sent + i]
             i = i + 1u64
         }
+        if part {
+            sb.sent = sb.sent + n
+            return (FEED_OK, n)
+        }
+        sb.sent = 0u64
         sb.session.tx_buf.clear()
         if sb.session.tx_buf.cap() > 65536u64 { sb.session.tx_buf = std.bytes.Bytes.with_capacity(4096u64) }
         if sb.session.rx_buf.len() == 0u64 && sb.session.rx_buf.cap() > 65536u64 { sb.session.rx_buf = std.bytes.Bytes.with_capacity(4096u64) }

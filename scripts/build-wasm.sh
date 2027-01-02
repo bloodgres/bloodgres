@@ -41,15 +41,37 @@ mkdir -p "$root/blood/target" "$root/js/dist"
 # PL/pgSQL calls may nest 32 deep, and need more than 1 MiB of stack for that, which is what Blood
 # asks for. Running out of it loses the whole instance. Blood has no option for the size, but the
 # last one that wasm-ld is given counts. Pages of the stack that are never used are never committed.
+#
+# wasm-ld also compiles the module, from LLVM bitcode. Loop strength reduction keeps a pointer for every
+# array a loop reads, which costs 20 KB of gzip here and wins no time.
 stack_bytes=$((4 * 1024 * 1024))
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/bloodgres-wasm.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 cat >"$tmp/wasm-ld" <<'EOF'
 #!/bin/sh
-exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES"
+# shellcheck disable=SC2086
+exec "$BLOODGRES_REAL_WASM_LD" "$@" -z "stack-size=$BLOODGRES_WASM_STACK_BYTES" --mllvm=-disable-lsr \
+    ${BLOODGRES_WASM_TRAPS:+"$BLOODGRES_WASM_TRAPS"} $BLOODGRES_WASM_WRAPS
 EOF
 chmod +x "$tmp/wasm-ld"
 export BLOODGRES_REAL_WASM_LD="$BLOOD_WASM_LD" BLOODGRES_WASM_STACK_BYTES="$stack_bytes"
+export BLOODGRES_WASM_TRAPS="" BLOODGRES_WASM_WRAPS=""
+
+# Each of the 8,000 places that can trap passes its own two numbers, the function and the place, to
+# the trap. No host can see them but through __blood_last_trap_ptr, and they cost 40 KB of gzip: all
+# that differs between two traps of a function is these numbers. So every trap of a kind passes zeros,
+# which lets wasm-opt merge them. To get the numbers, build with BLOODGRES_WASM_TRAP_SITES=1.
+if [ "${BLOODGRES_WASM_TRAP_SITES:-0}" != 1 ]; then
+    for kind in bounds_check integer_overflow arena_out_of_memory utf8_boundary assertion_failed \
+        requires_violation division_by_zero; do
+        trap_fn="__blood_trap_${kind}_id"
+        echo "_Noreturn void __real_$trap_fn(unsigned, unsigned);"
+        echo "_Noreturn void __wrap_$trap_fn(unsigned fn, unsigned site) { __real_$trap_fn(0, 0); }"
+        BLOODGRES_WASM_WRAPS="$BLOODGRES_WASM_WRAPS --wrap=$trap_fn"
+    done >"$tmp/traps.c"
+    BLOODGRES_WASM_TRAPS="$tmp/traps.o"
+    clang --target=wasm32-unknown-unknown -Oz -ffreestanding -nostdlib -c "$tmp/traps.c" -o "$BLOODGRES_WASM_TRAPS"
+fi
 
 (cd "$root/blood" && BLOOD_WASM_LD="$tmp/wasm-ld" blood build bloodgres_wasm --release --opt z --lto full \
     --target wasm32-unknown --emit cdylib -o target/bloodgres.wasm)
@@ -60,10 +82,11 @@ const { exports } = new WebAssembly.Instance(new WebAssembly.Module(require("fs"
 if (exports.memory.buffer.byteLength <= Number(stack)) { console.error("error: the stack size was not applied"); process.exit(1) }
 ' "$raw" "$stack_bytes"
 
+# Flattening undoes the nesting and the locals that LLVM chose, and the passes after it find better ones.
 # Unlimited inlining of functions with one caller makes huge functions, which compress badly. The
 # stack is at the bottom of memory, so nothing else lives in the first 1 KiB. Every wasm-opt from
 # version 108 (Ubuntu 24.04) to 123 (CI) knows these options.
-wasm-opt -Oz --converge --one-caller-inline-max-function-size=50 \
+wasm-opt --flatten --rereloop -Oz -Oz --converge --one-caller-inline-max-function-size=10 \
     --low-memory-unused --zero-filled-memory \
     --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
     --enable-mutable-globals --enable-multivalue \

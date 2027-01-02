@@ -6,7 +6,9 @@ namespace bloodgres
 // that list, which they extend (cascades), and every check is left in `tx.pending_checks`, to be
 // verified when the statement ends or, for a deferred constraint, when the transaction does.
 // Rows are judged by their newest state, not a snapshot, as for uniqueness. MATCH SIMPLE: a key
-// with a NULL in it refers to nothing.
+// with a NULL in it refers to nothing; MATCH FULL: one of nothing but NULLs.
+//
+// A key that refers to a partitioned table does so to the rows of its partitions.
 
 pub const FK_NO_ACTION: u8 = 0u8
 pub const FK_RESTRICT: u8 = 1u8
@@ -28,6 +30,24 @@ pub struct RowChange {
     pub old_xmin: i64 = 0i64
     pub part_id: u64 = 0u64     // DmlRun statement-part id for transition tables (REFERENCING)
     pub row_id: i64 = 0i64      // of a row that referential actions changed
+    pub moved: Vec<Val> = []    // deleted from a partition by an UPDATE: what it has become,
+    pub moved_ti: u64 = 0u64    // in which one
+}
+
+/// An UPDATE of a partitioned table has noted, from `mark` on, the rows it moved to another partition as deleted from
+/// the one and, in the same order, inserted into the other. Put the two together: to keys that refer to the table as a
+/// whole they are updates. With keys on a single partition alone not all are noted, and then it does not matter.
+fn pair_moved_rows(mut changes: Vec<RowChange>, mark: u64) {
+    let gone: Vec<u64> = []
+    let came: Vec<u64> = []
+    for i in mark..changes.len() {
+        if changes[i].new is .None { gone.push(i) } else if changes[i].old is .None { came.push(i) }
+    }
+    if gone.len() != came.len() { return }
+    for k in 0u64..gone.len() {
+        if changes[came[k]].new is .Some(row) { changes[gone[k]].moved = row.clone() }
+        changes[gone[k]].moved_ti = changes[came[k]].ti
+    }
 }
 
 /// True if `changed_cols` is empty (fail-closed) or intersects `names` in table `ti`.
@@ -49,13 +69,174 @@ fn fk_table_counts(st: EngineState, ti: u64, xid: u64) -> bool {
     t.relkind == REL_TABLE && (t.dropped_xid == 0u64 || (t.dropped_xid != xid && st.active_xids.contains(t.dropped_xid)))
 }
 
+/// May transaction `xid` still see partition link or bound `r`?
+fn fk_part_counts(st: EngineState, r: PartitionRec, xid: u64) -> bool {
+    r.kind != PART_IDX_LINK && r.kind != PART_INHERIT && r.child_oid != 0u32 && (r.dropped_xid == 0u64 || (r.dropped_xid != xid && st.active_xids.contains(r.dropped_xid)))
+}
+
+/// Table `oid` and those it is a partition of, all of which a foreign key on its rows may name.
+fn fk_lineage(st: EngineState, oid: u32, xid: u64) -> Vec<u32> {
+    let out: Vec<u32> = [oid]
+    let i: u64 = 0u64
+    while i < out.len() && st.partitions.len() > 0u64 {
+        for r in st.partitions { if r.child_oid == out[i] && fk_part_counts(st, r, xid) && !out.contains(r.parent_oid) { out.push(r.parent_oid) } }
+        i = i + 1u64
+    }
+    move out
+}
+
+/// The tables that hold the rows of table `ti`: itself, or its partitions.
+fn fk_leaves(st: EngineState, ti: u64, xid: u64) -> Vec<u64> {
+    if st.tables[ti].relkind != REL_PARTITIONED_TABLE { return [ti] }
+    let out: Vec<u64> = []
+    for r in st.partitions {
+        if r.parent_oid != st.tables[ti].oid || !fk_part_counts(st, r, xid) { continue }
+        let at = live_table(st, r.child_oid, xid)
+        if at >= 0i64 { for leaf in fk_leaves(st, at.to_u64(), xid) { if !out.contains(leaf) { out.push(leaf) } } }
+    }
+    move out
+}
+
+/// Is there a row with `key` in the columns `names` of table `p` or its partitions? Else, whom that depends on.
+fn fk_parent_has(st: EngineState, p: u64, names: Vec<str>, key: Vec<Val>, xid: u64) -> (bool, u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let wait: u64 = 0u64
+    for leaf in fk_leaves(st, p, xid) {
+        let .Some(at) = fk_positions(st, leaf, names) else { continue }
+        let .Some(wanted) = fk_coerce(st, leaf, at, key) else { continue }
+        let (live, w) = table_rows_holding(st, leaf, at, wanted, xid)?
+        if live.len() > 0u64 { return (true, 0u64) }
+        if w != 0u64 { wait = w }
+    }
+    (false, wait)
+}
+
+/// Is there such a row in what `xid` can see?
+fn fk_parent_seen(st: EngineState, p: u64, names: Vec<str>, key: Vec<Val>, xid: u64) -> bool needs { std.sys.Fs } fails { PgError } {
+    for leaf in fk_leaves(st, p, xid) {
+        let .Some(at) = fk_positions(st, leaf, names) else { continue }
+        let .Some(wanted) = fk_coerce(st, leaf, at, key) else { continue }
+        for row in fk_rows_now(st, leaf, xid)? { if fk_same_key(fk_key(st, row, at)?, wanted) { return true } }
+    }
+    false
+}
+
+/// Another open transaction that has written rows of table `p` or its partitions, or 0.
+fn fk_parent_writer(st: EngineState, p: u64, xid: u64) -> u64 {
+    for leaf in fk_leaves(st, p, xid) {
+        let holder = foreign_row_writer(st, leaf, xid)
+        if holder != 0u64 { return holder }
+    }
+    0u64
+}
+
+/// The rows that table `ti` has for transaction `xid` now.
+fn fk_rows_now(st: EngineState, ti: u64, xid: u64) -> Vec<Vec<Val>> needs { std.sys.Fs } fails { PgError } {
+    let fresh = engine_take_snapshot_in(st, xid, st.tables[ti].db_name)
+    let out: Vec<Vec<Val>> = []
+    let paged = table_is_paged(st, ti)
+    let merged: Vec<RowRecord> = if paged { bp_table_merged_rows_ro(st, ti)? } else { [] }
+    for i in 0u64..if paged { merged.len() } else { st.tables[ti].rows.len() } {
+        if row_visible_cols(st, fresh, if paged { merged[i] } else { st.tables[ti].rows[i] }) is .Some(row) { out.push(move row) }
+    }
+    move out
+}
+
+/// All there is to say against the rows of table `c` under its foreign key `fk`.
+pub fn fk_validate(st: EngineState, c: u64, fk: ForeignKeyDef, xid: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let at = live_table(st, fk.ref_oid, xid)
+    if at < 0i64 { return }
+    let p = at.to_u64()
+    let .Some(child_at) = fk_positions(st, c, fk.cols) else { return }
+    let seen: Vec<Vec<Val>> = []
+    for row in fk_rows_now(st, c, xid)? {
+        if fk_mixed(fk, row, child_at) { fail fk_mixed_error(st, c, fk) }
+        let .Some(key) = fk_key(st, row, child_at)? else { continue }
+        // Neighbours often refer to the same row.
+        if seen.len() > 0u64 && index_keys_equal(seen[0u64], key) { continue }
+        let good = false
+        if fk.period_col { good = fk_period_covered(st, c, p, fk, key, xid)? } else {
+            let (found, wait) = fk_parent_has(st, p, fk.ref_cols, key, xid)?
+            // A row that another transaction is changing counts as it was: its own check comes when it is done.
+            good = found || (wait != 0u64 && fk_parent_seen(st, p, fk.ref_cols, key, xid)?)
+        }
+        if !good { fail fk_violation(st, c, fk, p, key, false, false) }
+        seen = [move key]
+    }
+}
+
+/// Is the key of `row` one that MATCH FULL has no place for: NULL in part?
+fn fk_mixed(fk: ForeignKeyDef, row: Vec<Val>, at: Vec<u64>) -> bool {
+    let nulls: u64 = 0u64
+    if fk.match_full { for c in at { if val_is_null(row[c]) { nulls = nulls + 1u64 } } }
+    nulls > 0u64 && nulls < at.len()
+}
+
+fn fk_mixed_error(st: EngineState, c: u64, fk: ForeignKeyDef) -> PgError {
+    table_error(st, c, SqlState.ForeignKeyViolation, str_fmt2("insert or update on table \"%\" violates foreign key constraint \"%\"", st.tables[c].name, fk.name), "MATCH FULL does not allow mixing of null and nonnull key values.", F_CONSTRAINT, fk.name)
+}
+
+// --- PERIOD ---
+
+/// Do the rows of table `p` that share all but the last column of `key` together cover the range in that?
+@overflow(wrap)
+fn fk_period_covered(st: EngineState, c: u64, p: u64, fk: ForeignKeyDef, key: Vec<Val>, xid: u64) -> bool needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let last = key.len() - 1u64
+    let parts: Vec<str> = []
+    let type_oid: u32 = 0u32
+    for leaf in fk_leaves(st, p, xid) {
+        let .Some(at) = fk_positions(st, leaf, fk.ref_cols) else { continue }
+        type_oid = st.tables[leaf].cols[at[last]].oid
+        for row in fk_rows_now(st, leaf, xid)? {
+            let .Some(have) = fk_key(st, row, at)? else { continue }
+            let same = true
+            for k in 0u64..last { if val_cmp(have[k], key[k]) != 0i32 { same = false } }
+            if same && have[last] is Val.Range(oid, text) { if is_any_multirange_in(st, oid) { for part in mr_split_items(text)? { parts.push(part.clone()) } } else { parts.push(text.clone()) } }
+        }
+    }
+    if parts.len() == 0u64 || empty_period(key[last]) { return false }
+    let many = if is_any_multirange_in(st, type_oid) { type_oid } else { multirange_of_range_st(st, type_oid) }
+    let .Some(wanted) = key_ranges(st, key[last])? else { return true }
+    for want in wanted {
+        let held = false
+        // In the canonical form no two of them touch, so one of them holds all of it or none does.
+        for part in mr_split_items(mr_canonicalize_st(st, many, parts)?)? {
+            if val_is_true(eval_range_net_op(RN_CONTAINS_RANGE, Val.Range(range_of(st, type_oid), part.clone()), Val.Range(range_of(st, type_oid), want.clone()))?) { held = true; break }
+        }
+        if !held { return false }
+    }
+    true
+}
+
+fn range_of(st: EngineState, oid: u32) -> u32 { if is_any_multirange_in(st, oid) { range_of_multirange_st(st, oid) } else { oid } }
+
+/// The ranges a PERIOD column holds.
+fn key_ranges(st: EngineState, v: Val) -> Option<Vec<str>> fails { PgError } {
+    match v {
+        Val.Range(oid, text) => .Some(if is_any_multirange_in(st, oid) { mr_split_items(text)? } else { [text.clone()] }),
+        _ => .None,
+    }
+}
+
+/// Check a foreign key with a PERIOD for the rows of table `c` with the scalar part of `key`, whose range overlaps that in it.
+@overflow(wrap)
+fn fk_verify_period(st: EngineState, c: u64, p: u64, fk: ForeignKeyDef, key: Vec<Val>, by_parent: bool, xid: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let .Some(at) = fk_positions(st, c, fk.cols) else { return }
+    let last = key.len() - 1u64
+    for row in fk_rows_now(st, c, xid)? {
+        let .Some(have) = fk_key(st, row, at)? else { continue }
+        let same = val_is_true(range_overlap_any(have[last], key[last])?) || (!by_parent && empty_period(key[last]) && empty_period(have[last]))
+        for k in 0u64..last { if val_cmp(have[k], key[k]) != 0i32 { same = false } }
+        if same && !fk_period_covered(st, c, p, fk, have, xid)? { fail fk_violation(st, c, fk, p, if by_parent { key } else { have }, by_parent, false) }
+    }
+}
+
 /// Do changes to table `ti` involve any foreign key?
 pub fn fk_involved(st: EngineState, ti: u64, xid: u64) -> bool {
     for fk in st.tables[ti].fks { if fk_live(fk) { return true } }
-    let oid = st.tables[ti].oid
+    let oids = fk_lineage(st, st.tables[ti].oid, xid)
     for c in 0u64..st.tables.len() {
         if !fk_table_counts(st, c, xid) { continue }
-        for fk in st.tables[c].fks { if fk_live(fk) && fk.ref_oid == oid { return true } }
+        for fk in st.tables[c].fks { if fk_live(fk) && oids.contains(fk.ref_oid) { return true } }
     }
     false
 }
@@ -115,6 +296,8 @@ pub fn apply_referential(mut st: EngineState, mut tx: TxnState, mut changes: Vec
     // The rows a key has changed already, each with the parent row it follows: all of them refer to the keys
     // there were before the statement, not to those another parent row has just got.
     let moved: Vec<(u32, i64, i64)> = []
+    // session_replication_role = replica: the triggers behind foreign keys do not fire.
+    if guc_is_replica_role(guc_live(st, cx.gucs)) { return 0u64 }
     while i < changes.len() {
         let ti = changes[i].ti
         let parent = if changes[i].depth == 0u64 { -1i64 - i.to_i64() } else { changes[i].row_id }
@@ -126,12 +309,15 @@ pub fn apply_referential(mut st: EngineState, mut tx: TxnState, mut changes: Vec
         charge_steps(mut cx, 1u64)?
         if new is .Some(row) { note_child_checks(st, mut tx, ti, old, row, changed_cols)? }
         if old is .Some(before) {
-            let oid = st.tables[ti].oid
-            let is_update = new is .Some(_)
+            let oids = fk_lineage(st, st.tables[ti].oid, tx.xid)
+            let (moved_to, moved_ti) = (changes[i - 1u64].moved.clone(), changes[i - 1u64].moved_ti)
+            let moved_oids: Vec<u32> = if moved_to.len() > 0u64 { fk_lineage(st, st.tables[moved_ti].oid, tx.xid) } else { [] }
             for c in 0u64..st.tables.len() {
                 if !fk_table_counts(st, c, tx.xid) { continue }
                 for f in 0u64..st.tables[c].fks.len() {
-                    if !fk_live(st.tables[c].fks[f]) || st.tables[c].fks[f].ref_oid != oid { continue }
+                    if !fk_live(st.tables[c].fks[f]) || !oids.contains(st.tables[c].fks[f].ref_oid) { continue }
+                    let crossed = moved_oids.contains(st.tables[c].fks[f].ref_oid)
+                    let is_update = crossed || new is .Some(_)
                     if is_update && !fk_cols_touched(st, ti, st.tables[c].fks[f].ref_cols, changed_cols) { continue }
                     let fk = st.tables[c].fks[f].clone()
                     // A constraint another transaction is still adding is not there to act yet.
@@ -139,11 +325,10 @@ pub fn apply_referential(mut st: EngineState, mut tx: TxnState, mut changes: Vec
                     let .Some(ref_at) = fk_positions(st, ti, fk.ref_cols) else { continue }
                     let .Some(key) = fk_key(st, before, ref_at)? else { continue }
                     let now: Option<Vec<Val>> = .None
-                    if new is .Some(row) {
-                        now = fk_key(st, row, ref_at)?
-                        if fk_same_key(now, key) { continue }
-                    }
-                    let action = if new is .None { fk.on_delete } else { fk.on_update }
+                    if new is .Some(row) { now = fk_key(st, row, ref_at)? }
+                    else if crossed { now = fk_key(st, moved_to, fk_positions(st, moved_ti, fk.ref_cols) ?? [])? }
+                    if is_update && fk_same_key(now, key) { continue }
+                    let action = if is_update { fk.on_update } else { fk.on_delete }
                     if action == FK_NO_ACTION {
                         tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: fk.oid, table_oid: st.tables[c].oid, key: move key, by_parent: true })
                         continue
@@ -162,7 +347,7 @@ pub fn apply_referential(mut st: EngineState, mut tx: TxnState, mut changes: Vec
                     if wait != 0u64 { note_key_writers(mut st, tx.xid, c, child_at, wanted)?; return wait }
                     if action == FK_RESTRICT || ids.len() == 0u64 { continue }
                     if depth >= FK_MAX_DEPTH { fail pg_err_of(SqlState.ProgramLimitExceeded, "referential actions of constraint \"%\" go too deep", fk.name) }
-                    let deleted = new is .None
+                    let deleted = !is_update
                     let blocked = act_on_children(mut st, mut tx, c, fk, action, deleted, now, ids, depth + 1u64, env, mut cx, mut changes, mut done)?
                     if blocked != 0u64 { return blocked }
                 }
@@ -197,6 +382,13 @@ fn note_child_checks(st: EngineState, mut tx: TxnState, ti: u64, old: Option<Vec
         if !fk_live(st.tables[ti].fks[f]) { continue }
         if is_update && !fk_cols_touched(st, ti, st.tables[ti].fks[f].cols, changed_cols) { continue }
         let .Some(at) = fk_positions(st, ti, st.tables[ti].fks[f].cols) else { continue }
+        if fk_mixed(st.tables[ti].fks[f], row, at) {
+            // With the NULLs in it, which verify_fk_check knows it by.
+            let parts: Vec<Val> = []
+            for c in at { parts.push(row[c].clone()) }
+            tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: st.tables[ti].fks[f].oid, table_oid: st.tables[ti].oid, key: move parts })
+            continue
+        }
         let .Some(key) = fk_key(st, row, at)? else { continue }
         if old is .Some(before) && fk_same_key(fk_key(st, before, at)?, key) { continue }
         tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: st.tables[ti].fks[f].oid, table_oid: st.tables[ti].oid, key: move key })
@@ -227,7 +419,7 @@ fn act_on_children(
         checks = compile_checks(mut pl, st, c)?
     }
     let changed: Vec<u64> = []
-    let set_names = if action == FK_SET_NULL && deleted && fk.set_null_cols.len() > 0u64 { fk.set_null_cols.clone() } else { fk.cols.clone() }
+    let set_names = if (action == FK_SET_NULL || action == FK_SET_DEFAULT) && deleted && fk.set_null_cols.len() > 0u64 { fk.set_null_cols.clone() } else { fk.cols.clone() }
     let .Some(set_at) = fk_positions(st, c, set_names) else { return 0u64 }
     for at in set_at { changed.push(at) }
     let event = if action == FK_CASCADE && deleted { ON_DELETE } else { ON_UPDATE }
@@ -292,7 +484,7 @@ fn act_on_children(
         journaled_rewrite(mut st, mut tx, c, ri, next.clone(), changed, mut done)?
         note_use(mut cx, st.tables[c].oid, COUNT_UPDATE, 1u64)
         // Unlike an ordinary update, a default equal to the lost key must still be looked for.
-        if action == FK_SET_DEFAULT && fk_key(st, next, set_at)? is .Some(key) {
+        if action == FK_SET_DEFAULT && fk_key(st, next, fk_positions(st, c, fk.cols) ?? [])? is .Some(key) {
             tx.pending_checks.push(PendingCheck { kind: CHECK_FK, object: fk.oid, table_oid: st.tables[c].oid, key: move key })
         }
         changes.push(RowChange { ti: c, old: .Some(move before), new: .Some(move next), depth, cols: set_at.clone(), old_xmin, row_id: id })
@@ -317,15 +509,24 @@ pub fn verify_fk_check(mut st: EngineState, tx: TxnState, check: PendingCheck) -
     for f in 0u64..st.tables[c].fks.len() {
         if st.tables[c].fks[f].oid != check.object || !fk_live(st.tables[c].fks[f]) { continue }
         let fk = st.tables[c].fks[f].clone()
-        let .Some(p) = fk_table_at(st, fk.ref_oid, tx.xid) else { return 0u64 }
-        let .Some(ref_at) = fk_positions(st, p, fk.ref_cols) else { return 0u64 }
+        let at = live_table(st, fk.ref_oid, tx.xid)
+        if at < 0i64 { return 0u64 }
+        let p = at.to_u64()
         let .Some(child_at) = fk_positions(st, c, fk.cols) else { return 0u64 }
-        let parent_wait: u64 = 0u64
-        if fk_coerce(st, p, ref_at, check.key) is .Some(wanted) {
-            let (live, wait) = table_rows_holding(st, p, ref_at, wanted, tx.xid)?
-            if live.len() > 0u64 { return 0u64 }
-            parent_wait = wait
+        for v in check.key {
+            if !val_is_null(v) { continue }
+            for row in fk_rows_now(st, c, tx.xid)? { if fk_mixed(fk, row, child_at) { fail fk_mixed_error(st, c, fk) } }
+            return 0u64
         }
+        if fk.period_col {
+            // Any row that is being written on the other side may make the difference.
+            let holder = if check.by_parent { foreign_row_writer(st, c, tx.xid) } else { fk_parent_writer(st, p, tx.xid) }
+            if holder != 0u64 { return holder }
+            fk_verify_period(st, c, p, fk, check.key, check.by_parent, tx.xid)?
+            return 0u64
+        }
+        let (found, parent_wait) = fk_parent_has(st, p, fk.ref_cols, check.key, tx.xid)?
+        if found { return 0u64 }
         // No such parent: that only matters while some row still refers to it.
         let .Some(key) = fk_coerce(st, c, child_at, check.key) else { return 0u64 }
         let (live, wait) = table_rows_holding(st, c, child_at, key, tx.xid)?

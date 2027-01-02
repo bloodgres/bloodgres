@@ -126,6 +126,33 @@ pub(crate) fn open_admin(
     Ok(Admin::NoLogin(roles))
 }
 
+/// Create database `database` with `owner` as its owner. It is no error if it exists by now.
+pub(crate) fn create_database_for(
+    engine: &Engine,
+    owner: &str,
+    database: &str,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+) -> std::result::Result<(), ()> {
+    let Ok(Admin::Session(mut session)) = open_admin(engine, "postgres", deadline, shutdown) else {
+        return Err(());
+    };
+    let sql = format!(
+        "CREATE DATABASE {} OWNER {}",
+        quote_identifier(database),
+        quote_identifier(owner)
+    );
+    match query_rows(&mut session, &build_simple_query_frame(&sql), deadline, shutdown) {
+        Ok(Some(Ok(_))) => Ok(()),
+        Ok(Some(Err((code, _)))) if code == "42P04" => Ok(()),
+        _ => Err(()),
+    }
+}
+
+fn quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

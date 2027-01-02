@@ -64,7 +64,17 @@ if [ -n "$machine" ] && command -v readelf >/dev/null 2>&1; then
     printf '%s\n' "$headers" | grep "Machine:.*$machine" >/dev/null ||
         die "$BIN_PATH is not a $machine binary"
 fi
-if [ "$TARGET" = "$host" ]; then
+# The musl binary is for systems with any glibc or none, so it must not need a loader or a library.
+case "$TARGET" in
+    *-linux-musl)
+        command -v readelf >/dev/null 2>&1 || die "readelf is needed to check that $BIN_PATH is static"
+        dynamic=$(readelf -l -d "$BIN_PATH" | grep -E 'INTERP|\(NEEDED\)' || true)
+        [ -z "$dynamic" ] || die "$BIN_PATH is not static: $dynamic"
+        echo "static  : no interpreter and no shared libraries"
+        ;;
+esac
+# A static binary runs on a glibc host of the same CPU too.
+if [ "$TARGET" = "$host" ] || [ "$TARGET" = "${host%-gnu}-musl" ]; then
     "$BIN_PATH" --version || die "$BIN_PATH --version failed"
 fi
 

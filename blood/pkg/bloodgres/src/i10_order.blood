@@ -123,7 +123,7 @@ fn i10_join_order_drive(core: CorePlan, order: Vec<SortKey>, st: EngineState, sn
     for item in core.from {
         if item.src != SRC_TABLE || item.lock != 0u8 || item.sys_cols != 0u8 || reads_left(item) { return .None }
         let t: view TableDef = st.tables[item.index]
-        if is_multi_table(st, snap, item.index, item.only) || (t.relkind == REL_MATVIEW && !t.populated) || table_is_paged(st, item.index) { return .None }
+        if is_multi_table(st, snap, item.index, item.only) || (t.relkind == REL_MATVIEW && !t.populated) { return .None }
         if t.rewrite_xid != 0u64 && !xid_visible(st, snap, t.rewrite_xid) { return .None }
     }
     let drive: i64 = -1i64
@@ -174,7 +174,7 @@ fn i10_oids_join_compat(a: u32, b: u32) -> bool {
 @overflow(wrap)
 fn i10_has_unique_key(st: EngineState, snap: Snapshot, ti: u64, cols: Vec<u64>) -> bool {
     let t: view TableDef = st.tables[ti]
-    if t.altered_xid != 0u64 && t.altered_xid != snap.self_xid && st.active_xids.contains(t.altered_xid) { return false }
+    if t.altered_xid != 0u64 && altered_unseen(st, snap, t) { return false }
     if t.pk_col >= 0i32 && cols.contains(t.pk_col.to_u64()) { return true }
     for ix in st.indexes {
         if ix.table_oid != t.oid || !ix.unique || ix.deferrable || ix.where_toks.len() > 0u64 || ix.expr_toks.len() > 0u64 || ix.dropped_xid != 0u64 || ix.dropped_horizon != 0u64 { continue }
@@ -199,7 +199,7 @@ fn i10_has_exact_not_null_fk(st: EngineState, snap: Snapshot, ti_drive: u64, ti_
     if td.altered_xid != 0u64 && td.altered_xid != snap.self_xid && st.active_xids.contains(td.altered_xid) { return false }
     if to.altered_xid != 0u64 && to.altered_xid != snap.self_xid && st.active_xids.contains(to.altered_xid) { return false }
     for fk in td.fks {
-        if fk.ref_oid != to.oid || !fk.validated || fk.deferrable || fk.dropped_xid != 0u64 || !xid_visible(st, snap, fk.created_xid) { continue }
+        if fk.ref_oid != to.oid || !fk.validated || fk.period_col || fk.deferrable || fk.dropped_xid != 0u64 || !xid_visible(st, snap, fk.created_xid) { continue }
         let .Some(fcols) = fk_positions(st, ti_drive, fk.cols) else { continue }
         let .Some(rcols) = fk_positions(st, ti_other, fk.ref_cols) else { continue }
         if fcols.len() == 0u64 || fcols.len() != rcols.len() || fcols.len() != pairs.len() { continue }
@@ -348,6 +348,8 @@ fn i10_plan_join_order(plan: QueryPlan, st: EngineState, env: QueryEnv, mut cx: 
 
     let pairs = i10_join_eq_pairs(core, drive, is_inn)
     let (probe_kind, probe_dcol, probe_ocol, probe_ix) = i10_find_probe(st, ti_drive, ti_other, pairs)
+    // Without an index, each row would read all pages of the other table.
+    if probe_kind == I10_PROBE_NONE && table_is_paged(st, ti_other) { return .None }
     let preserves = i10_join_preserves_rows(st, env.snap, core, drive, other, pairs)
     let xid = env.snap.self_xid
 
@@ -544,7 +546,28 @@ fn i10_probe_one_drive(
         if is_toast(dcols[jp.probe_dcol]) { detoast_val(st, dcols[jp.probe_dcol])? } else { dcols[jp.probe_dcol].clone() }
     } else { Val.Null }
 
-    if jp.probe_kind == I10_PROBE_PK {
+    if table_is_paged(st, ti_other) {
+        if jp.probe_kind == I10_PROBE_PK {
+            charge_steps(mut cx, 1u64)?
+            if dval is Val.Int(id) && bp_visible_row(st, env.snap, mut cx, ti_other, id, [])? is .Some(ocols) {
+                i10_try_other_row(jp, core, dcols, ocols, mut other_cond, st, env, mut cx, mut other_hits, mut matched_on, mut out)?
+                if out.len() >= want { return }
+            }
+        } else if !val_is_null(dval) {
+            let ix: view IndexDef = st.indexes[jp.probe_ix]
+            let si: view SecondaryIndex = ix.sec_index
+            if index_walk(ix, KeyRange { eq: [move dval] }) is .Some(walk) {
+                let w = walk
+                while index_step(si, mut w) is .Some(at) {
+                    charge_steps(mut cx, 1u64)?
+                    if bp_visible_row(st, env.snap, mut cx, ti_other, si.leaves[at.0].row_ids[at.1], [])? is .Some(ocols) && entry_is_current(st, si, other_ix_cols, si.leaves[at.0].keys[at.1], ocols)? {
+                        i10_try_other_row(jp, core, dcols, ocols, mut other_cond, st, env, mut cx, mut other_hits, mut matched_on, mut out)?
+                        if out.len() >= want { return }
+                    }
+                }
+            }
+        }
+    } else if jp.probe_kind == I10_PROBE_PK {
         if dval is Val.Int(id) {
             let at = lower_bound_row_id(orows, id)
             while at < orows.len() && orows[at].row_id == id {
@@ -691,6 +714,50 @@ priv fn i10_heap_push(
     }
 }
 
+/// Add `batch`, the next rows of a scan, to the first `want` by `order` of those before. Once `full`, the
+/// first `want` of `kept` are in order, and a row must come before the last of them to count.
+@overflow(wrap)
+priv fn i10_top_take(st: EngineState, mut cx: ExecCx, mut kept: Vec<Vec<Val>>, mut full: bool, mut batch: Vec<Vec<Val>>, order: Vec<SortKey>, want: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let room = if want < 512u64 { 1024u64 } else { want * 2u64 }
+    for row in move std.mem.take(mut batch) {
+        let r = move row
+        for k in order { if k.col < r.len() && is_toast(r[k.col]) { r[k.col] = detoast_val(st, r[k.col])? } }
+        if full && compare_rows(kept[want - 1u64], r, order) <= 0i32 { continue }
+        kept.push(move r)
+        if kept.len() < room { continue }
+        i10_sort_top_n(st, mut cx, mut kept, order, want)?
+        kept.truncate(want)
+        full = true
+    }
+}
+
+/// The first `want` rows of a paged table by `order`, of those that pass `filter`. Of each, the columns
+/// `keys` are filled in, or all. No more than a page and twice as many rows are held at a time.
+fn i10_paged_top(st: EngineState, env: QueryEnv, mut cx: ExecCx, ti: u64, path: AccessPath, filter: ExprProg, keys: Vec<u64>, order: Vec<SortKey>, want: u64, mut seen: u64) -> Vec<Vec<Val>> needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    let kept: Vec<Vec<Val>> = []
+    let batch: Vec<Vec<Val>> = []
+    let full = false
+    if path.kind != ACCESS_SCAN || secondary_candidate_ids(st, env, mut cx, ti, filter)? is .Some(_) {
+        let no_ids: Vec<i64> = []
+        batch = bp_read_table(st, env, mut cx, ti, path, keys, filter, 0u64, mut no_ids, 0u8)?
+        seen = batch.len()
+        i10_top_take(st, mut cx, mut kept, mut full, mut batch, order, want)?
+    } else {
+        let open_fd: Option<std.os.Fd> = .None
+        defer bp_close_opt_fd(move open_fd)
+        let scan = bp_seq_start(st, env, mut cx, ti, path, keys.clone(), filter, mut open_fd)?
+        let more = true
+        while more {
+            more = bp_seq_next(st, env, mut cx, mut scan, filter, mut open_fd, mut batch)?
+            seen = seen + batch.len()
+            i10_top_take(st, mut cx, mut kept, mut full, mut batch, order, want)?
+        }
+    }
+    i10_sort_top_n(st, mut cx, mut kept, order, want)?
+    kept.truncate(want)
+    move kept
+}
+
 /// Execute Strategy 1 (index-order streaming join) or Strategy 2 (top-N pushdown before join).
 /// Returns raw joined rows (written column order), already sorted and capped at `want = skip + limit`
 /// (or `limit` with `already_skipped = true` when OFFSET was skipped before probing `other`).
@@ -717,7 +784,32 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
     let drive_hits: u64 = 0u64
     let other_hits: u64 = 0u64
 
-    if jp.strategy == I10_JOIN_STREAM {
+    let dkeys: Vec<u64> = []
+    if table_is_paged(st, ti_drive) {
+        dkeys = needed_columns(core, st, jp.drive)
+        if dkeys.len() > 0u64 && jp.drive_path.kind == ACCESS_INDEX {
+            for c in searchable_columns(st, ti_drive, jp.drive_path.at) ?? [] { if !dkeys.contains(c) { dkeys.push(c) } }
+        }
+    }
+    if table_is_paged(st, ti_drive) {
+        // Few rows are asked for, and more if those do not find enough of the others.
+        let stream = jp.strategy == I10_JOIN_STREAM
+        let ask = if !stream || jp.preserves { want } else { want * 2u64 + 32u64 }
+        let at: u64 = 0u64
+        let from = if skip_early { bounds.skip } else { 0u64 }
+        while out.len() < target {
+            let drows = if stream { bp_ordered_scan(st, env, mut cx, ti_drive, jp.drive_path, jp.drive_filter, ask, dkeys)? }
+                else { i10_paged_top(st, env, mut cx, ti_drive, jp.drive_path, jp.drive_filter, dkeys, jp.drive_order, want, mut drive_hits)? }
+            while at < drows.len() && out.len() < target {
+                if at >= from { i10_probe_one_drive(jp, core, drows[at], mut other_cond, other_ix_cols, settled, st, env, mut cx, target, mut other_hits, mut out)? }
+                at = at + 1u64
+            }
+            if stream { drive_hits = at }
+            if !stream || drows.len() < ask { break }
+            ask = ask * 4u64
+        }
+        if stream { for used in [st.tables[ti_drive].oid, if jp.drive_path.kind == ACCESS_PK { primary_index(st, st.tables[ti_drive].oid) } else { st.indexes[jp.drive_path.at].oid }] { note_scan(mut cx, used, COUNT_IDX_SCAN, drive_hits) } }
+    } else if jp.strategy == I10_JOIN_STREAM {
         let drows: view Vec<RowRecord> = st.tables[ti_drive].rows
         let drive_cond = row_tests(st, env, mut cx, ti_drive, jp.drive_path, jp.drive_filter, jp.drive_path.entries.to_u64())?
         if jp.drive_path.kind == ACCESS_PK {
@@ -741,17 +833,7 @@ pub fn i10_join_ordered_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mu
             let clean_idx = si.i10_all_live && si.stale == 0u64 && st.tables[ti_drive].page_max_xid > 0u64 && st.tables[ti_drive].page_max_xid < settled
             let d_ix_cols = searchable_columns(st, ti_drive, jp.drive_path.at) ?? []
             let walk = if jp.drive_path.i10_walk is .Some(w) { w } else { index_walk(ix, jp.drive_path.range) ?? IndexWalk { leaf: 0u64, slot: 0u64, end_leaf: 0u64, end_slot: 0u64 } }
-            let walks: Vec<IndexWalk> = []
-            if jp.drive_path.i10_nulls_flip {
-                if i10_index_split_null(ix, jp.drive_path.range, walk) is .Some((nn, nl)) {
-                    if jp.drive_path.desc { walks.push(nn); walks.push(nl) }
-                    else { walks.push(nl); walks.push(nn) }
-                } else {
-                    walks.push(walk)
-                }
-            } else {
-                walks.push(walk)
-            }
+            let walks = null_runs(si, ix, jp.drive_path, walk)
             let done = false
             for w in mut walks {
                 if done { break }
@@ -835,8 +917,22 @@ pub fn i10_single_topk_rows(plan: QueryPlan, st: EngineState, env: QueryEnv, mut
     if want == 0u64 || want > 4096u64 { return .None }
     let .Some(raw_keys) = order_columns(plan, st) else { return .None }
     let core: view CorePlan = plan.body.core[0u64]
-    if core.const_rows.len() > 0u64 || !reads_in_place(core, st, cx) { return .None }
+    if core.const_rows.len() > 0u64 || !reads_one_table(core, st, cx) { return .None }
     let ti = core.from[0u64].index
+    if table_is_paged(st, ti) {
+        if table_row_count_est(st, ti) <= want * 2u64 { return .None }
+        let path = choose_access(st, env, mut cx, ti, core.where_prog)?
+        let seen: u64 = 0u64
+        let top = i10_paged_top(st, env, mut cx, ti, path, core.where_prog, needed_columns(core, st, 0u64), raw_keys, want, mut seen)?
+        let out: Vec<Vec<Val>> = []
+        let i = bounds.skip
+        while i < top.len() {
+            charge_steps(mut cx, 1u64)?
+            out.push(project_row(core.targets, top[i], st, env, mut cx)?)
+            i = i + 1u64
+        }
+        return .Some(move out)
+    }
     let rows: view Vec<RowRecord> = st.tables[ti].rows
     if rows.len() <= want * 2u64 { return .None }
     let path = choose_access(st, env, mut cx, ti, core.where_prog)?
@@ -894,7 +990,8 @@ pub fn i10_explain_join_ordered(plan: QueryPlan, st: EngineState, env: QueryEnv,
     jn.rows = want.to_f64()
     jn.width = drive_node.width + other_node.width
     jn.startup = drive_node.startup + other_node.startup
-    jn.total = jp.stream_cost
+    // What is read before the first row comes is a part of it all.
+    jn.total = if jp.stream_cost > jn.startup { jp.stream_cost } else { jn.startup + jn.rows * (other_node.total + COST_ROW) }
     jn.kids.push(move drive_node)
     jn.kids.push(move other_node)
     if traced { add_actual(mut jn, cx, TRACE_JOIN + 1u64, false) }
@@ -951,8 +1048,13 @@ fn i10_sje_remap(mut prog: ExprProg, w: u64, shift_aggs: bool) {
     }
 }
 
-@overflow(wrap)
+/// Is a value of this type equal to itself, NaN too, and does `join_key_hash` know the type?
 fn i10_sje_oid_reflexive(oid: u32) -> bool {
+    i10_exact_key_oid(oid) || oid == OID_FLOAT8 || oid == OID_FLOAT4 || oid == OID_NUMERIC || oid == OID_BYTEA
+}
+
+/// Types whose equal values are the same value.
+fn i10_exact_key_oid(oid: u32) -> bool {
     is_int_oid(oid) || is_text_oid(oid) || oid == OID_UUID || oid == OID_DATE || oid == OID_TIMESTAMP || oid == OID_TIMESTAMPTZ || oid == OID_BOOL
 }
 
@@ -998,7 +1100,7 @@ pub fn i10_eliminate_self_join(mut core: CorePlan, st: EngineState, snap: Snapsh
     let ti = core.from[0u64].index
     let t: view TableDef = st.tables[ti]
     if t.relkind != REL_TABLE || is_multi_table(st, snap, ti, core.from[0u64].only) || is_multi_table(st, snap, ti, core.from[1u64].only) { return false }
-    if t.altered_xid != 0u64 && t.altered_xid != snap.self_xid && st.active_xids.contains(t.altered_xid) { return false }
+    if t.altered_xid != 0u64 && altered_unseen(st, snap, t) { return false }
     if t.rewrite_xid != 0u64 && !xid_visible(st, snap, t.rewrite_xid) { return false }
 
     let max_in = w * 2u64

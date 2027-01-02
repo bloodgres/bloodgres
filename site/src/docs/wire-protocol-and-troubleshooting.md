@@ -3,8 +3,8 @@ title: Wire protocol, compatibility boundaries and error recovery
 description: PostgreSQL v3 protocol messages that Bloodgres accepts and sends, parameter type inference, binary formats, COPY framing, cancel, limits, every unsupported feature with its error code, and a playbook from error to fix.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wire-protocol-and-troubleshooting.md
 order: 14
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18); protocol version 3.0
-scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, Phases 14 to 18, silent differences, error recovery
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18); protocol version 3.0
+scope: Startup, TLS request, simple and extended query, message table, inference for OID 0, codecs, COPY, notifications, cancel, limits, what is new and what is missing, silent differences, error recovery
 related: [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [security-auth-and-rls.md](security-auth-and-rls.md), [replication-and-cdc.md](replication-and-cdc.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood, blood/pkg/bloodgres/src/copy10.blood, blood/pkg/bloodgres/src/notify10.blood, blood/pkg/bloodgres/src/query.blood, crates/bloodgres/src/server.rs, crates/bloodgres/src/repl.rs, README.md
 ---
@@ -18,7 +18,7 @@ sources: blood/pkg/bloodgres/src/wire.blood, blood/pkg/bloodgres/src/types.blood
 | Transport | Loopback TCP, or Unix socket `.s.PGSQL.<port>`; in process, the same bytes through [`feed`](rust-api-and-cli.md#session) |
 | `SSLRequest` (80877103) | `S` and TLS 1.3 when the server has TLS; otherwise `N` |
 | `StartupMessage` | Protocol 3.0 (196608). Another version: `0A000`, and the connection ends |
-| Parameters used | `user`, `database`, `application_name`. Others are ignored, `options` too |
+| Parameters used | `user`, `database`, `replication`, `options` (`-c name=value`), and any [setting](system-catalogs-and-gucs.md#gucs), such as `application_name`, `TimeZone` or `DateStyle`. An unknown one is `42704`, and the connection ends |
 | Missing `database` | Database `postgres` (PostgreSQL takes the user name) |
 | Unknown database | **Created** at connect. On a standby: `25006` |
 | Unknown role | `28000` |
@@ -29,14 +29,20 @@ After login the server sends `AuthenticationOk`, these `ParameterStatus` values,
 
 | Parameter | Value |
 | --- | --- |
-| `server_version` | `16.0 (Bloodgres)` (`SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.6.2)`; differential oracles & `pg_dump`/`pg_restore` verified against PostgreSQL 18.7) |
+| `server_version` | `16.0 (Bloodgres)` (`SELECT version()` returns `PostgreSQL 16.0 (Bloodgres 0.7.0)`; `server_version_num` is `180007`, because the catalogs are those of PostgreSQL 18) |
 | `server_encoding`, `client_encoding` | `UTF8` |
+| `IntervalStyle` | `postgres` |
+| `application_name` | As given |
+| `search_path` | `"$user", public` |
+| `session_authorization`, `is_superuser` | The role of the session |
+| `in_hot_standby`, `default_transaction_read_only` | `off` on a primary |
+| `scram_iterations` | `4096` |
 | `DateStyle` | `ISO, MDY` |
 | `TimeZone` | `UTC` |
 | `integer_datetimes` | `on` |
 | `standard_conforming_strings` | `on` |
 
-`SET` does not send a new `ParameterStatus`.
+When one of them changes, by `SET`, `RESET`, `SET ROLE` or a rollback, a new `ParameterStatus` is sent.
 
 ## Messages {#messages}
 
@@ -44,8 +50,8 @@ After login the server sends `AuthenticationOk`, these `ParameterStatus` values,
 | --- | --- | --- |
 | Query | `Q` | One or more statements; see [several statements](#simple-query) |
 | Parse | `P` | One statement; two give `42601`. An existing name is **replaced** without an error |
-| Bind | `B` | Text and binary parameters and results. **The number of parameters is not checked**: a missing one is `NULL`, an extra one is ignored |
-| Describe | `D` | `S` statement: parameter types, then columns with format 0. `P` portal: columns with the formats of Bind |
+| Bind | `B` | Text and binary parameters and results. Too few parameters are `08P01`, as in PostgreSQL; **too many are not noticed** |
+| Describe | `D` | `S` statement: parameter types, then columns with format 0. `P` portal or SQL cursor: columns with their formats. A column that is one of a table or view comes with its OID, its number and its type modifier; a domain is given as the type it is made of |
 | Execute | `E` | Honors `max_rows` and sends `PortalSuspended` (`s`) when more rows remain without re-executing the statement |
 | Close | `C` | Always `CloseComplete`, also for an unknown name |
 | Sync | `S` | Ends the group; `ReadyForQuery` |
@@ -65,7 +71,17 @@ After login the server sends `AuthenticationOk`, these `ParameterStatus` values,
 
 `ReadyForQuery` has the state `I` (no transaction), `T` (in a transaction) or `E` (failed transaction).
 
-Error fields: `S` and `V` severity, `C` SQLSTATE, `M` message, `R` routine. There is **no** detail, hint, position, table, column or constraint field. DO NOT read the constraint name from a field: it is only in the message text.
+### Error and notice fields {#error-fields}
+
+| Field | When it is sent |
+| --- | --- |
+| `S`, `V` severity; `C` SQLSTATE; `M` message; `R` routine | Always. `R` is `bloodgres_exec` for most errors |
+| `D` detail, `s` schema, `t` table, `c` column, `n` constraint | Errors of constraints, as in PostgreSQL: a duplicate key sends `D`, `s`, `t` and `n`; a `NULL` in a `NOT NULL` column sends `D`, `s`, `t` and `c` |
+| `D`, `H` hint, `s`, `t`, `c`, `d` data type, `n` | What `RAISE ... USING` sets |
+| `W` context | Errors inside PL/pgSQL |
+| `P` position; `F` file; `L` line | **Never.** A syntax error says what it found in the message only |
+
+A `NoticeResponse` has the same fields. `RAISE NOTICE`, `WARNING` and `INFO` send one, and [`client_min_messages`](system-catalogs-and-gucs.md#gucs) filters them. `IF EXISTS`, `IF NOT EXISTS` and a `BEGIN` or `COMMIT` in the wrong place send none, where PostgreSQL does.
 
 ### Simple query with several statements {#simple-query}
 
@@ -76,7 +92,7 @@ Error fields: `S` and `V` severity, `C` SQLSTATE, `M` message, `R` routine. Ther
 
 - After an error, messages are ignored until `Sync`.
 - When the schema changes, a named statement is planned again at `Bind`. If the result types changed: `0A000`, message `cached plan must not change result type`, routine `RevalidateCachedQuery`. Prepare it again.
-- [`PREPARE`, `EXECUTE` and `DEALLOCATE`](sql-syntax-and-dml.md#sql-prepare) work as SQL text too. `DECLARE CURSOR` gives `0A000`.
+- [`PREPARE`, `EXECUTE` and `DEALLOCATE`](sql-syntax-and-dml.md#sql-prepare) work as SQL text too, and so do [cursors](sql-syntax-and-dml.md#cursors).
 
 ## Parameter types (OID 0) {#inference}
 
@@ -92,15 +108,12 @@ When `Parse` gives no type, or type 0, the engine takes it from the place of the
 | `embedding <=> $1` | `vector` |
 | Everywhere else | `text` |
 
-Places that surprise, because the type is `text` or wrong. Write a cast:
+Places that surprise, because the type is `text`. Write a cast:
 
 | Statement | Type taken | Write |
 | --- | --- | --- |
 | `SELECT $1 + $2` | `text` | `$1::int + $2::int` |
 | `INSERT INTO t (n) SELECT $1` | `text` | `SELECT $1::int` |
-| `coalesce($1, n)` | `text` | `coalesce($1::int, n)` |
-| `ts > now() - $1` | `timestamptz` | `now() - $1::interval` |
-| `CASE WHEN $1 THEN …` | `text` | `$1::boolean` |
 
 ## Data formats {#formats}
 
@@ -167,7 +180,19 @@ A cancel request is accepted without TLS, also with `--require-tls`. In process,
 
 ## What is not supported {#boundaries}
 
-Version 0.6.2 builds on `v0.6.0`–`v0.6.1` (**all 19 roadmap phases, Phases 0 to 18**) with ordered-set aggregates (`percentile_cont`/`percentile_disc`/`mode`, #15), all 8 `pg_*_size` / `pg_size_pretty` / `pg_size_bytes` functions (#16), PostgreSQL 18 `CREATE SCHEMA` authorization & extended `search_path` (#17), P0 stability/security/wire/storage/replication/FFI/OPFS hardening (#18–#22), 5,080× GIN & binary/WASM compaction (#23), SHA-pinned CI + MIT `LICENSE` (#24), and 3/3 live **PostgreSQL 18.7** differential oracles & `pg_dump`/`pg_restore` verification. The sections below summarize what moved from unsupported to supported in `v0.6.0`–`v0.6.2` (preserving section anchors) and list the remaining PostgreSQL differences.
+Version 0.7.0 closes most of what `0.6.2` still refused; [what is new](#v0-7-0) has the list. The phases 14 to 18 below came with `v0.6.0`. After them stand [the features that are still missing](#no-phase) and the [silent differences](#silent).
+
+### New in v0.7.0 {#v0-7-0}
+
+| Area | Now works |
+| --- | --- |
+| Cursors | `DECLARE`, `FETCH`, `MOVE`, `CLOSE` as SQL, also `SCROLL`, `WITH HOLD` and `BINARY`; drivers can describe and close them as portals |
+| Queries | `FETCH FIRST … ROWS ONLY` and `WITH TIES`, `TABLE t`, functions with one value in `FROM`, [`JSON_TABLE` and jsonpath functions](functions-and-aggregates.md#json) |
+| Types | Real `char(n)` (`bpchar`), lengths of `varchar(n)` and `timestamp(n)` also in casts, `&`, `\|`, `#`, `<<`, `>>` on integers, [ranges as keys over time](ddl-and-schema.md#temporal) |
+| Sessions | `SET TIME ZONE` changes the output, `DateStyle`, `IntervalStyle`, `bytea_output`; advisory locks, `LOCK TABLE` against readers, and the timeouts for idle transactions |
+| Catalogs | `pg_settings`, `pg_operator`, `pg_cast`, `pg_locks`, `pg_cursors` and others have rows; the 20 `information_schema` views have the columns of PostgreSQL 18 |
+| Tools | ORM reflection, `inspectdb`, Prisma Migrate, TypeORM, JDBC metadata and `\d table` of `psql`; see [drivers](c-abi-and-connectors.md#drivers) |
+| Results | `RowDescription` names the table, column and type modifier of each plain column |
 
 ### Phase 14: schemas and DDL (Shipped in v0.6.0) {#phase-14}
 
@@ -175,7 +200,7 @@ All Phase 14 items are **supported** (since `v0.6.0`; `CREATE SCHEMA` privilege 
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA`, `search_path` | **Supported** | Multi-schema resolution, per-schema privileges, `BGNS` persistence; `CREATE SCHEMA` requires superuser or `public` owner (`42501`) |
+| `CREATE SCHEMA`, `DROP SCHEMA`, `ALTER SCHEMA`, `search_path` | **Supported** | Multi-schema resolution, per-schema privileges, `BGNS` persistence; `CREATE SCHEMA` requires a superuser, the database owner, or `CREATE ON DATABASE` (`42501`) |
 | `GRANT`/`REVOKE` on columns | **Supported** | `SELECT`/`INSERT`/`UPDATE`/`REFERENCES` column-level privileges |
 | `ALTER ROLE … SET`, `ALTER DATABASE … SET` | **Supported** | Persisted session defaults applied on connect |
 | `CREATE TABLE (LIKE t)` | **Supported** | Including `INCLUDING`/`EXCLUDING` options |
@@ -196,7 +221,7 @@ All Phase 15 items are **supported** (since `v0.6.0`; regex bracket escapes/POSI
 | `UPDATE … SET (a, b) = (…)` | **Supported** | Multi-column row & sub-SELECT assignments |
 | `MERGE … WHEN NOT MATCHED BY SOURCE` | **Supported** | `UPDATE`, `DELETE`, `DO NOTHING` (rejected with `0A000` on tables with rules, matching PG16) |
 | `BETWEEN SYMMETRIC`, `POSITION(substring IN string)` | **Supported** | `POSITION(... IN ...)` supports text-family types, `citext`, `bit`/`varbit`, complex expressions & Unicode (plus `pg_catalog.position`) |
-| Multidimensional arrays `ARRAY[[1,2],[3,4]]`, slices, `[2:4]={…}` | **Supported** | Full N-D storage, custom lower bounds, binary wire encoding |
+| Multidimensional arrays `ARRAY[[1,2],[3,4]]`, slices | **Supported** | Full N-D storage, binary wire encoding. A literal with its own bounds, `[2:4]={…}`, is `0A000` |
 | `to_char` of numbers | **Supported** | PostgreSQL numeric format templates |
 | Regex back references, lookarounds, bracket escapes & POSIX classes | **Supported** | Bounded backtracking engine plus full PostgreSQL ARE bracket escapes & POSIX classes (`cntrl`, `graph`, `print`, `ascii`, `word`, `blank`) |
 
@@ -208,7 +233,7 @@ All Phase 16 items are **supported** (since `v0.6.0`):
 | --- | --- | --- |
 | Composite types, custom range types, `CREATE DOMAIN` | **Supported** | Persisted in catalog; domain `NOT NULL`/`DEFAULT`/`CHECK` enforced |
 | Multiranges, `money`, `bit`/`varbit`, `macaddr`/`macaddr8`, 2D geometric types | **Supported** | Full text & binary codecs, operators, casts |
-| `CREATE COLLATION` / `COLLATE` / 10-language FTS stemmers | **Supported** | Deterministic & nondeterministic (`case_insensitive`) collations; `BGCL` persistence |
+| `CREATE COLLATION` / `COLLATE` / 10 FTS configurations (9 languages and `simple`) | **Supported** | Deterministic & nondeterministic (`case_insensitive`) collations; `BGCL` persistence |
 | `hash`, `brin`, `gist`, `spgist`, `ivfflat` indexes, `INCLUDE`, `text_pattern_ops` | **Supported** | Real index search structures, covering columns, prefix scans |
 
 ### Phase 17: PL/pgSQL and extensions (Shipped in v0.6.0) {#phase-17}
@@ -238,18 +263,23 @@ All Phase 18 features are **supported** (since `v0.6.0`; PostgreSQL 18 FDW/serve
 
 | Feature | Today | Instead |
 | --- | --- | --- |
-| `FETCH FIRST n ROWS`, `WITH TIES`, `TABLESAMPLE`, `SIMILAR TO` | `42601` | `LIMIT`; `~` |
+| `TABLESAMPLE`, `SIMILAR TO`, `OVERLAPS`, `OPERATOR(…)` | `42601` or `0A000` | `ORDER BY random() LIMIT n`; `~`; `&&` of ranges |
+| The operators `^`, `\|/`, `@` | `42601` | `power()`, `power(x, 0.5)`, `abs()` |
 | `ROLLUP`, `CUBE`, `GROUPING SETS` | `42883`, `42703` | `UNION ALL` |
-| `DECLARE`, `FETCH`, `MOVE`, `CLOSE` as SQL | `0A000` | `LIMIT` with a key; PL/pgSQL cursors |
+| `SEARCH` and `CYCLE` after `WITH RECURSIVE` | `42601` | An array column with the path |
+| [Functions](functions-and-aggregates.md) such as `translate`, `split_part`, `initcap`, `sqrt`, `exp`, `chr`, `reverse`, `gcd`, `to_date`, `array_append`, `regexp_matches`, `stddev` | `42883` | Other functions, or your own in SQL or PL/pgSQL |
+| Writing through a simple view | `55000` | `INSTEAD OF` trigger or `DO INSTEAD` rule |
+| `WITH CHECK OPTION` on views | `42601` | The same |
+| `UPDATE`, `DELETE` … `WHERE CURRENT OF` | `42703` | The primary key |
 | Expressions as arguments of [`EXECUTE`](sql-syntax-and-dml.md#sql-prepare) | `42601` | Constants; driver parameters |
 | `SET TRANSACTION SNAPSHOT`, so `pg_dump -j` | `42601` | `pg_dump` without `-j` |
-| `CREATE TABLE AS` | `0A000` | `CREATE TABLE`, then `INSERT … SELECT` |
-| `REINDEX`, `CLUSTER`, `TABLE t` | `0A000` | |
+| `CREATE TABLE … AS EXECUTE`, `SELECT … INTO` | `42601` | [`CREATE TABLE … AS SELECT`](ddl-and-schema.md#create-table-as) |
 | `CREATE PUBLICATION`, `SUBSCRIPTION`, `AGGREGATE`, `OPERATOR`, `CAST`, `STATISTICS`, `TABLESPACE`, `EVENT TRIGGER`, `LANGUAGE` | `0A000` | |
-| `WITH CHECK OPTION` on views | `42601` | `INSTEAD OF` trigger or `DO INSTEAD` rule |
+| Polymorphic arguments (`anyelement`) in your own functions | `42704` | One function for each type |
+| `EXPLAIN` as XML or YAML | `0A000` | `FORMAT JSON` |
+| Array literals with bounds, `'[2:4]={…}'` | `0A000` | |
 | `lo_import`, `lo_export` (server filesystem access) | `0A000` | Stream bytes with `lo_create`/`lo_open`/`lo_write`/`lo_read` |
 | Third-party dynamically loaded C extensions (e.g. `postgis`) | `0A000` | Built-in extensions ([list](ddl-and-schema.md#extensions)) |
-| `JSON_TABLE`, `jsonb_path_query` | `42883` | `jsonb_array_elements`, `->`, `#>>` |
 
 ## Silent differences {#silent}
 
@@ -257,17 +287,13 @@ No error tells you about these. Check for them when you move an application from
 
 | You write | What happens |
 | --- | --- |
-| `SET timezone = '…'` | Output stays in UTC |
-| `SET wrong_name = 1` | Accepted |
-| `x::varchar(3)`, `timestamp(3)` | Not cut, not rounded |
-| `RAISE NOTICE` | The client gets no message |
-| Too few parameters in Bind | `NULL` |
-| `ORDER BY name` without `COLLATE` | Default order is by bytes: `Z` comes before `a` (use `COLLATE` or `citext` for case-insensitive ordering) |
+| `SET` of a PostgreSQL setting that is [not used here](system-catalogs-and-gucs.md#gucs), such as `work_mem` | Accepted, no effect. An unknown name is `42704` |
+| Too many parameters in Bind | The extra values are ignored |
+| `1`, `2 + 3` and other whole numbers without a cast | They are `bigint`, where PostgreSQL has `integer`. Drivers that read `int8` as text or big integers show it; write `1::int` |
+| `SELECT 1.0::float8` | The text is `1.0`, not `1`; see [text formats](types-and-operators.md#literals) |
+| `SELECT * FROM t ORDER BY name` with a column declared `COLLATE "C"` | The collation of the column is ignored; write `ORDER BY t.name` |
+| `DROP … IF EXISTS`, `CREATE … IF NOT EXISTS` that skips | No notice |
 | `COMMENT ON FUNCTION f(int)` when there is no such function | Nothing is stored |
-| `SET idle_in_transaction_session_timeout`, `SET transaction_timeout` | Nothing is ever ended |
-| `SELECT * FROM pg_settings`, `pg_operator`, `pg_cast`, … | [Always no rows](system-catalogs-and-gucs.md#empty-relations) |
-| `'f(int)'::regprocedure`, `'f'::regproc` | The text comes back without a check. Use `to_regprocedure` |
-| Open transaction that has only read a table | Does not stop `LOCK TABLE … ACCESS EXCLUSIVE` of another session |
 
 ## Error recovery playbook {#playbook}
 
@@ -286,7 +312,7 @@ Read the code first, then the message. All codes: [SQLSTATE table](system-catalo
 | `42601`, `0A000` | No | Rewrite with [this table](#boundaries) |
 | `42P01`, `42703`, `42883`, `42704` | No | Check the name in this reference; add casts |
 | `28000`, `28P01`, `08P01` | No | Correct URL, role or TLS |
-| `25006` | No | Send writes to the primary |
+| `25006` | No | The transaction is `READ ONLY`, or the server is a standby: send writes to the primary |
 | `58030` | After the cause is gone | The transaction was not stored. Free disk space |
 | `XX001` | No | Stop, copy the directory, [restore](storage-durability-and-pitr.md#backup-choice) |
 | Connection lost | Yes, if repeating is safe | A `COMMIT` without an answer may have been stored: check first |
@@ -295,13 +321,9 @@ Read the code first, then the message. All codes: [SQLSTATE table](system-catalo
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| `42P01` for `pg_locks`, `pg_cursors` or another catalog | The tool reads catalogs that do not exist | [Driver table](c-abi-and-connectors.md#drivers), [replacements](system-catalogs-and-gucs.md#missing-relations) |
-| `42883 … pg_collation_is_visible`, `unnest(int2vector)` | Reflection of an ORM reads columns or indexes | Turn reflection off; write migrations in SQL |
-| `42883 … to_regtype`, or `22P02 invalid integer` for `'name'::regtype` | The driver looks up a type by name | Turn the type lookup off, or cast the column to `text` |
-| `42883 … current_schema()` | `SELECT * FROM current_schema()`, as TypeORM sends it | Another library; `SELECT current_schema()` works |
+| `42P01` for a catalog | The tool reads one that does not exist | [Driver table](c-abi-and-connectors.md#drivers), [replacements](system-catalogs-and-gucs.md#missing-relations) |
 | `pg_restore -j` fails with `no unique constraint matching` or `relation … does not exist` | Parallel restore in the wrong order | [Restore without `-j`](storage-durability-and-pitr.md#pg-dump) |
-| `42704 … server_version_num` | Prisma Migrate and some tools | `server_version`; Prisma Client works |
-| `42704 unrecognized configuration parameter` | The tool reads a setting that does not exist | Ask for `server_version` in place of `server_version_num` |
+| `42704 unrecognized configuration parameter` | The tool sets or reads a setting that does not exist, also at connect | Remove it from the URL or the options of the driver |
 | `42883` with `text` in the argument list | Parameter without a type | Add `::int`, `::uuid`, … |
 | `42P10` at `ON CONFLICT` | No matching unique index | `CREATE UNIQUE INDEX` with the same columns and `WHERE` |
 | `0A000 cached plan must not change result type` | Schema changed under a prepared statement | Prepare again; avoid `SELECT *` |

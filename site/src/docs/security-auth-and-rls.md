@@ -3,7 +3,7 @@ title: Security, authentication and row-level security
 description: Roles, GRANT and REVOKE, SET ROLE, privilege functions, row-level security, cleartext and SCRAM login, TLS 1.3, Unix socket trust, files on disk and connection limits in Bloodgres.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/security-auth-and-rls.md
 order: 7
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18). Roles, grants and RLS work on every target; login, TLS and sockets belong to the native Rust server and CLI
 scope: Role statements and options, object privileges, membership, RLS policies, authentication modes, channel binding, TLS, socket trust, credential files, admission limits
 related: [rust-api-and-cli.md](rust-api-and-cli.md), [plpgsql-and-triggers.md](plpgsql-and-triggers.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md)
 sources: blood/pkg/bloodgres/src/security11.blood, blood/pkg/bloodgres/src/engine.blood, crates/bloodgres/src/auth.rs, crates/bloodgres/src/tls.rs, crates/bloodgres/src/server.rs, crates/bloodgres/src/shared.rs
@@ -92,14 +92,15 @@ REVOKE [ADMIN OPTION FOR] role [, ...] FROM role [, ...]
 | Column list `priv (col, ...) ON table` | `SELECT`, `INSERT`, `UPDATE`, `REFERENCES` |
 | `SEQUENCE name`, `ALL SEQUENCES IN SCHEMA s` | `USAGE`, `SELECT`, `UPDATE`, `ALL` |
 | `SCHEMA name` | `USAGE`, `CREATE`, `ALL` |
+| `DATABASE name` | `CONNECT`, `CREATE`, `TEMPORARY`, `ALL` |
 | `LARGE OBJECT oid` | `SELECT`, `UPDATE`, `ALL` |
 | `FUNCTION \| PROCEDURE name(args)`, `ALL FUNCTIONS IN SCHEMA s` | `EXECUTE`, `ALL` |
 
 | Not supported | SQLSTATE |
 | --- | --- |
-| `ON TYPE`, `ON DATABASE` | `0A000` |
+| `ON TYPE`, `ON DOMAIN`, `ON LANGUAGE` | `0A000` |
 | `MAINTAIN` or any unknown privilege | `42601` |
-| `GRANTED BY` | `42601` |
+| `GRANTED BY`, `WITH INHERIT` or `SET` for a membership | `42601` |
 | Circular membership | `0LP01` |
 
 Following PostgreSQL 15+ (CVE-2018-1058), `PUBLIC` does **not** have `CREATE` on schema `public` by default (only `USAGE`). Grant it explicitly when needed with `GRANT CREATE ON SCHEMA public TO role`. Role membership `REVOKE` enforces `RESTRICT` / `CASCADE` (`2BP01` on dependent privileges without `CASCADE`).
@@ -132,7 +133,9 @@ RESET ROLE;
 | `has_sequence_privilege([role,] sequence, privs)` | `usage`, `select`, `update` |
 | `has_function_privilege([role,] function, privs)` | `execute` |
 | `pg_has_role([role,] role, mode)` | `member`, `usage`, `set` |
-| `has_database_privilege`, `has_column_privilege` | Do not exist: `42883` |
+| `has_column_privilege([role,] table, column, privs)` | `select`, `insert`, `update`, `references`; `column` is a name or a number |
+| `has_database_privilege([role,] database, privs)` | `connect`, `create`, `temp` |
+| `has_any_column_privilege`, `has_type_privilege`, `has_language_privilege`, `has_parameter_privilege` | Do not exist: `42883` |
 
 ```sql
 CREATE TABLE has_priv (id int);
@@ -140,6 +143,7 @@ CREATE ROLE checker;
 GRANT SELECT ON has_priv TO checker;
 SELECT has_table_privilege('checker', 'has_priv', 'select');          -- => t
 SELECT has_table_privilege('checker', 'has_priv', 'update');          -- => f
+SELECT has_column_privilege('checker', 'has_priv', 'id', 'select');   -- => t
 SELECT has_table_privilege('checker', 'has_priv', 'select, update');  -- => t
 ```
 
@@ -312,9 +316,9 @@ DO NOT print `TCP_URL`, `TLS_URL` or the ready file into logs: they contain the 
 | Action | Needs |
 | --- | --- |
 | `CREATE DATABASE` | superuser or `CREATEDB` |
-| `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` | superuser or owner of `public` (`42501` for plain login or `CREATEDB` roles); `AUTHORIZATION role` also requires membership in `role` (ability to `SET ROLE`) or superuser |
+| `CREATE SCHEMA [IF NOT EXISTS] [AUTHORIZATION role]` | superuser, owner of the database, or a role with `CREATE ON DATABASE` (`42501` for plain login or `CREATEDB` roles); `AUTHORIZATION role` also requires membership in `role` (ability to `SET ROLE`) or superuser |
 | `CREATE ROLE`, `ALTER ROLE`, `DROP ROLE` | superuser or `CREATEROLE` |
-| `CREATE EXTENSION`, `DROP EXTENSION` | superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`); matching PostgreSQL 18.7, `CREATE EXTENSION IF NOT EXISTS <already-installed>` skips with a notice and unknown extensions fail with `0A000` before the superuser check |
+| `CREATE EXTENSION`, `DROP EXTENSION` | superuser (`42501`) for **all** extensions (including `pgcrypto`, `file_fdw`, `memory_fdw`, `citext`, `hstore`, `ltree`, `unaccent`, `pg_trgm`, `btree_gist`, `uuid-ossp`, and `vector`); matching PostgreSQL 18.7, `CREATE EXTENSION IF NOT EXISTS <already-installed>` skips and unknown extensions fail with `0A000` before the superuser check. Unlike PostgreSQL, the skip sends no notice |
 | `CREATE` / `ALTER` / `DROP FOREIGN DATA WRAPPER`, `CREATE SERVER` | superuser (`42501`) |
 | `ALTER` / `DROP SERVER`, `CREATE` / `ALTER` / `DROP USER MAPPING` | superuser or server owner (`42501`) |
 | `CREATE` / `ALTER` / `DROP FOREIGN TABLE` | `CREATE` privilege on target schema plus superuser or server owner (`CREATE`); superuser or table owner (`ALTER`/`DROP`, and new owner must have server access on `OWNER TO`) |

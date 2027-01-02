@@ -5,7 +5,9 @@
 // wasm-opt makes the module small; this makes it small after gzip, which sees only the last 32 KiB:
 //
 //   - The functions called most often get the indices 0 to 127, which take one byte in a call. The
-//     others are put next to functions of the same type that begin alike.
+//     others are put behind functions that they have much in common with.
+//   - In each function the locals used most often come first among those of their type, and every load
+//     and store has the alignment of its width, which is only a hint. So like code has like bytes.
 //   - Data segments less than MAX_GAP bytes apart are joined. wasm-opt splits data at every run of
 //     zeros, and the segment headers cost more than the zeros do.
 //
@@ -15,6 +17,13 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 const HOT = 128;
 const MAX_GAP = 256;
+const GRAM = 6;
+const WINDOW = 32000;
+const MAX_HOLDERS = 400;
+
+// log2 of the width of the instructions 0x28 (i32.load) to 0x3e (i64.store32).
+const WIDTH = [2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 3, 2, 3, 0, 1, 0, 1, 2];
+const VALUE_TYPES = [0x7f, 0x7e, 0x7d, 0x7c, 0x7b]; // i32, i64, f32, f64, v128
 
 const SECTION = { custom: 0, type: 1, import: 2, func: 3, global: 6, export: 7, start: 8, elem: 9, dataCount: 12, code: 10, data: 11 };
 
@@ -157,6 +166,64 @@ function readExpression(r) {
   return refs;
 }
 
+/** How many parameters each function type has. */
+function paramCounts(bytes) {
+  const r = new Reader(bytes);
+  return Array.from({ length: r.u32() }, () => {
+    if (r.byte() !== 0x60) throw new Error("only function types are supported");
+    const count = r.u32();
+    r.skip(count);
+    r.skip(r.u32());
+    return count;
+  });
+}
+
+/** A function body with its locals in the order of how often they are used, and plain alignments. */
+function tidyBody(bytes, params) {
+  const r = new Reader(bytes);
+  const types = [];
+  for (let n = r.u32(); n > 0; n--) {
+    const count = r.u32();
+    const type = VALUE_TYPES.indexOf(r.byte());
+    if (type < 0) throw new Error("a local of an unknown type");
+    for (let i = 0; i < count; i++) types.push(type);
+  }
+  const start = r.at;
+  const uses = new Array(types.length).fill(0);
+  const first = new Array(types.length).fill(0);
+  const edits = []; // [start, end, local or -1, alignment]
+  for (let depth = 1; depth > 0;) {
+    const op = r.byte();
+    if (op >= 0x02 && op <= 0x04) depth++;
+    else if (op === 0x0b) depth--;
+    const at = r.at;
+    if (op >= 0x20 && op <= 0x22) { // local.get, local.set, local.tee
+      const local = r.u32() - params;
+      if (local < 0) continue;
+      if (uses[local]++ === 0) first[local] = at;
+      edits.push([at, r.at, local, 0]);
+    } else if (op >= 0x28 && op <= 0x3e) {
+      if (r.u32() >= 64) throw new Error("multiple memories are not supported");
+      edits.push([at, r.at, -1, WIDTH[op - 0x28]]);
+      r.u32();
+    } else skipImmediates(r, op, () => {});
+  }
+  const order = types.map((_, i) => i)
+    .sort((a, b) => types[a] - types[b] || uses[b] - uses[a] || first[a] - first[b] || a - b);
+  const newLocal = new Array(types.length);
+  order.forEach((old, i) => newLocal[old] = i + params);
+
+  const groups = VALUE_TYPES.map((type, i) => [types.filter((t) => t === i).length, type]).filter(([count]) => count > 0);
+  const out = new Writer().u32(groups.length);
+  for (const [count, type] of groups) out.u32(count).raw(Uint8Array.of(type));
+  let from = start;
+  for (const [at, end, local, align] of edits) {
+    out.raw(bytes.subarray(from, at)).u32(local < 0 ? align : newLocal[local]);
+    from = end;
+  }
+  return out.raw(bytes.subarray(from)).finish();
+}
+
 /** Copy bytes `from` to `to`, with the function indices at `refs` replaced. */
 function copyRenumbered(out, bytes, from, to, refs, newIndex) {
   for (const [start, end, index] of refs) {
@@ -174,14 +241,67 @@ function compareBytes(a, b, n) {
   return 0;
 }
 
-/** The functions in their new order, as old indices. */
-function orderFunctions(types, bodies, calls) {
+/**
+ * The functions in their new order, as old indices. Always next is the one that shares the most with
+ * what gzip still sees then: the runs of GRAM bytes that it has in common with the last WINDOW bytes,
+ * for its length. Runs found in only one function or in very many say nothing.
+ */
+function orderFunctions(bodies, calls) {
   const byCalls = bodies.map((_, i) => i).sort((a, b) => calls[b] - calls[a] || a - b);
-  const alike = (a, b) =>
-    types[a] - types[b] || compareBytes(bodies[a].bytes, bodies[b].bytes, 8) ||
-    (bodies[a].bytes.length >> 6) - (bodies[b].bytes.length >> 6) ||
-    compareBytes(bodies[a].bytes, bodies[b].bytes, 64) || a - b;
-  return [...byCalls.slice(0, HOT).sort(alike), ...byCalls.slice(HOT).sort(alike)];
+  const order = byCalls.slice(0, HOT);
+  const left = new Set(byCalls.slice(HOT).sort((a, b) => a - b));
+
+  const grams = bodies.map(({ bytes }) => {
+    const found = new Set();
+    for (let i = 0; i + GRAM <= bytes.length; i++) {
+      let hash = 0x811c9dc5;
+      for (let k = 0; k < GRAM; k++) hash = Math.imul(hash ^ bytes[i + k], 0x01000193);
+      found.add(hash >>> 0);
+    }
+    return found;
+  });
+  const holders = new Map(); // gram -> the functions in `left` with it
+  for (const f of left) {
+    for (const gram of grams[f]) {
+      if (holders.has(gram)) holders.get(gram).push(f);
+      else holders.set(gram, [f]);
+    }
+  }
+  for (const [gram, list] of holders) if (list.length < 2 || list.length > MAX_HOLDERS) holders.delete(gram);
+  const telling = grams.map((found) => [...found].filter((gram) => holders.has(gram)));
+
+  const shared = new Int32Array(bodies.length); // how many grams of the function are in the window
+  const weight = bodies.map(({ bytes }) => Math.round((bytes.length + 30) ** 0.8));
+  const inWindow = new Map(); // gram -> how many functions of the window have it
+  const window = [];
+  let size = 0;
+  const count = (f, by) => {
+    size += by * bodies[f].bytes.length;
+    for (const gram of telling[f]) {
+      const before = inWindow.get(gram) ?? 0;
+      inWindow.set(gram, before + by);
+      if (before === 0 || before + by === 0) for (const other of holders.get(gram)) shared[other] += by;
+    }
+  };
+  const enter = (f) => {
+    window.push(f);
+    count(f, 1);
+    while (size > WINDOW && window.length > 1) count(window.shift(), -1);
+  };
+
+  order.forEach(enter);
+  while (left.size > 0) {
+    let best = -1;
+    let bestScore = -1;
+    for (const f of left) {
+      const score = shared[f] / weight[f];
+      if (score > bestScore) best = f, bestScore = score;
+    }
+    left.delete(best);
+    order.push(best);
+    enter(best);
+  }
+  return order;
 }
 
 function joinData(r) {
@@ -232,8 +352,9 @@ function packWasm(input) {
   const codeReader = new Reader(section(SECTION.code).body);
   if (codeReader.u32() !== types.length) throw new Error("the function and code sections differ in length");
   const calls = new Array(types.length).fill(0);
-  const bodies = types.map(() => {
-    const bytes = codeReader.take(codeReader.u32());
+  const params = paramCounts(section(SECTION.type).body);
+  const bodies = types.map((type) => {
+    const bytes = tidyBody(codeReader.take(codeReader.u32()), params[type]);
     const b = new Reader(bytes);
     for (let n = b.u32(); n > 0; n--) b.u32(), b.byte(); // locals
     const refs = readExpression(b);
@@ -242,7 +363,7 @@ function packWasm(input) {
     return { bytes, refs };
   });
 
-  const order = orderFunctions(types, bodies, calls);
+  const order = orderFunctions(bodies, calls);
   const newIndex = new Array(order.length);
   order.forEach((old, index) => newIndex[old] = index);
 

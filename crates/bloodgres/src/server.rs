@@ -40,11 +40,13 @@ use crate::auth::{
 };
 use crate::datadir::load_or_create_mock_secret;
 use crate::ffi::{
-    Engine, Error, FeedStatus, OwnerLock, Result, Session, Snapshot, prepare_db_dir,
+    Engine, Error, FeedStatus, OwnerLock, RESPONSE_CHUNK_BYTES, Result, Session, Snapshot,
+    prepare_db_dir,
 };
 use crate::repl::{
     self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupInfo,
 };
+use crate::internal::create_database_for;
 use crate::rng::random_hex;
 #[cfg(unix)]
 use crate::shared::O_NONBLOCK;
@@ -98,6 +100,10 @@ const MAX_IDLE_WORKERS: usize = 16;
 /// How long an idle pooled session worker waits for another connection before exiting and
 /// releasing its stack and Blood thread-local arena.
 const IDLE_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often an accept loop without new connections releases the stacks of workers that have left.
+const REAP_INTERVAL: Duration = Duration::from_secs(2);
+/// A response of this size leaves enough behind to be worth asking the allocator to give back.
+const TRIM_FROM_BYTES: usize = 8 * 1024 * 1024;
 /// Brief grace window when a new connection arrives while all existing workers are busy:
 /// if a worker about to return to idle picks up the queued job within this window, we avoid
 /// spawning an extra OS thread, Blood generational slab, and glibc malloc arena.
@@ -747,10 +753,16 @@ impl AcceptWake {
         }
     }
 
-    /// Block until `listen_fd` is readable or shutdown/wake triggers. Returns `true` when the
-    /// caller should drain `accept()`, `false` when it should exit.
+    /// Block until `listen_fd` is readable, `idle` has passed or shutdown/wake triggers. Returns
+    /// `true` when the caller should drain `accept()`, `false` when it should exit.
     #[cfg(unix)]
-    fn wait_readable(&self, listen_fd: i32, shutdown: &AtomicBool) -> bool {
+    fn wait_readable(
+        &self,
+        listen_fd: i32,
+        shutdown: &AtomicBool,
+        idle: Option<Duration>,
+    ) -> bool {
+        let timeout = idle.map_or(-1, |d| i32::try_from(d.as_millis()).unwrap_or(i32::MAX));
         let wake_fd = self.wake_read.as_raw_fd();
         loop {
             if shutdown.load(Ordering::Acquire) || self.woken.load(Ordering::Acquire) {
@@ -769,7 +781,7 @@ impl AcceptWake {
                 },
             ];
             // SAFETY: `fds` points to 2 valid `PollFd` entries for the duration of `poll`.
-            let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as PollNfds, -1) };
+            let rc = unsafe { poll(fds.as_mut_ptr(), fds.len() as PollNfds, timeout) };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -780,7 +792,7 @@ impl AcceptWake {
             if fds[1].revents != 0 || shutdown.load(Ordering::Acquire) {
                 return false;
             }
-            if fds[0].revents != 0 {
+            if fds[0].revents != 0 || rc == 0 {
                 return true;
             }
         }
@@ -2087,6 +2099,13 @@ impl<S: HangUp> Sessions<S> {
         }
     }
 
+    /// Forget the workers that have left, which releases their stacks: a thread that has ended keeps
+    /// its stack until somebody joins or drops it. Returns when to look again, if any are left.
+    fn reap(&mut self) -> Option<Duration> {
+        self.workers.retain(|handle| !handle.is_finished());
+        (!self.workers.is_empty()).then_some(REAP_INTERVAL)
+    }
+
     /// Serve `stream` on a pooled session worker thread. `admit` runs there first, before any Blood
     /// session exists: it handles `CancelRequest` (even when all `max_sessions` slots are busy),
     /// optional TLS 1.3 upgrade, authentication, and replication privilege checks, returning an
@@ -2105,7 +2124,7 @@ impl<S: HangUp> Sessions<S> {
             + Send
             + 'static,
     {
-        self.workers.retain(|handle| !handle.is_finished());
+        self.reap();
         let limit = self.max_sessions.saturating_add(CANCEL_HEADROOM);
         loop {
             let mut state = lock(&self.pool.0);
@@ -2339,7 +2358,7 @@ fn accept_tcp_loop(
             break;
         }
         #[cfg(unix)]
-        if !accept_wake.wait_readable(listener.as_raw_fd(), &shutdown) {
+        if !accept_wake.wait_readable(listener.as_raw_fd(), &shutdown, sessions.reap()) {
             break;
         }
         // Drain up to 64 queued connections per wake so a connection flood cannot starve shutdown.
@@ -2424,7 +2443,7 @@ fn accept_unix_loop(
             poison_and_wake(&shutdown, &lock_waiter, &accept_wake, None);
             break;
         }
-        if !accept_wake.wait_readable(listener.as_raw_fd(), &shutdown) {
+        if !accept_wake.wait_readable(listener.as_raw_fd(), &shutdown, sessions.reap()) {
             break;
         }
         let mut drained = 0usize;
@@ -2600,6 +2619,7 @@ fn admit_role(
     info: &StartupInfo,
     lookup: &Lookup,
     engine: &Engine,
+    shutdown: &AtomicBool,
     deadline: Instant,
 ) -> Option<()> {
     let user = &info.user;
@@ -2617,14 +2637,23 @@ fn admit_role(
             return None;
         }
     };
+    if lookup.database_exists {
+        return Some(());
+    }
+    let database = match info.replication {
+        None => &info.sql_database,
+        Some(_) => &info.database,
+    };
     // Naming a new database creates it, for roles that could create it with SQL.
-    if !lookup.database_exists && (!can_create_db || engine.is_standby()) {
-        let database = match info.replication {
-            None => &info.sql_database,
-            Some(_) => &info.database,
-        };
+    if !can_create_db || engine.is_standby() {
         let message = format!("database \"{database}\" does not exist");
         reject(transport, "3D000", &message, deadline);
+        return None;
+    }
+    // The engine would make `postgres` its owner, and then nobody else could create anything in it.
+    if user != "postgres" && create_database_for(engine, user, database, deadline, shutdown).is_err() {
+        let message = format!("failed to create database \"{database}\"");
+        reject(transport, "XX000", &message, deadline);
         return None;
     }
     Some(())
@@ -2737,7 +2766,7 @@ fn admit_unix(
                 accept_wake,
                 deadline,
             )?;
-            admit_role(&mut transport, &info, &lookup, engine, deadline)?;
+            admit_role(&mut transport, &info, &lookup, engine, shutdown, deadline)?;
             let mode = resolve_client_mode(
                 &mut transport,
                 info,
@@ -2830,7 +2859,14 @@ fn admit_tcp(
             auth_deadline,
         )?,
     };
-    admit_role(&mut transport, &info, &lookup, engine, auth_deadline)?;
+    admit_role(
+        &mut transport,
+        &info,
+        &lookup,
+        engine,
+        shutdown,
+        auth_deadline,
+    )?;
 
     let mode = resolve_client_mode(
         &mut transport,
@@ -3575,25 +3611,35 @@ fn pump(
     lock_waiter: &LockWaiter,
     accept_wake: &AcceptWake,
 ) -> PumpOutcome {
+    let mut sent = 0;
     loop {
         let gen_before = lock_waiter.generation();
-        match session.feed(input, tx) {
+        match session.feed_chunk(input, tx) {
             Ok(FeedStatus::Ok(written)) => {
                 lock_waiter.notify();
-                let sent = written == 0
-                    || transport.write_all_checked(&tx[..written], shutdown, WRITE_STALL_LIMIT);
-                // One large result must not stay allocated for the life of the session.
-                if tx.capacity() > 64 * 1024 {
-                    tx.truncate(BUFFER_BYTES);
-                    tx.shrink_to_fit();
+                if written > 0
+                    && !transport.write_all_checked(&tx[..written], shutdown, WRITE_STALL_LIMIT)
+                {
+                    shrink_response(tx, sent + written);
+                    return PumpOutcome::Abort;
                 }
-                return if sent {
-                    PumpOutcome::Continue
-                } else {
-                    PumpOutcome::Abort
-                };
+                sent += written;
+                // A full buffer may hold only the first part of a large response.
+                if written >= RESPONSE_CHUNK_BYTES && written == tx.len() {
+                    if written > RESPONSE_CHUNK_BYTES {
+                        tx.truncate(BUFFER_BYTES);
+                        tx.shrink_to_fit();
+                    }
+                    input = &[];
+                    continue;
+                }
+                shrink_response(tx, sent);
+                return PumpOutcome::Continue;
             }
-            Ok(FeedStatus::NeedMore) => return PumpOutcome::Continue,
+            Ok(FeedStatus::NeedMore) => {
+                shrink_response(tx, sent);
+                return PumpOutcome::Continue;
+            }
             Ok(FeedStatus::WouldBlock) => {
                 // Resumable row/table-lock wait: block on `lock_waiter` until another session
                 // completes a statement (or up to 1 ms for timeouts / pg_sleep), then retry.
@@ -3630,9 +3676,51 @@ fn pump(
             Err(e) => {
                 lock_waiter.notify();
                 eprintln!("bloodgres: closing a session: {e}");
+                // The client can be told why, if what it has got so far is whole.
+                let (code, message) = match &e {
+                    Error::Io(e) if e.kind() == io::ErrorKind::OutOfMemory => {
+                        ("53200", "out of memory")
+                    }
+                    _ => ("XX000", "internal error, the session ends"),
+                };
+                shrink_response(tx, sent);
+                if sent == 0
+                    && transport.write_all_checked(
+                        &fatal_error(code, message),
+                        shutdown,
+                        WRITE_STEP_TIMEOUT,
+                    )
+                {
+                    transport.linger_close(deadline_after(LINGER_TIMEOUT));
+                }
                 return PumpOutcome::Abort;
             }
         }
+    }
+}
+
+/// One large result, of which `sent` bytes went out, must not stay allocated for the life of the
+/// session: neither the buffer nor what the engine had it in.
+fn shrink_response(tx: &mut Vec<u8>, sent: usize) {
+    let large = sent.max(tx.capacity()) >= TRIM_FROM_BYTES;
+    if tx.capacity() > 64 * 1024 {
+        tx.truncate(BUFFER_BYTES);
+        tx.shrink_to_fit();
+    }
+    if large {
+        trim_heap();
+    }
+}
+
+/// Return the memory freed by a large response, and by the engine that built it, to the system.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: may be called at any time, from any thread.
+        let _ = unsafe { malloc_trim(0) };
     }
 }
 
@@ -3873,10 +3961,11 @@ mod tests {
         let (mut s1, pid1, secret1) = start_tcp_session(port, &token);
         let (s2, _, _) = start_tcp_session(port, &token);
 
-        // Start a slow CPU query on slot 1.
-        s1.write_all(&pg_query_packet(
-            "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
-        ))
+        // Start a slow CPU query on slot 1. It takes seconds on any machine: a larger join would end by
+        // itself within half a second, at the limit for its result, and could do so before the cancel.
+        const SLOW_QUERY: &str = "SELECT count(*) FROM generate_series(1, 2000) a, \
+             generate_series(1, 2000) b WHERE md5(a.a::text || b.b::text) = ''";
+        s1.write_all(&pg_query_packet(SLOW_QUERY))
         .expect("send slow query");
         thread::sleep(Duration::from_millis(25));
 
@@ -3965,10 +4054,8 @@ mod tests {
 
             let (mut u1, upid1, usecret1) = start_uds();
             let (u2, _, _) = start_uds();
-            u1.write_all(&pg_query_packet(
-                "SELECT count(*) FROM generate_series(1, 10000) a, generate_series(1, 10000) b",
-            ))
-            .expect("uds slow query");
+            u1.write_all(&pg_query_packet(SLOW_QUERY))
+                .expect("uds slow query");
             thread::sleep(Duration::from_millis(25));
 
             let mut u3 = UnixStream::connect(&sock_path).expect("connect uds 3rd");
@@ -4136,6 +4223,53 @@ mod tests {
 
         drop(u1);
         drop(srv);
+    }
+
+    #[test]
+    fn a7_workers_that_left_are_forgotten_without_another_connection() {
+        struct DummyStream;
+        impl HangUp for DummyStream {
+            fn hang_up(&self) {}
+            fn write_refusal(&self, _bytes: &[u8]) {}
+        }
+
+        let engine = Engine::in_memory().expect("in-memory engine");
+        // No session may be kept waiting, so each worker leaves after its one job.
+        let mut sessions = Sessions::<DummyStream>::new(0);
+        assert_eq!(sessions.reap(), None);
+        let lock_waiter = Arc::new(LockWaiter::new());
+        for _ in 0..3 {
+            sessions.spawn(
+                DummyStream,
+                engine.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Arc::clone(&lock_waiter),
+                Arc::new(AcceptWake::new(0).expect("accept wake")),
+                |_s, _e, _stop, _admission| None,
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while let Some(again) = sessions.reap() {
+            assert_eq!(again, REAP_INTERVAL);
+            assert!(Instant::now() < deadline, "workers were not reaped");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sessions.workers.is_empty());
+        sessions.close(&engine, &lock_waiter);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a7_accept_loop_looks_up_from_waiting_now_and_then() {
+        let wake = AcceptWake::new(0).expect("accept wake");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let shutdown = AtomicBool::new(false);
+        let start = Instant::now();
+        let idle = Some(Duration::from_millis(20));
+        assert!(wake.wait_readable(listener.as_raw_fd(), &shutdown, idle));
+        assert!(start.elapsed() >= Duration::from_millis(15));
+        wake.wake();
+        assert!(!wake.wait_readable(listener.as_raw_fd(), &shutdown, None));
     }
 
     #[test]

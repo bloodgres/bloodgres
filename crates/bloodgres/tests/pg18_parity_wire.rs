@@ -217,6 +217,26 @@ async fn cli_serve_non_elevated_user_extensions_and_sim_clock() {
     let _ = fs::remove_file(&ready);
 }
 
+/// Every call of pg_sleep waits, not only the first of a statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_sleep_waits_at_each_call() {
+    let srv = Server::in_memory().expect("start server");
+    let client = connect_url(&srv.tcp_url("postgres")).await;
+    for (sql, at_least) in [
+        ("SELECT pg_sleep(0.05) FROM generate_series(1, 4)", 200),
+        ("SELECT pg_sleep(0.05), pg_sleep(0.15)", 200),
+        ("DO $$ BEGIN PERFORM pg_sleep(0.1); PERFORM pg_sleep(0.1); END $$", 200),
+        ("SELECT pg_sleep(0.05); SELECT pg_sleep(0.05)", 100),
+    ] {
+        let start = Instant::now();
+        client.batch_execute(sql).await.expect(sql);
+        assert!(start.elapsed() >= Duration::from_millis(at_least), "{sql}: {:?}", start.elapsed());
+    }
+    let start = Instant::now();
+    let rows = client.query("SELECT pg_sleep(0.05) FROM generate_series(1, 4)", &[]).await.expect("extended");
+    assert!(rows.len() == 4 && start.elapsed() >= Duration::from_millis(200), "{:?}", start.elapsed());
+}
+
 #[tokio::test]
 async fn real_pg_sleep_is_non_blocking_holds_locks_and_respects_cancel_and_timeout() {
     let srv = Server::in_memory().expect("start server");

@@ -3,7 +3,7 @@ title: Transactions, MVCC and locking
 description: Isolation levels, snapshots, savepoints, row locks, LOCK TABLE, advisory locks, deadlocks, timeouts and notifications in Bloodgres, with the retry rule for every concurrency SQLSTATE.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/transactions-mvcc-and-locking.md
 order: 6
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18); native server and in-process sessions. WASM runs one engine per instance
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18); native server and in-process sessions. WASM runs one engine per instance
 scope: Transaction statements, isolation, serializable conflicts, savepoints, transactional DDL, deferred constraints, row, table and advisory locks, deadlocks, timeouts, cancellation, retry rules
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [system-catalogs-and-gucs.md](system-catalogs-and-gucs.md), [rust-api-and-cli.md](rust-api-and-cli.md)
 sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_state.blood, blood/pkg/bloodgres/src/ssi10.blood, blood/pkg/bloodgres/src/lock6b.blood, blood/pkg/bloodgres/src/storage.blood, blood/pkg/bloodgres/src/groupcommit.blood, crates/bloodgres/src/server.rs
@@ -11,10 +11,10 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 
 # Transactions, MVCC and locking
 
-## Two rules that differ from PostgreSQL {#key-differences}
+## Locks after an error, and read-only transactions {#key-differences}
 
 1. **Send `ROLLBACK` immediately after any error in a transaction.** A failed transaction keeps its row locks until the `ROLLBACK` arrives. PostgreSQL frees them at the moment of the error. After a deadlock error (`40P01`) the other transaction stays blocked until the victim rolls back.
-2. **`READ ONLY` is accepted and not enforced.** `BEGIN READ ONLY; INSERT ...` writes the row. Use a role without write rights, or a [standby](replication-and-cdc.md#standby), which rejects writes with `25006`.
+2. **`READ ONLY` is enforced, as in PostgreSQL.** After `BEGIN READ ONLY`, DML, DDL, `TRUNCATE`, `COMMENT ON`, `nextval` and `SELECT ... FOR UPDATE` fail with `25006`. The message names the kind of statement, `cannot execute DML in a read-only transaction`, where PostgreSQL writes `INSERT`. A [standby](replication-and-cdc.md#standby) also rejects writes with `25006`.
 
 ## Transaction statements {#statements}
 
@@ -25,17 +25,18 @@ sources: blood/pkg/bloodgres/src/engine.blood, blood/pkg/bloodgres/src/session_s
 | `ROLLBACK`, `ABORT` | Outside a transaction it succeeds silently |
 | `COMMIT AND CHAIN`, `ROLLBACK AND CHAIN` | Starts the next transaction with the same modes; outside a transaction `25P01` |
 | `SAVEPOINT name` | At most 128 per transaction (`54000`); outside a transaction `42601` |
-| `ROLLBACK TO [SAVEPOINT] name` | Also repairs a failed transaction. Unknown name: `42601` (PostgreSQL `3B001`) |
-| `RELEASE [SAVEPOINT] name` | Unknown name: `42601` |
+| `ROLLBACK TO [SAVEPOINT] name` | Also repairs a failed transaction. Unknown name: `3B001`. Another word behind `ROLLBACK` or `COMMIT`: `42601` |
+| `RELEASE [SAVEPOINT] name` | Unknown name: `3B001` |
 | `SET TRANSACTION ISOLATION LEVEL ...` | Before the first query, otherwise `25001` |
-| `SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL ...` | Default for the session; same as `default_transaction_isolation` |
+| `SET TRANSACTION { READ ONLY \| READ WRITE }` | `READ ONLY` works at any time; `READ WRITE` only before the first query (`25001`) |
+| `SET SESSION CHARACTERISTICS AS TRANSACTION ...` | Default for the session; same as `default_transaction_isolation` and `default_transaction_read_only` |
 | `SET CONSTRAINTS { ALL \| name, ... } { DEFERRED \| IMMEDIATE }` | Unknown constraint: `42704`; not deferrable: `42809` |
 | `LOCK [TABLE] name IN mode MODE` | Supported; see [table locks](#lock-table) |
 | `PREPARE TRANSACTION 'gid'` | Supported (two-phase commit): persists transaction state and locks across restarts via WAL + `BG2P`, visible in `pg_prepared_xacts`. Duplicate `gid`: `42710`; DDL inside a prepared transaction: `0A000` |
 | `COMMIT PREPARED 'gid'`, `ROLLBACK PREPARED 'gid'` | Supported: finishes or aborts a prepared transaction atomically. Unknown `gid`: `42704`; inside a transaction block: `25001` |
 | `SET TRANSACTION SNAPSHOT` | `42601` |
 
-Modes: `ISOLATION LEVEL ...`, `READ WRITE`, `READ ONLY` (ignored), `[NOT] DEFERRABLE` (ignored).
+Modes: `ISOLATION LEVEL ...`, `READ WRITE`, `READ ONLY`, `[NOT] DEFERRABLE` (ignored). `SHOW transaction_read_only` gives the state of the transaction.
 
 A statement in a failed transaction gives `25P02`. A query string with several statements and no `BEGIN` is one implicit transaction; see [several statements](sql-syntax-and-dml.md#multi-statement).
 
@@ -65,6 +66,10 @@ INSERT INTO seat VALUES (1, 'dup');                         -- ERROR 23505
 ROLLBACK TO s;
 COMMIT;
 SELECT holder FROM seat WHERE id = 1;                       -- => ana
+BEGIN READ ONLY;
+SHOW transaction_read_only;                                 -- => on
+UPDATE seat SET holder = 'bia' WHERE id = 2;                -- ERROR 25006
+ROLLBACK;
 ```
 
 ## Schema changes in transactions {#ddl}
@@ -190,13 +195,13 @@ COMMIT;
 | `pg_try_advisory_lock(key)`, `pg_try_advisory_xact_lock(key)` | Session, transaction | `true`, or `false` at once |
 | `pg_advisory_unlock(key)` | Session | `false` when not held. Locks are counted: unlock as often as you lock |
 | `pg_advisory_unlock_all()` | Session | `void` |
-| `pg_advisory_lock_shared`, `pg_advisory_unlock_shared` and the other shared forms | | Not supported: `0A000` |
+| `pg_advisory_lock_shared`, `pg_advisory_xact_lock_shared`, `pg_try_advisory_lock_shared`, `pg_try_advisory_xact_lock_shared`, `pg_advisory_unlock_shared` | As above | Several sessions can hold a shared lock; it waits for an exclusive one |
 
-`key` is one `bigint` or two `int` values, as a constant, a parameter or an expression such as `hashtext('job')`. The call must be the **whole statement**: `SELECT pg_try_advisory_lock(1) AS got` works; another column or a `WHERE` is `42601`, and an argument from a table is `42703`. The `_shared` variants are `0A000`. Closing the session frees its locks.
+`key` is one `bigint` or two `int` values, and any expression, such as `hashtext('job')` or a column. The functions work anywhere in a statement, also in `WHERE`. `pg_locks` shows the locks. Closing the session frees its locks.
 
 ## Deadlocks {#deadlocks}
 
-A lock request that closes a cycle fails at once with `40P01`; there is no `deadlock_timeout`. The session that asked last is the victim. It must send `ROLLBACK` before the other transaction can go on. Avoid deadlocks by locking rows in the same order, for example `ORDER BY id FOR UPDATE`.
+A lock request that closes a cycle fails at once with `40P01`; `deadlock_timeout` has no effect. The session that asked last is the victim. It must send `ROLLBACK` before the other transaction can go on. Avoid deadlocks by locking rows in the same order, for example `ORDER BY id FOR UPDATE`.
 
 ## Timeouts and cancellation {#timeouts}
 
@@ -204,10 +209,12 @@ A lock request that closes a cycle fails at once with `40P01`; there is no `dead
 | --- | --- | --- |
 | `SET statement_timeout = '5s'` | `57014` | Default 0, off. Units `us`, `ms`, `s`, `min`, `h`, `d`; no unit means ms; negative `22023` |
 | `SET lock_timeout = '1s'` | `55P03` | Applies to each lock wait |
+| `SET idle_in_transaction_session_timeout = '1min'` | `25P03` | Ends the **session** (`FATAL`) when it waits for a statement in a transaction for so long |
+| `SET transaction_timeout = '5min'` | `25P04` | Ends the **session** (`FATAL`) when its transaction takes longer |
 | CancelRequest message | `57014` | With the process ID and key of BackendKeyData; see [wire protocol](wire-protocol-and-troubleshooting.md#cancel) |
 | Too much work | `54000` | [Hard limits](sql-syntax-and-dml.md#limits) |
 
-`idle_in_transaction_session_timeout` and `transaction_timeout` can be set and shown, but **they never end anything**. `deadlock_timeout` does not exist; `SET` accepts the name and does nothing.
+`SET deadlock_timeout` is accepted and does nothing: a deadlock is found at once.
 
 ## Retry table {#retry}
 

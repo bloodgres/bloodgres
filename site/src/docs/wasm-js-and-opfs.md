@@ -3,7 +3,7 @@ title: JavaScript, WebAssembly and OPFS
 description: The npm and JSR package @bloodgres/bloodgres for Node, Deno, browsers and workers, with every export, type mapping, limit and error, OPFS persistence, the wire helpers and the raw WebAssembly ABI.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/wasm-js-and-opfs.md
 order: 12
-applies_to: Package @bloodgres/bloodgres, version 0.6.2 (Phases 0-18), Node 18 or later, Deno, current browsers
+applies_to: Package @bloodgres/bloodgres, version 0.7.0 (Phases 0-18), Node 18 or later, Deno, current browsers
 scope: Install, Bloodgres, BloodgresSession, type decoding and parameters, transactions, branches, images, OPFS storage, wire module, WASM ABI, differences from the native engine
 related: [sql-syntax-and-dml.md](sql-syntax-and-dml.md), [types-and-operators.md](types-and-operators.md), [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [c-abi-and-connectors.md](c-abi-and-connectors.md)
 sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wire.ts, js/dist/mod.d.ts, js/dist/opfs.d.ts, js/dist/wire.d.ts, blood/pkg/bloodgres_wasm/src, docs/PACKAGING.md
@@ -24,14 +24,23 @@ sources: js/package.json, js/jsr.json, js/src/mod.ts, js/src/opfs.ts, js/src/wir
 
 ## Install {#install}
 
-`@bloodgres/bloodgres@0.6.2` ships with the prebuilt `dist/bloodgres.oz.wasm` bundled ([packaging state](c-abi-and-connectors.md#packaging)).
+The package contains the prebuilt `dist/bloodgres.oz.wasm`. **npm and JSR still have version `0.5.0`** ([packaging state](c-abi-and-connectors.md#packaging)); this page describes `0.7.0`, which you get from a checkout of the tag as shown below.
 
 ```sh
-npm install @bloodgres/bloodgres          # Node 18+, bundlers, browsers
-deno add jsr:@bloodgres/bloodgres         # Deno / JSR
+npm install @bloodgres/bloodgres          # 0.5.0: Node 18+, bundlers, browsers
+deno add jsr:@bloodgres/bloodgres         # 0.5.0: Deno / JSR
 ```
 
-To build the WebAssembly module from a repository checkout instead, `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node:
+For `0.7.0`, take the repository and put the WebAssembly file of the release beside the JavaScript files:
+
+```sh
+git clone --branch v0.7.0 https://github.com/bloodgres/bloodgres
+curl -L -o bloodgres/js/dist/bloodgres.oz.wasm \
+  https://github.com/bloodgres/bloodgres/releases/download/v0.7.0/bloodgres.oz.wasm
+npm install ./bloodgres/js
+```
+
+To build the WebAssembly module yourself, `scripts/build-wasm.sh` needs Blood `0.0.23`, Clang, `wasm-ld`, `wasm-opt` and Node:
 
 ```sh
 git clone https://github.com/bloodgres/bloodgres
@@ -45,7 +54,7 @@ npm install ./js               # in your project, give the full path
 | Entry points | `@bloodgres/bloodgres`, `@bloodgres/bloodgres/opfs`, `@bloodgres/bloodgres/wire` |
 | Module format | ES modules only; `require()` of CommonJS is not provided |
 | Dependencies | None |
-| WASM file | `dist/bloodgres.oz.wasm`, 3.74 MiB (3,922,644 bytes); 1,587.1 KiB (1.55 MiB / 1,625,202 bytes) with gzip; 4 MiB stack; imports nothing |
+| WASM file | `dist/bloodgres.oz.wasm`, 3.99 MiB (4,187,119 bytes); 1,633.2 KiB (1.59 MiB / 1,672,440 bytes) with gzip; 4 MiB stack; imports nothing |
 | Where the file is searched | Beside the module, through `import.meta.url` |
 
 A bundler may move the module away from the WASM file. Then pass `wasmUrl`, `wasmBytes` or `wasmModule`.
@@ -184,15 +193,33 @@ All branches share one WASM instance. If the engine crashes in one, all are lost
 | `smallint`, `integer`, `real`, `double precision`, `oid`, `xid` | `number` |
 | `bigint` | `number`, or `bigint` when it is beyond 2^53 - 1 |
 | `numeric` | `string` |
-| `text`, `varchar`, `char`, `name`, `uuid`, `time`, `inet`, `cidr`, enums, ranges, `tsvector`, `tsquery`, `citext` | `string` |
+| `text`, `varchar`, `char`, `name`, `uuid`, `time`, `inet`, `cidr`, `macaddr`, `macaddr8`, `tsvector`, `tsquery`, `tid`, enums, domains (also over numbers) | `string` |
+| `money`, `bit`, `varbit` | `string`: `$12.34`, `101` |
+| Ranges and multiranges, built in and your own | `string`: `[1,5)`, `{[1,3),[5,7)}` |
+| `point`, `lseg`, `box`, `path`, `polygon`, `line`, `circle` | `string`: `(1,2)`, `<(0,0),1>` |
+| Composite types | `string`: `(1,x)` |
+| `hstore`, `ltree`, `lquery`, `ltxtquery`, `citext` | `string`: `"a"=>"1", "b"=>"2"`, `Top.Science` |
 | `json`, `jsonb` | Parsed value |
 | `bytea` | `Uint8Array` |
 | `vector` | `Float32Array` |
 | `date`, `timestamp`, `timestamptz` | `Date` with milliseconds (microseconds are lost); `Infinity` or `-Infinity` |
-| One-dimensional arrays | `Array` |
-| Arrays with more dimensions | `Array` of strings such as `{1,2}` |
+| Arrays | `Array`, nested for more dimensions: `{{1,2},{3,4}}` is `[[1, 2], [3, 4]]`. Elements are converted as above, `NULL` to `null` |
 | `NULL` | `null` |
 | `interval` | `string` (PostgreSQL text format, e.g. `1 year 2 mons 3 days 04:05:06.5`) |
+
+```js
+import { Bloodgres } from "@bloodgres/bloodgres";
+
+const db = await Bloodgres.create();
+const one = (sql, params) => db.query(`SELECT ${sql} AS v`, params).rows[0].v;
+console.log(one("ARRAY[[1,2],[3,4]]::int[]"));           // [ [ 1, 2 ], [ 3, 4 ] ]
+console.log(one("$1::int[]", [[[1, 2], [3, 4]]]));       // [ [ 1, 2 ], [ 3, 4 ] ]
+console.log(one("'$12.34'::money"));                     // $12.34
+console.log(one("'(1,2)'::point"));                      // (1,2)
+console.log(one("'{[1,3),[5,7)}'::int4multirange"));     // {[1,3),[5,7)}
+console.log(one("'08:00:2b:01:02:03'::macaddr"));        // 08:00:2b:01:02:03
+db.close();
+```
 
 ### Parameters {#params}
 
@@ -202,7 +229,7 @@ All branches share one WASM instance. If the engine crashes in one, all are lost
 | `number`, `bigint`, `boolean`, `string` | Text in the type that the statement expects |
 | `Date` | ISO 8601 |
 | `Uint8Array` | `bytea` |
-| `Array` | SQL array; `vector` when the parameter is a vector |
+| `Array` | SQL array, nested arrays as more dimensions; `vector` when the parameter is a vector |
 | `Float32Array`, `Float64Array` | `vector` or number array |
 | Object for `json` or `jsonb` | `JSON.stringify` |
 | String for `json` or `jsonb` | Taken as JSON text. For a JSON string, pass `JSON.stringify(value)` |
@@ -354,7 +381,7 @@ For hosts without JavaScript. The module imports nothing. Pointers and lengths a
 | `__wasm_call_ctors` | | Initialize |
 | `blood_alloc` | `size, align` → pointer | Allocate a buffer |
 | `blood_free` | `pointer, size` | Free it |
-| `__blood_last_trap_ptr` | → pointer | Text of the last trap |
+| `__blood_last_trap_ptr` | → pointer | The last trap: its kind as an i32, then two numbers of the place, which are 0 unless the module was built with `BLOODGRES_WASM_TRAP_SITES=1` |
 | `bloodgres_abi_version` | → `1` | |
 | `bloodgres_wasm_set_time_ns` | `i64` nanoseconds since 1970 | Set the clock. Call it before each request; the time is 1970 until then |
 | `bloodgres_engine_open` | path, length, out handle | Only an empty path or `:memory:`; anything else is `-1` |
@@ -362,7 +389,6 @@ For hosts without JavaScript. The module imports nothing. Pointers and lengths a
 | `bloodgres_engine_snapshot`, `bloodgres_engine_branch` | As in C | |
 | `bloodgres_engine_dump_image`, `bloodgres_engine_load_image` | As in C | |
 | `bloodgres_engine_wal_bytes` | engine | |
-| `bloodgres_engine_cancel_query`, `bloodgres_engine_cancel_all` | As in C | |
 | `bloodgres_session_open`, `bloodgres_session_close`, `bloodgres_session_feed` | As in C | |
 | `bloodgres_session_cancel` | session, out, capacity, needed | Ends a statement that waits for a lock with `55P03`. WASM only |
 

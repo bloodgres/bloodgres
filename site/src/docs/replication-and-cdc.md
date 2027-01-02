@@ -3,7 +3,7 @@ title: Replication, standbys and change data capture
 description: Physical streaming to read-only Bloodgres standbys, promotion, replication slots, test_decoding and pgoutput change streams, the walsender protocol, and what differs from PostgreSQL.
 canonical_url: https://bloodgres.github.io/bloodgres/docs/replication-and-cdc.md
 order: 9
-applies_to: Bloodgres engine 0.6.2 (Phases 0-18). Streaming needs the native Rust server or CLI; slot functions work in every engine
+applies_to: Bloodgres engine 0.7.0 (Phases 0-18). Streaming needs the native Rust server or CLI; slot functions work in every engine
 scope: Standby setup, promotion, read-only errors, slots, logical decoding by SQL and by protocol, replication commands, message layouts, limits
 related: [storage-durability-and-pitr.md](storage-durability-and-pitr.md), [rust-api-and-cli.md](rust-api-and-cli.md), [wire-protocol-and-troubleshooting.md](wire-protocol-and-troubleshooting.md), [security-auth-and-rls.md](security-auth-and-rls.md)
 sources: blood/pkg/bloodgres/src/repl13.blood, crates/bloodgres/src/repl.rs, crates/bloodgres/src/server.rs, crates/bloodgres/tests/phase13_repl_pitr.rs
@@ -22,7 +22,8 @@ sources: blood/pkg/bloodgres/src/repl13.blood, crates/bloodgres/src/repl.rs, cra
 | Bloodgres primary, client that reads `test_decoding` over streaming | Yes: one text line in each message |
 | Bloodgres primary, client that expects **binary** `pgoutput` (PostgreSQL subscriptions, Debezium, most CDC libraries) | **No.** The `pgoutput` plugin here sends text lines; see [formats](#cdc-formats) |
 | `CREATE PUBLICATION`, `CREATE SUBSCRIPTION` | `0A000` |
-| `pg_recvlogical`, `pg_receivewal`, `pg_basebackup` | **No.** They first send `SHOW data_directory_mode`, which fails |
+| `pg_recvlogical` with `test_decoding` | Yes |
+| `pg_receivewal`, `pg_basebackup` | **No.** They first send `SHOW data_directory_mode`, which fails in physical mode |
 | `psycopg2` `LogicalReplicationConnection` with `test_decoding` | Yes, tested; see [the example](#copyboth) |
 | Synchronous replication, cascading standby settings | Not supported. All replication is asynchronous |
 
@@ -40,8 +41,8 @@ bloodgres serve --dir ./standby --replica-of "$TCP_URL" --ready-file ./standby.e
 use bloodgres::{Server, ServerConfig};
 
 let primary = Server::open("./primary")?;
-let config = ServerConfig::new().with_replica_of(primary.tcp_url());
-let standby = Server::builder().config(config).build()?;     // in memory
+let config = ServerConfig::new().with_replica_of(primary.tcp_url("postgres"));
+let standby = Server::in_memory_builder().config(config).build()?;
 assert!(standby.is_standby());
 standby.promote()?;                                          // now accepts writes
 ```
@@ -111,7 +112,7 @@ Promotion increases the timeline by one. Nothing stops the old primary: make sur
 
 | Function | Returns |
 | --- | --- |
-| `pg_current_wal_lsn()` | Last commit position, `X/Y` text. `0/0` in an in-memory engine without replication |
+| `pg_current_wal_lsn()` | Last commit position, `X/Y` text. It also counts in an in-memory engine: a new one starts near `0/6C` and moves with each commit |
 | `pg_last_wal_receive_lsn()`, `pg_last_wal_replay_lsn()` | Position of the standby; `NULL` on a server that never replayed |
 | `pg_is_in_recovery()` | `true` on a standby |
 | `pg_switch_wal()` | Checkpoint and archive; returns the position. Superuser |

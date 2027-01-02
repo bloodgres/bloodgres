@@ -298,6 +298,33 @@ async fn only_roles_that_may_create_databases_create_one_by_connecting() {
     }
 }
 
+/// Issue #39: the database belonged to `postgres`, and the role could create nothing in it.
+#[tokio::test]
+async fn a_database_made_by_connecting_belongs_to_the_role_that_connected() {
+    for mode in MODES {
+        let srv = server(mode);
+        let mut admin = Local::open(srv.engine());
+        admin.sql("CREATE ROLE \"app user\" LOGIN CREATEDB PASSWORD 'pw'");
+        for db in ["slot_1", "Slot \"2\""] {
+            let encoded = db.replace(' ', "%20").replace('"', "%22");
+            let client = try_connect(&url(&srv, "app%20user", "pw", &encoded))
+                .await
+                .expect("connect");
+            client
+                .batch_execute(
+                    "CREATE TABLE migrations (id serial PRIMARY KEY, migration varchar(255) NOT NULL);
+                     INSERT INTO migrations (migration) VALUES ('first')",
+                )
+                .await
+                .expect("the owner of a database may create tables in public");
+            let owner = format!(
+                "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{db}'"
+            );
+            assert_eq!(admin.one(&owner), "app user");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_url_for_another_role_never_carries_the_superuser_password() {
     for mode in MODES {

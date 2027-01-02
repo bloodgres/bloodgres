@@ -4,7 +4,7 @@ Bloodgres gives JS/TS backends two complementary ways to run PostgreSQL-compatib
 
 | Mode | Package / Runtime | Best For | Latency & Footprint |
 |---|---|---|---|
-| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~1,015 KiB gz, 0 host imports, 11–14 µs PK lookup |
+| **Freestanding WASM** | `@bloodgres/bloodgres` (npm & JSR) | Edge runtimes (Cloudflare Workers, Deno, Bun, Next.js Edge), browsers + OPFS, ultra-fast unit tests with COW `snapshot()`/`branch()` | ~19 ms cold start, ~1.59 MiB gz, 0 host imports, 11–14 µs PK lookup |
 | **PG v3.0 Wire Server** | `bloodgres serve` + [`pg_wire_client.mjs`](./pg_wire_client.mjs) | Prisma Client, Drizzle (`node-postgres`), NestJS (`pg`), Express, Hono on Node, durable `--dir` storage, multi-process access | ~2 ms cold start, native `pgvector` HNSW, WAL group commit |
 
 ---
@@ -66,14 +66,11 @@ bloodgres serve --dir .bloodgres/dev --db app --ready-file .bloodgres/ready.env 
 for _ in $(seq 1 100); do [ -s .bloodgres/ready.env ] && break; sleep 0.05; done
 export DATABASE_URL="$(sed -n 's/^TCP_URL=//p' .bloodgres/ready.env)"
 rm -f .bloodgres/ready.env
-npx prisma generate
-# `prisma migrate deploy` and `prisma db push` are not supported yet in v0.5.0;
-# generate the SQL with `prisma migrate diff` and apply it with `psql`:
+npx prisma migrate dev --name init   # creates the tables and generates the client
 npx prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script > .bloodgres/schema.sql
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f .bloodgres/schema.sql
 ```
 
-> **v0.5.0 ORM & Introspection Note:** Bloodgres v0.5.0 operates in the `public` schema (multi-schema `CREATE SCHEMA` lands in Phase 14; non-`public` schemas return `0A000`), supports optional TLS 1.3 + `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS` (`--auth`, `--tls-cert`, `--tls-key`, `--require-tls`) alongside loopback TCP cleartext (`sslmode=disable`), and implements 80+ `pg_catalog` & `information_schema` relations with live PostgreSQL 16 `pg_dump`/`pg_restore` parity. Use **Prisma Client** with SQL applied via `psql` or `pg` (Prisma Migrate and TypeORM introspection are not yet supported in v0.5.0).
+> **Tested with Prisma 6.19:** `migrate dev`, `migrate deploy`, `migrate status`, `db push`, `db pull` and the client work. Other ORMs, and what does not work: [driver table](https://bloodgres.github.io/bloodgres/docs/c-abi-and-connectors.html#drivers).
 
 ### Zero-Docker Vitest / Jest Integration Test
 
