@@ -46,6 +46,7 @@ use crate::ffi::{
 use crate::repl::{
     self, PrimaryEndpoint, ReplPrivResult, ReplicationMode, StartupInfo,
 };
+use crate::internal::create_database_for;
 use crate::rng::random_hex;
 #[cfg(unix)]
 use crate::shared::O_NONBLOCK;
@@ -2618,6 +2619,7 @@ fn admit_role(
     info: &StartupInfo,
     lookup: &Lookup,
     engine: &Engine,
+    shutdown: &AtomicBool,
     deadline: Instant,
 ) -> Option<()> {
     let user = &info.user;
@@ -2635,14 +2637,23 @@ fn admit_role(
             return None;
         }
     };
+    if lookup.database_exists {
+        return Some(());
+    }
+    let database = match info.replication {
+        None => &info.sql_database,
+        Some(_) => &info.database,
+    };
     // Naming a new database creates it, for roles that could create it with SQL.
-    if !lookup.database_exists && (!can_create_db || engine.is_standby()) {
-        let database = match info.replication {
-            None => &info.sql_database,
-            Some(_) => &info.database,
-        };
+    if !can_create_db || engine.is_standby() {
         let message = format!("database \"{database}\" does not exist");
         reject(transport, "3D000", &message, deadline);
+        return None;
+    }
+    // The engine would make `postgres` its owner, and then nobody else could create anything in it.
+    if user != "postgres" && create_database_for(engine, user, database, deadline, shutdown).is_err() {
+        let message = format!("failed to create database \"{database}\"");
+        reject(transport, "XX000", &message, deadline);
         return None;
     }
     Some(())
@@ -2755,7 +2766,7 @@ fn admit_unix(
                 accept_wake,
                 deadline,
             )?;
-            admit_role(&mut transport, &info, &lookup, engine, deadline)?;
+            admit_role(&mut transport, &info, &lookup, engine, shutdown, deadline)?;
             let mode = resolve_client_mode(
                 &mut transport,
                 info,
@@ -2848,7 +2859,14 @@ fn admit_tcp(
             auth_deadline,
         )?,
     };
-    admit_role(&mut transport, &info, &lookup, engine, auth_deadline)?;
+    admit_role(
+        &mut transport,
+        &info,
+        &lookup,
+        engine,
+        shutdown,
+        auth_deadline,
+    )?;
 
     let mode = resolve_client_mode(
         &mut transport,
