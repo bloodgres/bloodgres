@@ -381,7 +381,7 @@ For hosts without JavaScript. The module imports nothing. Pointers and lengths a
 | `__wasm_call_ctors` | | Initialize |
 | `blood_alloc` | `size, align` → pointer | Allocate a buffer |
 | `blood_free` | `pointer, size` | Free it |
-| `__blood_last_trap_ptr` | → pointer | Text of the last trap |
+| `__blood_last_trap_ptr` | → pointer | The last trap: its kind as an i32, then two numbers of the place, which are 0 unless the module was built with `BLOODGRES_WASM_TRAP_SITES=1` |
 | `bloodgres_abi_version` | → `1` | |
 | `bloodgres_wasm_set_time_ns` | `i64` nanoseconds since 1970 | Set the clock. Call it before each request; the time is 1970 until then |
 | `bloodgres_engine_open` | path, length, out handle | Only an empty path or `:memory:`; anything else is `-1` |
@@ -389,7 +389,6 @@ For hosts without JavaScript. The module imports nothing. Pointers and lengths a
 | `bloodgres_engine_snapshot`, `bloodgres_engine_branch` | As in C | |
 | `bloodgres_engine_dump_image`, `bloodgres_engine_load_image` | As in C | |
 | `bloodgres_engine_wal_bytes` | engine | |
-| `bloodgres_engine_cancel_query`, `bloodgres_engine_cancel_all` | As in C | |
 | `bloodgres_session_open`, `bloodgres_session_close`, `bloodgres_session_feed` | As in C | |
 | `bloodgres_session_cancel` | session, out, capacity, needed | Ends a statement that waits for a lock with `55P03`. WASM only |
 
