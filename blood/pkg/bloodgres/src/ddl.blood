@@ -152,6 +152,28 @@ fn add_index(mut st: EngineState, xid: u64, move ix: IndexDef) needs { std.sys.F
     build_index(mut st, st.indexes.len() - 1u64, xid)?
 }
 
+/// The byte of IndexDef.key_coll_specs for a key with collation `coid`.
+fn coll_spec_byte(st: EngineState, coid: u32) -> u64 {
+    let sp = if coid == 0u32 { COLL_SPEC_DEFAULT } else { collation_spec_of(st, coid) }
+    if sp == COLL_SPEC_DEFAULT { 0u64 } else { (sp | 64u8).to_u64() }
+}
+
+/// Give column `ci` of table `ti` the collation `coid`, and so the index keys that had that of the column.
+fn recollate_keys(mut st: EngineState, ti: u64, ci: u64, coid: u32) {
+    let was = coll_spec_byte(st, st.tables[ti].cols[ci].collation_oid)
+    let now = coll_spec_byte(st, coid)
+    st.tables[ti].cols[ci].collation_oid = coid
+    if was == now { return }
+    for i in 0u64..st.indexes.len() {
+        if st.indexes[i].table_oid != st.tables[ti].oid || st.indexes[i].dropped_xid != 0u64 { continue }
+        for k in 0u64..st.indexes[i].col_names.len() {
+            if k >= 8u64 || find_col_idx(st.tables[ti].cols, st.indexes[i].col_names[k]) != ci.to_i64() { continue }
+            let at = k * 8u64
+            if ((st.indexes[i].key_coll_specs >> at) & 255u64) == was { st.indexes[i].key_coll_specs = (st.indexes[i].key_coll_specs ^ (was << at)) | (now << at) }
+        }
+    }
+}
+
 fn build_index(mut st: EngineState, at: u64, xid: u64) needs { std.sys.Fs, QueryWatch } fails { PgError } {
     if index_build(mut st, at, xid)? != 0u64 { fail pg_err(SqlState.ObjectInUse, "table is being changed by another transaction") }
 }
@@ -382,6 +404,8 @@ struct DefaultExpr {
     toks: Vec<Token> = []   // any other expression, to be evaluated for each row
 }
 
+fn gives_default(d: DefaultExpr) -> bool { d.now || d.own_seq || d.seq != 0u32 || d.toks.len() > 0u64 || !val_is_null(d.value) }
+
 fn set_default(mut col: ColumnDef, move d: DefaultExpr) {
     col.auto_inc = d.own_seq
     col.default_now = d.now
@@ -503,7 +527,8 @@ fn parse_now_default(mut p: Parser, st: EngineState, snap: Snapshot, oid: u32) -
     (try val_coerce(Val.Timestamp(st.now_pg_us), oid)) is .Ok(_)
 }
 
-/// `nextval('name'[::regclass])` as (sequence oid, whether it is the column's own sequence).
+/// `nextval('name'[::regclass])` and nothing more, as (sequence oid, whether it is the column's own sequence,
+/// which a table of an older version keeps in its own counter).
 @overflow(wrap)
 fn parse_nextval_default(mut p: Parser, st: EngineState, snap: Snapshot, table: str, cname: str) -> Option<(u32, bool)> fails { PgError } {
     let open = p_eat_sym(mut p, "(")
@@ -514,11 +539,12 @@ fn parse_nextval_default(mut p: Parser, st: EngineState, snap: Snapshot, table: 
     if p_eat_sym(mut p, "::") { let _ = p_parse_qualified_name(mut p)? }
     p_require_sym(mut p, ")")?
     if open { p_require_sym(mut p, ")")? }
+    if !(at_element_end(p) || p_peek(p).kind == TOK_IDENT) { return .None }
     let parts = split_qualified_text(t.text)
     let name = parts[parts.len() - 1u64].clone()
     let at = if parts.len() == 2u64 { rel_in_ns(st, snap, parts[0u64], parts[1u64]) } else { find_rel(st, snap, name) }
     if at >= 0i64 && st.tables[at.to_u64()].relkind == REL_SEQUENCE { return .Some((st.tables[at.to_u64()].oid, false)) }
-    if name == "${table}_${cname}_seq" { return .Some((0u32, true)) }
+    if name == "${table}_${cname}_seq" && serial_sequence_table(st, snap, t.text) >= 0i64 { return .Some((0u32, true)) }
     fail pg_err_of(SqlState.UndefinedTable, "sequence '%' does not exist", name)
 }
 
@@ -715,6 +741,18 @@ fn eat_no_inherit(mut p: Parser) -> bool {
     true
 }
 
+/// The collation named next, for a column of type `oid`.
+fn parse_collate(mut p: Parser, st: EngineState, snap: Snapshot, oid: u32) -> u32 fails { PgError } {
+    let coid = resolve_collation_oid(st, snap, p_parse_qualified_name(mut p)?)?
+    let root = domain_root_oid(st, oid)
+    if !is_text_oid(root) && !is_text_oid(array_elem_oid_st(st, root)) { fail pg_err_of(SqlState.DatatypeMismatch, "collations are not supported by type %", pg_type_display_name(oid)) }
+    coid
+}
+
+fn refuse_system_name(cname: str) fails { PgError } {
+    for s in ["tableoid", "ctid", "xmin", "xmax", "cmin", "cmax"] { if text_is(cname, s) { fail pg_err_of(custom_state("42701"), "column name \"%\" conflicts with a system column name", cname) } }
+}
+
 /// `[VIRTUAL | STORED]` after a generation expression: is it virtual, as it is if nothing is said?
 fn eat_virtual(mut p: Parser) -> bool {
     if p_eat_kw(mut p, "stored") { return false }
@@ -724,8 +762,10 @@ fn eat_virtual(mut p: Parser) -> bool {
 
 @overflow(wrap)
 fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str, move cname: str) -> ColumnSpec needs { std.sys.Fs, QueryWatch } fails { PgError } {
+    refuse_system_name(cname)?
     let (oid, auto_inc, typmod) = parse_column_type(mut p, st, snap)?
     let not_null = auto_inc
+    let serial = false        // has it a default besides being an identity column?
     let is_pk = false
     let default = DefaultExpr {}
     let generated: Vec<Token> = []
@@ -767,7 +807,7 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
         } else if p_eat_kw(mut p, "initially") {
             if !p_eat_kw(mut p, "deferred") { p_require_kw(mut p, "immediate")? }
         } else if p_eat_kw(mut p, "collate") {
-            col_coll_oid = resolve_collation_oid(st, snap, p_parse_qualified_name(mut p)?)?
+            col_coll_oid = parse_collate(mut p, st, snap, oid)?
         } else if p_eat_kw(mut p, "null") {
             note_nullness(mut said, false, mut nn_name, "", cname, table)?
             given = ""
@@ -792,9 +832,11 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
             let _ = p_eat_kw(mut p, "enforced")
             if eat_no_inherit(mut p) { bound_checks.push(checks.len() - 1u64) }
         } else if p_eat_kw(mut p, "default") {
+            given = ""
             default = parse_default(mut p, st, snap, table, cname, oid)?
             if default.own_seq { auto_inc = true }
         } else if p_eat_kw(mut p, "generated") {
+            given = ""
             let is_always = p_eat_kw(mut p, "always")
             if !is_always {
                 p_require_kw(mut p, "by")?
@@ -808,6 +850,9 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
                 continue
             }
             p_require_kw(mut p, "identity")?
+            if identity != 0u8 { fail pg_err(SqlState.SyntaxError, "multiple identity specifications for column \"${cname}\" of table \"${table}\"") }
+            if !is_int_oid(domain_root_oid(st, oid)) { fail pg_err(SqlState.InvalidArgument, "identity column type must be smallint, integer, or bigint") }
+            serial = auto_inc
             auto_inc = true
             note_nullness(mut said, true, mut nn_name, "", cname, table)?
             not_null = true
@@ -835,7 +880,10 @@ fn parse_column_spec(mut p: Parser, st: EngineState, snap: Snapshot, table: str,
             fail pg_err_of(SqlState.SyntaxError, "unsupported column option near '%'", p_peek(p).text)
         }
     }
+    if auto_inc && identity == 0u8 { seq_opts = own_seq_opts(oid) }
     let col = ColumnDef { name: move cname, oid, typmod, not_null, is_pk, auto_inc, default_val: Val.Null, identity, collation_oid: col_coll_oid, gen_virtual, nn_name: move nn_name, nn_no_inherit }
+    if identity != 0u8 && (serial || gives_default(default)) { fail pg_err(SqlState.SyntaxError, "both default and identity specified for column \"${col.name}\" of table \"${table}\"") }
+    if identity != 0u8 && generated.len() > 0u64 { fail pg_err(SqlState.SyntaxError, "both identity and generation expression specified for column \"${col.name}\" of table \"${table}\"") }
     default.own_seq = auto_inc
     set_default(mut col, move default)
     if generated.len() > 0u64 && has_default(col) { fail pg_err_of(SqlState.SyntaxError, "both default and generation expression specified for column \"%\"", col.name) }
@@ -2603,7 +2651,7 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
                 if lc.not_null { merged[hi].not_null = true }
                 if lc.is_pk { merged[hi].is_pk = true; merged[hi].not_null = true }
                 if has_default(lc) { merged[hi].default_val = lc.default_val.clone(); merged[hi].default_now = lc.default_now; merged[hi].default_seq = lc.default_seq; merged[hi].default_toks = lc.default_toks.clone(); merged[hi].auto_inc = lc.auto_inc }
-                if lc.identity != 0u8 { merged[hi].identity = lc.identity; merged_specs[hi] = specs[si].clone() }
+                if lc.auto_inc { merged[hi].identity = lc.identity; merged_specs[hi] = specs[si].clone() }
             } else {
                 merged.push(lc.clone())
                 merged_specs.push(specs[si].clone())
@@ -2632,14 +2680,16 @@ fn create_table(mut st: EngineState, mut tx: TxnState, mut p: Parser) -> ExecOut
     ensure_ddl_backup(mut st, mut tx)
     let rkind = if has_part { REL_PARTITIONED_TABLE } else { REL_TABLE }
     let rel = new_relation_in(mut st, mut tx, schema.clone(), tbl_name.clone(), rkind, move cols, pk_col, 0u32)?
-    for s in specs { if !s.has_seq_opts && s.start != 1i64 { rel.next_seq = s.start; rel.seq_start = s.start } }
     let toid = rel.oid
     st.tables.push(move rel)
     let ti = st.tables.len() - 1u64
-    // Create independent owned sequences for identity columns with options (or without an int PK).
+    // Each serial or identity column has a sequence of its own. Until they are made, its name counts as taken by it.
+    let counting: Vec<u64> = []
     for ci in 0u64..specs.len() {
-        if specs[ci].col.identity != 0u8 && (specs[ci].has_seq_opts || pk_col < 0i32) { let _ = own_sequence(mut st, mut tx, ti, ci, specs[ci].start, specs[ci].seq_opts)? }
+        let col: view ColumnDef = st.tables[ti].cols[ci]
+        if col.auto_inc && col.default_seq == 0u32 { st.tables[ti].cols[ci].auto_inc = false; counting.push(ci) }
     }
+    for ci in counting { let _ = own_sequence(mut st, mut tx, ti, ci, specs[ci].start, if specs[ci].has_seq_opts { specs[ci].seq_opts } else { own_seq_opts(st.tables[ti].cols[ci].oid) })? }
     if has_part {
         part_spec.parent_oid = toid
         part_spec.created_xid = tx.xid
@@ -4067,7 +4117,13 @@ fn exec_alter(mut st: EngineState, mut tx: TxnState, move toks: Vec<Token>) -> E
     exec_tag_only("ALTER TABLE")
 }
 
-/// The sequence of column `ci` of table `ti`, which is to be an identity column. Its relation's place.
+/// The options of a sequence made for a column of type `oid`.
+fn own_seq_opts(oid: u32) -> SeqOpts {
+    let typid = if oid == OID_INT2 || oid == OID_INT4 { oid } else { OID_INT8 }
+    SeqOpts { typid, max_val: seq_type_bounds(typid).1 }
+}
+
+/// The sequence of column `ci` of table `ti`, a serial or identity column. Its relation's place.
 fn own_sequence(mut st: EngineState, mut tx: TxnState, ti: u64, ci: u64, start: i64, opts: SeqOpts) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
     let rel = new_relation_in(mut st, mut tx, table_schema(st.tables[ti]), pick_name(st, ti, st.tables[ti].cols[ci].name, "seq", true, true, []), REL_SEQUENCE, [], -1i32, 0u32)?
     rel.next_seq = start
@@ -4076,7 +4132,8 @@ fn own_sequence(mut st: EngineState, mut tx: TxnState, ti: u64, ci: u64, start: 
     rel.owner_table_oid = st.tables[ti].oid
     rel.owner_attnum = (ci + 1u64).to_i32()
     st.tables[ti].cols[ci].default_seq = rel.oid
-    st.tables[ti].cols[ci].auto_inc = true
+    // To anybody who looks at it, a serial column just has a default.
+    st.tables[ti].cols[ci].auto_inc = st.tables[ti].cols[ci].identity != 0u8
     st.tables.push(move rel)
     st.tables.len() - 1u64
 }
@@ -4084,8 +4141,7 @@ fn own_sequence(mut st: EngineState, mut tx: TxnState, ti: u64, ci: u64, start: 
 /// Column `ci` of table `ti` has taken its numbers from the table's own counter: from now on they come from a sequence
 /// that goes on where that is. Its relation's place.
 fn split_sequence(mut st: EngineState, mut tx: TxnState, ti: u64, ci: u64) -> u64 needs { std.sys.Fs, QueryWatch } fails { PgError } {
-    let oid = st.tables[ti].cols[ci].oid
-    let opts = SeqOpts { typid: oid, max_val: seq_type_bounds(oid).1 }
+    let opts = own_seq_opts(st.tables[ti].cols[ci].oid)
     // Until then its name counts as taken by the column.
     st.tables[ti].cols[ci].auto_inc = false
     let si = own_sequence(mut st, mut tx, ti, ci, st.tables[ti].seq_start, opts)?
@@ -4735,19 +4791,19 @@ fn add_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, mov
     st.tables[ti].cols.push(spec.col.clone())
     st.tables[ti].rewrite_xid = tx.xid
     let ci = st.tables[ti].cols.len() - 1u64
-    if spec.col.identity != 0u8 { let _ = own_sequence(mut st, mut tx, ti, ci, spec.start, spec.seq_opts)? }
-    if spec.col.generated_toks.len() > 0u64 { validate_generated(st, tx.snapshot, table, st.tables[ti].cols)? }
-    if spec.start != 1i64 && spec.col.identity == 0u8 {
-        restart_sequence(mut st, mut tx, ti, spec.start)
-        st.tables[ti].seq_start = spec.start
+    if spec.col.auto_inc && spec.col.default_seq == 0u32 {
+        st.tables[ti].cols[ci].auto_inc = false
+        let _ = own_sequence(mut st, mut tx, ti, ci, spec.start, spec.seq_opts)?
     }
+    if spec.col.generated_toks.len() > 0u64 { validate_generated(st, tx.snapshot, table, st.tables[ti].cols)? }
     let ri: u64 = 0u64
     while ri < st.tables[ti].rows.len() {
         tick_cx(mut cx)?
         let value = fill.clone()
-        if counted { value = column_default(mut st, ti, ci, pl.env, mut cx)? }
-        if counted && spec.col.not_null && val_is_null(value) && row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) is .Some(_) {
-            fail null_values_error(st, ti, spec.col.name)
+        // A row that is gone takes no number.
+        if counted && row_visible_cols(st, tx.snapshot, st.tables[ti].rows[ri]) is .Some(_) {
+            value = column_default(mut st, ti, ci, pl.env, mut cx)?
+            if spec.col.not_null && val_is_null(value) { fail null_values_error(st, ti, spec.col.name) }
         }
         let ui: u64 = 0u64
         while ui < st.tables[ti].rows[ri].undo.len() {
@@ -4896,7 +4952,7 @@ fn drop_column(mut st: EngineState, mut tx: TxnState, ti: u64, col: u64, cascade
                 break
             }
         }
-        if uses { drop_check(mut st, ti, chk_i) }
+        if uses { drop_check(mut st, tx, ti, chk_i) }
     }
     let name = st.tables[ti].cols[ci].name.clone()
     drop_column_triggers(mut st, tx, ti, name, cascade)?
@@ -4956,6 +5012,7 @@ fn index_uses_col(cols: Vec<ColumnDef>, ix: IndexDef, ci: u64) -> bool {
 fn rename_column(mut st: EngineState, mut tx: TxnState, ti: u64, old: str, move new_name: str) needs { std.sys.Fs } fails { PgError } {
     let ci = find_col_idx(st.tables[ti].cols, old)
     if ci < 0i64 { fail pg_err_of(SqlState.UndefinedColumn, "column '%' does not exist", old) }
+    refuse_system_name(new_name)?
     if find_col_idx(st.tables[ti].cols, new_name) >= 0i64 { fail pg_err(custom_state("42701"), "column \"${new_name}\" of relation \"${st.tables[ti].name}\" already exists") }
     keep_null_names(mut st, ti)
     rename_key_column(mut st, mut tx, ti, ci, new_name)?
@@ -5038,8 +5095,9 @@ fn alter_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, c
     if p_eat_kw(mut p, "type") {
         no_part_alter(st, tx.snapshot, ti)?
         let (new_oid, _, new_typmod) = parse_column_type(mut p, st, tx.snapshot)?
-        let new_coid = st.tables[ti].cols[ci].collation_oid
-        if p_eat_kw(mut p, "collate") { new_coid = resolve_collation_oid(st, tx.snapshot, p_parse_qualified_name(mut p)?)? }
+        // Without COLLATE the column gets the collation of its new type.
+        let new_coid: u32 = 0u32
+        if p_eat_kw(mut p, "collate") { new_coid = parse_collate(mut p, st, tx.snapshot, new_oid)? }
         let has_using = p_eat_kw(mut p, "using")
         let using_prog = empty_prog()
         let using_env = QueryEnv { snap: tx.snapshot.clone(), now_pg_us: st.now_pg_us, clock_pg_us: st.now_pg_us, params: [], param_oids: [], vrels: [] }
@@ -5182,7 +5240,7 @@ fn alter_column(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64, c
         }
         st.tables[ti].cols[ci].oid = new_oid
         st.tables[ti].cols[ci].typmod = new_typmod
-        st.tables[ti].cols[ci].collation_oid = new_coid
+        recollate_keys(mut st, ti, ci, new_coid)
         st.tables[ti].cols[ci].default_val = move new_def_val
         st.tables[ti].est_bytes = bp_est_table_bytes(st.tables[ti])
         stats_forget_column(mut st, tx, ti, ci, false)
@@ -5329,8 +5387,8 @@ fn alter_identity(mut st: EngineState, mut tx: TxnState, mut p: Parser, ti: u64,
         if col.identity != 0u8 { fail pg_err_of(custom_state("55000"), "% is already an identity column", of) }
         if !col.not_null { fail pg_err_of(custom_state("55000"), "% must be declared NOT NULL before identity can be added", of) }
         if has_default(col) { fail pg_err_of(custom_state("55000"), "% already has a default value", of) }
-        let _ = own_sequence(mut st, mut tx, ti, ci, start, opts)?
         st.tables[ti].cols[ci].identity = kind
+        let _ = own_sequence(mut st, mut tx, ti, ci, start, opts)?
         return
     }
     // What is left of it are the options of ALTER SEQUENCE.
